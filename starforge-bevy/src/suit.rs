@@ -22,7 +22,7 @@ pub const BURST_COOLDOWN: f32 = 7.0;
 pub const BURST_SHIELD_COST: f32 = 2.0;
 pub const BURST_RADIUS: f32 = 6.5;
 pub const RECYCLE_COOLDOWN: f32 = 9.0;
-pub const RECYCLE_SHIELD_COST: f32 = 18.0;
+pub const RECYCLE_SHIELD_COST: f32 = 3.0;
 pub const RECYCLE_O2_GAIN: f32 = 24.0;
 pub const MEDKIT_COOLDOWN: f32 = 2.0;
 pub const MEDKIT_HEAL: f32 = 4.0;
@@ -177,6 +177,7 @@ pub fn suit_input_system(
     mut screen: ResMut<crate::screen_fx::ScreenFx>,
     sfx: Res<audio::Sfx>,
     mut fx: ParticleSystem,
+    mut attrs: Option<ResMut<crate::horizon_rpg::ExosuitAttributes>>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
     suit.dash_cd = (suit.dash_cd - dt).max(0.0);
@@ -214,6 +215,9 @@ pub fn suit_input_system(
             }
             suit.dash_cd = DASH_COOLDOWN;
             suit.dash_t = 0.32;
+            if let Some(a) = attrs.as_deref_mut() {
+                a.apply_effect("starforge:dash_boost", "冲刺加速", 60, 0, 0x38_BD_F8);
+            }
             let look = player.look_dir();
             let mut direction = Vec3::new(look.x, 0.0, look.z).normalize_or_zero();
             if direction.length_squared() < 1e-4 {
@@ -262,6 +266,9 @@ pub fn suit_input_system(
         } else {
             player.stats.shield -= BURST_SHIELD_COST;
             suit.burst_cd = BURST_COOLDOWN;
+            if let Some(a) = attrs.as_deref_mut() {
+                a.apply_effect("starforge:overcharge", "激光超载", 120, 0, 0x38_BD_F8);
+            }
             let origin = player.pos + Vec3::Y * 0.9;
             let mut hits = 0;
             for (mut creature, transform) in &mut creatures {
@@ -334,9 +341,10 @@ pub fn suit_input_system(
 
     // ---------- Medkit ----------
     if keys.just_pressed(KeyCode::KeyH) {
+        let max_hp = player.stat_max("hp");
         if !suit.ready(Ability::Medkit) {
             audio::play(&mut commands, sfx.error.clone(), 0.3, Some(1.3));
-        } else if player.stats.hp >= 8.0 {
+        } else if player.stats.hp >= max_hp {
             player.toast("生命值已满");
         } else if player.inv.count_item("medkit") < 1 {
             player.toast("需要医疗包（背包中未找到）");
@@ -344,8 +352,11 @@ pub fn suit_input_system(
         } else {
             player.inv.remove_item("medkit", 1);
             let before = player.stats.hp;
-            player.stats.hp = (player.stats.hp + MEDKIT_HEAL).min(8.0);
+            player.stats.hp = (player.stats.hp + MEDKIT_HEAL).min(max_hp);
             suit.medkit_cd = MEDKIT_COOLDOWN;
+            if let Some(a) = attrs.as_deref_mut() {
+                a.apply_effect("starforge:medkit_regen", "外骨骼修复", 120, 0, 0x4A_DE_80);
+            }
             audio::play(&mut commands, sfx.craft.clone(), 0.55, Some(1.25));
             fx.heal(player.eye(), (player.stats.hp - before) / MEDKIT_HEAL);
             player.toast("医疗包：外骨骼修复完成");

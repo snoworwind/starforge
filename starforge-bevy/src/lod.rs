@@ -228,6 +228,12 @@ pub struct LodRuntime {
     nodes: HashMap<LodSectionKey, ResidentNode>,
     pub coverage_ready: bool,
     pub stats: LodStats,
+    last_query: Option<(i32, i32, i32)>,
+    cached_selection: Option<Selection>,
+    scratch_missing: Vec<LodSectionKey>,
+    scratch_visible: Vec<LodSectionKey>,
+    scratch_visible_set: HashSet<LodSectionKey>,
+    scratch_stale: Vec<LodSectionKey>,
 }
 
 impl LodRuntime {
@@ -238,6 +244,12 @@ impl LodRuntime {
         }
         self.coverage_ready = false;
         self.stats = LodStats::default();
+        self.last_query = None;
+        self.cached_selection = None;
+        self.scratch_missing.clear();
+        self.scratch_visible.clear();
+        self.scratch_visible_set.clear();
+        self.scratch_stale.clear();
     }
 
     /// Sorted snapshot for C01 diagnostics and the debug overlay. HashMap
@@ -286,6 +298,12 @@ impl LodRuntime {
         self.world_epoch = None;
         self.coverage_ready = false;
         self.stats = LodStats::default();
+        self.last_query = None;
+        self.cached_selection = None;
+        self.scratch_missing.clear();
+        self.scratch_visible.clear();
+        self.scratch_visible_set.clear();
+        self.scratch_stale.clear();
     }
 }
 
@@ -533,6 +551,8 @@ pub fn hierarchical_lod_system(
     mut meshes: ResMut<Assets<Mesh>>,
     mut runtime: ResMut<LodRuntime>,
     logging: Res<LodLogging>,
+    visual_frame: Option<Res<crate::visual::VisualFrame>>,
+    mut guards: Option<ResMut<crate::horizon_bridge::HorizonRuntimeGuards>>,
 ) {
     runtime.frame = runtime.frame.wrapping_add(1);
     if settings.lod_mode != LodMode::Hierarchical || !mode.ground_scene() {
@@ -550,21 +570,57 @@ pub fn hierarchical_lod_system(
         runtime.world_epoch = Some(epoch.0);
     }
 
-    let exact_radius = world.view_dist as f32 * crate::data::CHUNK as f32 - 8.0;
-    let selection = build_selection(player_xz, exact_radius.max(64.0));
-    let mut missing: Vec<_> = selection
-        .active
-        .iter()
-        .copied()
-        .filter(|key| !runtime.nodes.contains_key(key))
-        .collect();
-    missing.sort_by(|a, b| {
-        b.level.cmp(&a.level).then_with(|| {
-            let ac = Vec2::new((a.x as f32 + 0.5) * a.span(), (a.z as f32 + 0.5) * a.span());
-            let bc = Vec2::new((b.x as f32 + 0.5) * b.span(), (b.z as f32 + 0.5) * b.span());
-            ac.distance_squared(player_xz)
-                .total_cmp(&bc.distance_squared(player_xz))
-        })
+    let exact_radius = (world.view_dist as f32 * crate::data::CHUNK as f32 - 8.0).max(64.0);
+    let query_key = (
+        (player_xz.x / 16.0).floor() as i32,
+        (player_xz.y / 16.0).floor() as i32,
+        exact_radius as i32,
+    );
+    if runtime.last_query == Some(query_key)
+        && runtime.coverage_ready
+        && !runtime.frame.is_multiple_of(30)
+    {
+        runtime.stats.generated_this_frame = 0;
+        runtime.stats.build_ms = 0.0;
+        return;
+    }
+    if runtime.last_query != Some(query_key) || runtime.cached_selection.is_none() {
+        runtime.cached_selection = Some(build_selection(player_xz, exact_radius));
+        runtime.last_query = Some(query_key);
+    }
+    let Some(selection) = runtime.cached_selection.take() else {
+        return;
+    };
+    let mut missing = std::mem::take(&mut runtime.scratch_missing);
+    missing.clear();
+    missing.extend(
+        selection
+            .active
+            .iter()
+            .copied()
+            .filter(|key| !runtime.nodes.contains_key(key)),
+    );
+    // Extract Horizon 6-plane reverse-Z ViewFrustum and prioritize in-frustum LOD nodes
+    // so visible terrain always consumes BUILD_BUDGET_PER_FRAME before off-screen tiles.
+    let frustum = visual_frame.as_ref().map(|vf| {
+        let f = starforge_cull::ViewFrustum::from_view_proj_cols(vf.view_proj.to_cols_array_2d());
+        if let Some(g) = guards.as_deref_mut() {
+            g.last_frustum = Some(f);
+        }
+        f
+    });
+    let in_view = |k: &LodSectionKey| -> bool {
+        let Some(f) = frustum else { return true };
+        let span = k.span();
+        let x0 = k.x as f32 * span;
+        let z0 = k.z as f32 * span;
+        f.intersects_aabb([x0, -64.0, z0], [x0 + span, 320.0, z0 + span])
+    };
+    missing.sort_by_cached_key(|k| {
+        let vis = in_view(k);
+        let c = Vec2::new((k.x as f32 + 0.5) * k.span(), (k.z as f32 + 0.5) * k.span());
+        let dist_bits = c.distance_squared(player_xz).to_bits();
+        (!vis, std::cmp::Reverse(k.level), dist_bits)
     });
 
     let build_start = Instant::now();
@@ -596,7 +652,8 @@ pub fn hierarchical_lod_system(
         generated += 1;
     }
 
-    let mut visible = Vec::new();
+    let mut visible = std::mem::take(&mut runtime.scratch_visible);
+    visible.clear();
     let mut fallbacks = 0;
     let mut complete = true;
     for root in &selection.roots {
@@ -608,7 +665,9 @@ pub fn hierarchical_lod_system(
             &mut fallbacks,
         );
     }
-    let visible_set: HashSet<_> = visible.iter().copied().collect();
+    let mut visible_set = std::mem::take(&mut runtime.scratch_visible_set);
+    visible_set.clear();
+    visible_set.extend(visible.iter().copied());
     let frame = runtime.frame;
     for (key, node) in &mut runtime.nodes {
         let show = visible_set.contains(key);
@@ -618,15 +677,18 @@ pub fn hierarchical_lod_system(
         }
     }
 
-    let stale: Vec<_> = runtime
-        .nodes
-        .iter()
-        .filter_map(|(key, node)| {
-            (frame.saturating_sub(node.last_used_frame) > EVICT_AFTER_FRAMES).then_some(*key)
-        })
-        .take(8)
-        .collect();
-    for key in stale {
+    let mut stale = std::mem::take(&mut runtime.scratch_stale);
+    stale.clear();
+    stale.extend(
+        runtime
+            .nodes
+            .iter()
+            .filter_map(|(key, node)| {
+                (frame.saturating_sub(node.last_used_frame) > EVICT_AFTER_FRAMES).then_some(*key)
+            })
+            .take(8),
+    );
+    for key in stale.drain(..) {
         if let Some(node) = runtime.nodes.remove(&key) {
             commands.entity(node.entity).despawn();
             meshes.remove(&node.mesh);
@@ -643,6 +705,11 @@ pub fn hierarchical_lod_system(
         build_ms: build_start.elapsed().as_secs_f32() * 1_000.0,
         parent_fallbacks: fallbacks,
     };
+    runtime.cached_selection = Some(selection);
+    runtime.scratch_missing = missing;
+    runtime.scratch_visible = visible;
+    runtime.scratch_visible_set = visible_set;
+    runtime.scratch_stale = stale;
     if logging.0 && runtime.frame.is_multiple_of(60) {
         let stats = runtime.stats;
         println!(

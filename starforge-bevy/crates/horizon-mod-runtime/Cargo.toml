@@ -1,0 +1,16 @@
+[package]
+name = "horizon-mod-runtime"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+rust-version = "1.85"
+publish = false
+description = "Engine-independent mod storage, attachment indexes and registry slot tables"
+
+[features]
+# Internal proof instrumentation; absent from normal game and mod builds.
+test-work-count = []
+
+[dependencies]
+horizon-core = { path = "../horizon-core" }
+

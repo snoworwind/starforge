@@ -225,13 +225,8 @@ pub fn quest_tick_system(
     }
     let mut announced: Vec<(String, String, f32)> = Vec::new();
     if let Ok(mut p) = player.single_mut() {
-        if let Some(q) = quests.check(&p, &research.techs) {
+        if quests.check(&p, &research.techs).is_some() {
             p.credits = p.credits.saturating_add(50 + quests.idx as i32 * 25);
-            announced.push((
-                format!("任务完成：{}", q.title),
-                format!("奖励 ₪{}", 50 + quests.idx as i32 * 25),
-                3.2,
-            ));
         }
         quests.tick_announce(dt, &p);
     }
@@ -462,7 +457,7 @@ pub fn village_side_quest_system(
         }
         Some(false) => {
             // 委托进行中：提醒
-            let sq = quests.side.as_ref().unwrap();
+            let Some(sq) = quests.side.as_ref() else { return; };
             quests.side_dialog = Some(QuestDialog {
                 name: "村民".into(),
                 lines: vec![

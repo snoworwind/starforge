@@ -48,6 +48,8 @@ pub struct LaunchOptions {
     pub art_audit: bool,
     /// B03 `--texture-audit`: headless mip/atlas/array audit, no window/GPU.
     pub texture_audit: bool,
+    /// Headless `horizon-mcp` JSON-RPC 2.0 telemetry server over stdin/stdout.
+    pub mcp_stdio: bool,
     pub terrain_overlay: bool,
     /// D01 `--render-probe <off|false-color|zebra|luminance>`; diagnostic only.
     pub render_probe: Option<String>,
@@ -75,6 +77,7 @@ impl LaunchOptions {
             lod_log: has("--lod-log"),
             art_audit: has("--art-audit"),
             texture_audit: has("--texture-audit"),
+            mcp_stdio: has("--mcp-stdio"),
             terrain_overlay: has("--terrain-overlay"),
             render_probe: value_of("--render-probe"),
             cloud_debug: value_of("--cloud-debug"),
@@ -336,6 +339,7 @@ impl PluginGroup for StarForgePlugins {
     fn build(self) -> bevy::app::PluginGroupBuilder {
         use bevy::app::PluginGroupBuilder;
         PluginGroupBuilder::start::<Self>()
+            .add(crate::horizon_bridge::HorizonBridgePlugin)
             .add(crate::rng::RngPlugin)
             .add(crate::data::DataPlugin)
             .add(crate::planet_scale::PlanetScalePlugin)
@@ -456,6 +460,9 @@ pub fn run() {
     // simulation lowers the reference array limits to exercise the fallback.
     if options.texture_audit {
         std::process::exit(crate::art::run_texture_audit(options.simulate_low_device));
+    }
+    if options.mcp_stdio {
+        std::process::exit(crate::horizon_bridge::run_mcp_stdio());
     }
     let source_assets = exe_dir
         .as_deref()

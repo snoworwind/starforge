@@ -1,0 +1,9 @@
+[package]
+name = "horizon-internals"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+
+[lib]
+name = "internals"
+

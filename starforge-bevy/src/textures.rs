@@ -147,6 +147,7 @@ ore_painter!(
 );
 ore_painter!(ore_gold, "#f5cd3a", "#ffe98a", None, "#b8921a");
 
+#[derive(Clone)]
 pub struct Atlas {
     pub index: HashMap<&'static str, usize>,
     pub tiles: Vec<[Pixel; 256]>,

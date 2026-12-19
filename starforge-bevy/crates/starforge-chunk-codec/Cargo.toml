@@ -1,0 +1,11 @@
+[package]
+name = "starforge-chunk-codec"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "LZ4 + XXH3 framed chunk codec adapted from horizon-chunk-codec for Starforge SectorStore"
+
+[dependencies]
+horizon-chunk-store = { path = "../horizon-chunk-store" }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }

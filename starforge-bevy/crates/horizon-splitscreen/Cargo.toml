@@ -1,0 +1,11 @@
+[package]
+name = "horizon-splitscreen"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+rust-version = "1.85"
+description = "Splitscreen's window layouts and Setup map: where each player's view goes, without a window or a Game"
+
+[dependencies]
+winit = "0.30.13"
+

@@ -100,6 +100,20 @@ pub struct NpcRig {
     gait: f32,
 }
 
+impl NpcRig {
+    pub fn head_entity(&self) -> Entity {
+        self.head
+    }
+
+    pub fn arm_l_entity(&self) -> Entity {
+        self.arm_l
+    }
+
+    pub fn arm_r_entity(&self) -> Entity {
+        self.arm_r
+    }
+}
+
 #[derive(Clone)]
 struct Palette {
     skin: Handle<StandardMaterial>,

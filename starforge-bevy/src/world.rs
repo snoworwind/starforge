@@ -17,6 +17,14 @@ use bevy::math::Vec3;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use std::collections::HashMap;
+
+use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
+use horizon_core::geometry::{Vec3 as HVec3, VoxelShape};
+use horizon_core::position::BlockPos;
+use horizon_simd::{Simd, WithSimd};
+use horizon_world::world_ray::{
+    RayBlockMode, RayFluidMode, RayResult, RayWorld, clip_world,
+};
 use std::sync::Arc;
 
 pub const CHUNK_CELLS: usize = (CHUNK * CHUNK * WORLD_H) as usize; // 24576
@@ -39,8 +47,10 @@ const STRUCT_P: f32 = 0.35;
 pub fn cf(v: f32) -> i32 {
     (v / CHUNK as f32).floor() as i32
 }
+/// Collision-free 64-bit chunk key packing full i32 (cx, cz) coordinates.
+#[inline]
 pub fn ckey(cx: i32, cz: i32) -> i64 {
-    cx as i64 * 65536 + cz as i64
+    ((cx as i64) << 32) | (cz as u32 as i64)
 }
 pub fn strkey(cx: i32, cz: i32) -> String {
     format!("{cx},{cz}")
@@ -71,6 +81,45 @@ pub struct WorldGen {
     /// 格哈希结构的惰性缓存（G01：有界容量 + 淘汰；键为 cell 坐标）。
     /// 村庄格的 on_land/hut 生成较重，缓存避免每个邻块重复计算。
     struct_cache: PlanCache,
+}
+
+
+/// Horizon SIMD 16-column terrain height clamper (`horizon_simd::WithSimd`).
+/// Dispatches to AVX-512 / AVX2 / NEON / scalar at runtime to clamp a full
+/// 16-column chunk row into `3.0..=88.0` in vectorized chunks.
+struct ClampHeightRowSimd([f32; 16]);
+
+impl WithSimd for ClampHeightRowSimd {
+    type Output = [i32; 16];
+    fn with_simd<S: Simd>(self, s: S) -> [i32; 16] {
+        let mut out = [0.0f32; 16];
+        let lo = s.splat_f32(3.0);
+        let hi = s.splat_f32(88.0);
+        let lanes = S::F32_LANES;
+        let mut i = 0usize;
+        while i + lanes <= 16 {
+            let v = s.load_f32(&self.0[i..]);
+            let v = s.select_f32(s.cmp_lt_f32(v, lo), lo, v);
+            let v = s.select_f32(s.cmp_gt_f32(v, hi), hi, v);
+            s.store_f32(&mut out[i..], v);
+            i += lanes;
+        }
+        while i < 16 {
+            out[i] = self.0[i].clamp(3.0, 88.0);
+            i += 1;
+        }
+        let mut res = [0i32; 16];
+        for j in 0..16 {
+            res[j] = out[j] as i32;
+        }
+        res
+    }
+}
+
+/// Public entry point for SIMD-clamped 16-column terrain rows (also used by `/bench`).
+#[inline]
+pub fn simd_clamp_height_row(raw: [f32; 16]) -> [i32; 16] {
+    horizon_simd::dispatch(ClampHeightRowSimd(raw))
 }
 
 impl WorldGen {
@@ -408,10 +457,15 @@ impl WorldGen {
         };
 
         for lz in 0..CHUNK {
+            let wz = z0 + lz;
+            let mut raw_row = [0.0f32; 16];
+            for lx in 0..CHUNK {
+                raw_row[lx as usize] = self.height_at((x0 + lx) as f32, wz as f32) as f32;
+            }
+            let h_row = simd_clamp_height_row(raw_row);
             for lx in 0..CHUNK {
                 let wx = x0 + lx;
-                let wz = z0 + lz;
-                let h = self.height_at(wx as f32, wz as f32);
+                let h = h_row[lx as usize];
                 let sd = self.sub_at(wx as f32, wz as f32);
                 let surf_id = match sd {
                     Some((g, _, _)) if !g.is_empty() => data::block_by_key(g).id,
@@ -646,15 +700,19 @@ impl WorldGen {
     }
 
     /// RLE decode into data; returns false on corruption/length mismatch.
+    /// Uses an O(1) `[bool; 256]` lookup table instead of scanning `BLOCKS` per run.
     pub fn rle_decode(data: &mut [u8], pairs: &[u16]) -> bool {
+        static VALID_BLOCK_IDS: std::sync::OnceLock<[bool; 256]> = std::sync::OnceLock::new();
+        let valid = VALID_BLOCK_IDS.get_or_init(|| {
+            let mut lut = [false; 256];
+            for block in crate::data::BLOCKS {
+                lut[block.id as usize] = true;
+            }
+            lut
+        });
         let (pairs, remainder) = pairs.as_chunks::<2>();
         if !remainder.is_empty()
-            || pairs.iter().any(|p| {
-                p[1] > u8::MAX as u16
-                    || !crate::data::BLOCKS
-                        .iter()
-                        .any(|block| block.id == p[1] as u8)
-            })
+            || pairs.iter().any(|p| p[1] > u8::MAX as u16 || !valid[p[1] as usize])
         {
             return false;
         }
@@ -1069,6 +1127,7 @@ pub struct Chunk {
     pub cz: i32,
     pub data: Box<[u8; CHUNK_CELLS]>,
     pub dirty: bool,
+    pub mesh_revision: u64,
     pub modified: bool,
     pub mesh: Option<bevy::prelude::Entity>,
     pub cutout_mesh: Option<bevy::prelude::Entity>,
@@ -1096,7 +1155,7 @@ impl Chunk {
 #[derive(Resource)]
 pub struct World {
     pub seed: u32,
-    pub g: WorldGen,
+    pub g: Arc<WorldGen>,
     pub chunks: HashMap<i64, Chunk>,
     pub saved_mods: HashMap<String, Vec<u16>>,
     pub stream_dirty: bool,
@@ -1109,7 +1168,7 @@ pub struct World {
 impl World {
     pub fn new(seed: u32, biome_key: &str, view_dist: i32) -> Self {
         let biome = data::biome_by_key(biome_key);
-        let g = WorldGen::new(seed, biome);
+        let g = Arc::new(WorldGen::new(seed, biome));
         Self {
             seed,
             g,
@@ -1160,6 +1219,7 @@ impl World {
                     cz,
                     data,
                     dirty: true,
+                    mesh_revision: 0,
                     modified: false,
                     mesh: None,
                     cutout_mesh: None,
@@ -1179,6 +1239,7 @@ impl World {
                     && c.has_render_mesh()
                 {
                     c.dirty = true;
+                    c.mesh_revision = c.mesh_revision.wrapping_add(1);
                     self.stream_dirty = true;
                 }
             }
@@ -1215,7 +1276,7 @@ impl World {
         let key = ckey(cx, cz);
         let lx = x.rem_euclid(CHUNK);
         let lz = z.rem_euclid(CHUNK);
-        let c = self.chunks.get_mut(&key).unwrap();
+        let Some(c) = self.chunks.get_mut(&key) else { return; };
         if c.data[lidx(lx, y, lz)] == id {
             return;
         }
@@ -1223,6 +1284,7 @@ impl World {
         c.modified = true;
         c.need_save = true;
         c.dirty = true;
+        c.mesh_revision = c.mesh_revision.wrapping_add(1);
         self.stream_dirty = true;
         let x_offsets: &[i32] = match lx {
             0 => &[-1, 0],
@@ -1246,6 +1308,7 @@ impl World {
     pub fn mark_dirty(&mut self, cx: i32, cz: i32) {
         if let Some(c) = self.chunks.get_mut(&ckey(cx, cz)) {
             c.dirty = true;
+            c.mesh_revision = c.mesh_revision.wrapping_add(1);
             self.stream_dirty = true;
         }
     }
@@ -1349,12 +1412,34 @@ impl World {
         )
     }
 
-    /// Voxel DDA raycast（JS 语义：命中=非空气且非液体，穿水、中植物；零分量轴不移动）。
+    /// Voxel raycast powered by `horizon_world::world_ray::clip_world`
+    /// (JS 语义：命中=非空气且非液体，穿水、中植物).
     pub fn raycast(
         &self,
         origin: Vec3,
         dir: Vec3,
         max_dist: f32,
+    ) -> Option<([i32; 3], [i32; 3], f32)> {
+        self.raycast_with_fluids(origin, dir, max_dist, RayFluidMode::None)
+    }
+
+    /// Fluid-aware raycast powered by `horizon_world::world_ray::clip_world`
+    /// (`RayFluidMode::SourceOnly`), enabling liquid scanning and fluid interaction.
+    pub fn raycast_fluid(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+    ) -> Option<([i32; 3], [i32; 3], f32)> {
+        self.raycast_with_fluids(origin, dir, max_dist, RayFluidMode::SourceOnly)
+    }
+
+    fn raycast_with_fluids(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        fluids: RayFluidMode,
     ) -> Option<([i32; 3], [i32; 3], f32)> {
         if !origin.is_finite()
             || !dir.is_finite()
@@ -1365,101 +1450,36 @@ impl World {
         {
             return None;
         }
-        let dir = dir.normalize();
-        let mut x = origin.x.floor() as i32;
-        let mut y = origin.y.floor() as i32;
-        let mut z = origin.z.floor() as i32;
-        let step_x = if dir.x > 0.0 {
-            1
-        } else if dir.x < 0.0 {
-            -1
-        } else {
-            0
-        };
-        let step_y = if dir.y > 0.0 {
-            1
-        } else if dir.y < 0.0 {
-            -1
-        } else {
-            0
-        };
-        let step_z = if dir.z > 0.0 {
-            1
-        } else if dir.z < 0.0 {
-            -1
-        } else {
-            0
-        };
-        let t_delta_x = if step_x != 0 {
-            (1.0 / dir.x).abs()
-        } else {
-            f32::INFINITY
-        };
-        let t_delta_y = if step_y != 0 {
-            (1.0 / dir.y).abs()
-        } else {
-            f32::INFINITY
-        };
-        let t_delta_z = if step_z != 0 {
-            (1.0 / dir.z).abs()
-        } else {
-            f32::INFINITY
-        };
-        let mut t_max_x = if step_x != 0 {
-            if step_x > 0 {
-                (x as f32 + 1.0 - origin.x) * t_delta_x
-            } else {
-                (origin.x - x as f32) * t_delta_x
+        let ndir = dir.normalize();
+        let start = HVec3::new(origin.x as f64, origin.y as f64, origin.z as f64);
+        let end = HVec3::new(
+            (origin.x + ndir.x * max_dist) as f64,
+            (origin.y + ndir.y * max_dist) as f64,
+            (origin.z + ndir.z * max_dist) as f64,
+        );
+        let mut adapter = StarforgeRayWorld { world: self };
+        match clip_world(
+            &mut adapter,
+            start,
+            end,
+            RayBlockMode::Outline,
+            fluids,
+            256,
+        ) {
+            Ok(RayResult { hit, miss: false }) => {
+                let dist = hit.location.subtract(start).length() as f32;
+                if dist > max_dist {
+                    return None;
+                }
+                let normal = if hit.inside {
+                    [0, 0, 0]
+                } else {
+                    hit.direction.normal()
+                };
+                Some(([hit.block.x, hit.block.y, hit.block.z], normal, dist))
             }
-        } else {
-            f32::INFINITY
-        };
-        let mut t_max_y = if step_y != 0 {
-            if step_y > 0 {
-                (y as f32 + 1.0 - origin.y) * t_delta_y
-            } else {
-                (origin.y - y as f32) * t_delta_y
-            }
-        } else {
-            f32::INFINITY
-        };
-        let mut t_max_z = if step_z != 0 {
-            if step_z > 0 {
-                (z as f32 + 1.0 - origin.z) * t_delta_z
-            } else {
-                (origin.z - z as f32) * t_delta_z
-            }
-        } else {
-            f32::INFINITY
-        };
-        let mut normal = [0, 0, 0];
-        let mut t = 0.0f32;
-        for _ in 0..256 {
-            let def = data::block_by_id(self.get(x, y, z));
-            if def.id != ids::AIR && !def.liquid {
-                return Some(([x, y, z], normal, t));
-            }
-            if t_max_x < t_max_y && t_max_x < t_max_z {
-                x += step_x;
-                t = t_max_x;
-                t_max_x += t_delta_x;
-                normal = [-step_x, 0, 0];
-            } else if t_max_y < t_max_z {
-                y += step_y;
-                t = t_max_y;
-                t_max_y += t_delta_y;
-                normal = [0, -step_y, 0];
-            } else {
-                z += step_z;
-                t = t_max_z;
-                t_max_z += t_delta_z;
-                normal = [0, 0, -step_z];
-            }
-            if t > max_dist {
-                return None;
-            }
+            _ => None,
         }
-        None
     }
 
     /// Serialize modified chunks: { "cx,cz": rle }
@@ -1478,6 +1498,68 @@ impl World {
     /// Chebyshev distance between two chunk coords.
     pub fn cheb(cx: i32, cz: i32, pcx: i32, pcz: i32) -> i32 {
         (cx - pcx).abs().max((cz - pcz).abs())
+    }
+}
+
+
+/// Adapter exposing Starforge's `World` to `horizon_world::world_ray::clip_world`.
+struct StarforgeRayWorld<'a> {
+    world: &'a World,
+}
+
+impl RayWorld for StarforgeRayWorld<'_> {
+    type Error = std::convert::Infallible;
+    type Block = u8;
+    type Fluid = u8;
+
+    fn clip_height(&self) -> Option<std::ops::Range<i32>> {
+        Some(0..WORLD_H)
+    }
+
+    fn block_state(&mut self, p: BlockPos) -> Result<u8, Self::Error> {
+        Ok(self.world.get(p.x, p.y, p.z))
+    }
+
+    fn fluid_state(&mut self, p: BlockPos) -> Result<u8, Self::Error> {
+        Ok(self.world.get(p.x, p.y, p.z))
+    }
+
+    fn block_shape(
+        &mut self,
+        state: u8,
+        _p: BlockPos,
+        _mode: RayBlockMode,
+    ) -> Result<VoxelShape, Self::Error> {
+        let def = data::block_by_id(state);
+        if def.id != ids::AIR && !def.liquid {
+            Ok(VoxelShape::block())
+        } else {
+            Ok(VoxelShape::empty())
+        }
+    }
+
+    fn interaction_shape(&mut self, _state: u8, _p: BlockPos) -> Result<VoxelShape, Self::Error> {
+        Ok(VoxelShape::empty())
+    }
+
+    fn fluid_is_source(&mut self, state: u8) -> Result<bool, Self::Error> {
+        Ok(data::block_by_id(state).liquid)
+    }
+
+    fn fluid_is_empty(&mut self, state: u8) -> Result<bool, Self::Error> {
+        Ok(!data::block_by_id(state).liquid)
+    }
+
+    fn fluid_is_water(&mut self, state: u8) -> Result<bool, Self::Error> {
+        Ok(state == ids::WATER)
+    }
+
+    fn fluid_shape(&mut self, state: u8, _p: BlockPos) -> Result<VoxelShape, Self::Error> {
+        if data::block_by_id(state).liquid {
+            Ok(VoxelShape::block())
+        } else {
+            Ok(VoxelShape::empty())
+        }
     }
 }
 
@@ -1689,8 +1771,10 @@ fn surface_uv(atlas: &crate::textures::Atlas, material: SurfaceMaterialId) -> [f
 
 /// C01 MeshBuilder entry, expanded by C02 into render-compatible buckets.
 pub struct ChunkMeshBuilder<'a> {
-    world: &'a World,
-    chunk: &'a Chunk,
+    hood: &'a ChunkNeighborhood,
+    cx: i32,
+    cz: i32,
+    water_tint: u32,
     atlas: &'a crate::textures::Atlas,
     opaque: VoxelMesh,
     cutout: VoxelMesh,
@@ -1701,10 +1785,18 @@ pub struct ChunkMeshBuilder<'a> {
 }
 
 impl<'a> ChunkMeshBuilder<'a> {
-    pub fn new(world: &'a World, chunk: &'a Chunk, atlas: &'a crate::textures::Atlas) -> Self {
+    pub fn from_neighborhood(
+        hood: &'a ChunkNeighborhood,
+        cx: i32,
+        cz: i32,
+        water_tint: u32,
+        atlas: &'a crate::textures::Atlas,
+    ) -> Self {
         Self {
-            world,
-            chunk,
+            hood,
+            cx,
+            cz,
+            water_tint,
             atlas,
             opaque: VoxelMesh::new(),
             cutout: VoxelMesh::new(),
@@ -1716,14 +1808,13 @@ impl<'a> ChunkMeshBuilder<'a> {
     }
 
     pub fn build(mut self) -> ChunkMeshBuckets {
-        let world = self.world;
-        let c = self.chunk;
+        let hood = self.hood;
         let atlas = self.atlas;
-        let cx = c.cx;
-        let cz = c.cz;
+        let cx = self.cx;
+        let cz = self.cz;
         let x0 = cx * CHUNK;
         let z0 = cz * CHUNK;
-        let water_tint = world.biome().water_tint;
+        let water_tint = self.water_tint;
         let tint = [
             ((water_tint >> 16) & 0xFF) as f32 / 255.0,
             ((water_tint >> 8) & 0xFF) as f32 / 255.0,
@@ -1733,7 +1824,7 @@ impl<'a> ChunkMeshBuilder<'a> {
         for y in 0..WORLD_H {
             for lz in 0..CHUNK {
                 for lx in 0..CHUNK {
-                    let id = c.data[lidx(lx, y, lz)];
+                    let id = hood.get_world(x0 + lx, y, z0 + lz);
                     if id == ids::AIR {
                         continue;
                     }
@@ -1776,7 +1867,7 @@ impl<'a> ChunkMeshBuilder<'a> {
                         let nx = wx + dir[0];
                         let ny = y + dir[1];
                         let nz = wz + dir[2];
-                        let n_id = world.get(nx, ny, nz);
+                        let n_id = hood.get_world(nx, ny, nz);
                         let n_def = data::block_by_id(n_id);
                         let emit = should_emit_face(id, def, n_id, n_def, f);
                         if !emit {
@@ -1831,7 +1922,7 @@ impl<'a> ChunkMeshBuilder<'a> {
                                     -1
                                 };
                                 let ao = corner_ao(
-                                    world,
+                                    &hood,
                                     [wx, y, wz],
                                     dir,
                                     tangent_a,
@@ -1876,12 +1967,25 @@ impl<'a> ChunkMeshBuilder<'a> {
     }
 }
 
+/// Build chunk mesh buckets directly from an owned/borrowed `ChunkNeighborhood`
+/// snapshot without touching `World` (used by background async meshing workers).
+pub fn build_chunk_mesh_from_neighborhood(
+    hood: &ChunkNeighborhood,
+    cx: i32,
+    cz: i32,
+    water_tint: u32,
+    atlas: &crate::textures::Atlas,
+) -> ChunkMeshBuckets {
+    ChunkMeshBuilder::from_neighborhood(hood, cx, cz, water_tint, atlas).build()
+}
+
 pub fn build_chunk_mesh_buckets(
     world: &World,
     c: &Chunk,
     atlas: &crate::textures::Atlas,
 ) -> ChunkMeshBuckets {
-    ChunkMeshBuilder::new(world, c, atlas).build()
+    let hood = ChunkNeighborhood::capture(world, c);
+    build_chunk_mesh_from_neighborhood(&hood, c.cx, c.cz, world.biome().water_tint, atlas)
 }
 
 /// Build solid + water meshes for one chunk. Neighbors must exist.
@@ -1959,8 +2063,74 @@ fn corner_dot(corner: &(f32, f32, f32), center: &[f32; 3], axis: [i32; 3]) -> f3
 /// Classic voxel ambient occlusion: counts the two edge neighbours and the
 /// diagonal neighbour around a corner. Solid, non-transparent, non-cross
 /// blocks occlude; everything else lets light through.
+/// Flat padded 18x98x18 chunk neighborhood snapshot (Horizon mesher technique).
+/// Provides O(1) cache-friendly block reads for face culling and 12-sample AO
+/// without touching `World.chunks: HashMap` inside the meshing triple loop.
+pub struct ChunkNeighborhood {
+    x0: i32,
+    z0: i32,
+    cells: Box<[u8; 18 * (WORLD_H as usize + 2) * 18]>,
+}
+
+impl ChunkNeighborhood {
+    const W: usize = 18;
+    const H: usize = WORLD_H as usize + 2;
+    const LAYER: usize = Self::W * Self::W;
+
+    #[inline]
+    fn idx(px: usize, py: usize, pz: usize) -> usize {
+        py * Self::LAYER + pz * Self::W + px
+    }
+
+    pub fn capture(world: &World, center: &Chunk) -> Self {
+        let x0 = center.cx * CHUNK;
+        let z0 = center.cz * CHUNK;
+        let mut cells: Box<[u8; 18 * (WORLD_H as usize + 2) * 18]> = vec![ids::AIR; Self::W * Self::H * Self::W]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        // Fast copy of center 16x96x16 chunk
+        for y in 0..WORLD_H {
+            let py = (y + 1) as usize;
+            for lz in 0..CHUNK {
+                let pz = (lz + 1) as usize;
+                let src_start = lidx(0, y, lz);
+                let dst_start = Self::idx(1, py, pz);
+                cells[dst_start..dst_start + CHUNK as usize]
+                    .copy_from_slice(&center.data[src_start..src_start + CHUNK as usize]);
+            }
+        }
+        // Populate 1-voxel perimeter halo from neighboring chunks once
+        for y in 0..WORLD_H {
+            let py = (y + 1) as usize;
+            for i in -1..=CHUNK {
+                let pi = (i + 1) as usize;
+                cells[Self::idx(0, py, pi)] = world.get(x0 - 1, y, z0 + i);
+                cells[Self::idx(Self::W - 1, py, pi)] = world.get(x0 + CHUNK, y, z0 + i);
+                cells[Self::idx(pi, py, 0)] = world.get(x0 + i, y, z0 - 1);
+                cells[Self::idx(pi, py, Self::W - 1)] = world.get(x0 + i, y, z0 + CHUNK);
+            }
+        }
+        Self { x0, z0, cells }
+    }
+
+    #[inline]
+    pub fn get_world(&self, wx: i32, wy: i32, wz: i32) -> u8 {
+        if wy < 0 || wy >= WORLD_H {
+            return ids::AIR;
+        }
+        let px = wx - self.x0 + 1;
+        let pz = wz - self.z0 + 1;
+        if (0..Self::W as i32).contains(&px) && (0..Self::W as i32).contains(&pz) {
+            self.cells[Self::idx(px as usize, (wy + 1) as usize, pz as usize)]
+        } else {
+            ids::AIR
+        }
+    }
+}
+
 fn corner_ao(
-    world: &World,
+    hood: &ChunkNeighborhood,
     cell: [i32; 3],
     normal: [i32; 3],
     axis_a: [i32; 3],
@@ -1969,7 +2139,7 @@ fn corner_ao(
     side_b: i32,
 ) -> f32 {
     let occludes = |dx: i32, dy: i32, dz: i32| -> i32 {
-        let id = world.get(
+        let id = hood.get_world(
             cell[0] + normal[0] + dx,
             cell[1] + normal[1] + dy,
             cell[2] + normal[2] + dz,
@@ -2038,12 +2208,24 @@ fn emit_quad_col(
         q[2].1 - q[0].1,
         q[2].2 - q[0].2,
     ));
-    if geometric.dot(Vec3::from_array(n)) >= 0.0 {
-        m.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
-    } else {
-        m.indices
-            .extend_from_slice(&[base, base + 2, base + 1, base + 2, base + 3, base + 1]);
+    // AO-aware quad diagonal flip (Horizon mesher technique): flip the internal
+    // triangle diagonal when aos[0] + aos[3] > aos[1] + aos[2] to eliminate
+    // voxel ambient-occlusion interpolation anisotropy.
+    let flip_ao = aos[0] + aos[3] > aos[1] + aos[2];
+    let front_facing = geometric.dot(Vec3::from_array(n)) >= 0.0;
+    match (front_facing, flip_ao) {
+        (true, false) => m
+            .indices
+            .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]),
+        (true, true) => m
+            .indices
+            .extend_from_slice(&[base, base + 1, base + 3, base, base + 3, base + 2]),
+        (false, false) => m
+            .indices
+            .extend_from_slice(&[base, base + 2, base + 1, base + 2, base + 3, base + 1]),
+        (false, true) => m
+            .indices
+            .extend_from_slice(&[base, base + 3, base + 1, base, base + 2, base + 3]),
     }
 }
 
@@ -3145,6 +3327,33 @@ pub fn stream_world_step(
     gen_budget: usize,
     mesh_budget: usize,
 ) -> bool {
+    stream_world_step_filtered(
+        world,
+        pcx,
+        pcz,
+        commands,
+        meshes,
+        atlas,
+        mats,
+        gen_budget,
+        mesh_budget,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_world_step_filtered(
+    world: &mut World,
+    pcx: i32,
+    pcz: i32,
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    atlas: &crate::textures::Atlas,
+    mats: &crate::materials::TerrainMaterials,
+    gen_budget: usize,
+    mesh_budget: usize,
+    skip_in_flight_mesh: Option<&HashMap<i64, Task<MeshChunkResult>>>,
+) -> bool {
     let mut gen_left = gen_budget;
     let mut mesh_left = mesh_budget;
     // generation rings (inside-out, Chebyshev)：预生成到 view+2，
@@ -3180,6 +3389,9 @@ pub fn stream_world_step(
                     continue;
                 }
                 let key = ckey(cx, cz);
+                if skip_in_flight_mesh.is_some_and(|m| m.contains_key(&key)) {
+                    continue;
+                }
                 let Some(c) = world.chunks.get(&key) else {
                     continue;
                 };
@@ -3268,7 +3480,7 @@ pub fn stream_world_step(
                     mats.water.clone(),
                     y_min,
                 );
-                let c = world.chunks.get_mut(&key).unwrap();
+                let Some(c) = world.chunks.get_mut(&key) else { continue; };
                 c.mesh = solid_entity;
                 c.cutout_mesh = cutout_entity;
                 c.transparent_mesh = transparent_entity;
@@ -3305,6 +3517,7 @@ pub fn stream_world_step(
                 commands.entity(e).despawn();
             }
             c.dirty = true;
+            c.mesh_revision = c.mesh_revision.wrapping_add(1);
         }
     }
     // data eviction
@@ -3402,8 +3615,156 @@ fn upsert_chunk_mesh(
     }
 }
 
+
+struct GenChunkResult {
+    cx: i32,
+    cz: i32,
+    world_seed: u32,
+    world_epoch: u64,
+    data: Box<[u8; CHUNK_CELLS]>,
+}
+
+struct MeshChunkResult {
+    cx: i32,
+    cz: i32,
+    world_seed: u32,
+    world_epoch: u64,
+    mesh_revision: u64,
+    buckets: ChunkMeshBuckets,
+}
+
+/// Async background chunk generation & neighborhood meshing queue powered by
+/// `bevy::tasks::AsyncComputeTaskPool` and sized by `horizon_threads::sizing::for_pool(Pool::Jobs)`.
+#[derive(Resource, Default)]
+pub struct ChunkTaskQueue {
+    in_flight_gen: HashMap<i64, Task<GenChunkResult>>,
+    in_flight_mesh: HashMap<i64, Task<MeshChunkResult>>,
+    shared_atlas: Option<Arc<crate::textures::Atlas>>,
+    last_epoch: u64,
+    pub completed_async_gen: u64,
+    pub completed_async_mesh: u64,
+}
+
+impl ChunkTaskQueue {
+    pub fn in_flight_total(&self) -> usize {
+        self.in_flight_gen.len() + self.in_flight_mesh.len()
+    }
+
+    pub fn clear_in_flight(&mut self) {
+        self.in_flight_gen.clear();
+        self.in_flight_mesh.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_chunk_buckets(
+    world: &mut World,
+    key: i64,
+    cx: i32,
+    cz: i32,
+    expected_revision: u64,
+    buckets: ChunkMeshBuckets,
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    mats: &crate::materials::TerrainMaterials,
+) {
+    let Some(c) = world.chunks.get(&key) else {
+        return;
+    };
+    let old_solid = c.mesh;
+    let old_cutout = c.cutout_mesh;
+    let old_transparent = c.transparent_mesh;
+    let old_emissive = c.emissive_mesh;
+    let old_special = c.special_mesh;
+    let old_water = c.water_mesh;
+    let y_min = -160.0 - 8.0;
+    let solid_entity = upsert_chunk_mesh(
+        commands,
+        meshes,
+        old_solid,
+        cx,
+        cz,
+        world.seed,
+        buckets.opaque,
+        mats.solid.clone(),
+        y_min,
+    );
+    let cutout_entity = upsert_chunk_mesh(
+        commands,
+        meshes,
+        old_cutout,
+        cx,
+        cz,
+        world.seed,
+        buckets.cutout,
+        mats.cutout.clone(),
+        y_min,
+    );
+    let transparent_entity = upsert_chunk_mesh(
+        commands,
+        meshes,
+        old_transparent,
+        cx,
+        cz,
+        world.seed,
+        buckets.transparent,
+        mats.transparent.clone(),
+        y_min,
+    );
+    let emissive_entity = upsert_chunk_mesh(
+        commands,
+        meshes,
+        old_emissive,
+        cx,
+        cz,
+        world.seed,
+        buckets.emissive,
+        mats.emissive.clone(),
+        y_min,
+    );
+    let special_entity = upsert_chunk_mesh(
+        commands,
+        meshes,
+        old_special,
+        cx,
+        cz,
+        world.seed,
+        buckets.special,
+        mats.special.clone(),
+        y_min,
+    );
+    let water_entity = upsert_chunk_mesh(
+        commands,
+        meshes,
+        old_water,
+        cx,
+        cz,
+        world.seed,
+        buckets.liquid,
+        mats.water.clone(),
+        y_min,
+    );
+    if let Some(c) = world.chunks.get_mut(&key) {
+        c.mesh = solid_entity;
+        c.cutout_mesh = cutout_entity;
+        c.transparent_mesh = transparent_entity;
+        c.emissive_mesh = emissive_entity;
+        c.special_mesh = special_entity;
+        c.water_mesh = water_entity;
+        if c.mesh_revision == expected_revision {
+            c.dirty = false;
+        } else {
+            c.dirty = true;
+            world.stream_dirty = true;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stream_system(
     mut world: ResMut<World>,
+    epoch: Res<crate::visual::WorldEpoch>,
+    mut tasks: ResMut<ChunkTaskQueue>,
     player: Query<&crate::player::Player>,
     ship: Res<crate::space::ShipState>,
     mode: Res<crate::space::FlightMode>,
@@ -3411,7 +3772,13 @@ fn stream_system(
     mut meshes: ResMut<Assets<Mesh>>,
     atlas: Res<crate::textures::AtlasRes>,
     mats: Res<crate::materials::TerrainMaterials>,
+    mut finished_gen: Local<Vec<(i64, GenChunkResult)>>,
+    mut finished_mesh: Local<Vec<(i64, MeshChunkResult)>>,
 ) {
+    if tasks.last_epoch != epoch.0 {
+        tasks.clear_in_flight();
+        tasks.last_epoch = epoch.0;
+    }
     let (px, pz) = if *mode == FlightMode::Atmo || *mode == FlightMode::AtmoLand {
         (ship.pos.x, ship.pos.z)
     } else {
@@ -3422,8 +3789,197 @@ fn stream_system(
     };
     let pcx = cf(px);
     let pcz = cf(pz);
-    if !world.stream_dirty && pcx == world.last_pcx && pcz == world.last_pcz {
+
+    // 1. Poll completed Horizon-sized background chunk generation tasks
+    finished_gen.clear();
+    tasks.in_flight_gen.retain(|&key, task| {
+        if let Some(res) = check_ready(task) {
+            finished_gen.push((key, res));
+            false
+        } else {
+            true
+        }
+    });
+    for (key, res) in finished_gen.drain(..) {
+        if res.world_epoch != epoch.0 || res.world_seed != world.seed || world.chunks.contains_key(&key) {
+            continue;
+        }
+        let mut data = res.data;
+        let save_key = strkey(res.cx, res.cz);
+        let mut from_save = false;
+        let invalid_save = if let Some(mods) = world.saved_mods.get(&save_key) {
+            if WorldGen::rle_decode(data.as_mut_slice(), mods) {
+                from_save = true;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if invalid_save {
+            world.saved_mods.remove(&save_key);
+        }
+        world.gen_count += 1;
+        world.chunks.insert(
+            key,
+            Chunk {
+                cx: res.cx,
+                cz: res.cz,
+                data,
+                dirty: true,
+                mesh_revision: 0,
+                modified: false,
+                mesh: None,
+                cutout_mesh: None,
+                transparent_mesh: None,
+                emissive_mesh: None,
+                special_mesh: None,
+                water_mesh: None,
+                from_save,
+                machine_scan: true,
+                need_save: false,
+            },
+        );
+        for (nx, nz) in chunk_neighbours(res.cx, res.cz) {
+            if let Some(nc) = world.chunks.get_mut(&ckey(nx, nz))
+                && nc.has_render_mesh()
+            {
+                nc.dirty = true;
+                nc.mesh_revision = nc.mesh_revision.wrapping_add(1);
+            }
+        }
+        world.stream_dirty = true;
+        tasks.completed_async_gen += 1;
+    }
+
+    // 2. Poll completed background neighborhood meshing tasks
+    finished_mesh.clear();
+    tasks.in_flight_mesh.retain(|&key, task| {
+        if let Some(res) = check_ready(task) {
+            finished_mesh.push((key, res));
+            false
+        } else {
+            true
+        }
+    });
+    for (key, res) in finished_mesh.drain(..) {
+        if res.world_epoch != epoch.0 || res.world_seed != world.seed {
+            continue;
+        }
+        apply_chunk_buckets(
+            &mut world,
+            key,
+            res.cx,
+            res.cz,
+            res.mesh_revision,
+            res.buckets,
+            &mut commands,
+            &mut meshes,
+            &mats,
+        );
+        tasks.completed_async_mesh += 1;
+    }
+
+    if !world.stream_dirty
+        && pcx == world.last_pcx
+        && pcz == world.last_pcz
+        && tasks.in_flight_total() == 0
+    {
         return;
+    }
+
+    // 3. Dispatch background tasks for outer rings (radius >= 2) using Horizon thread-pool budget
+    let max_in_flight =
+        (horizon_threads::sizing::for_pool(horizon_threads::sizing::Pool::Jobs).max(2)) * 2;
+    let pool = AsyncComputeTaskPool::get();
+    let shared_atlas = tasks
+        .shared_atlas
+        .get_or_insert_with(|| Arc::new(atlas.atlas.clone()))
+        .clone();
+
+    'bg_gen: for r in 2..=world.view_dist + 2 {
+        if tasks.in_flight_gen.len() >= max_in_flight {
+            break;
+        }
+        for cz in pcz - r..=pcz + r {
+            for cx in pcx - r..=pcx + r {
+                if World::cheb(cx, cz, pcx, pcz) != r {
+                    continue;
+                }
+                let key = ckey(cx, cz);
+                if world.chunks.contains_key(&key) || tasks.in_flight_gen.contains_key(&key) {
+                    continue;
+                }
+                let gen_arc = Arc::clone(&world.g);
+                let world_seed = world.seed;
+                let world_epoch = epoch.0;
+                let task = pool.spawn(async move {
+                    let data = gen_arc.gen_chunk_data(cx, cz);
+                    GenChunkResult {
+                        cx,
+                        cz,
+                        world_seed,
+                        world_epoch,
+                        data,
+                    }
+                });
+                tasks.in_flight_gen.insert(key, task);
+                if tasks.in_flight_gen.len() >= max_in_flight {
+                    break 'bg_gen;
+                }
+            }
+        }
+    }
+
+    'bg_mesh: for r in 2..=world.view_dist + 1 {
+        if tasks.in_flight_mesh.len() >= max_in_flight {
+            break;
+        }
+        for cz in pcz - r..=pcz + r {
+            for cx in pcx - r..=pcx + r {
+                if World::cheb(cx, cz, pcx, pcz) != r {
+                    continue;
+                }
+                let key = ckey(cx, cz);
+                if tasks.in_flight_mesh.contains_key(&key) {
+                    continue;
+                }
+                let Some(c) = world.chunks.get(&key) else {
+                    continue;
+                };
+                if c.has_render_mesh() && !c.dirty {
+                    continue;
+                }
+                let neighbors_exist =
+                    chunk_neighbours(cx, cz).all(|(nx, nz)| world.get_chunk(nx, nz).is_some());
+                if !neighbors_exist {
+                    continue;
+                }
+                let hood = ChunkNeighborhood::capture(&world, c);
+                let water_tint = world.biome().water_tint;
+                let world_seed = world.seed;
+                let world_epoch = epoch.0;
+                let mesh_revision = c.mesh_revision;
+                let atlas_arc = Arc::clone(&shared_atlas);
+                let task = pool.spawn(async move {
+                    let buckets =
+                        build_chunk_mesh_from_neighborhood(&hood, cx, cz, water_tint, &atlas_arc);
+                    MeshChunkResult {
+                        cx,
+                        cz,
+                        world_seed,
+                        world_epoch,
+                        mesh_revision,
+                        buckets,
+                    }
+                });
+                tasks.in_flight_mesh.insert(key, task);
+                if tasks.in_flight_mesh.len() >= max_in_flight {
+                    break 'bg_mesh;
+                }
+            }
+        }
     }
     // During atmospheric flight the ship can cross several chunks per second.
     // Keep each streaming slice small so terrain generation never stalls the
@@ -3441,7 +3997,7 @@ fn stream_system(
     let atmo = matches!(*mode, FlightMode::Atmo | FlightMode::AtmoLand);
     let (normal_gen, normal_mesh) = if atmo { (4, 2) } else { (12, 6) };
     let (fast_gen, fast_mesh) = if atmo { (8, 2) } else { (48, 16) };
-    stream_world_step(
+    stream_world_step_filtered(
         &mut world,
         pcx,
         pcz,
@@ -3455,6 +4011,7 @@ fn stream_system(
         } else {
             normal_mesh
         },
+        Some(&tasks.in_flight_mesh),
     );
     world.last_pcx = pcx;
     world.last_pcz = pcz;
@@ -3705,9 +4262,15 @@ fn far_mesh_system(
 /// World rendering plugin: terrain streaming and the distant-landscape fallback mesh.
 pub struct WorldPlugin;
 
+fn clear_chunk_tasks_on_exit(mut tasks: ResMut<ChunkTaskQueue>) {
+    tasks.clear_in_flight();
+}
+
 impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
+        app.init_resource::<ChunkTaskQueue>()
+            .add_systems(OnExit(GameState::Playing), clear_chunk_tasks_on_exit)
+            .add_systems(
             Update,
             stream_system
                 .in_set(GameSet::GroundStream)

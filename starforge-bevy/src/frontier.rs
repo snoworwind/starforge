@@ -1234,16 +1234,10 @@ mod tests {
         assert!(f.finish_order(0, &mut p).is_err());
         assert_eq!(p.inv.slots, inv);
         p.inv.slots = vec![
-            Some(Slot {
-                item: "stone".into(),
-                n: 250
-            });
+            Some(Slot { item: "stone".into(), n: 250, stack_id: None });
             36
         ];
-        p.inv.slots[0] = Some(Slot {
-            item: "carbon".into(),
-            n: 250,
-        });
+        p.inv.slots[0] = Some(Slot { item: "carbon".into(), n: 250, stack_id: None });
         let inv = p.inv.slots.clone();
         assert!(f.finish_order(0, &mut p).is_err());
         assert_eq!(p.inv.slots, inv);
@@ -1259,10 +1253,7 @@ mod tests {
         let mut f = Frontier::default();
         f.active[0] = Some("fuel".into());
         let mut p = player();
-        p.inv.slots = vec![Some(Slot {
-            item: "fuel".into(),
-            n: 2,
-        })];
+        p.inv.slots = vec![Some(Slot { item: "fuel".into(), n: 2, stack_id: None })];
         f.finish_order(0, &mut p).unwrap();
         assert_eq!(p.inv.count_item("fuel"), 0);
         assert_eq!(p.inv.count_item("data"), 1);
@@ -1455,10 +1446,7 @@ mod tests {
         };
         let mut p = player();
         p.inv.slots = vec![
-            Some(Slot {
-                item: "stone".into(),
-                n: 250
-            });
+            Some(Slot { item: "stone".into(), n: 250, stack_id: None });
             36
         ];
         assert!(f.claim_milestone("first_order", &mut p).is_err());

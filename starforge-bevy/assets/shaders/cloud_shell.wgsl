@@ -170,7 +170,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     let steps = u32(clamp(params.quality.z, 4.0, f32(MAX_STEPS)));
     let step_length = (interval.y - interval.x) / f32(steps);
-    let jitter = fract(sin(dot(in.position.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    // PCG3D hash absorbed from Horizon (`horizon-client-render/src/hdr.wgsl`) to eliminate banding
+    var h = vec3<u32>(u32(in.position.x), u32(in.position.y), u32(params.quality.z));
+    h = h * 1664525u + 1013904223u;
+    h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
+    h ^= h >> vec3<u32>(16u);
+    h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
+    let jitter = f32(h.x & 0x00ffffffu) * (1.0 / 16777216.0);
     var distance_along_ray = interval.x + jitter * step_length;
     var transmittance = 1.0;
     var radiance = vec3<f32>(0.0);

@@ -1,0 +1,8 @@
+[package]
+name = "starforge-dynres"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "Median-window dynamic resolution controller absorbed from horizon-client-render"
+
+[dependencies]

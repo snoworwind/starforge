@@ -1,0 +1,8 @@
+[package]
+name = "horizon-hooks"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+rust-version = "1.85"
+description = "The game's extension points for crates above the engine: hooks and the platform registries (docs/layers.md)"
+

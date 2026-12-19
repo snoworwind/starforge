@@ -744,12 +744,13 @@ impl ParticleSystem<'_, '_> {
         };
         let budget = PARTICLE_CAP.saturating_sub(cache.active);
         let count = options.count.min(budget as u32);
+        if count == 0 {
+            return 0;
+        }
         cache.ensure_assets(meshes, materials, images);
-        let mesh = cache
-            .meshes
-            .get(&spec.shape)
-            .cloned()
-            .expect("particle shapes are ensured above");
+        let Some(mesh) = cache.meshes.get(&spec.shape).cloned() else {
+            return 0;
+        };
         let dir = if options.dir.length_squared() > 1e-6 {
             options.dir.normalize()
         } else {

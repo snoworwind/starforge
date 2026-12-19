@@ -1,0 +1,61 @@
+[package]
+name = "horizon-mod-deps"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+rust-version = "1.85"
+publish = false
+description = "Registry crates native mods may depend on (docs/native-mods.md). Nothing depends on this crate and every dependency is optional, so no build compiles them."
+
+# Cargo.lock lists every optional dependency of a workspace member, so these are in the lock
+# (and in the allow list of docs/native-mods.md) without being built. The lock records a crate's
+# dependencies only for the features something enables, so each entry names the features mods may
+# use. TLS goes through the rustls + ring already in the lock. One feature per crate; `all` builds
+# the lot (`cargo check -p horizon-mod-deps --features all`).
+[dependencies]
+# MariaDB / MySQL client, blocking. Its default features build zlib from C.
+# `chrono` maps DATETIME/TIMESTAMP columns to the chrono already in the lock.
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring", "chrono"], optional = true }
+# Redis client, blocking (pub/sub included).
+redis = { version = "1", default-features = false, optional = true }
+# Websocket protocol (e.g. a Discord gateway) over a stream the mod opens, TLS through rustls.
+tungstenite = { version = "0.30", default-features = false, optional = true }
+# Opus encoder and decoder in pure Rust (voice chat, #7759).
+rusty-opus = { version = "1", optional = true }
+# QUIC (quinn) on tokio, TLS through the rustls + ring in the lock (relays such as e4mc's, #9602).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+# SQLite (e.g. a Bukkit plugin's .db file). `bundled` compiles SQLite's C source with the cc already in the
+# lock (ring needs a C compiler too), so no system libsqlite3; no default features, which would lock the wasm backend.
+rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache"], optional = true }
+# YAML 1.2 reader and writer in safe Rust (a Bukkit plugin's config.yml). Its default `encoding` feature would
+# lock a second, older encoding_rs, so input must be UTF-8.
+yaml-rust2 = { version = "0.13", default-features = false, optional = true }
+# GIF decoder and encoder (image files a mod reads, e.g. map art).
+gif = { version = "0.14", optional = true }
+# Snappy compression (raw and framed), no dependencies.
+snap = { version = "1", optional = true }
+# PostgreSQL client, blocking (a Bukkit plugin's postgresql storage). `with-chrono-0_4` maps timestamps to the
+# chrono already in the lock. No TLS: a mod that needs it brings a rustls connector through the lock.
+postgres = { version = "0.19", default-features = false, features = ["with-chrono-0_4"], optional = true }
+# Official MongoDB driver, blocking `sync` API, TLS through the rustls + ring in the lock. `bson` is the document
+# type it takes and returns (the driver's `bson-3` feature selects the same major).
+mongodb = { version = "3", default-features = false, features = ["sync", "rustls-tls", "bson-3", "compat-3-3-0"], optional = true }
+bson = { version = "3", default-features = false, optional = true }
+# AMQP 0-9-1 client (RabbitMQ) on the tokio already in the lock, TLS through rustls + ring.
+lapin = { version = "4", default-features = false, features = ["tokio", "rustls--ring"], optional = true }
+
+[features]
+mysql = ["dep:mysql"]
+redis = ["dep:redis"]
+websocket = ["dep:tungstenite"]
+opus = ["dep:rusty-opus"]
+quic = ["dep:quinn"]
+sqlite = ["dep:rusqlite"]
+yaml = ["dep:yaml-rust2"]
+gif = ["dep:gif"]
+snappy = ["dep:snap"]
+postgres = ["dep:postgres"]
+mongodb = ["dep:mongodb", "dep:bson"]
+amqp = ["dep:lapin"]
+all = ["mysql", "redis", "websocket", "opus", "quic", "sqlite", "yaml", "gif", "snappy", "postgres", "mongodb", "amqp"]
+

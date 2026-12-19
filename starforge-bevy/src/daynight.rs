@@ -237,8 +237,15 @@ pub fn daynight_system(
     mode: Res<FlightMode>,
     tuning: Res<LightingTuning>,
     probe: Option<Res<crate::rendering::LightingProbe>>,
+    rules: Option<Res<crate::horizon_gameplay::StarforgeGameRules>>,
 ) {
-    day.0 = (day.0 + time.delta_secs() / 480.0) % 1.0; // JS DAY_LEN=480s 全周期
+    let advance_time = rules
+        .as_deref()
+        .map(|r| r.bool_rule("advance_time"))
+        .unwrap_or(true);
+    if advance_time {
+        day.0 = (day.0 + time.delta_secs() / 480.0) % 1.0; // JS DAY_LEN=480s 全周期
+    }
     let f = day_factor(day.0);
 
     let sun_direction = sun_travel_direction(day.0, f);

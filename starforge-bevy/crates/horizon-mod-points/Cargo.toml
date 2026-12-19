@@ -1,0 +1,11 @@
+[package]
+name = "horizon-mod-points"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Empty since the injection points were removed (#19576); kept for launchers that still link it"
+
+[lib]
+name = "mod_points"
+

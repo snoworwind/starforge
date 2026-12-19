@@ -1,0 +1,8 @@
+[package]
+name = "starforge-commands"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "Brigadier-style command parser, dispatcher, and tab-completion engine adapted from horizon-command"
+
+[dependencies]

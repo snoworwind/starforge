@@ -347,24 +347,66 @@ impl Player {
 // ---------- Input / look ----------
 
 pub fn look_system(
+    time: Res<Time>,
     mouse: Res<AccumulatedMouseMotion>,
     mut q: Query<&mut Player>,
     ui: Res<UiState>,
+    console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
+    mut horizon_input: Option<ResMut<crate::horizon_bridge::HorizonInputState>>,
 ) {
-    if ui.locked() {
+    if ui.locked() || console.as_deref().is_some_and(|c| c.open) {
+        return;
+    }
+    if horizon_input.as_ref().is_some_and(|hi| hi.radial.open) {
         return;
     }
     let delta = mouse.delta;
-    if delta.length_squared() < 1e-6 {
-        return;
-    }
     if delta.x.abs() > 200.0 || delta.y.abs() > 200.0 {
         return; // spike discard
     }
+    let (dx, dy) = if let Some(hi) = horizon_input.as_deref_mut() {
+        if delta.length_squared() >= 1e-6 {
+            hi.mouse_look
+                .add_motion(f64::from(delta.x), f64::from(delta.y));
+        }
+        let opts = starforge_input::LookOptions {
+            sensitivity: hi.sensitivity,
+            smooth_camera: hi.smooth_camera,
+            scoping: false,
+            invert_x: false,
+            invert_y: false,
+            yaw_scale: 1.0,
+        };
+        let (dyaw, dpitch) = hi
+            .mouse_look
+            .handle_accumulated_movement(time.elapsed_secs_f64(), true, true, opts)
+            .unwrap_or((0.0, 0.0));
+        let mut out_dx = dyaw as f32 * 0.015;
+        let mut out_dy = dpitch as f32 * 0.015;
+        if hi.gamepad_connected {
+            let dz = hi.gamepad_deadzone.clamp(0.05, 0.5);
+            let [rx, ry] = hi.pad_state.right;
+            let dt_s = time.delta_secs().min(0.1);
+            if rx.abs() > dz {
+                out_dx += rx * 2.4 * dt_s;
+            }
+            if ry.abs() > dz {
+                out_dy -= ry * 1.9 * dt_s;
+            }
+        }
+        (out_dx, out_dy)
+    } else {
+        if delta.length_squared() < 1e-6 {
+            return;
+        }
+        (delta.x * 0.0024, delta.y * 0.0024)
+    };
+    if dx.abs() < 1e-7 && dy.abs() < 1e-7 {
+        return;
+    }
     for mut p in &mut q {
-        let s = 0.0024;
-        p.yaw -= delta.x * s;
-        p.pitch -= delta.y * s;
+        p.yaw -= dx;
+        p.pitch -= dy;
         // 允许看到正下方：旧限制 1.35 软 / 1.55 硬 ≈ 88.8°，永远到不了
         // 垂直（π/2 ≈ 1.5708）。保持软区手感，硬限放到 90°。
         let soft = 1.40f32;
@@ -392,31 +434,49 @@ pub fn movement_system(
     sfx: Res<audio::Sfx>,
     mut fx: crate::particles::ParticleSystem,
     mut stats: ResMut<crate::achievements::PlayerStats>,
+    console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
+    horizon_input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
+    exosuit_attrs: Option<Res<crate::horizon_rpg::ExosuitAttributes>>,
 ) {
     let dt = time.delta_secs();
+    let console_open = console.as_deref().is_some_and(|c| c.open);
     for mut p in &mut q {
-        if p.dead || ui.locked() {
+        if p.dead || ui.locked() || console_open {
             // 面板/死亡时停喷气音
             if let Some(e) = p.jet_entity.take() {
                 commands.entity(e).despawn();
             }
             continue;
         }
-        let sprint = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-        let speed = if sprint { 7.2 } else { 4.5 };
+        use crate::horizon_bridge::PlayerAction;
+        let held = |act: PlayerAction, fallback: bool| -> bool {
+            horizon_input
+                .as_deref()
+                .map(|hi| hi.held.is_held(act))
+                .unwrap_or(fallback)
+        };
+        let sprint = horizon_input
+            .as_deref()
+            .map(|hi| hi.is_sprinting())
+            .unwrap_or_else(|| keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight));
+        let attr_speed_mult = exosuit_attrs
+            .as_deref()
+            .map(|a| (a.move_speed.value() as f32).clamp(0.25, 3.0))
+            .unwrap_or(1.0);
+        let speed = (if sprint { 7.2 } else { 4.5 }) * attr_speed_mult;
         let f = p.forward();
         let r = Vec3::new(-f.z, 0.0, f.x);
         let mut wish = Vec3::ZERO;
-        if keys.pressed(KeyCode::KeyW) {
+        if held(PlayerAction::MoveForward, keys.pressed(KeyCode::KeyW)) {
             wish += f;
         }
-        if keys.pressed(KeyCode::KeyS) {
+        if held(PlayerAction::MoveBack, keys.pressed(KeyCode::KeyS)) {
             wish -= f;
         }
-        if keys.pressed(KeyCode::KeyD) {
+        if held(PlayerAction::MoveRight, keys.pressed(KeyCode::KeyD)) {
             wish += r;
         }
-        if keys.pressed(KeyCode::KeyA) {
+        if held(PlayerAction::MoveLeft, keys.pressed(KeyCode::KeyA)) {
             wish -= r;
         }
         if wish.length_squared() > 0.0 {
@@ -463,9 +523,14 @@ pub fn movement_system(
             p.vel.x *= (1.0 - 5.0 * dt).max(0.0);
             p.vel.z *= (1.0 - 5.0 * dt).max(0.0);
             p.vel.y += (0.0 - p.vel.y) * (3.2 * dt).min(1.0);
-            if keys.pressed(KeyCode::Space) {
+            let jump_held = held(PlayerAction::Jump, keys.pressed(KeyCode::Space));
+            let sneak_held = held(
+                PlayerAction::Sneak,
+                keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight),
+            );
+            if jump_held {
                 p.vel.y = (p.vel.y + 18.0 * dt).min(5.5);
-            } else if keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight) {
+            } else if sneak_held {
                 p.vel.y = (p.vel.y - 18.0 * dt).max(-5.5);
             }
             p.on_ground = false;
@@ -489,7 +554,10 @@ pub fn movement_system(
             p.vel.y = p.vel.y.max(-40.0);
             // Jump buffering + coyote time: a press slightly before landing or
             // slightly after walking off a ledge still jumps.
-            if keys.just_pressed(KeyCode::Space) {
+            let gp_jump_edge = horizon_input
+                .as_deref()
+                .is_some_and(|hi| hi.gamepad_jump_pressed);
+            if keys.just_pressed(KeyCode::Space) || gp_jump_edge {
                 p.jump_buffer_t = 0.15;
             } else {
                 p.jump_buffer_t = (p.jump_buffer_t - dt).max(0.0);
@@ -499,7 +567,7 @@ pub fn movement_system(
             } else {
                 p.coyote_t = (p.coyote_t - dt).max(0.0);
             }
-            let space = keys.pressed(KeyCode::Space);
+            let space = held(PlayerAction::Jump, keys.pressed(KeyCode::Space));
             let can_ground_jump = (p.on_ground || p.coyote_t > 0.0) && p.jump_buffer_t > 0.0;
             if space && can_ground_jump {
                 p.vel.y = 7.4;
@@ -593,6 +661,7 @@ pub fn collision_system(
     mut commands: Commands,
     sfx: Res<audio::Sfx>,
     feel: Res<crate::camera_fx::CameraFeel>,
+    rules: Option<Res<crate::horizon_gameplay::StarforgeGameRules>>,
 ) {
     // A long frame must not turn one collision step into a several-hundred
     // metre teleport. This also bounds the recovery loop below.
@@ -655,7 +724,9 @@ pub fn collision_system(
                 if p.vel.y < 0.0 {
                     p.on_ground = true;
                     landed_this_frame = true;
-                    if p.vel.y < -12.0 {
+                    if p.vel.y < -12.0
+                        && rules.as_deref().map(|r| r.bool_rule("fall_damage")).unwrap_or(true)
+                    {
                         let dmg = ((-p.vel.y - 12.0) / 4.0).floor();
                         p.damage(dmg);
                     }
@@ -705,15 +776,58 @@ pub fn survival_system(
     mut commands: Commands,
     sfx: Res<audio::Sfx>,
     ui: Res<crate::ui::UiState>,
+    mut exosuit_attrs: Option<ResMut<crate::horizon_rpg::ExosuitAttributes>>,
+    rules: Option<Res<crate::horizon_gameplay::StarforgeGameRules>>,
 ) {
     let dt = time.delta_secs();
     for mut p in &mut q {
         if p.dead {
-            p.respawn_timer -= dt;
+            let immediate = rules
+                .as_deref()
+                .map(|r| r.bool_rule("immediate_respawn"))
+                .unwrap_or(false);
+            p.respawn_timer = if immediate { 0.0 } else { p.respawn_timer - dt };
             if p.respawn_timer <= 0.0 {
-                let spawn = world.find_spawn(96, 96);
-                p.respawn_at(spawn);
-                p.toast("外骨骼已在重生点重建");
+                let keep_inv = rules
+                    .as_deref()
+                    .map(|r| r.bool_rule("keep_inventory"))
+                    .unwrap_or(false);
+                if !keep_inv && !p.creative() {
+                    let mut dropped = 0i32;
+                    let losses: Vec<(usize, i32)> = p
+                        .inv
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, s)| {
+                            s.as_ref()
+                                .filter(|st| st.n > 3)
+                                .map(|st| (i, (st.n / 4).max(1)))
+                        })
+                        .collect();
+                    for (idx, loss) in losses {
+                        if p.inv.take_from_slot(idx, loss).is_some() {
+                            dropped += loss;
+                        }
+                    }
+                    let spawn = world.find_spawn(96, 96);
+                    p.respawn_at(spawn);
+                    if let Some(attrs) = exosuit_attrs.as_deref_mut() {
+                        attrs.clear_effects();
+                    }
+                    if dropped > 0 {
+                        p.toast(format!("外骨骼重建完成（遗失 {dropped} 份物资，/gamerule keep_inventory true 可保留）"));
+                    } else {
+                        p.toast("外骨骼已在重生点重建");
+                    }
+                } else {
+                    let spawn = world.find_spawn(96, 96);
+                    p.respawn_at(spawn);
+                    if let Some(attrs) = exosuit_attrs.as_deref_mut() {
+                        attrs.clear_effects();
+                    }
+                    p.toast("外骨骼已在重生点重建（已保留全部背包物品）");
+                }
             }
             continue;
         }
@@ -754,7 +868,19 @@ pub fn survival_system(
             p.stats.hp = 8.0;
             p.stats.laser = 100.0;
         } else if let Some(hazard) = biome.haz {
-            let exposure = 1.0 - p.hazard_resistance(hazard);
+            let resist = exosuit_attrs
+                .as_deref()
+                .map(|a| match hazard {
+                    "heat" => a.resist_heat.value() as f32,
+                    "cold" => a.resist_cold.value() as f32,
+                    "toxic" => a.resist_toxic.value() as f32,
+                    "rad" => a.resist_rad.value() as f32,
+                    "storm" => a.resist_storm.value() as f32,
+                    _ => p.hazard_resistance(hazard),
+                })
+                .unwrap_or_else(|| p.hazard_resistance(hazard))
+                .clamp(0.0, 0.9);
+            let exposure = 1.0 - resist;
             p.stats.haz = (p.stats.haz - biome.haz_rate * exposure * dt).max(0.0);
             // Hazards change how the player plans a trip instead of merely
             // presenting five labels for the same meter drain.
@@ -782,7 +908,10 @@ pub fn survival_system(
         if p.stats.o2 > 20.0 && p.stats.haz > 10.0 {
             let storm_blocks_regen = biome.haz == Some("storm");
             if !storm_blocks_regen {
-                let max_shield = p.stat_max("shield");
+                let max_shield = exosuit_attrs
+                    .as_deref()
+                    .map(|a| a.max_shield.value() as f32)
+                    .unwrap_or_else(|| p.stat_max("shield"));
                 p.stats.shield = (p.stats.shield + 0.15 * dt).min(max_shield);
             }
         }
@@ -909,6 +1038,8 @@ pub fn mining_system(
     ui: Res<UiState>,
     mut queue: ResMut<BreakQueue>,
     mut fx: crate::particles::ParticleSystem,
+    horizon_input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
+    exosuit_attrs: Option<Res<crate::horizon_rpg::ExosuitAttributes>>,
 ) {
     let dt = time.delta_secs();
     for (pe, mut p) in &mut q {
@@ -917,10 +1048,14 @@ pub fn mining_system(
             continue;
         }
         let laser_selected = p.hot_idx == -1;
-        let firing = laser_selected && mouse.pressed(MouseButton::Left);
+        let primary_held = horizon_input
+            .as_deref()
+            .map(|hi| !hi.radial.open && hi.held.is_held(crate::horizon_bridge::PlayerAction::PrimaryMine))
+            .unwrap_or_else(|| mouse.pressed(MouseButton::Left));
+        let firing = laser_selected && primary_held;
         if !firing {
             // JS：非激光选中 + 左键对准可挖掘方块 → 「需要采矿激光」提示（1s 间隔）
-            if mouse.pressed(MouseButton::Left) && !laser_selected {
+            if primary_held && !laser_selected {
                 let origin = p.eye();
                 let dir = p.look_dir();
                 let mineable = world
@@ -948,7 +1083,11 @@ pub fn mining_system(
         }
         let origin = p.eye();
         let dir = p.look_dir();
-        let tool_bonus = p.equipment.bonus("laser_efficiency").clamp(0.0, 0.8);
+        let tool_bonus = exosuit_attrs
+            .as_deref()
+            .map(|a| a.laser_efficiency.value() as f32)
+            .unwrap_or_else(|| p.equipment.bonus("laser_efficiency"))
+            .clamp(0.0, 0.8);
         let mut laser_mul = if p.stats.laser <= 0.0 {
             0.25
         } else {
@@ -1100,6 +1239,7 @@ pub fn placement_system(
     mut placed_ev: MessageWriter<crate::quests::PlacedEvent>,
     mut net_ev: MessageWriter<crate::network::BlockChanged>,
     mut stats: ResMut<crate::achievements::PlayerStats>,
+    mut horizon_input: Option<ResMut<crate::horizon_bridge::HorizonInputState>>,
 ) {
     for mut p in &mut q {
         if p.dead || ui.locked() {
@@ -1156,7 +1296,11 @@ pub fn placement_system(
             }
             Some(t)
         });
-        if mouse.just_pressed(MouseButton::Right)
+        let place_triggered = horizon_input
+            .as_deref_mut()
+            .map(|hi| !hi.radial.open && hi.place_clicks.take_tick() > 0)
+            .unwrap_or_else(|| mouse.just_pressed(MouseButton::Right));
+        if place_triggered
             && let Some(t) = target
         {
             let ok = p.inv.count_item(&slot.item) > 0 || p.creative();
@@ -1241,33 +1385,47 @@ pub fn hotbar_system(
     world: Res<World>,
     sfx: Res<audio::Sfx>,
     ui: Res<UiState>,
+    console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
     icons: Res<crate::ui::IconMaterials>,
+    mut horizon_input: Option<ResMut<crate::horizon_bridge::HorizonInputState>>,
 ) {
+    if console.as_deref().is_some_and(|c| c.open) {
+        return;
+    }
     for mut p in &mut q {
         if p.dead || ui.locked() {
             continue;
         }
-        let digits = [
-            (KeyCode::Digit0, -1),
-            (KeyCode::Digit1, 0),
-            (KeyCode::Digit2, 1),
-            (KeyCode::Digit3, 2),
-            (KeyCode::Digit4, 3),
-            (KeyCode::Digit5, 4),
-            (KeyCode::Digit6, 5),
-            (KeyCode::Digit7, 6),
-            (KeyCode::Digit8, 7),
-            (KeyCode::Digit9, 8),
-        ];
-        for (k, n) in digits {
-            if keys.just_pressed(k) {
-                p.hot_idx = n;
+        if let Some(hi) = horizon_input.as_deref_mut() {
+            for slot_idx in hi.hotbar.take_tick() {
+                p.hot_idx = if slot_idx == 9 { -1 } else { slot_idx as i32 };
                 audio::play(&mut commands, sfx.click.clone(), 0.35, None);
             }
+            hi.hotbar.end_tick();
+        } else {
+            let digits = [
+                (KeyCode::Digit0, -1),
+                (KeyCode::Digit1, 0),
+                (KeyCode::Digit2, 1),
+                (KeyCode::Digit3, 2),
+                (KeyCode::Digit4, 3),
+                (KeyCode::Digit5, 4),
+                (KeyCode::Digit6, 5),
+                (KeyCode::Digit7, 6),
+                (KeyCode::Digit8, 7),
+                (KeyCode::Digit9, 8),
+            ];
+            for (k, n) in digits {
+                if keys.just_pressed(k) {
+                    p.hot_idx = n;
+                    audio::play(&mut commands, sfx.click.clone(), 0.35, None);
+                }
+            }
         }
-        let mut scroll = 0i32;
         let wy = wheel.delta.y;
-        scroll += if wy > 0.0 {
+        let scroll = if let Some(hi) = horizon_input.as_deref_mut() {
+            hi.scroll.on_mouse_scroll(0.0, f64::from(wy)).1.clamp(-1, 1)
+        } else if wy > 0.0 {
             1
         } else if wy < 0.0 {
             -1
@@ -1451,6 +1609,8 @@ pub fn break_system(
 pub fn cursor_system(
     mut q: Query<(&mut Window, &mut CursorOptions), With<bevy::window::PrimaryWindow>>,
     ui: Res<UiState>,
+    console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
+    horizon_input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
     capture_disabled: Option<Res<CursorCaptureDisabled>>,
 ) {
     if capture_disabled.is_some() {
@@ -1460,7 +1620,9 @@ pub fn cursor_system(
         }
         return;
     }
-    let want_lock = !ui.locked();
+    let console_open = console.as_deref().is_some_and(|c| c.open);
+    let radial_open = horizon_input.as_deref().is_some_and(|hi| hi.radial.open);
+    let want_lock = !ui.locked() && !console_open && !radial_open;
     for (_w, mut opts) in &mut q {
         let mode = if want_lock {
             CursorGrabMode::Locked
@@ -1486,13 +1648,18 @@ pub fn beam_system(
     mouse: Res<ButtonInput<MouseButton>>,
     world: Res<World>,
     ui: Res<UiState>,
+    horizon_input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
 ) {
     for (mut tf, mut vis) in &mut q {
         let Ok(p) = player.single() else {
             *vis = Visibility::Hidden;
             continue;
         };
-        let firing = p.hot_idx == -1 && mouse.pressed(MouseButton::Left) && !ui.locked() && !p.dead;
+        let primary_held = horizon_input
+            .as_deref()
+            .map(|hi| !hi.radial.open && hi.held.is_held(crate::horizon_bridge::PlayerAction::PrimaryMine))
+            .unwrap_or_else(|| mouse.pressed(MouseButton::Left));
+        let firing = p.hot_idx == -1 && primary_held && !ui.locked() && !p.dead;
         if !firing {
             *vis = Visibility::Hidden;
             continue;

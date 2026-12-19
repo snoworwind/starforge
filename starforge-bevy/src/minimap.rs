@@ -21,12 +21,20 @@ pub struct MinimapState {
     pub texture: Option<egui::TextureHandle>,
     pub refresh_timer: f32,
     pub zoom: f32,
+    last_zoom: f32,
+    terrain_dirty: bool,
+    last_seed: u32,
+    last_biome: &'static str,
     pub center: Vec2,
 }
 
 impl Default for MinimapState {
     fn default() -> Self {
         Self {
+            last_zoom: 0.0,
+            terrain_dirty: true,
+            last_seed: 0,
+            last_biome: "",
             visible: true,
             texture: None,
             refresh_timer: 0.0,
@@ -151,10 +159,21 @@ pub fn minimap_system(
     // far enough for the old snapshot to be useless.
     let center = Vec2::new(player.pos.x, player.pos.z);
     minimap.refresh_timer -= time.delta_secs();
+    if world.stream_dirty {
+        minimap.terrain_dirty = true;
+    }
+    let world_changed = minimap.last_seed != world.seed || minimap.last_biome != world.biome().key;
     let drifted = minimap.center.distance(center) > minimap.zoom * 6.0;
-    if minimap.texture.is_none() || minimap.refresh_timer <= 0.0 || drifted {
+    let moved_or_zoomed = minimap.center.distance_squared(center) >= 0.25
+        || (minimap.last_zoom - minimap.zoom).abs() > 1e-4
+        || minimap.terrain_dirty;
+    if minimap.texture.is_none() || drifted || world_changed || (minimap.refresh_timer <= 0.0 && moved_or_zoomed) {
         minimap.refresh_timer = REFRESH_SECONDS;
         minimap.center = center;
+        minimap.last_zoom = minimap.zoom;
+        minimap.terrain_dirty = false;
+        minimap.last_seed = world.seed;
+        minimap.last_biome = world.biome().key;
         let image = sample_minimap(&world, center, minimap.zoom, MAP_PIXELS);
         match &mut minimap.texture {
             Some(handle) => handle.set(image, egui::TextureOptions::NEAREST),

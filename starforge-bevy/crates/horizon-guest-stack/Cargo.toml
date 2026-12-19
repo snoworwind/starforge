@@ -1,0 +1,11 @@
+[package]
+name = "horizon-guest-stack"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+rust-version = "1.85"
+description = "Guest stack reservations and executable startup without allocator dependencies"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+

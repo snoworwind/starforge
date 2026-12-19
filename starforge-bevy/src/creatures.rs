@@ -620,6 +620,10 @@ fn spawn_procedural_creature(
         metallic: 0.42,
         ..default()
     });
+    let sphere_unit = meshes.add(Sphere::new(1.0));
+    let cuboid_unit = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+    let sphere_018 = meshes.add(Sphere::new(0.18));
+    let sphere_010 = meshes.add(Sphere::new(0.1));
 
     match kind {
         "crab" | "beetle" => {
@@ -627,7 +631,7 @@ fn spawn_procedural_creature(
                 commands,
                 root,
                 root,
-                meshes.add(Sphere::new(1.0)),
+                sphere_unit.clone(),
                 body.clone(),
                 Vec3::new(0.0, 0.72, 0.0),
                 Vec3::new(1.05, 0.5, 0.85),
@@ -637,7 +641,7 @@ fn spawn_procedural_creature(
                 commands,
                 root,
                 root,
-                meshes.add(Sphere::new(1.0)),
+                sphere_unit.clone(),
                 shell,
                 Vec3::new(0.0, 1.02, 0.08),
                 Vec3::new(0.82, 0.3, 0.63),
@@ -649,7 +653,7 @@ fn spawn_procedural_creature(
                         commands,
                         root,
                         root,
-                        meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
+                        cuboid_unit.clone(),
                         legs.clone(),
                         Vec3::new(side * 0.78, 0.38, z),
                         Quat::from_rotation_y(side * 0.82),
@@ -668,14 +672,14 @@ fn spawn_procedural_creature(
                 creature_part(
                     commands,
                     root,
-                    meshes.add(Sphere::new(0.18)),
+                    sphere_018.clone(),
                     legs.clone(),
                     Transform::from_xyz(side * 0.52, 0.92, -0.76),
                 );
                 creature_part(
                     commands,
                     root,
-                    meshes.add(Sphere::new(0.1)),
+                    sphere_010.clone(),
                     eye.clone(),
                     Transform::from_xyz(side * 0.32, 1.22, -0.68),
                 );
@@ -686,7 +690,7 @@ fn spawn_procedural_creature(
                 commands,
                 root,
                 root,
-                meshes.add(Sphere::new(1.0)),
+                sphere_unit.clone(),
                 body.clone(),
                 Vec3::new(0.0, 0.82, 0.0),
                 Vec3::new(1.35, 0.38, 0.8),
@@ -698,7 +702,7 @@ fn spawn_procedural_creature(
                         commands,
                         root,
                         root,
-                        meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
+                        cuboid_unit.clone(),
                         legs.clone(),
                         Vec3::new(side * 0.94, 0.58, z),
                         Quat::from_rotation_z(side * 0.55),
@@ -712,7 +716,7 @@ fn spawn_procedural_creature(
                 creature_part(
                     commands,
                     root,
-                    meshes.add(Sphere::new(0.1)),
+                    sphere_010.clone(),
                     eye.clone(),
                     Transform::from_xyz(side * 0.38, 1.05, -0.55),
                 );
@@ -723,7 +727,7 @@ fn spawn_procedural_creature(
                 commands,
                 root,
                 root,
-                meshes.add(Sphere::new(1.0)),
+                sphere_unit.clone(),
                 body.clone(),
                 Vec3::new(0.0, 0.78, 0.0),
                 Vec3::new(0.9, 0.72, 0.9),
@@ -742,7 +746,7 @@ fn spawn_procedural_creature(
                     commands,
                     root,
                     root,
-                    meshes.add(Sphere::new(1.0)),
+                    sphere_unit.clone(),
                     legs.clone(),
                     Vec3::new(x, 0.34, z),
                     Quat::IDENTITY,
@@ -757,7 +761,7 @@ fn spawn_procedural_creature(
                 creature_part(
                     commands,
                     root,
-                    meshes.add(Sphere::new(0.1)),
+                    sphere_010.clone(),
                     eye.clone(),
                     Transform::from_xyz(side * 0.3, 1.0, -0.7),
                 );
@@ -774,7 +778,7 @@ fn spawn_procedural_creature(
                 commands,
                 root,
                 root,
-                meshes.add(Sphere::new(1.0)),
+                sphere_unit.clone(),
                 body.clone(),
                 Vec3::new(0.0, 0.98, 0.0),
                 body_scale,
@@ -784,7 +788,7 @@ fn spawn_procedural_creature(
                 commands,
                 root,
                 root,
-                meshes.add(Sphere::new(1.0)),
+                sphere_unit.clone(),
                 shell,
                 Vec3::new(0.0, 1.12, -0.66),
                 Vec3::new(0.45, 0.48, 0.48),
@@ -796,7 +800,7 @@ fn spawn_procedural_creature(
                         commands,
                         root,
                         root,
-                        meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
+                        cuboid_unit.clone(),
                         legs.clone(),
                         Vec3::new(side * 0.5, 0.38, z),
                         Quat::from_rotation_z(side * 0.12),
@@ -815,7 +819,7 @@ fn spawn_procedural_creature(
                 creature_part(
                     commands,
                     root,
-                    meshes.add(Sphere::new(0.1)),
+                    sphere_010.clone(),
                     eye.clone(),
                     Transform::from_xyz(side * 0.2, 1.38, -0.96),
                 );
@@ -1023,7 +1027,11 @@ pub fn creature_spawn_system(
     mut creatures: Query<(Entity, &mut Creature, &Transform)>,
     world: Res<World>,
     player: Query<&Player>,
+    rules: Option<Res<crate::horizon_gameplay::StarforgeGameRules>>,
 ) {
+    if !rules.as_deref().map(|r| r.bool_rule("spawn_mobs")).unwrap_or(true) {
+        return;
+    }
     let dt = time.delta_secs();
     let Ok(p) = player.single() else { return };
     let Some(animal) = world.biome().animal else {
@@ -1391,7 +1399,9 @@ pub fn creature_despawn_system(
             continue;
         }
         let mut rng = crate::rng::Rng::new(
-            (tf.translation.x as u32).wrapping_mul(31) ^ (tf.translation.z as u32).wrapping_mul(57),
+            (tf.translation.x as u32).wrapping_mul(31)
+                ^ (tf.translation.z as u32).wrapping_mul(57)
+                ^ e.to_bits() as u32,
         );
         if c.kind == "sentinel" {
             flags.write(crate::quests::FlagEvent {
@@ -1737,14 +1747,15 @@ pub fn drops_system(
         }
     }
     // 同类合并（JS: dist²<1.2 合并，n 相加、age 重置）
-    let mut merged: Vec<usize> = Vec::new();
+    let mut merged_mask = vec![false; snap.len()];
+    let mut merged_count = 0usize;
     let mut removed = std::collections::HashSet::new();
     for i in 0..snap.len() {
-        if merged.contains(&i) {
+        if merged_mask[i] {
             continue;
         }
         for j in (i + 1)..snap.len() {
-            if merged.contains(&j) {
+            if merged_mask[j] {
                 continue;
             }
             let (_, di, pi) = &snap[i];
@@ -1758,19 +1769,20 @@ pub fn drops_system(
                     snap[i].1.age = 0.0;
                     commands.entity(snap[j].0).despawn();
                     removed.insert(snap[j].0);
-                    merged.push(j);
+                    merged_mask[j] = true;
+                    merged_count += 1;
                 }
             }
         }
     }
     // 掉落上限（JS DROP_CAP 90：超限最旧入包）
-    let surviving_count = snap.len().saturating_sub(merged.len());
+    let surviving_count = snap.len().saturating_sub(merged_count);
     if surviving_count > DROP_CAP {
         // Entries already merged into an earlier drop are pending despawn.
         // Counting/collecting one of those entries again can duplicate its
         // items because the surviving entry already includes its quantity.
         let mut order: Vec<usize> = (0..snap.len())
-            .filter(|idx| !merged.contains(idx))
+            .filter(|idx| !merged_mask[*idx])
             .collect();
         order.sort_by(|a, b| {
             snap[*b]
@@ -1891,6 +1903,7 @@ pub fn slot(item: &str, n: i32) -> Slot {
     Slot {
         item: item.to_string(),
         n,
+        stack_id: None,
     }
 }
 
@@ -2029,10 +2042,7 @@ mod tests {
         let mut app = drop_test_app();
         let mut player = Player::new(crate::data::Difficulty::Normal);
         for slot in &mut player.inv.slots {
-            *slot = Some(Slot {
-                item: "iron".into(),
-                n: 250,
-            });
+            *slot = Some(Slot { item: "iron".into(), n: 250, stack_id: None });
         }
         player.inv.slots[0].as_mut().unwrap().n = 249;
         let entity = app.world_mut().spawn(player).id();

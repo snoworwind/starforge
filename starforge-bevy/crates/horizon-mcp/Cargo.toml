@@ -1,0 +1,11 @@
+[package]
+name = "horizon-mcp"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+rust-version = "1.85"
+description = "The Model Context Protocol, one implementation for Horizon's three servers (horizon-ctl mcp, horizon-server mcp, horizon-launcher mcp)"
+
+[dependencies]
+serde_json = "1"
+

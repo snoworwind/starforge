@@ -139,6 +139,7 @@ pub fn ground_feel_system(
     mut feel: ResMut<CameraFeel>,
     player: Query<&Player>,
     mut fx: crate::particles::ParticleSystem,
+    horizon_input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
     let Ok(p) = player.single() else {
@@ -150,7 +151,7 @@ pub fn ground_feel_system(
 
     let horizontal = Vec2::new(p.vel.x, p.vel.z);
     let speed = horizontal.length();
-    let sprint = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let sprint = horizon_input.as_deref().map(|hi| hi.is_sprinting()).unwrap_or_else(|| keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight));
 
     // Distance-driven head bob: the phase advances with actual travel so the
     // bob never runs while standing still, even on a laggy frame.
@@ -197,7 +198,7 @@ pub fn ground_feel_system(
     feel.lateral.update(lateral_speed * 0.012, dt);
 
     // Sprint FOV kick, comfortably subtle at 75° base.
-    let moving_forward = keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::KeyS);
+    let moving_forward = horizon_input.as_deref().map(|hi| hi.held.is_held(crate::horizon_bridge::PlayerAction::MoveForward) || hi.held.is_held(crate::horizon_bridge::PlayerAction::MoveBack)).unwrap_or_else(|| keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::KeyS));
     feel.ability_fov = exp_approach(feel.ability_fov, 0.0, 6.0, dt);
     feel.fov_target = if sprint && moving_forward && speed > 3.0 {
         4.5
@@ -219,7 +220,8 @@ pub fn ground_feel_system(
     feel.last_shield = p.stats.shield.min(max_shield);
 
     // Jetpack rumble while thrusting.
-    if keys.pressed(KeyCode::Space) && !p.on_ground && p.stats.jet > 0.0 {
+    let jump_held = horizon_input.as_deref().map(|hi| hi.held.is_held(crate::horizon_bridge::PlayerAction::Jump)).unwrap_or_else(|| keys.pressed(KeyCode::Space));
+    if jump_held && !p.on_ground && p.stats.jet > 0.0 {
         feel.add_trauma(0.018);
     }
     feel.submerged_t = if p.in_liquid {

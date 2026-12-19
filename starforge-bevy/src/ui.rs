@@ -1778,16 +1778,10 @@ pub fn inventory_panel_system(
                             let stack = data::item_by_key(&c.item).map(|i| i.stack).unwrap_or(250);
                             let add = (stack - s.n).min(c.n);
                             if add > 0 {
-                                p.inv.slots[i] = Some(Slot {
-                                    item: s.item,
-                                    n: s.n + add,
-                                });
+                                p.inv.slots[i] = Some(Slot { item: s.item, n: s.n + add, stack_id: None });
                                 let left = c.n - add;
                                 if left > 0 {
-                                    ui_state.cursor = Some(Slot {
-                                        item: c.item,
-                                        n: left,
-                                    });
+                                    ui_state.cursor = Some(Slot { item: c.item, n: left, stack_id: None });
                                 }
                                 audio::play(&mut commands, sfx.click.clone(), 0.4, None);
                             } else {
@@ -1813,14 +1807,8 @@ pub fn inventory_panel_system(
                                 p.inv.slots[i] = None;
                             } else {
                                 let half = (s.n as f32 / 2.0).ceil() as i32;
-                                ui_state.cursor = Some(Slot {
-                                    item: s.item.clone(),
-                                    n: half,
-                                });
-                                p.inv.slots[i] = Some(Slot {
-                                    item: s.item,
-                                    n: s.n - half,
-                                });
+                                ui_state.cursor = Some(Slot { item: s.item.clone(), n: half, stack_id: None });
+                                p.inv.slots[i] = Some(Slot { item: s.item, n: s.n - half, stack_id: None });
                             }
                             audio::play(&mut commands, sfx.click.clone(), 0.4, None);
                         }
@@ -1829,28 +1817,19 @@ pub fn inventory_panel_system(
                         None => {
                             // 放 1 个
                             let n = c.n - 1;
-                            p.inv.slots[i] = Some(Slot {
-                                item: c.item.clone(),
-                                n: 1,
-                            });
+                            p.inv.slots[i] = Some(Slot { item: c.item.clone(), n: 1, stack_id: None });
                             if n > 0 {
-                                ui_state.cursor = Some(Slot { item: c.item, n });
+                                ui_state.cursor = Some(Slot { item: c.item, n, stack_id: c.stack_id });
                             }
                             audio::play(&mut commands, sfx.click.clone(), 0.4, None);
                         }
                         Some(s) if s.item == c.item => {
                             let stack = data::item_by_key(&c.item).map(|i| i.stack).unwrap_or(250);
                             if s.n < stack {
-                                p.inv.slots[i] = Some(Slot {
-                                    item: s.item,
-                                    n: s.n + 1,
-                                });
+                                p.inv.slots[i] = Some(Slot { item: s.item, n: s.n + 1, stack_id: None });
                                 let left = c.n - 1;
                                 if left > 0 {
-                                    ui_state.cursor = Some(Slot {
-                                        item: c.item,
-                                        n: left,
-                                    });
+                                    ui_state.cursor = Some(Slot { item: c.item, n: left, stack_id: None });
                                 }
                                 audio::play(&mut commands, sfx.click.clone(), 0.4, None);
                             } else {
@@ -1896,20 +1875,14 @@ pub fn inventory_panel_system(
                     }
                     if p.inv.slots[*t].is_none() {
                         let add = (s.n - moved).min(stack);
-                        p.inv.slots[*t] = Some(Slot {
-                            item: s.item.clone(),
-                            n: add,
-                        });
+                        p.inv.slots[*t] = Some(Slot { item: s.item.clone(), n: add, stack_id: None });
                         moved += add;
                     }
                 }
                 if moved > 0 {
                     let left = s.n - moved;
                     if left > 0 {
-                        p.inv.slots[i] = Some(Slot {
-                            item: s.item,
-                            n: left,
-                        });
+                        p.inv.slots[i] = Some(Slot { item: s.item, n: left, stack_id: None });
                     } else {
                         p.inv.slots[i] = None;
                     }
@@ -3533,7 +3506,16 @@ pub fn panel_hotkeys_system(
     icons: Res<IconMaterials>,
     mut commands: Commands,
     sfx: Res<audio::Sfx>,
+    mut console: Option<ResMut<crate::horizon_bridge::HorizonConsoleUi>>,
 ) {
+    if console.as_deref().is_some_and(|c| c.open) {
+        if keys.just_pressed(KeyCode::Escape) {
+            if let Some(c) = console.as_deref_mut() {
+                c.open = false;
+            }
+        }
+        return;
+    }
     if keys.just_pressed(KeyCode::Escape) {
         // 对话优先关闭（JS: dialogActive → closeDialog，Esc 不绕过对话开暂停面板）
         if let Some(q) = quests.as_deref_mut() {

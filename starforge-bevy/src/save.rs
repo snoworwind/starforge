@@ -364,6 +364,13 @@ pub fn world_path(name: &str) -> PathBuf {
         .join(format!("{}.world.json", safe_name(name)))
 }
 
+/// Crash-safe Horizon `SectorStore` binary region directory for modified chunks.
+pub fn world_chunks_dir(name: &str) -> PathBuf {
+    saves_dir()
+        .join("worlds")
+        .join(format!("{}.chunks", safe_name(name)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn save_char(
     p: &Player,
@@ -526,7 +533,26 @@ pub fn save_world_full(
         seed: world.seed,
         biome: world.biome().key.into(),
         day_t,
-        mods: world.serialize_mods(),
+        mods: {
+            let serialized = world.serialize_mods();
+            if serialized.is_empty() {
+                serialized
+            } else {
+                // Persist modified chunks in Horizon's crash-safe SectorStore (LZ4 + XXH3).
+                // Keep JSON metadata lightweight; fall back to inline JSON if disk store fails.
+                match starforge_chunk_codec::ChunkSectorDb::open(&world_chunks_dir(name))
+                    .and_then(|db| db.save_mods_batch(&serialized))
+                {
+                    Ok(_) => HashMap::new(),
+                    Err(err) => {
+                        bevy::log::warn!(
+                            "ChunkSectorDb save failed for world '{name}' ({err}); falling back to inline JSON mods"
+                        );
+                        serialized
+                    }
+                }
+            }
+        },
         state: state.into(),
         current_planet,
         world_in_current_galaxy: Some(world_in_current_galaxy),
@@ -583,6 +609,25 @@ pub fn save_world(world: &World, name: &str, day_t: f32) -> bool {
 
 pub fn load_world(name: &str) -> Option<WorldData> {
     let mut data: WorldData = read_json(&world_path(name))?;
+    // Merge crash-safe SectorStore region chunks if present (seamlessly preserves
+    // backwards compatibility with legacy inline JSON `mods`).
+    let chunks_dir = world_chunks_dir(name);
+    if chunks_dir.is_dir() {
+        match starforge_chunk_codec::ChunkSectorDb::open(&chunks_dir)
+            .and_then(|db| db.load_all_mods())
+        {
+            Ok(sector_mods) => {
+                for (k, v) in sector_mods {
+                    data.mods.insert(k, v);
+                }
+            }
+            Err(err) => {
+                bevy::log::warn!(
+                    "ChunkSectorDb load failed for world '{name}' ({err}); using JSON mods only"
+                );
+            }
+        }
+    }
     // A valid chunk RLE contains at most two entries per voxel. Rejecting
     // malformed entries here prevents a corrupt save from being retained and
     // re-parsed forever during streaming.
@@ -826,56 +871,86 @@ fn list_files(dir: &PathBuf, suffix: &str) -> Vec<String> {
     out
 }
 
+const MAX_SAVE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_bytes_bounded(path: &PathBuf) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::Read;
+    if let Ok(sm) = std::fs::symlink_metadata(path) {
+        if sm.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "symlink save path refused",
+            ));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x8000); // O_NOFOLLOW (arm/aarch64 Linux)
+    }
+    #[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x20000); // O_NOFOLLOW (x86/x86_64 Linux)
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_SAVE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "save file is not a regular file or exceeds 64 MiB cap",
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_SAVE_BYTES) as usize);
+    file.take(MAX_SAVE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_SAVE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "save file grew past 64 MiB cap",
+        ));
+    }
+    Ok(buf)
+}
+
 fn write_bytes(path: &PathBuf, bytes: &[u8]) -> bool {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("save.json");
-    let tmp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
-    let result = (|| {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(_) if path.exists() => {
-                // Windows does not atomically replace an existing file with
-                // rename. Keep the previous save recoverable until the new
-                // file has reached its final name.
-                let backup = parent.join(format!(".{name}.bak"));
-                if backup.exists() {
-                    std::fs::remove_file(&backup)?;
-                }
-                std::fs::rename(path, &backup)?;
-                match std::fs::rename(&tmp, path) {
-                    Ok(()) => {
-                        let _ = std::fs::remove_file(&backup);
-                        Ok(())
-                    }
-                    Err(error) => {
-                        let _ = std::fs::rename(&backup, path);
-                        Err(error)
+        if !parent.as_os_str().is_empty() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                bevy::log::warn!("failed to create save dir {}: {err}", parent.display());
+                return false;
+            }
+        }
+        // Preserve previous valid generation in `.{name}.bak` so `read_json` fallback
+        // remains genuinely functional if a newer save is externally truncated or corrupted.
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if let Ok(prev) = read_bytes_bounded(path) {
+                let prev_valid = !prev.is_empty()
+                    && (!name.ends_with(".json")
+                        || serde_json::from_slice::<serde_json::Value>(&prev).is_ok());
+                if prev_valid {
+                    let bak = parent.join(format!(".{name}.bak"));
+                    if let Err(err) = horizon_server_files::durable::write(&bak, &prev) {
+                        bevy::log::warn!("durable backup write failed for {}: {err}", bak.display());
                     }
                 }
             }
-            Err(e) => Err(e),
         }
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
     }
-    result.is_ok()
+    // Crash-safe atomic write (temp sibling + sync_all + atomic replace + dir fsync / Windows MoveFileExW)
+    match horizon_server_files::durable::write(path, bytes) {
+        Ok(()) => true,
+        Err(err) => {
+            bevy::log::warn!("durable save write failed for {}: {err}", path.display());
+            false
+        }
+    }
 }
 
 fn write_json<T: Serialize>(path: &PathBuf, data: &T) -> bool {
@@ -892,13 +967,9 @@ pub enum SaveFileSnapshot {
 }
 
 pub fn snapshot_char_file(name: &str) -> Option<SaveFileSnapshot> {
-    const MAX_SAVE_BYTES: u64 = 64 * 1024 * 1024;
     let path = char_path(name);
-    match std::fs::metadata(&path) {
-        Ok(meta) if meta.len() <= MAX_SAVE_BYTES => {
-            std::fs::read(path).ok().map(SaveFileSnapshot::Bytes)
-        }
-        Ok(_) => None,
+    match read_bytes_bounded(&path) {
+        Ok(bytes) => Some(SaveFileSnapshot::Bytes(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Some(SaveFileSnapshot::Missing)
         }
@@ -915,12 +986,8 @@ pub fn restore_char_file(name: &str, snapshot: &SaveFileSnapshot) -> bool {
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &PathBuf) -> Option<T> {
-    const MAX_SAVE_BYTES: u64 = 64 * 1024 * 1024;
     let read = |candidate: &PathBuf| {
-        if std::fs::metadata(candidate).ok()?.len() > MAX_SAVE_BYTES {
-            return None;
-        }
-        let bytes = std::fs::read(candidate).ok()?;
+        let bytes = read_bytes_bounded(candidate).ok()?;
         serde_json::from_slice(&bytes).ok()
     };
     read(path).or_else(|| {

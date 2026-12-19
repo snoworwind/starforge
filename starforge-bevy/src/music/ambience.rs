@@ -1,6 +1,6 @@
 //! Environmental ambience: wind, caves, oceans, lava and living forests as an
 //! infinite synthesized stereo bed, crossfading whenever the biome or time of
-//! day changes. The weather rain loop lives in `weather.rs`; everything else
+//! day changes. The weather rain loop lives in `weather`; everything else
 //! environmental lives here.
 
 use std::sync::Arc;
@@ -19,6 +19,8 @@ pub enum AmbienceKind {
     Swamp,
     Frozen,
     Desert,
+    Submerged,
+    Station,
 }
 
 impl AmbienceKind {
@@ -32,6 +34,8 @@ impl AmbienceKind {
             6 => Self::Swamp,
             7 => Self::Frozen,
             8 => Self::Desert,
+            9 => Self::Submerged,
+            10 => Self::Station,
             _ => Self::None,
         }
     }
@@ -47,6 +51,8 @@ impl AmbienceKind {
             Self::Swamp => 6,
             Self::Frozen => 7,
             Self::Desert => 8,
+            Self::Submerged => 9,
+            Self::Station => 10,
         }
     }
 
@@ -106,7 +112,7 @@ impl AmbienceShared {
     }
 
     pub fn set_intensity(&self, value: f32) {
-        Self::set_f32(&self.intensity, value.clamp(0.0, 1.0));
+        Self::set_f32(&self.intensity, crate::audio::unit_gain(value));
     }
 
     pub fn intensity(&self) -> f32 {
@@ -114,7 +120,7 @@ impl AmbienceShared {
     }
 
     pub fn set_volume(&self, value: f32) {
-        Self::set_f32(&self.volume, value.clamp(0.0, 1.0));
+        Self::set_f32(&self.volume, crate::audio::unit_gain(value));
     }
 
     pub fn volume(&self) -> f32 {
@@ -122,7 +128,7 @@ impl AmbienceShared {
     }
 
     pub fn set_master(&self, value: f32) {
-        Self::set_f32(&self.master, value.clamp(0.0, 1.0));
+        Self::set_f32(&self.master, crate::audio::unit_gain(value));
     }
 
     pub fn master(&self) -> f32 {
@@ -130,7 +136,7 @@ impl AmbienceShared {
     }
 
     pub fn set_night(&self, value: f32) {
-        Self::set_f32(&self.night, value.clamp(0.0, 1.0));
+        Self::set_f32(&self.night, crate::audio::unit_gain(value));
     }
 
     pub fn night(&self) -> f32 {
@@ -151,7 +157,7 @@ impl AmbienceShared {
 struct EventVoice {
     phase: f32,
     base_freq: f32,
-    slide: f32,
+    end_freq: f32,
     envelope: DecayEnv,
     level: f32,
     active: bool,
@@ -163,7 +169,7 @@ impl EventVoice {
         Self {
             phase: 0.0,
             base_freq: 800.0,
-            slide: 1.0,
+            end_freq: 800.0,
             envelope: DecayEnv::new(0.12, 1.0),
             level: 0.0,
             active: false,
@@ -171,9 +177,10 @@ impl EventVoice {
         }
     }
 
-    fn trigger(&mut self, freq: f32, slide: f32, time: f32, level: f32, pan: f32) {
+    fn trigger(&mut self, freq: f32, end_ratio: f32, time: f32, level: f32, pan: f32) {
+        self.phase = 0.0;
         self.base_freq = freq;
-        self.slide = slide;
+        self.end_freq = freq * end_ratio;
         self.envelope = DecayEnv::new(time, 1.0);
         self.envelope.trigger();
         self.level = level;
@@ -187,9 +194,11 @@ impl EventVoice {
             return (0.0, 0.0);
         }
         let dt = 1.0 / sample_rate;
-        self.base_freq *= self.slide;
-        self.phase = (self.phase + self.base_freq / sample_rate).fract();
         let env = self.envelope.next(dt);
+        // Glide over the envelope, not by multiplying pitch every sample:
+        // even a 1.0002 multiplier reaches ultrasonic frequencies in a gust.
+        let freq = self.end_freq + (self.base_freq - self.end_freq) * env;
+        self.phase = (self.phase + freq / sample_rate).fract();
         if env <= 0.0 {
             self.active = false;
         }
@@ -213,6 +222,7 @@ struct Bed {
     lfo: f32,
     lfo_rate: f32,
     swell: f32,
+    hum_phase: f32,
     events: [EventVoice; 3],
     event_timer: f32,
     rng: u32,
@@ -231,20 +241,35 @@ impl Bed {
             lfo: 0.0,
             lfo_rate: 0.07,
             swell: 0.0,
+            hum_phase: 0.0,
             events: [EventVoice::new(); 3],
             event_timer: 2.0,
             rng: seed.max(1),
         }
     }
 
-    fn configure(&mut self, kind: AmbienceKind, sample_rate: f32) {
+    fn configure(&mut self, kind: AmbienceKind) {
         self.kind = kind;
+        self.band.reset();
+        self.band_r.reset();
+        self.low.reset();
+        self.low_r.reset();
         match kind {
             AmbienceKind::None => {}
-            AmbienceKind::Wind | AmbienceKind::Desert => {
+            AmbienceKind::Wind => {
                 self.band.set(FilterKind::BandPass, 420.0, 0.6, 0.0);
                 self.band_r.set(FilterKind::BandPass, 460.0, 0.6, 0.0);
                 self.lfo_rate = 0.09;
+            }
+            AmbienceKind::Desert => {
+                self.band.set(FilterKind::BandPass, 1_030.0, 0.75, 0.0);
+                self.band_r.set(FilterKind::BandPass, 990.0, 0.7, 0.0);
+                self.lfo_rate = 0.13;
+            }
+            AmbienceKind::Submerged | AmbienceKind::Station => {
+                self.low.set(FilterKind::LowPass, 310.0, 0.8, 0.0);
+                self.low_r.set(FilterKind::LowPass, 290.0, 0.8, 0.0);
+                self.lfo_rate = 0.08;
             }
             AmbienceKind::Cave => {
                 self.low.set(FilterKind::LowPass, 260.0, 0.6, 0.0);
@@ -273,8 +298,10 @@ impl Bed {
             }
         }
         self.lfo = 0.0;
+        self.swell = 0.0;
+        self.hum_phase = 0.0;
+        self.event_timer = 0.6 + self.next_random() * 1.5;
         self.events = [EventVoice::new(); 3];
-        let _ = sample_rate;
     }
 
     fn next_random(&mut self) -> f32 {
@@ -307,7 +334,28 @@ impl Bed {
                     self.event_timer = 6.0 + self.next_random() * 10.0;
                     let pan = self.next_random() * 2.0 - 1.0;
                     let freq = 90.0 + self.next_random() * 60.0;
-                    self.events[0].trigger(freq, 1.0002, 1.6, 0.25, pan);
+                    self.events[0].trigger(freq, 1.35, 1.6, 0.075, pan);
+                }
+            }
+            AmbienceKind::Station => {
+                // Air handlers under a shared electrical fundamental. Keep
+                // it steady and much quieter than a maneuvering engine.
+                self.hum_phase = (self.hum_phase + dt * 58.0).fract();
+                let hum = (Osc::sine(self.hum_phase) + 0.4 * Osc::sine(self.hum_phase * 2.0))
+                    * (0.022 + 0.006 * self.swell);
+                left = hum + self.low.process(self.noise.pink()) * 0.19;
+                right = hum + self.low_r.process(self.noise_r.pink()) * 0.19;
+            }
+            AmbienceKind::Submerged => {
+                let surge = 0.40 + self.swell * 0.28;
+                left = self.low.process(self.noise.pink()) * surge;
+                right = self.low_r.process(self.noise_r.pink()) * surge;
+                self.event_timer -= dt;
+                if self.event_timer <= 0.0 {
+                    self.event_timer = 0.48 + self.next_random() * 2.4;
+                    let pan = self.next_random() * 1.6 - 0.8;
+                    let freq = 240.0 + self.next_random() * 180.0;
+                    self.events[0].trigger(freq, 1.85, 0.15, 0.09, pan);
                 }
             }
             AmbienceKind::Cave => {
@@ -321,7 +369,7 @@ impl Bed {
                     let pan = self.next_random() * 2.0 - 1.0;
                     let slot = (self.next_random() * 3.0) as usize % 3;
                     let freq = 900.0 + self.next_random() * 900.0;
-                    self.events[slot].trigger(freq, 0.996, 0.18, 0.12, pan);
+                    self.events[slot].trigger(freq, 0.66, 0.18, 0.12, pan);
                 }
             }
             AmbienceKind::Ocean => {
@@ -348,7 +396,7 @@ impl Bed {
                     let pan = self.next_random() * 2.0 - 1.0;
                     let slot = (self.next_random() * 3.0) as usize % 3;
                     let freq = 220.0 + self.next_random() * 500.0;
-                    self.events[slot].trigger(freq, 0.99, 0.12, 0.1, pan);
+                    self.events[slot].trigger(freq, 0.47, 0.12, 0.1, pan);
                 }
             }
             AmbienceKind::Forest | AmbienceKind::Swamp => {
@@ -362,7 +410,11 @@ impl Bed {
                 if self.event_timer <= 0.0 {
                     let pan = self.next_random() * 2.0 - 1.0;
                     let slot = (self.next_random() * 3.0) as usize % 3;
-                    if night > 0.5 {
+                    if self.kind == AmbienceKind::Swamp && self.next_random() < 0.48 {
+                        self.event_timer = 1.4 + self.next_random() * 3.6;
+                        let freq = 330.0 + self.next_random() * 150.0;
+                        self.events[slot].trigger(freq, 0.6, 0.28, 0.085, pan);
+                    } else if night > 0.5 {
                         // Crickets: fast repeated high pulses.
                         self.event_timer = 0.35 + self.next_random() * 0.9;
                         let freq = 3_600.0 + self.next_random() * 900.0;
@@ -370,7 +422,7 @@ impl Bed {
                     } else {
                         self.event_timer = 2.2 + self.next_random() * 5.0;
                         let freq = 1_800.0 + self.next_random() * 1_600.0;
-                        self.events[slot].trigger(freq, 0.985, 0.16, 0.09, pan);
+                        self.events[slot].trigger(freq, 0.71, 0.16, 0.09, pan);
                     }
                 }
             }
@@ -390,14 +442,15 @@ pub struct AmbienceDecoder {
     beds: [Bed; 2],
     active: usize,
     fade: f32,
-    target: AmbienceKind,
     sample_rate: f32,
     frame: [f32; 2],
     channel: usize,
     gain: Smoothed,
     intensity: Smoothed,
     control: u32,
-    sample_counter: u64,
+    dc: [DcBlocker; 2],
+    limiter: Limiter,
+    night: f32,
 }
 
 impl AmbienceDecoder {
@@ -411,31 +464,39 @@ impl AmbienceDecoder {
             ],
             active: 0,
             fade: 1.0,
-            target: AmbienceKind::None,
             sample_rate,
             frame: [0.0; 2],
             channel: 0,
             gain: Smoothed::new(0.0, 600.0),
             intensity: Smoothed::new(0.5, 500.0),
             control: 0,
-            sample_counter: 0,
+            dc: [DcBlocker::default(); 2],
+            limiter: Limiter::new(crate::audio::AMBIENCE_PEAK),
+            night: 0.0,
         }
     }
 
     fn control_tick(&mut self) {
         let kind = self.shared.kind();
-        if kind != self.target {
-            self.target = kind;
-            if self.fade >= 0.999 {
-                let next = 1 - self.active;
-                self.beds[next].configure(kind, self.sample_rate);
+        if kind != self.beds[self.active].kind {
+            let next = 1 - self.active;
+            if kind == self.beds[next].kind {
+                // Backing out of a cave or surfacing mid-fade: swap the
+                // beds and reverse their weights without a discontinuity.
+                self.active = next;
+                self.fade = 1.0 - self.fade;
+            } else if self.fade >= 1.0 {
+                self.beds[next].configure(kind);
                 self.active = next;
                 self.fade = 0.0;
             }
+            // If both beds are audible, re-read the requested kind next
+            // control tick. Do not mark the new scene as already playing.
         }
+        self.night = self.shared.night();
         self.intensity.set(self.shared.intensity());
         let volume = self.shared.volume() * self.shared.master();
-        if self.shared.paused() {
+        if self.shared.paused() || volume == 0.0 {
             self.gain.jump(0.0);
         } else {
             self.gain.set(volume);
@@ -448,12 +509,25 @@ impl AmbienceDecoder {
             self.control_tick();
         }
         self.control = (self.control + 1) % 32;
+        let gain = self.gain.next();
+        if gain == 0.0 || (self.fade == 1.0 && self.beds[self.active].kind == AmbienceKind::None) {
+            // A muted change has no audible outgoing bed. A subsequent
+            // unmute should fade in the current scene, not the previous one.
+            self.fade = 1.0;
+            return [0.0; 2];
+        }
         let dt = 1.0 / self.sample_rate;
-        let night = self.shared.night();
-        self.fade = (self.fade + dt / 2.5).min(1.0);
-        let angle = self.fade * std::f32::consts::FRAC_PI_2;
-        let current = angle.sin();
-        let previous = angle.cos();
+        let night = self.night;
+        let fast_fade = self
+            .beds
+            .iter()
+            .any(|bed| matches!(bed.kind, AmbienceKind::Submerged | AmbienceKind::None));
+        self.fade = (self.fade + dt / if fast_fade { 0.48 } else { 1.8 }).min(1.0);
+        let (current, previous) = if self.fade < 1.0 {
+            (self.fade * std::f32::consts::FRAC_PI_2).sin_cos()
+        } else {
+            (1.0, 0.0)
+        };
         let intensity = self.intensity.next();
         let scale = 0.5 + intensity * 0.7;
         let mut left = 0.0;
@@ -466,14 +540,14 @@ impl AmbienceDecoder {
         let (l, r) = self.beds[self.active].process(self.sample_rate, night);
         left += l * current;
         right += r * current;
-        let gain = self.gain.next();
-        let mono = (left + right) * 0.5;
-        let _ = mono;
-        self.sample_counter = self.sample_counter.wrapping_add(1);
-        [
-            (left * scale * gain).clamp(-1.0, 1.0),
-            (right * scale * gain).clamp(-1.0, 1.0),
-        ]
+        // Brown noise has considerable sub-audible drift. Remove it before
+        // peak detection so it cannot use up the audible effects' headroom.
+        self.limiter
+            .process_stereo([
+                self.dc[0].process(left) * scale,
+                self.dc[1].process(right) * scale,
+            ])
+            .map(|x| x * gain)
     }
 
     pub fn next_sample(&mut self) -> f32 {
@@ -540,6 +614,8 @@ mod tests {
             AmbienceKind::Swamp,
             AmbienceKind::Frozen,
             AmbienceKind::Desert,
+            AmbienceKind::Station,
+            AmbienceKind::Submerged,
         ];
         for kind in kinds {
             let shared = AmbienceShared::new();
@@ -548,11 +624,36 @@ mod tests {
             shared.set_master(0.8);
             let samples = render(&shared, 44_100 * 2);
             assert!(samples.iter().all(|s| s.is_finite()), "{kind:?}");
+            assert!(
+                samples
+                    .iter()
+                    .all(|s| s.abs() <= crate::audio::AMBIENCE_PEAK)
+            );
             if kind != AmbienceKind::None {
                 let peak = samples.iter().fold(0.0f32, |a, b| a.max(b.abs()));
                 assert!(peak > 0.0005, "{kind:?} was silent");
             }
         }
+    }
+
+    #[test]
+    fn switching_mid_fade_reverses_or_waits_for_latest_scene() {
+        let shared = AmbienceShared::new();
+        let mut decoder = AmbienceDecoder::new(shared.clone(), 44_100.0);
+        shared.set_kind(AmbienceKind::Forest);
+        decoder.control_tick();
+        decoder.fade = 0.25;
+        shared.set_kind(AmbienceKind::None);
+        decoder.control_tick();
+        assert_eq!(decoder.fade, 0.75);
+        assert_eq!(decoder.beds[decoder.active].kind, AmbienceKind::None);
+        shared.set_kind(AmbienceKind::Cave);
+        decoder.control_tick();
+        assert_eq!(decoder.beds[decoder.active].kind, AmbienceKind::None);
+        decoder.fade = 1.0;
+        decoder.control_tick();
+        assert_eq!(decoder.beds[decoder.active].kind, AmbienceKind::Cave);
+        assert_eq!(decoder.fade, 0.0);
     }
 
     #[test]

@@ -8,6 +8,11 @@
 > 请从下方表格或 `assets/licenses/models-directory-audit.md` 中的对应来源页面下载，按目录名解压到
 > `assets/models/external/`，并保留每个包中的 `license.txt`、`scene.gltf`、`scene.bin` 和 `textures/`。
 
+## 本项目生成的美术与音效
+
+- [首次曙光](art/first_light.jpg)：为 Starforge 单独生成的 AI 辅助主视觉（1536×1024），用于主菜单与加载页，内嵌于程序。它不是实机截图，也不是下列第三方 CC 素材包的一部分。
+- 新版体素表面、机器与飞船备用模型、星空及材质接触音由项目代码生成。接触音与现有录音分层使用，原始录音的来源及许可见下方音效清单。
+
 ## 代码依赖与渲染插件
 
 | 组件 | 来源 | 版本 | 许可证 | 版权/署名 |

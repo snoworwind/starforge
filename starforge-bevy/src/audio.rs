@@ -2,21 +2,37 @@
 //! 许可证存于 assets/licenses/sonniss_gdc2026_LICENSE.pdf。
 //! 音量主控见 set_master_volume。
 
-use bevy::audio::{AudioSource, PlaybackMode, PlaybackSettings};
+mod foley;
+mod mix;
+
+use bevy::audio::{AddAudioSource, AudioSource, PlaybackMode, PlaybackSettings};
 use bevy::prelude::*;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::schedule::GameSet;
+use mix::Gain;
+pub use mix::limit_one_shots;
+
+// Independent Bevy players are summed by the device mixer. Reserve headroom
+// for each bus, even at full master / music / ambience settings.
+pub(crate) const MUSIC_PEAK: f32 = 0.34;
+pub(crate) const AMBIENCE_PEAK: f32 = 0.16;
+const SFX_PEAK: f32 = 0.48;
+
+pub(crate) fn unit_gain(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
 
 /// 主音量（0..1），f32 位存储以支持原子读写。
 static MASTER_VOL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 
 pub fn set_master_volume(v: f32) {
-    MASTER_VOL.store(
-        v.clamp(0.0, 1.0).to_bits(),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    MASTER_VOL.store(unit_gain(v).to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn master_volume() -> f32 {
@@ -109,59 +125,56 @@ impl Sfx {
     /// Lightweight in-memory stub builder for headless unit tests.
     pub fn build(assets: &mut Assets<AudioSource>, volume: f32) -> Self {
         set_master_volume(volume);
-        let silent = assets.add(AudioSource {
-            bytes: Arc::from(&[][..]),
-        });
+        // Keep distinct asset IDs: the mixer routes and throttles by clip.
+        let mut silent = || {
+            assets.add(AudioSource {
+                bytes: Arc::from(&[][..]),
+            })
+        };
         Self {
-            dig: silent.clone(),
-            place: silent.clone(),
-            break_block: silent.clone(),
-            jump: silent.clone(),
-            hurt: silent.clone(),
-            pickup: silent.clone(),
-            click: silent.clone(),
-            craft: silent.clone(),
-            jet: silent.clone(),
-            laser_hit: silent.clone(),
-            error: silent.clone(),
-            alarm: silent.clone(),
-            rain: silent.clone(),
-            hover: silent.clone(),
-            ui_open: silent.clone(),
-            ui_close: silent.clone(),
-            explosion: silent.clone(),
-            engine_loop: silent.clone(),
-            shoot: silent.clone(),
-            scan: silent.clone(),
-            research: silent.clone(),
-            coin: silent.clone(),
-            takeoff: silent.clone(),
-            land_ship: silent.clone(),
-            dock: silent.clone(),
-            step: silent.clone(),
-            land: silent.clone(),
-            creature_die: silent.clone(),
-            creature_hit: silent.clone(),
-            open_chest: silent.clone(),
-            insert: silent.clone(),
-            pulse: silent.clone(),
-            warp: silent,
+            dig: silent(),
+            place: silent(),
+            break_block: silent(),
+            jump: silent(),
+            hurt: silent(),
+            pickup: silent(),
+            click: silent(),
+            craft: silent(),
+            jet: silent(),
+            laser_hit: silent(),
+            error: silent(),
+            alarm: silent(),
+            rain: silent(),
+            hover: silent(),
+            ui_open: silent(),
+            ui_close: silent(),
+            explosion: silent(),
+            engine_loop: silent(),
+            shoot: silent(),
+            scan: silent(),
+            research: silent(),
+            coin: silent(),
+            takeoff: silent(),
+            land_ship: silent(),
+            dock: silent(),
+            step: silent(),
+            land: silent(),
+            creature_die: silent(),
+            creature_hit: silent(),
+            open_chest: silent(),
+            insert: silent(),
+            pulse: silent(),
+            warp: silent(),
         }
     }
 }
 
+/// Retain the original component path for callers.
+pub type OneShotSound = mix::OneShotSound;
+
 /// Play a one-shot sound（音量受主音量缩放）。
 pub fn play(commands: &mut Commands, handle: Handle<AudioSource>, volume: f32, pitch: Option<f32>) {
-    commands.spawn((
-        AudioPlayer(handle),
-        OneShotSound::default(),
-        PlaybackSettings {
-            mode: PlaybackMode::Despawn,
-            volume: bevy::audio::Volume::Linear(volume * master_volume()),
-            speed: pitch.unwrap_or(1.0),
-            ..default()
-        },
-    ));
+    mix::queue(commands, handle, None, volume, pitch);
 }
 
 /// Play a one-shot sound from a world-space position.
@@ -176,56 +189,7 @@ pub fn play_spatial(
     volume: f32,
     pitch: Option<f32>,
 ) {
-    commands.spawn((
-        AudioPlayer(handle),
-        OneShotSound::default(),
-        Transform::from_translation(position),
-        PlaybackSettings {
-            mode: PlaybackMode::Despawn,
-            spatial: true,
-            volume: bevy::audio::Volume::Linear(volume * master_volume()),
-            speed: pitch.unwrap_or(1.0),
-            ..default()
-        },
-    ));
-}
-
-/// Lifetime guard for short-lived effects created by [`play`] or
-/// [`play_spatial`]. The audio backend normally despawns these when the clip
-/// ends; the TTL also cleans up a malformed/blocked source so it cannot keep
-/// consuming mixer state forever.
-#[derive(Component)]
-pub struct OneShotSound {
-    ttl: f32,
-}
-
-impl Default for OneShotSound {
-    fn default() -> Self {
-        Self { ttl: 8.0 }
-    }
-}
-
-/// Keep a bad/long source or a burst of repeated effects from exhausting the
-/// audio mixer. Looping engine/jet sounds are deliberately not counted here.
-pub fn limit_one_shots(
-    time: Res<Time>,
-    mut commands: Commands,
-    mut sounds: Query<(Entity, &mut OneShotSound)>,
-) {
-    const MAX_ONE_SHOTS: usize = 24;
-    let mut active = Vec::new();
-    for (entity, mut sound) in &mut sounds {
-        sound.ttl -= time.delta_secs();
-        if sound.ttl > 0.0 {
-            active.push(entity);
-        } else {
-            commands.entity(entity).despawn();
-        }
-    }
-    let extra = active.len().saturating_sub(MAX_ONE_SHOTS);
-    for entity in active.into_iter().take(extra) {
-        commands.entity(entity).despawn();
-    }
+    mix::queue(commands, handle, Some(position), volume, pitch);
 }
 
 /// 循环音实体（despawn 即停）。
@@ -237,9 +201,10 @@ pub fn play_loop(commands: &mut Commands, handle: Handle<AudioSource>, volume: f
     commands
         .spawn((
             AudioPlayer(handle),
+            Gain(unit_gain(volume)),
             PlaybackSettings {
                 mode: PlaybackMode::Loop,
-                volume: bevy::audio::Volume::Linear(volume * master_volume()),
+                volume: bevy::audio::Volume::Linear(unit_gain(volume) * master_volume()),
                 ..default()
             },
             LoopSound,
@@ -251,28 +216,21 @@ pub fn play_loop(commands: &mut Commands, handle: Handle<AudioSource>, volume: f
 /// Jetpack playback state: start at the beginning, then loop from 7 seconds.
 #[derive(Component)]
 pub struct JetSound {
-    elapsed: f32,
     looped: bool,
-    handle: Handle<AudioSource>,
-    volume: f32,
 }
 
 pub fn play_jet(commands: &mut Commands, handle: Handle<AudioSource>, volume: f32) -> Entity {
-    let scaled_volume = volume * master_volume();
+    let volume = unit_gain(volume);
     commands
         .spawn((
-            AudioPlayer(handle.clone()),
+            AudioPlayer(handle),
+            Gain(volume),
             PlaybackSettings {
                 mode: PlaybackMode::Once,
-                volume: bevy::audio::Volume::Linear(scaled_volume),
+                volume: bevy::audio::Volume::Linear(volume * master_volume()),
                 ..default()
             },
-            JetSound {
-                elapsed: 0.0,
-                looped: false,
-                handle,
-                volume: scaled_volume,
-            },
+            JetSound { looped: false },
             crate::InGame,
         ))
         .id()
@@ -280,29 +238,19 @@ pub fn play_jet(commands: &mut Commands, handle: Handle<AudioSource>, volume: f3
 
 /// Switch a held jetpack from its intro into a loop beginning at 7 seconds.
 pub fn advance_jet_sounds(
-    time: Res<Time>,
     mut commands: Commands,
-    mut jets: Query<(Entity, &mut JetSound)>,
+    mut jets: Query<(Entity, &mut JetSound, &AudioSink, &mut PlaybackSettings)>,
 ) {
-    for (entity, mut jet) in &mut jets {
-        if jet.looped {
-            continue;
-        }
-        jet.elapsed += time.delta_secs();
-        if jet.elapsed < 7.0 {
+    for (entity, mut jet, sink, mut playback) in &mut jets {
+        // Wait for actual playback, not the asset load or game clock. Bevy
+        // only starts a new decoder on players *without* an existing sink.
+        if jet.looped || (!sink.empty() && sink.position() < Duration::from_secs(7)) {
             continue;
         }
         jet.looped = true;
-        commands.entity(entity).remove::<AudioPlayer>();
-        commands.entity(entity).insert((
-            AudioPlayer(jet.handle.clone()),
-            PlaybackSettings {
-                mode: PlaybackMode::Loop,
-                start_position: Some(Duration::from_secs(7)),
-                volume: bevy::audio::Volume::Linear(jet.volume),
-                ..default()
-            },
-        ));
+        playback.mode = PlaybackMode::Loop;
+        playback.start_position = Some(Duration::from_secs(7));
+        commands.entity(entity).remove::<AudioSink>();
     }
 }
 
@@ -316,11 +264,12 @@ pub fn play_loop_spatial(
     commands
         .spawn((
             AudioPlayer(handle),
+            Gain(unit_gain(volume)),
             Transform::from_translation(position),
             PlaybackSettings {
                 mode: PlaybackMode::Loop,
                 spatial: true,
-                volume: bevy::audio::Volume::Linear(volume * master_volume()),
+                volume: bevy::audio::Volume::Linear(unit_gain(volume) * master_volume()),
                 ..default()
             },
             LoopSound,
@@ -343,8 +292,24 @@ pub struct GameAudioPlugin;
 
 impl Plugin for GameAudioPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, build_sfx)
-            .add_systems(Update, limit_one_shots)
-            .add_systems(Update, advance_jet_sounds.before(GameSet::GroundPlayer));
+        app.add_audio_source::<foley::ContactSound>()
+            .init_resource::<mix::PendingSounds>()
+            .init_resource::<foley::BrokenSurface>()
+            .add_systems(Startup, (build_sfx, foley::build_contacts))
+            .add_systems(Update, advance_jet_sounds.before(GameSet::GroundPlayer))
+            .add_systems(
+                Update,
+                foley::capture_break
+                    .after(crate::player::mining_system)
+                    .before(crate::player::break_system),
+            )
+            // All gameplay/UI commands have flushed, but Bevy has not yet
+            // created sinks or propagated new spatial emitter transforms.
+            .add_systems(
+                PostUpdate,
+                (limit_one_shots, mix::balance_mix)
+                    .chain()
+                    .before(bevy::transform::TransformSystems::Propagate),
+            );
     }
 }

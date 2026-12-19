@@ -16,7 +16,9 @@ See [`starforge-bevy/README.md`](starforge-bevy/README.md) for the feature list,
 
 New in this revision: a **procedural real-time soundtrack** (separate soundscapes per planet, cave, space, station and warp, adaptive to combat and day/night), synthesized ambience beds, weather events (thunderstorms, auroras, sandstorms, meteor showers), 20+ particle presets, camera shake and first-person feel, voxel ambient occlusion, exoskeleton abilities, a discovery codex (**K**), 40+ achievements (**J**), a minimap (**N**), photo mode (**F2**) and contextual onboarding.
 
-The **Frontier Guild expansion** adds 30 renewable supply contracts, six expeditions with 24 stages, surveys for all 16 biomes, 12 milestones, and repeatable village requests. Press **L** to open the terminal and **C** on the ground to collect survey records. Existing saves are supported. See the [expansion and review notes](starforge-bevy/FRONTIER_EXPANSION.md) (Chinese).
+**From landing to production:** Preview biome hazards, resources and your outfit before landing. The loading screen tracks actual chunk progress. The update revises 52 block textures, gives 25 machines distinct silhouettes and status signals, and adds material-specific footstep and tool sounds.
+
+The **Frontier Guild** offers 30 renewable supply contracts, seven expeditions with 28 stages, surveys for all 16 biomes, 13 milestones and repeatable village requests. Press **L** and select **远征故事 → 风中邮局** to start the new postal expedition. Take bearings on foot with **C**, recover the lost mail and choose between express delivery and a sound archive. See the [expansion and save notes](starforge-bevy/FRONTIER_EXPANSION.md) (Chinese).
 
 ## Automated GitHub releases
 

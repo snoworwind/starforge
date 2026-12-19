@@ -20,6 +20,9 @@ use crate::save;
 use crate::ui::{Panel, UiState};
 use crate::world::World as VoxelWorld;
 
+mod ship_mesh;
+mod starfield;
+
 // ---------- 常量（js/main.js + js/space.js） ----------
 
 pub const MAX_SPEED: f32 = 46.0;
@@ -34,7 +37,7 @@ pub const HANDOFF_Y: f32 = crate::planet_scale::PLANET_SCALE.reentry_altitude;
 pub const SHIP_RECALL_MAX_DISTANCE: f32 = 128.0;
 const SHIP_RECALL_DURATION: f32 = 2.4;
 const ORIGIN_MODEL_SCALE: f32 = 1.12;
-/// 相机远平面：需覆盖远景地形（±1536 格）与太空天体（行星 1500~2600u、星光 9000u）
+/// 相机远平面：需覆盖远景地形（±1536 格）与太空天体（行星 1500~2600u、星光 16000u）
 pub const CAM_FAR: f32 = 32_000.0;
 // Conservative envelope for the largest ship's wings and for yaw/pitch
 // rotations.  The old envelope only covered the central fuselage, allowing
@@ -568,23 +571,25 @@ pub struct SpaceScene {
     pub planets: Vec<PlanetVis>,
     pub station_pos: Vec3,
     pub station: Entity,
-    pub asteroids: Vec<Entity>,
+    // ECS 中存活的 Asteroid 是唯一计数来源；这里只保留本星系的补员资源。
+    asteroid_model: WorldAssetRoot,
+    asteroid_rng: crate::rng::Rng,
     pub dir_light: Entity,
     pub galaxy_seed: u32,
 }
 
-/// 太空星域根节点：每帧跟随玩家，保证无论飞到多远背景恒星始终环绕相机。
+/// 太空星域只有一个网格，不产生碰撞体或逐星实体。
 #[derive(Component)]
 pub struct SpaceStars;
 
-/// 太空星域根节点跟随玩家位置（星点保持相对方向）。
+/// 跟随本帧平滑后的飞行镜头，而非玩家：跃迁期间玩家坐标并不随飞船更新。
+/// 只平移，转向和滚转时恒星仍固定在世界方向上。
 pub fn space_stars_follow_system(
-    player: Query<&Player>,
+    camera: Res<FlightCameraFeel>,
     mut stars: Query<&mut Transform, With<SpaceStars>>,
 ) {
-    let Ok(p) = player.single() else { return };
     for mut tf in &mut stars {
-        tf.translation = p.pos;
+        tf.translation = camera.pos.value;
     }
 }
 
@@ -855,6 +860,8 @@ pub fn bolt_system(
         .iter()
         .map(|(e, b, tf)| (e, b.clone(), tf.translation))
         .collect();
+    // Commands 延迟执行；同帧的双发/三发不能对同一颗小行星重复结算。
+    let mut mined = Vec::new();
     for (e, b, pos) in snap {
         // 场景交接时清掉另一套场景的弹体，避免大气弹残留到太空或地面。
         if b.space_only != (*mode == FlightMode::Space) {
@@ -1022,12 +1029,13 @@ pub fn bolt_system(
         // 小行星命中（JS：r10 击碎 → 氚 4-8 + 25% 金 1-2）
         let mut hit_ast: Option<(Entity, Vec3)> = None;
         for (ae, at) in &asteroids {
-            if segment_hits_sphere(pos, np, at.translation, 10.0) {
+            if segment_hits_sphere(pos, np, at.translation, 10.0) && !mined.contains(&ae) {
                 hit_ast = Some((ae, at.translation));
                 break;
             }
         }
         if let Some((ae, apos)) = hit_ast {
+            mined.push(ae);
             let mut rng = crate::rng::Rng::new(
                 (np.x as u32).wrapping_mul(31)
                     ^ (np.z as u32).wrapping_mul(57)
@@ -1627,28 +1635,6 @@ pub fn parse_hex(hex: &str) -> Option<Color> {
     Some(Color::srgb_u8((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
-fn metal_mat(mats: &mut Assets<StandardMaterial>, color: Color) -> Handle<StandardMaterial> {
-    mats.add(StandardMaterial {
-        base_color: color,
-        perceptual_roughness: 0.75,
-        metallic: 0.55,
-        ..default()
-    })
-}
-
-fn emissive_mat(
-    mats: &mut Assets<StandardMaterial>,
-    color: Color,
-    mult: f32,
-) -> Handle<StandardMaterial> {
-    mats.add(StandardMaterial {
-        base_color: color,
-        emissive: color.to_linear() * mult,
-        unlit: true,
-        ..default()
-    })
-}
-
 // ---------- 场景构建 ----------
 
 /// CC0 GLB 飞船模型（Kenney Space Kit，等级差异化映射）。
@@ -1677,25 +1663,6 @@ pub fn visitor_model_for(i: usize) -> &'static str {
 /// 这里使用程序化模块而不是继续混用多个免费 GLB：飞行、碰撞、存档仍使用
 /// 原有 ShipState，视觉只依赖等级轮廓和少量材质，后续也方便替换成 Blender GLB。
 pub const SHIP_SCALE: f32 = 1.0;
-
-fn ship_part(
-    commands: &mut Commands,
-    root: Entity,
-    mesh: Handle<Mesh>,
-    material: Handle<StandardMaterial>,
-    transform: Transform,
-) -> Entity {
-    let entity = commands
-        .spawn((
-            Mesh3d(mesh),
-            MeshMaterial3d(material),
-            transform,
-            crate::InGame,
-        ))
-        .id();
-    commands.entity(root).add_child(entity);
-    entity
-}
 
 fn ship_profile(key: &str) -> (Vec3, f32, f32, f32, usize, Color) {
     match key {
@@ -1747,23 +1714,10 @@ pub fn spawn_ship(
     yaw: f32,
     cls: &ShipClass,
 ) -> (Entity, Vec<Entity>) {
-    let (body_size, nose_z, wing_span, wing_depth, engine_count, accent) = ship_profile(cls.key);
-    let hull_color = match cls.key {
-        "S" => Color::srgb(0.3, 0.25, 0.19),
-        "A" => Color::srgb(0.22, 0.2, 0.3),
-        "B" => Color::srgb(0.16, 0.27, 0.31),
-        _ => Color::srgb(0.32, 0.38, 0.44),
-    };
+    let ([body, glass, lamps], nozzles) = ship_mesh::build(cls.key);
     let hull = mats.add(StandardMaterial {
-        base_color: hull_color,
-        perceptual_roughness: 0.52,
-        metallic: 0.72,
-        ..default()
-    });
-    let hull_dark = mats.add(StandardMaterial {
-        base_color: Color::srgb(0.07, 0.1, 0.13),
-        perceptual_roughness: 0.72,
-        metallic: 0.62,
+        perceptual_roughness: 0.49,
+        metallic: 0.46,
         ..default()
     });
     let canopy = mats.add(StandardMaterial {
@@ -1773,165 +1727,28 @@ pub fn spawn_ship(
         metallic: 0.3,
         ..default()
     });
-    let accent_mat = mats.add(StandardMaterial {
-        base_color: accent,
-        emissive: accent.to_linear() * 1.5,
-        unlit: true,
-        ..default()
-    });
-    let engine_mat = mats.add(StandardMaterial {
-        base_color: Color::srgb(0.12, 0.72, 0.9),
-        emissive: LinearRgba::new(0.03, 0.55, 0.9, 1.0) * 3.0,
-        unlit: true,
-        ..default()
-    });
-    let nav_red = mats.add(StandardMaterial {
-        base_color: Color::srgb(1.0, 0.14, 0.08),
-        emissive: LinearRgba::new(1.0, 0.04, 0.01, 1.0) * 2.5,
-        unlit: true,
-        ..default()
-    });
-    let nav_green = mats.add(StandardMaterial {
-        base_color: Color::srgb(0.2, 1.0, 0.42),
-        emissive: LinearRgba::new(0.05, 0.8, 0.18, 1.0) * 2.5,
+    let lighting = mats.add(StandardMaterial {
         unlit: true,
         ..default()
     });
     let root = commands
         .spawn((
+            Mesh3d(meshes.add(body)),
+            MeshMaterial3d(hull),
+            nozzles,
             Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(yaw)),
-            Visibility::default(),
             crate::InGame,
         ))
+        .with_children(|children| {
+            children.spawn((Mesh3d(meshes.add(glass)), MeshMaterial3d(canopy)));
+            children.spawn((
+                Mesh3d(meshes.add(lamps)),
+                MeshMaterial3d(lighting),
+                bevy::light::NotShadowCaster,
+            ));
+        })
         .id();
-
-    // 机身、前鼻和座舱：椭球座舱是远处最容易辨认的视觉锚点。
-    ship_part(
-        commands,
-        root,
-        meshes.add(Cuboid::new(body_size.x, body_size.y, body_size.z)),
-        hull.clone(),
-        Transform::from_xyz(0.0, 0.0, 0.35),
-    );
-    ship_part(
-        commands,
-        root,
-        meshes.add(Sphere::new(1.0)),
-        hull.clone(),
-        Transform::from_xyz(0.0, 0.0, -nose_z * 0.76).with_scale(Vec3::new(
-            body_size.x * 0.52,
-            body_size.y * 0.7,
-            body_size.z * 0.52,
-        )),
-    );
-    ship_part(
-        commands,
-        root,
-        meshes.add(Sphere::new(1.0)),
-        canopy,
-        Transform::from_xyz(0.0, body_size.y * 0.48, -0.55).with_scale(Vec3::new(
-            body_size.x * 0.27,
-            body_size.y * 0.23,
-            body_size.z * 0.34,
-        )),
-    );
-
-    // 翼面和尾鳍，等级通过宽度、数量和角度形成轮廓差异。
-    let wing_y = -body_size.y * 0.1;
-    for side in [-1.0f32, 1.0] {
-        let wing_x = side * (wing_span * 0.32);
-        let wing = ship_part(
-            commands,
-            root,
-            meshes.add(Cuboid::new(wing_span * 0.58, 0.22, wing_depth)),
-            hull.clone(),
-            Transform::from_xyz(wing_x, wing_y, 0.25)
-                .with_rotation(Quat::from_rotation_y(side * 0.18)),
-        );
-        if cls.key == "S" {
-            // S 级为宽体货船，外挂舱让侧面轮廓更有分量。
-            ship_part(
-                commands,
-                root,
-                meshes.add(Cuboid::new(0.9, 0.7, 1.75)),
-                hull_dark.clone(),
-                Transform::from_xyz(side * (wing_span * 0.48), -0.1, 0.75),
-            );
-        }
-        let _ = wing;
-    }
-    ship_part(
-        commands,
-        root,
-        meshes.add(Cuboid::new(0.28, 1.1, 1.55)),
-        hull_dark.clone(),
-        Transform::from_xyz(0.0, body_size.y * 0.7, 1.55),
-    );
-    ship_part(
-        commands,
-        root,
-        meshes.add(Cuboid::new(body_size.x * 0.72, 0.16, 0.28)),
-        accent_mat.clone(),
-        Transform::from_xyz(0.0, body_size.y * 0.54, -0.1),
-    );
-
-    // 引擎舱、喷口和武器挂点。
-    let engine_x = if engine_count == 1 {
-        0.0
-    } else {
-        body_size.x * 0.32
-    };
-    for i in 0..engine_count {
-        let side = if engine_count == 1 {
-            0.0
-        } else if i == 0 {
-            -1.0
-        } else {
-            1.0
-        };
-        let x = side * engine_x;
-        ship_part(
-            commands,
-            root,
-            meshes.add(Cylinder::new(0.34, 1.3)),
-            hull_dark.clone(),
-            Transform::from_xyz(x, -0.1, 1.8)
-                .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-        );
-        ship_part(
-            commands,
-            root,
-            meshes.add(Cylinder::new(0.2, 0.15)),
-            engine_mat.clone(),
-            Transform::from_xyz(x, -0.1, 2.48)
-                .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-        );
-    }
-    for side in [-1.0f32, 1.0] {
-        ship_part(
-            commands,
-            root,
-            meshes.add(Cuboid::new(0.16, 0.16, 0.72)),
-            accent_mat.clone(),
-            Transform::from_xyz(side * body_size.x * 0.42, 0.12, -1.45),
-        );
-    }
-    ship_part(
-        commands,
-        root,
-        meshes.add(Sphere::new(0.11)),
-        nav_red,
-        Transform::from_xyz(-wing_span * 0.52, 0.05, -0.3),
-    );
-    ship_part(
-        commands,
-        root,
-        meshes.add(Sphere::new(0.11)),
-        nav_green,
-        Transform::from_xyz(wing_span * 0.52, 0.05, -0.3),
-    );
-
-    // 外部模型不再附加旧版方块尾焰；尾焰实体列表保留为空以兼容旧调用方。
+    // 动态尾焰由 ship_fx_system 统一生成。
     (root, Vec::new())
 }
 
@@ -2166,38 +1983,7 @@ pub fn spawn_space_scene(
     current_planet: usize,
     earth_medium: Handle<ScatteringMedium>,
 ) -> SpaceScene {
-    // 星光背景：远球壳上的小发光方块
-    let star_mat = emissive_mat(mats, Color::WHITE, 1.5);
-    let star_mesh = meshes.add(Cuboid::new(1.4, 1.4, 1.4));
-    let mut rnd = crate::rng::Rng::new(777);
-    let stars_root = commands
-        .spawn((
-            Transform::IDENTITY,
-            Visibility::default(),
-            SpaceStars,
-            crate::InGame,
-        ))
-        .id();
-    for _ in 0..400 {
-        let mut v = Vec3::new(
-            rnd.next() * 2.0 - 1.0,
-            rnd.next() * 2.0 - 1.0,
-            rnd.next() * 2.0 - 1.0,
-        );
-        if v.length_squared() < 1e-4 {
-            v = Vec3::Y;
-        }
-        v = v.normalize() * 9000.0;
-        let e = commands
-            .spawn((
-                Mesh3d(star_mesh.clone()),
-                MeshMaterial3d(star_mat.clone()),
-                Transform::from_translation(v),
-                crate::InGame,
-            ))
-            .id();
-        commands.entity(stars_root).add_child(e);
-    }
+    starfield::spawn(commands, meshes, mats, galaxy.seed);
     // 太阳方向光。可见太阳盘与大气散射由 Bevy 的 Atmosphere + SunDisk
     // 管线渲染，不再使用旧的球体和透明光晕网格。
     let sun_dir = SUN_POS.normalize();
@@ -2307,116 +2093,91 @@ pub fn spawn_space_scene(
         Vec3::from(galaxy.station),
         galaxy.seed,
     );
-    // 小行星（CC0 陨石模型，随机缩放）
-    let mut asteroids = Vec::new();
-    let mut ar = crate::rng::Rng::new(0xA57E);
-    let meteor_a =
-        asset_server.load(GltfAssetLabel::Scene(0).from_asset("models/asteroids/meteor.glb"));
-    let meteor_b = asset_server
-        .load(GltfAssetLabel::Scene(0).from_asset("models/asteroids/meteor_detailed.glb"));
-    for i in 0..26 {
-        let ang = ar.next() * std::f32::consts::TAU;
-        let dist = 500.0 + ar.next() * 2600.0;
-        let el = (ar.next() - 0.5) * 1600.0;
-        let pos = Vec3::new(ang.cos() * dist, el, ang.sin() * dist);
-        // 陨石模型实测半径约 0.435 单位，按原版球体半径 3~17 换算缩放
-        let scale = (3.0 + ar.next() * 14.0) / 0.435;
+    // 保留家园原有分布，其他星系按种子变化。补员继续同一随机序列，
+    // 不按整秒重新播种，避免同一秒内补出的陨石重叠。
+    let mut asteroid_rng = crate::rng::Rng::new(0xA57E ^ galaxy.seed ^ data::HOME_GALAXY_SEED);
+    let asteroid_model = WorldAssetRoot(
+        asset_server.load(GltfAssetLabel::Scene(0).from_asset("models/asteroids/meteor.glb")),
+    );
+    let detailed = WorldAssetRoot(
+        asset_server
+            .load(GltfAssetLabel::Scene(0).from_asset("models/asteroids/meteor_detailed.glb")),
+    );
+    for i in 0..INITIAL_ASTEROIDS {
         let model = if i % 3 == 0 {
-            meteor_b.clone()
+            &detailed
         } else {
-            meteor_a.clone()
+            &asteroid_model
         };
-        let e = commands
-            .spawn((
-                WorldAssetRoot(model),
-                Transform::from_translation(pos).with_scale(Vec3::new(
-                    scale,
-                    scale * 0.7,
-                    scale * 0.9,
-                )),
-                Asteroid {
-                    spin: Vec3::new(ar.next() * 0.4 - 0.2, ar.next() * 0.4 - 0.2, 0.0),
-                },
-                crate::InGame,
-            ))
-            .id();
-        asteroids.push(e);
+        spawn_asteroid(commands, model, &mut asteroid_rng, None);
     }
     SpaceScene {
         planets,
         station_pos: Vec3::from(galaxy.station),
         station,
-        asteroids,
+        asteroid_model,
+        asteroid_rng,
         dir_light,
         galaxy_seed: galaxy.seed,
     }
 }
 
-/// 小行星自转 + 补员（击碎后维持 ≥8 颗，远离飞船生成）。
-#[allow(clippy::too_many_arguments)]
+const INITIAL_ASTEROIDS: usize = 26;
+const MIN_ASTEROIDS: usize = 8;
+
+fn spawn_asteroid(
+    commands: &mut Commands,
+    model: &WorldAssetRoot,
+    rng: &mut crate::rng::Rng,
+    replenish_around: Option<Vec3>,
+) {
+    let angle = rng.next() * std::f32::consts::TAU;
+    let distance = if replenish_around.is_some() {
+        rng.range_f(900.0, 2900.0)
+    } else {
+        rng.range_f(500.0, 3100.0)
+    };
+    let offset = Vec3::new(
+        angle.cos() * distance,
+        rng.range_f(-800.0, 800.0),
+        angle.sin() * distance,
+    );
+    // 模型实测半径约 0.435，按原版球体半径 3~17 换算缩放。
+    let scale = rng.range_f(3.0, 17.0) / 0.435;
+    commands.spawn((
+        model.clone(),
+        Transform::from_translation(replenish_around.unwrap_or_default() + offset)
+            .with_scale(Vec3::new(scale, scale * 0.7, scale * 0.9)),
+        Asteroid {
+            spin: Vec3::new(rng.range_f(-0.2, 0.2), rng.range_f(-0.2, 0.2), 0.0),
+        },
+        crate::InGame,
+    ));
+}
+
+/// 在弹体命中并提交 despawn 后，按实际存活数一次补足缺额。
 pub fn asteroid_spin_system(
     time: Res<Time>,
     mut q: Query<(&Asteroid, &mut Transform)>,
     scene: Option<ResMut<SpaceScene>>,
     ship: Res<ShipState>,
-    asset_server: Res<AssetServer>,
     mut commands: Commands,
 ) {
+    let Some(mut scene) = scene else { return };
     let dt = time.delta_secs();
+    let mut alive = 0;
     for (a, mut tf) in &mut q {
+        alive += 1;
         tf.rotate(Quat::from_scaled_axis(a.spin * dt));
     }
-    if let Some(mut sc) = scene
-        && sc.asteroids.len() < 8
-    {
-        let mut rng =
-            crate::rng::Rng::new((time.elapsed_secs() as u32).wrapping_mul(7919) ^ 0xA57E);
-        let meteor_a =
-            asset_server.load(GltfAssetLabel::Scene(0).from_asset("models/asteroids/meteor.glb"));
-        for _ in 0..16 {
-            let ang = rng.next() * std::f32::consts::TAU;
-            let dist = 900.0 + rng.next() * 2000.0;
-            let el = (rng.next() - 0.5) * 1600.0;
-            let pos = ship.pos + Vec3::new(ang.cos() * dist, el, ang.sin() * dist);
-            if pos.distance(ship.pos) > 800.0 {
-                // 陨石模型实测半径约 0.435 单位，按原版球体半径 3~17 换算缩放
-                let scale = (3.0 + rng.next() * 14.0) / 0.435;
-                let e = commands
-                    .spawn((
-                        WorldAssetRoot(meteor_a.clone()),
-                        Transform::from_translation(pos).with_scale(Vec3::new(
-                            scale,
-                            scale * 0.7,
-                            scale * 0.9,
-                        )),
-                        Asteroid {
-                            spin: Vec3::new(rng.next() * 0.4 - 0.2, rng.next() * 0.4 - 0.2, 0.0),
-                        },
-                        crate::InGame,
-                    ))
-                    .id();
-                sc.asteroids.push(e);
-                break;
-            }
-        }
-    }
-}
-
-pub fn despawn_space_scene(
-    commands: &mut Commands,
-    scene: &SpaceScene,
-    extras: Query<Entity, Or<(With<VisitorShip>, With<SpaceDrop>, With<LaserBolt>)>>,
-) {
-    for p in &scene.planets {
-        commands.entity(p.entity).despawn();
-    }
-    commands.entity(scene.station).despawn();
-    commands.entity(scene.dir_light).despawn();
-    for a in &scene.asteroids {
-        commands.entity(*a).despawn();
-    }
-    for e in &extras {
-        commands.entity(e).despawn();
+    for _ in alive..MIN_ASTEROIDS {
+        let scene = &mut *scene;
+        spawn_asteroid(
+            &mut commands,
+            &scene.asteroid_model,
+            &mut scene.asteroid_rng,
+            Some(ship.pos),
+        );
     }
 }
 
@@ -3543,6 +3304,7 @@ pub fn warp_system(
     machines: Query<(Entity, &factory::Machine, &factory::MachineState)>,
     spawner: Res<crate::creatures::CreatureSpawner>,
     creatures: Query<(Entity, &mut Creature, &Transform)>,
+    ship_cam: Res<ShipCam>,
 ) {
     if *next_mode != FlightMode::Warping {
         return;
@@ -3558,7 +3320,7 @@ pub fn warp_system(
         feel.add_trauma(crate::camera_fx::shake::WARP);
     }
     if anim.t < WARP_LAUNCH {
-        feel.add_trauma(0.004);
+        feel.sustain_trauma(0.16);
     }
     let total = WARP_LAUNCH + WARP_RIDE;
     if anim.t < WARP_LAUNCH {
@@ -3595,6 +3357,10 @@ pub fn warp_system(
             &mut arrive_ev,
             &mut ship,
         );
+        // 切换模式会在本帧重置镜头弹簧，不能再以旧星系的曲速终点为初值。
+        let q = ship_quat(ship.yaw, ship.pitch, ship.roll);
+        let (pos, rot) = ship_camera_pose(&ship_cam, ship.pos, q);
+        *flight_cam = FlightCamera::set(pos, rot, 70.0 + ship.speed / PULSE_SPEED * 40.0);
     }
 }
 
@@ -3944,6 +3710,7 @@ pub fn ship_fx_system(
     mode: Res<FlightMode>,
     ship: Res<ShipState>,
     ship_asset: Res<ShipAsset>,
+    procedural: Query<(&ship_mesh::Nozzles, &Transform)>,
     mut feel: ResMut<crate::camera_fx::CameraFeel>,
     mut fx: crate::particles::ParticleSystem,
 ) {
@@ -3959,24 +3726,31 @@ pub fn ship_fx_system(
     let warm = ship.hp < ship.hp_max * 0.35;
     if matches!(*mode, FlightMode::Atmo | FlightMode::Space) && (speed_ratio > 0.05 || ship.pulsing)
     {
-        let nozzles: &[f32] = match ship_asset.data.cls.as_str() {
-            "A" => &[-0.8, 0.8],
-            "S" => &[0.0],
-            _ => &[-0.5, 0.5],
-        };
-        for offset in nozzles {
-            let base = ship.pos - fwd * 1.7 + q * Vec3::X * *offset;
-            let power = speed_ratio * 0.85 + if ship.pulsing { 0.7 } else { 0.0 };
-            fx.thruster(base, -fwd, power, warm);
+        let power = speed_ratio * 0.85 + if ship.pulsing { 0.7 } else { 0.0 };
+        if let Some((nozzles, pose)) = ship_asset.entity.and_then(|e| procedural.get(e).ok()) {
+            // Use the actual ship transform, including visual banking, not the unbanked aim.
+            for &offset in &nozzles.0 {
+                fx.thruster(pose.transform_point(offset), -fwd, power, warm);
+            }
+        } else {
+            let nozzles: &[f32] = match ship_asset.data.cls.as_str() {
+                "A" => &[-0.8, 0.8],
+                "S" => &[0.0],
+                _ => &[-0.5, 0.5],
+            };
+            for offset in nozzles {
+                let base = ship.pos - fwd * 1.7 + q * Vec3::X * *offset;
+                fx.thruster(base, -fwd, power, warm);
+            }
         }
         // A light rumble keeps the cockpit feeling alive; pulse drive is
         // noticeably stronger.
         let rumble = 0.004 + speed_ratio * 0.012;
-        feel.add_trauma(rumble * if ship.pulsing { 2.4 } else { 1.0 });
+        feel.sustain_trauma(rumble * if ship.pulsing { 9.0 } else { 6.0 });
     }
     if ship.reentry_t > 0.0 {
         let strength = ship.reentry_t.min(1.0);
-        feel.add_trauma(0.22 * strength);
+        feel.sustain_trauma(0.42 * strength);
         let side = q * Vec3::X;
         let back = -fwd;
         fx.emit(
@@ -4082,11 +3856,48 @@ pub fn flight_camera_system(
 
 // ---------- 太空场景生命周期 ----------
 
-/// 模式切换时创建/销毁太空场景。
+/// 所有动态根实体随星系一起退出。只查 ECS 中仍存活的实体，避免二次销毁。
+type SpaceExtras = Or<(
+    With<SpaceStars>,
+    With<Asteroid>,
+    With<VisitorShip>,
+    With<SpaceDrop>,
+    With<LaserBolt>,
+)>;
+
+/// 再入大气或跃迁抵达共用一次清理；同帧多个抵达通知也只触发一次重建。
+/// 和下面的创建系统链式执行，确保旧场景的延迟命令先提交。
+fn despawn_space_scene(
+    mut commands: Commands,
+    mode: Res<FlightMode>,
+    mut arrivals: MessageReader<WarpArriveEvent>,
+    scene: Option<Res<SpaceScene>>,
+    extras: Query<Entity, SpaceExtras>,
+) {
+    let arrived = !arrivals.is_empty();
+    arrivals.clear();
+    let Some(scene) = scene else { return };
+    if mode.space_scene() && !arrived {
+        return;
+    }
+    for planet in &scene.planets {
+        commands.entity(planet.entity).despawn();
+    }
+    commands.entity(scene.station).despawn();
+    commands.entity(scene.dir_light).despawn();
+    for entity in &extras {
+        commands.entity(entity).despawn();
+    }
+    commands.remove_resource::<SpaceScene>();
+    commands.insert_resource(VisitorTraffic::default());
+    commands.insert_resource(VisitorRespawn::default());
+}
+
+/// 进入太空、读取飞行存档和曲速抵达共用唯一的创建路径。
 #[allow(clippy::too_many_arguments)]
 pub fn space_scene_sync_system(
     mode: Res<FlightMode>,
-    scene: Option<ResMut<SpaceScene>>,
+    scene: Option<Res<SpaceScene>>,
     atmosphere: Res<crate::daynight::AtmosphereAssets>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
@@ -4094,53 +3905,13 @@ pub fn space_scene_sync_system(
     asset_server: Res<AssetServer>,
     game: Res<SpaceGame>,
     world: Option<Res<VoxelWorld>>,
-    extras: Query<Entity, Or<(With<VisitorShip>, With<SpaceDrop>, With<LaserBolt>)>>,
     mut commands: Commands,
 ) {
-    let want = mode.space_scene();
-    match (want, scene) {
-        (true, None) => {
-            let sc = spawn_space_scene(
-                &mut commands,
-                &mut meshes,
-                &mut images,
-                &mut mats,
-                &asset_server,
-                &game.galaxy,
-                world.as_deref(),
-                game.current_planet,
-                atmosphere.earth.clone(),
-            );
-            commands.insert_resource(sc);
-        }
-        (false, Some(sc)) => {
-            despawn_space_scene(&mut commands, &sc, extras);
-            commands.remove_resource::<SpaceScene>();
-        }
-        _ => {}
-    }
-}
-
-/// 曲速抵达：重建太空场景（新星系）。
-#[allow(clippy::too_many_arguments)]
-pub fn warp_arrive_system(
-    mut ev: MessageReader<WarpArriveEvent>,
-    scene: Option<ResMut<SpaceScene>>,
-    atmosphere: Res<crate::daynight::AtmosphereAssets>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut images: ResMut<Assets<Image>>,
-    mut mats: ResMut<Assets<StandardMaterial>>,
-    asset_server: Res<AssetServer>,
-    game: Res<SpaceGame>,
-    world: Option<Res<VoxelWorld>>,
-    extras: Query<Entity, Or<(With<VisitorShip>, With<SpaceDrop>, With<LaserBolt>)>>,
-    mut commands: Commands,
-) {
-    for _ in ev.read() {
-        if let Some(sc) = scene.as_deref() {
-            despawn_space_scene(&mut commands, sc, extras);
-            commands.remove_resource::<SpaceScene>();
-        }
+    if mode.space_scene() && scene.is_none() {
+        // 跨星系后，旧体素世界会保留到首次着陆，不能用来绘制新星球。
+        let local_world = world
+            .as_deref()
+            .filter(|_| game.landed_planet == game.current_planet as i32);
         let sc = spawn_space_scene(
             &mut commands,
             &mut meshes,
@@ -4148,7 +3919,7 @@ pub fn warp_arrive_system(
             &mut mats,
             &asset_server,
             &game.galaxy,
-            world.as_deref(),
+            local_world,
             game.current_planet,
             atmosphere.earth.clone(),
         );
@@ -4360,7 +4131,7 @@ impl Plugin for SpacePlugin {
             )
             .add_systems(
                 Update,
-                (warp_arrive_system, space_scene_sync_system)
+                (despawn_space_scene, space_scene_sync_system)
                     .chain()
                     .in_set(crate::schedule::GameSet::LateSpaceScene)
                     .run_if(in_state(crate::schedule::GameState::Playing)),
@@ -4369,8 +4140,8 @@ impl Plugin for SpacePlugin {
                 Update,
                 (
                     visitor_system,
-                    asteroid_spin_system,
                     bolt_system,
+                    asteroid_spin_system,
                     space_drop_system,
                 )
                     .chain()
@@ -4399,6 +4170,125 @@ impl Plugin for SpacePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the actual teardown, refill and camera systems without loading
+    // glTF assets, generating planet textures or starting a renderer.
+    fn orbital_app() -> App {
+        let mut app = App::new();
+        app.insert_resource(FlightMode::Space)
+            .insert_resource(Time::<()>::default())
+            .insert_resource(ShipState::default())
+            .init_resource::<FlightCameraFeel>()
+            .add_message::<WarpArriveEvent>()
+            .add_systems(
+                Update,
+                (
+                    despawn_space_scene,
+                    asteroid_spin_system,
+                    space_stars_follow_system,
+                )
+                    .chain(),
+            );
+        app
+    }
+
+    fn install_orbit(world: &mut World, seed: u32) -> Entity {
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut scene = SpaceScene {
+            planets: Vec::new(),
+            station_pos: Vec3::ZERO,
+            station: world.spawn_empty().id(),
+            dir_light: world.spawn_empty().id(),
+            galaxy_seed: seed,
+            asteroid_model: WorldAssetRoot::default(),
+            asteroid_rng: crate::rng::Rng::new(seed),
+        };
+        let mut commands = world.commands();
+        starfield::spawn(&mut commands, &mut meshes, &mut materials, seed);
+        for _ in 0..INITIAL_ASTEROIDS {
+            spawn_asteroid(
+                &mut commands,
+                &scene.asteroid_model,
+                &mut scene.asteroid_rng,
+                None,
+            );
+        }
+        commands.insert_resource(scene);
+        world.flush();
+        let mut stars = world.query_filtered::<Entity, With<SpaceStars>>();
+        let star = stars.single(world).unwrap();
+        assert!(world.get::<Children>(star).is_none());
+        assert!(world.get::<Mesh3d>(star).is_some());
+        assert!(world.get::<Asteroid>(star).is_none());
+        assert!(world.get::<crate::InGame>(star).is_some());
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(materials.len(), 1);
+        star
+    }
+
+    #[test]
+    fn orbital_scene_survives_docking_but_not_arrival_or_reentry() {
+        let mut app = orbital_app();
+        let eye = Vec3::new(52_000.0, -15.0, 123.0);
+        app.world_mut()
+            .resource_mut::<FlightCameraFeel>()
+            .pos
+            .jump(eye);
+        for seed in 1..=3 {
+            let star = install_orbit(app.world_mut(), seed);
+            for mode in [FlightMode::Station, FlightMode::Space, FlightMode::Warping] {
+                app.insert_resource(mode);
+                app.update();
+                let tf = app.world().get::<Transform>(star).unwrap();
+                assert_eq!(tf.translation, eye);
+                assert_eq!(tf.rotation, Quat::IDENTITY);
+            }
+            let scene = app.world().resource::<SpaceScene>();
+            let roots = [star, scene.station, scene.dir_light];
+            if seed < 3 {
+                app.insert_resource(FlightMode::Space);
+                app.world_mut().write_message(WarpArriveEvent);
+                app.world_mut().write_message(WarpArriveEvent);
+            } else {
+                app.insert_resource(FlightMode::Atmo);
+            }
+            app.update();
+            let world = app.world_mut();
+            assert!(!world.contains_resource::<SpaceScene>());
+            assert!(roots.iter().all(|&e| world.get_entity(e).is_err()));
+            let mut extras = world.query_filtered::<Entity, SpaceExtras>();
+            assert_eq!(extras.iter(world).count(), 0);
+        }
+    }
+
+    #[test]
+    fn asteroid_refill_counts_live_rocks_and_never_stacks_replacements() {
+        let mut app = orbital_app();
+        let ship = Vec3::new(100.0, 0.0, -260.0);
+        let world = app.world_mut();
+        world.resource_mut::<ShipState>().pos = ship;
+        install_orbit(world, 21);
+        let mut rocks = world.query_filtered::<(Entity, &Transform), With<Asteroid>>();
+        let initial: Vec<Entity> = rocks.iter(world).map(|(e, _)| e).collect();
+        assert_eq!(initial.len(), 26);
+        for &e in &initial[5..] {
+            world.despawn(e);
+        }
+        app.update();
+        let updated: Vec<Vec3> = rocks
+            .iter(app.world())
+            .filter(|(e, _)| !initial.contains(e))
+            .map(|(_, tf)| tf.translation)
+            .collect();
+        assert_eq!(updated.len(), 3);
+        for (i, pos) in updated.iter().enumerate() {
+            assert!(pos.distance(ship) > 800.0);
+            assert!(!updated[..i].contains(pos));
+        }
+        app.update();
+        assert_eq!(rocks.iter(app.world()).count(), 8);
+    }
 
     #[test]
     fn boarding_ship_stops_jetpack_sound() {

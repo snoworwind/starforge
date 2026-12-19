@@ -69,8 +69,7 @@ pub struct TerrainMaterials {
     /// the albedo UV rects. Linear data, Nearest sampling so cells cannot
     /// bleed into each other.
     pub orm_atlas: Handle<Image>,
-    /// B04 tangent-space normal atlas; C02 binds it once chunk meshes carry
-    /// valid tangents for every face orientation.
+    /// Tangent-space normals aligned with the albedo and ORM atlases.
     pub normal_atlas: Handle<Image>,
 }
 
@@ -80,7 +79,6 @@ impl TerrainMaterials {
         curved_materials: &mut Assets<CurvedTerrainMaterial>,
         images: &mut Assets<Image>,
         atlas: &crate::textures::Atlas,
-        _water_tint: u32,
     ) -> Self {
         let mut image = Image::new(
             bevy::render::render_resource::Extent3d {
@@ -141,6 +139,16 @@ impl TerrainMaterials {
         normal.sampler = normal_sampler;
         let normal_atlas = images.add(normal);
 
+        let mut glow = crate::art::pbr::image_from_rgba(
+            256,
+            crate::art::pbr::build_emission_atlas(atlas),
+            false,
+        );
+        glow.sampler = ImageSampler::nearest();
+        let emission = images.add(glow);
+        let range = crate::art::pbr::EMISSION_RANGE;
+        let glow_scale = LinearRgba::rgb(range, range, range);
+
         let opaque_material = StandardMaterial {
             base_color_texture: Some(atlas_image.clone()),
             // `metallic`/`perceptual_roughness` multiply the ORM channels, so
@@ -155,21 +163,27 @@ impl TerrainMaterials {
         };
         let solid = materials.add(opaque_material.clone());
         let cutout = materials.add(StandardMaterial {
+            emissive_texture: Some(emission.clone()),
+            emissive: glow_scale,
             alpha_mode: AlphaMode::Mask(0.4),
             double_sided: true,
             cull_mode: None,
             ..opaque_material.clone()
         });
         let transparent = materials.add(StandardMaterial {
+            emissive_texture: Some(emission.clone()),
+            emissive: glow_scale,
             alpha_mode: AlphaMode::Blend,
             double_sided: true,
             cull_mode: None,
             ..opaque_material.clone()
         });
-        // C02 gives glowing blocks an independent render bucket, but retains
-        // the established vertex-brightness path. D04/H04 own HDR emission
-        // intensity and bloom coordination, avoiding double amplification.
-        let emissive = materials.add(opaque_material.clone());
+        // The common opaque bucket incurs no extra texture fetch.
+        let emissive = materials.add(StandardMaterial {
+            emissive_texture: Some(emission),
+            emissive: glow_scale,
+            ..opaque_material.clone()
+        });
         let special = materials.add(opaque_material);
         let water = materials.add(StandardMaterial {
             // The biome tint and alpha already live in the water mesh's vertex
@@ -239,7 +253,7 @@ fn sync_planet_curve_materials(
     }
 }
 
-/// Lamp pool: 6 point lights that follow the nearest glow blocks (lamp/crystal/glow_shroom).
+/// Six shared lights. Nearby constructed fixtures take priority over natural ones.
 #[derive(Resource)]
 pub struct LampPool {
     pub entities: Vec<Entity>,
@@ -252,67 +266,53 @@ pub fn lamp_pool_system(
     mut lights: Query<(&mut PointLight, &mut Transform)>,
     world: Res<crate::world::World>,
     player: Query<&crate::player::Player>,
+    quality: Res<crate::visual::ResolvedQuality>,
+    mode: Res<crate::space::FlightMode>,
+    epoch: Res<crate::visual::WorldEpoch>,
+    mut nearest: Local<Vec<(bool, f32, [i32; 3], u8)>>,
 ) {
+    use crate::data::ids;
     pool.timer -= time.delta_secs();
-    if pool.timer > 0.0 {
+    if pool.timer > 0.0 && !mode.is_changed() && !epoch.is_changed() {
         return;
     }
-    pool.timer = 0.5;
+    pool.timer = 0.20;
     let Ok(p) = player.single() else { return };
-    let mut found: Vec<(f32, [i32; 3], u8)> = Vec::new();
-    for chunk in world.chunks.values() {
-        let bx = chunk.cx * crate::data::CHUNK;
-        let bz = chunk.cz * crate::data::CHUNK;
-        // quick reject
-        let dx = (bx as f32 - p.pos.x).abs();
-        let dz = (bz as f32 - p.pos.z).abs();
-        if dx > 80.0 || dz > 80.0 {
-            continue;
-        }
-        for y in 0..crate::data::WORLD_H {
-            for lz in 0..crate::data::CHUNK {
-                for lx in 0..crate::data::CHUNK {
-                    let id = chunk.data[crate::world::lidx(lx, y, lz)];
-                    let key = crate::data::block_by_id(id).key;
-                    if matches!(key, "lamp" | "crystal" | "glow_shroom") {
-                        let x = bx + lx;
-                        let z = bz + lz;
-                        let d2 = (x as f32 - p.pos.x).powi(2)
-                            + (y as f32 - p.pos.y).powi(2)
-                            + (z as f32 - p.pos.z).powi(2);
-                        if d2 < 3600.0 {
-                            found.push((d2, [x, y, z], id));
-                        }
+    nearest.clear();
+    if mode.ground_scene() {
+        // Probe only chunks in range, independent of the render distance.
+        let cx = (p.pos.x.floor() as i32).div_euclid(crate::data::CHUNK);
+        let cz = (p.pos.z.floor() as i32).div_euclid(crate::data::CHUNK);
+        for z in cz - 4..=cz + 4 {
+            for x in cx - 4..=cx + 4 {
+                let Some(chunk) = world.get_chunk(x, z) else {
+                    continue;
+                };
+                for (cell, id) in chunk.lamps() {
+                    let center = IVec3::from_array(cell).as_vec3() + Vec3::splat(0.5);
+                    let d2 = center.distance_squared(p.pos);
+                    if d2 >= 3600.0 {
+                        continue;
                     }
+                    let built = matches!(id, ids::LAMP | ids::CRYSTAL_LAMP) && d2 < 1600.0;
+                    let candidate = (!built, d2, cell, id);
+                    let slot = nearest.partition_point(|v| *v < candidate);
+                    if slot >= pool.entities.len() {
+                        continue;
+                    }
+                    if nearest.len() == pool.entities.len() {
+                        nearest.pop();
+                    }
+                    nearest.insert(slot, candidate);
                 }
             }
         }
     }
-    // A built lamp must retain a point-light slot when nearby natural glow
-    // blocks fill the six-light pool. Otherwise a visibly bright fixture can
-    // leave its room almost black.
-    found.sort_by(|a, b| {
-        let rank = |entry: &(f32, [i32; 3], u8)| {
-            if entry.0 < 1_600.0 && crate::data::block_by_id(entry.2).key == "lamp" {
-                0
-            } else {
-                1
-            }
-        };
-        rank(a)
-            .cmp(&rank(b))
-            .then_with(|| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-    });
-    let glow_color = |key: &str| match key {
-        "crystal" => (0x7f as f32, 0xe8 as f32, 0xe0 as f32),
-        "glow_shroom" => (0x4e as f32, 0xe8 as f32, 0xb8 as f32),
-        _ => (0xff as f32, 0xd9 as f32, 0xa0 as f32),
-    };
     for (i, e) in pool.entities.iter().enumerate() {
         let Ok((mut l, mut tf)) = lights.get_mut(*e) else {
             continue;
         };
-        if let Some((_, cell, id)) = found.get(i) {
+        if let Some(&(_, d2, cell, id)) = nearest.get(i) {
             // JS: l.position.set(x+0.5, y+0.9, z+0.5) —— 光必须跟随灯块
             // A ceiling fixture needs to shine from below its block, into the
             // room. Ground and exposed fixtures keep the source near center.
@@ -323,18 +323,20 @@ pub fn lamp_pool_system(
                 cell[1] as f32 + if hanging { -0.15 } else { 0.5 },
                 cell[2] as f32 + 0.5,
             );
-            let key = crate::data::block_by_id(*id).key;
-            let (r, g, b) = glow_color(key);
-            l.color = Color::srgb(r / 255.0, g / 255.0, b / 255.0);
-            l.intensity = match key {
-                "lamp" => 12_000.0,
-                "crystal" => 6_000.0,
-                _ => 2_500.0,
+            let (color, intensity) = match id {
+                ids::LAMP => (Color::srgb_u8(255, 217, 160), 12_000.0),
+                ids::CRYSTAL_LAMP => (Color::srgb_u8(155, 231, 255), 11_000.0),
+                ids::CRYSTAL => (Color::srgb_u8(127, 232, 224), 6_000.0),
+                _ => (Color::srgb_u8(78, 232, 184), 2_500.0),
             };
+            l.color = color;
+            l.intensity = intensity;
             l.range = 9.0;
             // Keep local fixtures from lighting the far side of walls. Only
             // the two nearest lamps need cubemap shadows around the player.
-            l.shadow_maps_enabled = key == "lamp" && i < 2;
+            l.shadow_maps_enabled = matches!(id, ids::LAMP | ids::CRYSTAL_LAMP)
+                && d2 < 24.0 * 24.0
+                && i < quality.fixture_shadow_budget();
         } else {
             l.intensity = 0.0;
             l.shadow_maps_enabled = false;
@@ -343,7 +345,7 @@ pub fn lamp_pool_system(
 }
 
 /// Terrain materials & lamp pool plugin: runtime light-follow system only;
-/// `TerrainMaterials` is rebuilt per world (biome water tint) by the game flow.
+/// `TerrainMaterials` is shared across planets until leaving the game.
 pub struct MaterialsPlugin;
 
 impl Plugin for MaterialsPlugin {

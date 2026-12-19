@@ -10,7 +10,7 @@
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::rng::Rng;
 use crate::tween::{clamp01, lerp};
@@ -23,6 +23,11 @@ pub const PARTICLE_CAP: usize = 1_100;
 /// material handle when the bucket changes gives smooth-looking fades without a
 /// material per particle.
 const ALPHA_BUCKETS: u8 = 8;
+const MATERIAL_CAP: usize = 1024;
+
+fn alpha_bucket(alpha: f32) -> u8 {
+    (clamp01(alpha) * (ALPHA_BUCKETS - 1) as f32).round() as u8
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Shape {
@@ -533,6 +538,7 @@ pub struct ParticleCache {
     pub meshes: HashMap<Shape, Handle<Mesh>>,
     pub soft_texture: Option<Handle<Image>>,
     pub materials: HashMap<u32, Handle<StandardMaterial>>,
+    creation_order: VecDeque<u32>,
     pub active: usize,
 }
 
@@ -606,73 +612,73 @@ pub fn particle_base_color(
 }
 
 impl ParticleCache {
-    fn ensure_assets(
-        &mut self,
-        meshes: &mut Assets<Mesh>,
-        _materials: &mut Assets<StandardMaterial>,
-        images: &mut Assets<Image>,
-    ) {
+    fn ensure_assets(&mut self, meshes: &mut Assets<Mesh>, images: &mut Assets<Image>) {
+        if self.soft_texture.is_some() {
+            return;
+        }
         self.meshes
             .entry(Shape::Cube)
             .or_insert_with(|| meshes.add(Cuboid::new(1.0, 1.0, 1.0)));
         self.meshes
             .entry(Shape::Slab)
             .or_insert_with(|| meshes.add(Cuboid::new(1.0, 0.16, 0.62)));
+        // Billboards copy camera rotation. A horizontal XZ plane is edge-on
+        // to that camera; use an XY quad so the entire radial falloff shows.
         self.meshes
-            .entry(Shape::Quad)
-            .or_insert_with(|| meshes.add(Plane3d::default().mesh().size(1.0, 1.0)));
-        if self.soft_texture.is_none() {
-            self.soft_texture = Some(images.add(soft_texture()));
-        }
+            .insert(Shape::Quad, meshes.add(Rectangle::new(1.0, 1.0)));
+        self.soft_texture = Some(images.add(soft_texture()));
     }
 
-    pub fn material(
+    fn material(
         &mut self,
         style: ParticleStyle,
         color: (f32, f32, f32),
-        alpha: f32,
+        bucket: u8,
         additive: bool,
-        meshes: &mut Assets<Mesh>,
         materials: &mut Assets<StandardMaterial>,
-        images: &mut Assets<Image>,
     ) -> Handle<StandardMaterial> {
-        self.ensure_assets(meshes, materials, images);
-        let bucket =
-            ((clamp01(alpha) * (ALPHA_BUCKETS - 1) as f32).round() as u8).min(ALPHA_BUCKETS - 1);
         let key = material_key(style, color, bucket, additive);
-        self.materials
-            .entry(key)
-            .or_insert_with(|| {
-                let a = bucket as f32 / (ALPHA_BUCKETS - 1) as f32;
-                let spec = style.spec();
-                let brightness = if additive {
-                    spec.brightness.max(1.0)
-                } else {
-                    1.0
-                };
-                let mut base = particle_base_color(color, brightness, additive);
-                base.alpha = a;
-                let mut material = StandardMaterial {
-                    base_color: Color::Srgba(base),
-                    unlit: true,
-                    alpha_mode: if additive {
-                        AlphaMode::Add
-                    } else {
-                        AlphaMode::Blend
-                    },
-                    double_sided: true,
-                    cull_mode: None,
-                    fog_enabled: false,
-                    ..default()
-                };
-                if spec.shape == Shape::Quad
-                    && let Some(texture) = &self.soft_texture
-                {
-                    material.base_color_texture = Some(texture.clone());
-                }
-                materials.add(material)
-            })
-            .clone()
+        if let Some(handle) = self.materials.get(&key) {
+            return handle.clone();
+        }
+        // Releasing a cache handle cannot invalidate live particles, which
+        // each retain a strong handle until the next alpha transition.
+        if self.materials.len() >= MATERIAL_CAP
+            && let Some(old) = self.creation_order.pop_front()
+        {
+            self.materials.remove(&old);
+        }
+        self.creation_order.push_back(key);
+        let a = bucket as f32 / (ALPHA_BUCKETS - 1) as f32;
+        let spec = style.spec();
+        let brightness = if additive {
+            spec.brightness.max(1.0)
+        } else {
+            1.0
+        };
+        let mut base = particle_base_color(color, brightness, additive);
+        base.alpha = a;
+        let mut material = StandardMaterial {
+            base_color: Color::Srgba(base),
+            unlit: true,
+            alpha_mode: if additive {
+                AlphaMode::Add
+            } else {
+                AlphaMode::Blend
+            },
+            double_sided: true,
+            cull_mode: None,
+            fog_enabled: false,
+            ..default()
+        };
+        if spec.shape == Shape::Quad
+            && let Some(texture) = &self.soft_texture
+        {
+            material.base_color_texture = Some(texture.clone());
+        }
+        let handle = materials.add(material);
+        self.materials.insert(key, handle.clone());
+        handle
     }
 }
 
@@ -747,7 +753,7 @@ impl ParticleSystem<'_, '_> {
         if count == 0 {
             return 0;
         }
-        cache.ensure_assets(meshes, materials, images);
+        cache.ensure_assets(meshes, images);
         let Some(mesh) = cache.meshes.get(&spec.shape).cloned() else {
             return 0;
         };
@@ -783,19 +789,25 @@ impl ParticleSystem<'_, '_> {
                     spec.color2
                 }
             });
-            let alpha = options.alpha.unwrap_or(spec.alpha);
+            let alpha = clamp01(options.alpha.unwrap_or(spec.alpha));
             let additive = spec.additive;
-            let material = cache.material(style, color, alpha, additive, meshes, materials, images);
+            let bucket = if spec.fade_in > 0.0 {
+                0
+            } else {
+                alpha_bucket(alpha)
+            };
+            let material = cache.material(style, color, bucket, additive, materials);
+            let start_scale = (spec.size.0 * options.size_scale).max(0.005);
             self.commands.spawn((
                 Mesh3d(mesh.clone()),
                 MeshMaterial3d(material),
-                Transform::from_translation(pos),
+                Transform::from_translation(pos).with_scale(Vec3::splat(start_scale)),
                 Particle {
                     style,
                     velocity,
                     life,
                     max_life: life.max(0.001),
-                    start_scale: spec.size.0 * options.size_scale,
+                    start_scale,
                     end_scale: spec.size.1 * options.size_scale,
                     gravity: spec.gravity,
                     drag: spec.drag,
@@ -814,7 +826,7 @@ impl ParticleSystem<'_, '_> {
                     ground: options.ground.unwrap_or(spec.ground),
                     bounce: spec.bounce,
                     fade_in: spec.fade_in,
-                    bucket: u8::MAX,
+                    bucket,
                     seed: rng.range_f(0.0, 65535.0) as u32,
                 },
                 crate::InGame,
@@ -1089,15 +1101,24 @@ impl FootSurface {
     /// Classify a voxel block key into a footstep family.
     pub fn from_block_key(key: &str) -> Self {
         match key {
-            "sand" | "sandstone" | "salt" => Self::Sand,
-            "snow" | "ice" => Self::Snow,
+            "sand" | "sandstone" | "salt" | "ash" | "salt_block" => Self::Sand,
+            "snow" | "ice" | "ice_panel" => Self::Snow,
             "water" => Self::Water,
             "lava" => Self::Lava,
-            "grass" | "red_moss" => Self::Grass,
+            "grass" | "red_moss" | "redmoss" | "redmoss_block" | "leaves" | "dirt" | "fern" => {
+                Self::Grass
+            }
             "log" | "planks" | "mush_stem" | "mush_cap" => Self::Wood,
-            "metal" | "machine" | "belt" | "furnace" | "assembler" | "refinery" | "reactor"
-            | "solar" | "wind" | "chest" | "beacon" => Self::Metal,
-            "alien" | "hive" | "amber" | "crystal" | "glow_shroom" | "coral" => Self::Alien,
+            "metal" | "machine" | "grating" | "dark_panel" | "white_panel" | "rust_plate"
+            | "warning_block" | "habitat_floor" | "copper_block" | "gold_block"
+            | "titanium_block" | "belt" | "furnace" | "assembler" | "refinery" | "reactor"
+            | "miner" | "launchpad" | "solar" | "wind" | "chest" | "beacon" | "burner"
+            | "lumberbot" | "collector" | "medbay" | "splitter" | "filter" | "cable"
+            | "battery" | "pipe" | "tank" | "pump" | "geothermal" | "colony_core" | "turret" => {
+                Self::Metal
+            }
+            "alien" | "hive" | "amber" | "crystal" | "glow_shroom" | "coral" | "murk"
+            | "murk_block" | "fungal_block" | "crystal_lamp" | "hive_panel" => Self::Alien,
             _ => Self::Stone,
         }
     }
@@ -1132,6 +1153,30 @@ fn hash_position(pos: Vec3) -> u32 {
     x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663) ^ z.wrapping_mul(83_492_791)
 }
 
+/// Only collide when the particle bottom crosses a solid top. Sampling the
+/// noise height ignores both caves and player edits. Bound the sweep in case
+/// a high-speed thruster emits a ground particle outside the loaded world.
+fn crossed_floor(world: &crate::world::World, before: f32, next: Vec3, radius: f32) -> Option<f32> {
+    let bottom = next.y - radius;
+    if bottom >= before || bottom >= crate::data::WORLD_H as f32 || before < 0.0 {
+        return None;
+    }
+    let x = next.x.floor() as i32;
+    let z = next.z.floor() as i32;
+    let first = (before.floor() as i32).min(crate::data::WORLD_H - 1);
+    let last = (bottom.floor() as i32).max(0).max(first - 3);
+    for y in (last..=first).rev() {
+        let block = crate::data::block_by_id(world.get(x, y, z));
+        if block.solid {
+            let top = y as f32 + block.lowbox.unwrap_or(1.0);
+            if top <= before + 0.0001 && top >= bottom {
+                return Some(top);
+            }
+        }
+    }
+    None
+}
+
 /// Per-frame simulation: gravity, drag, turbulence, ground collision,
 /// billboarding, spin, size/alpha over lifetime, despawn.
 pub fn particle_system(
@@ -1139,6 +1184,7 @@ pub fn particle_system(
     world: Option<Res<crate::world::World>>,
     camera: Query<&GlobalTransform, With<Camera3d>>,
     mut cache: ResMut<ParticleCache>,
+    mut assets: Option<ResMut<Assets<StandardMaterial>>>,
     mut commands: Commands,
     mut particles: Query<(
         Entity,
@@ -1174,19 +1220,21 @@ pub fn particle_system(
             particle.velocity += turbulence * strength * dt;
         }
         let mut next = transform.translation + particle.velocity * dt;
+        let size = lerp(particle.start_scale, particle.end_scale, t).max(0.005);
         if particle.ground
+            && particle.velocity.y < 0.0
             && let Some(world) = world.as_deref()
+            && let Some(floor) = crossed_floor(
+                world,
+                transform.translation.y - transform.scale.y * 0.5,
+                next,
+                size * 0.5,
+            )
         {
-            let floor = world.g.height_at(next.x.floor(), next.z.floor()) as f32 + 1.0;
-            let scale = lerp(particle.start_scale, particle.end_scale, t).max(0.01);
-            if next.y - scale * 0.5 < floor {
-                next.y = floor + scale * 0.5;
-                if particle.velocity.y < 0.0 {
-                    particle.velocity.y = -particle.velocity.y * particle.bounce;
-                }
-                particle.velocity.x *= 0.72;
-                particle.velocity.z *= 0.72;
-            }
+            next.y = floor + size * 0.5;
+            particle.velocity.y = -particle.velocity.y * particle.bounce;
+            particle.velocity.x *= 0.72;
+            particle.velocity.z *= 0.72;
         }
         transform.translation = next;
         // Orientation
@@ -1201,7 +1249,6 @@ pub fn particle_system(
             transform.rotate(Quat::from_rotation_z(spin.z));
         }
         // Size over lifetime
-        let size = lerp(particle.start_scale, particle.end_scale, t).max(0.005);
         transform.scale = Vec3::splat(size);
         // Alpha over lifetime with fade-in support
         let fade_in = if particle.fade_in > 0.0 {
@@ -1211,13 +1258,18 @@ pub fn particle_system(
         };
         let fade_out = 1.0 - clamp01((t - 0.55) / 0.45);
         let alpha = particle.alpha * ease_alpha(fade_in) * ease_alpha(fade_out);
-        let bucket = ((alpha * (ALPHA_BUCKETS - 1) as f32).round() as u8).min(ALPHA_BUCKETS - 1);
-        if bucket != particle.bucket {
+        let bucket = alpha_bucket(alpha);
+        if bucket != particle.bucket
+            && let Some(materials) = assets.as_deref_mut()
+        {
+            material.0 = cache.material(
+                particle.style,
+                particle.color,
+                bucket,
+                particle.additive,
+                materials,
+            );
             particle.bucket = bucket;
-            let key = material_key(particle.style, particle.color, bucket, particle.additive);
-            if let Some(handle) = cache.materials.get(&key) {
-                material.0 = handle.clone();
-            }
         }
     }
     cache.active = active;
@@ -1252,7 +1304,10 @@ impl Plugin for ParticlePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ParticleCache>().add_systems(
             Update,
-            particle_system.run_if(in_state(crate::schedule::GameState::Playing)),
+            particle_system
+                .after(crate::schedule::GameSet::CameraFx)
+                .before(crate::schedule::GameSet::SaveQuit)
+                .run_if(in_state(crate::schedule::GameState::Playing)),
         );
     }
 }
@@ -1325,7 +1380,50 @@ mod tests {
     }
 
     #[test]
+    fn floor_sweep_respects_excavation_and_low_machines() {
+        use crate::data::ids;
+        let mut world = crate::world::World::new(42, "lush", 3);
+        let next = Vec3::new(-0.5, 3.1, 0.5);
+        assert_eq!(crossed_floor(&world, 4.3, next, 0.05), None);
+        world.set(-1, 4, 0, ids::AIR);
+        world.set(-1, 3, 0, ids::BELT);
+        assert_eq!(crossed_floor(&world, 4.3, next, 0.05), Some(3.2));
+        world.set(-1, 3, 0, ids::AIR);
+        assert_eq!(crossed_floor(&world, 4.3, next, 0.05), None);
+        world.set(-1, 3, 0, ids::CONCRETE);
+        assert_eq!(crossed_floor(&world, 4.3, next, 0.05), Some(4.0));
+        assert_eq!(crossed_floor(&world, 3.9, next, 0.05), None);
+    }
+
+    #[test]
+    fn fade_in_and_out_can_acquire_all_alpha_levels_on_demand() {
+        let mut cache = ParticleCache::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        for i in (0..ALPHA_BUCKETS).chain((0..ALPHA_BUCKETS).rev()) {
+            let id = cache.material(
+                ParticleStyle::Dust,
+                (0.4, 0.4, 0.4),
+                i,
+                false,
+                &mut materials,
+            );
+            let color = materials.get(&id).unwrap().base_color.to_srgba();
+            assert_eq!(alpha_bucket(color.alpha), i);
+        }
+        assert_eq!(cache.materials.len(), ALPHA_BUCKETS as usize);
+        assert_eq!(cache.creation_order.len(), cache.materials.len());
+    }
+
+    #[test]
     fn foot_surfaces_cover_common_blocks() {
+        for block in crate::data::BLOCKS.iter().filter(|b| b.machine.is_some()) {
+            assert_eq!(
+                FootSurface::from_block_key(block.key),
+                FootSurface::Metal,
+                "{}",
+                block.key
+            );
+        }
         assert_eq!(FootSurface::from_block_key("grass"), FootSurface::Grass);
         assert_eq!(FootSurface::from_block_key("sand"), FootSurface::Sand);
         assert_eq!(FootSurface::from_block_key("snow"), FootSurface::Snow);

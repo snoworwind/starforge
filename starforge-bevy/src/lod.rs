@@ -570,7 +570,8 @@ pub fn hierarchical_lod_system(
         runtime.world_epoch = Some(epoch.0);
     }
 
-    let exact_radius = (world.view_dist as f32 * crate::data::CHUNK as f32 - 8.0).max(64.0);
+    // Cover incomplete rings with LOD during initial streaming and after jumps.
+    let exact_radius = (world.covered_radius as f32 * crate::data::CHUNK as f32 - 8.0).max(0.0);
     let query_key = (
         (player_xz.x / 16.0).floor() as i32,
         (player_xz.y / 16.0).floor() as i32,

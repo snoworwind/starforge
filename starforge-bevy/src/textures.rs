@@ -1,9 +1,13 @@
-//! Procedural pixel-art textures — port of js/textures.js (62-tile block atlas + item icons).
-//! All painters follow the exact spec in TEXTURES_SPEC.md (registration order = tile index).
+//! Procedural surface art and item icons. Both art sets share one atlas layout:
+//! the original JS painters for pixel mode, and material-specific painters for
+//! the default renderer, B03 mip production and B04 PBR maps.
 
 use crate::rng::Rng;
 use bevy::prelude::*;
 use std::collections::HashMap;
+
+mod supplies;
+mod surfaces;
 
 /// The atlas structure (block tiles) shared by meshing + icons.
 #[derive(Resource)]
@@ -16,11 +20,19 @@ pub struct TexturePlugin;
 
 impl Plugin for TexturePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, |mut commands: Commands| {
-            commands.insert_resource(AtlasRes {
-                atlas: Atlas::build(),
-            });
-        });
+        // The icon registry consumes this same atlas in Startup. Pixel mode is
+        // a restart setting: never rebuild textures in response to a UI edit.
+        app.add_systems(
+            bevy::app::PreStartup,
+            |mut commands: Commands, settings: Option<Res<crate::save::Settings>>| {
+                let atlas = if settings.is_some_and(|s| s.pixelated) {
+                    Atlas::build_classic()
+                } else {
+                    Atlas::build()
+                };
+                commands.insert_resource(AtlasRes { atlas });
+            },
+        );
     }
 }
 
@@ -147,21 +159,26 @@ ore_painter!(
 );
 ore_painter!(ore_gold, "#f5cd3a", "#ffe98a", None, "#b8921a");
 
+#[derive(Clone, Copy)]
+struct MaterialCell {
+    tile: usize,
+    uv: [f32; 4],
+}
+
 #[derive(Clone)]
 pub struct Atlas {
     pub index: HashMap<&'static str, usize>,
     pub tiles: Vec<[Pixel; 256]>,
-    /// UV rect per [`crate::art::catalog::SurfaceMaterialId`] (slot 0 unused).
-    /// Built at atlas creation so meshing resolves IDs in O(1) and a future
-    /// array/layer layout only changes this table, not any ID or save key.
-    by_material: Vec<Option<[f32; 4]>>,
+    /// Stable IDs resolve both UVs and pixels without a key lookup. Slot 0
+    /// is the unknown material, never the first tile.
+    by_material: Vec<Option<MaterialCell>>,
 }
 
 /// (name, painter) in the exact `textures.js` registration order. This list
 /// owns the legacy atlas layout only; stable IDs live in `art::catalog`, so
 /// reordering it may move UVs but must never move a business key.
-fn painters() -> Vec<(&'static str, Painter)> {
-    vec![
+fn painters() -> &'static [(&'static str, Painter)] {
+    const PAINTERS: &[(&str, Painter)] = &[
         ("grass_top", |b, r| {
             speckle(
                 b,
@@ -1094,19 +1111,25 @@ fn painters() -> Vec<(&'static str, Painter)> {
                 set(b, x, y, hex("#7a828a"));
             }
         }),
-    ]
+    ];
+    PAINTERS
 }
 
 impl Atlas {
-    /// Build the full 62-tile atlas in the exact registration order of textures.js.
+    /// Default art set. All maps, icons and mip levels start from these pixels.
     pub fn build() -> Self {
-        Self::from_painters(painters())
+        Self::from_painters(painters(), false)
+    }
+
+    /// Keep the original 16×16 painters and seeds for the pixel-art preset.
+    pub fn build_classic() -> Self {
+        Self::from_painters(painters(), true)
     }
 
     /// Painter keys in registration order; used by the B02 catalog audit to
     /// detect painters that were never registered as surface materials.
     pub(crate) fn painter_keys() -> Vec<&'static str> {
-        painters().into_iter().map(|(name, _)| name).collect()
+        painters().iter().map(|&(name, _)| name).collect()
     }
 
     /// Test hook: build an atlas whose registration order is `order` (a
@@ -1127,42 +1150,46 @@ impl Atlas {
             seen[index] = true;
             permuted.push(painters[index]);
         }
-        Some(Self::from_painters(permuted))
+        Some(Self::from_painters(&permuted, false))
     }
 
-    fn from_painters(painters: Vec<(&'static str, Painter)>) -> Self {
-        let mut index = HashMap::new();
-        let mut tiles: Vec<[Pixel; 256]> = Vec::new();
-        for (name, painter) in painters {
-            let idx = tiles.len();
-            let mut buf = [Pixel::default(); 256];
-            let seed = (idx as u32).wrapping_mul(7919).wrapping_add(13);
-            painter(&mut buf, &mut Rng::new(seed));
-            tiles.push(buf);
-            index.insert(name, idx);
-        }
+    fn from_painters(painters: &[(&'static str, Painter)], classic: bool) -> Self {
+        let index = painters
+            .iter()
+            .enumerate()
+            .map(|(i, &(key, _))| (key, i))
+            .collect();
         let mut atlas = Self {
             index,
-            tiles,
+            tiles: vec![[Pixel::default(); TS * TS]; painters.len()],
             by_material: vec![None; crate::art::catalog::MATERIAL_COUNT + 1],
         };
-        atlas.resolve_catalog_materials();
+        // B02 froze the original 1-based IDs. Derive each independent seed
+        // from that ID, not the physical cell (even cutouts survive a repack).
+        for material in crate::art::catalog::SURFACE_MATERIALS {
+            let Some(&tile) = atlas.index.get(material.key) else {
+                continue;
+            };
+            atlas.by_material[material.id.slot()] = Some(MaterialCell {
+                tile,
+                uv: Self::rect_at(tile),
+            });
+            let seed = (u32::from(material.id.raw()) - 1) * 7919 + 13;
+            let mut rng = Rng::new(seed);
+            let buf = &mut atlas.tiles[tile];
+            let legacy = painters[tile].1;
+            if classic {
+                legacy(buf, &mut rng);
+            } else {
+                surfaces::paint(material.key, buf, &mut rng, legacy);
+            }
+        }
         debug_assert!(
             atlas.catalog_gaps().is_empty(),
             "B02 catalog/atlas mismatch: {:?}",
             atlas.catalog_gaps()
         );
         atlas
-    }
-
-    /// Fill the ID→UV table from the catalog; called once after the tiles
-    /// exist, never in the per-frame path.
-    fn resolve_catalog_materials(&mut self) {
-        for material in crate::art::catalog::SURFACE_MATERIALS {
-            if let Some(&idx) = self.index.get(material.key) {
-                self.by_material[material.id.slot()] = Some(Self::rect_at(idx));
-            }
-        }
     }
 
     fn rect_at(index: usize) -> [f32; 4] {
@@ -1197,7 +1224,7 @@ impl Atlas {
 
     /// UV rect for a stable surface-material ID.
     pub fn uv_rect_material(&self, id: crate::art::catalog::SurfaceMaterialId) -> Option<[f32; 4]> {
-        self.by_material.get(id.slot()).copied().flatten()
+        Some(self.by_material.get(id.slot())?.as_ref()?.uv)
     }
 
     /// Atlas layer for a stable surface-material ID.
@@ -1205,14 +1232,15 @@ impl Atlas {
         &self,
         id: crate::art::catalog::SurfaceMaterialId,
     ) -> Option<&[Pixel; 256]> {
-        let material = crate::art::catalog::material_by_id(id)?;
-        self.index
-            .get(material.key)
-            .map(|index| &self.tiles[*index])
+        let cell = self.by_material.get(id.slot())?.as_ref()?;
+        self.tiles.get(cell.tile)
     }
 
     pub fn tile_idx(&self, name: &str) -> usize {
-        *self.index.get(name).unwrap_or(&0)
+        self.index
+            .get(name)
+            .copied()
+            .unwrap_or_else(|| self.index[crate::art::catalog::FALLBACK_TILE])
     }
 
     pub fn tile(&self, name: &str) -> &[Pixel; 256] {
@@ -1231,14 +1259,9 @@ impl Atlas {
         for (ti, tile) in self.tiles.iter().enumerate() {
             let col = ti % 16;
             let row = ti / 16;
-            for y in 0..TS {
-                for x in 0..TS {
-                    let src = tile[y * TS + x];
-                    let ox = col * TS + x;
-                    let oy = row * TS + y;
-                    let d = (oy * 256 + ox) * 4;
-                    out[d..d + 4].copy_from_slice(&src);
-                }
+            for (y, scanline) in tile.chunks_exact(TS).enumerate() {
+                let d = ((row * TS + y) * 256 + col * TS) * 4;
+                out[d..d + TS * 4].copy_from_slice(scanline.as_flattened());
             }
         }
         out
@@ -1569,6 +1592,13 @@ pub fn item_icon(atlas: &Atlas, item_key: &str) -> IconBuf {
         let front = crate::art::catalog::face_material(b.id, 4);
         return block_icon(atlas, top, side, front);
     }
+    // Several equipment recipes recycle their ingredient's icon_fn. Give
+    // each actual module its own glyph before resolving those aliases.
+    if def.equipment.is_some()
+        && let Some(icon) = supplies::equipment(item_key)
+    {
+        return icon;
+    }
     match def.icon_fn {
         Some("carbon") => crystal_icon("#3a3a3a", "#6e6e6e"),
         Some("iron_ore") => chunk_icon("#d8af93"),
@@ -1610,10 +1640,12 @@ pub fn item_icon(atlas: &Atlas, item_key: &str) -> IconBuf {
         Some("coolant") => crystal_icon("#35bfe0", "#b8f4ff"),
         Some("heat_alloy") | Some("ship_alloy") => ingot_icon("#596673", "#d8e2ea"),
         Some("superconductor") => wire_icon(),
-        Some("battery_cell") | Some("hazard_cell") => crystal_icon("#e8a938", "#fff0a0"),
+        Some("battery_cell") => supplies::battery(false),
+        Some("hazard_cell") => supplies::battery(true),
         Some("filter_core") | Some("advanced_circuit") => circuit_icon(),
-        Some("fluid_canister") | Some("oxygen_cell") => oxygen_icon(),
-        Some("medkit") => crystal_icon("#d83f4f", "#ffffff"),
+        Some("fluid_canister") => supplies::canister(false),
+        Some("oxygen_cell") => supplies::canister(true),
+        Some("medkit") => supplies::medkit(),
         Some("laser") => laser_icon(),
         _ => crystal_icon("#888888", "#cccccc"),
     }
@@ -1629,6 +1661,179 @@ mod tests {
             .flat_map(|row| row.iter())
             .filter(|pixel| pixel[3] > 0)
             .count()
+    }
+
+    #[test]
+    fn classic_pixels_and_all_alpha_survive_the_art_update() {
+        let classic = Atlas::build_classic();
+        let modern = Atlas::build();
+        assert_eq!(classic.index, modern.index);
+        for (cell, &(key, paint)) in painters().iter().enumerate() {
+            let mut reference = [[0; 4]; TS * TS];
+            paint(&mut reference, &mut Rng::new(cell as u32 * 7919 + 13));
+            assert_eq!(classic.tile(key), &reference, "original {key} changed");
+            assert_eq!(classic.uv_rect(key), modern.uv_rect(key));
+            assert!(
+                modern
+                    .tile(key)
+                    .iter()
+                    .zip(reference)
+                    .all(|(p, q)| p[3] == q[3]),
+                "{key} alpha"
+            );
+        }
+        for key in ["water", "glass", "leaves", "carbon_fern", "glow_shroom"] {
+            assert_eq!(classic.tile(key), modern.tile(key), "{key}");
+        }
+        for key in ["grass_side", "stone", "log_top", "copper_ore", "vent"] {
+            assert_ne!(classic.tile(key), modern.tile(key), "missing art for {key}");
+        }
+    }
+
+    #[test]
+    fn repacking_preserves_seeds_and_uploads_the_right_scanlines() {
+        let atlas = Atlas::build();
+        let order: Vec<_> = (0..painters().len()).rev().collect();
+        let repacked = Atlas::build_with_order(&order).unwrap();
+        let upload = repacked.to_image();
+        assert_eq!(upload.len(), 256 * 256 * 4);
+        for mat in catalog::SURFACE_MATERIALS {
+            let tile = repacked.tile_material(mat.id).unwrap();
+            assert_eq!(tile, atlas.tile(mat.key), "seed moved for {}", mat.key);
+            let cell = repacked.index[mat.key];
+            for (y, row) in tile.chunks_exact(TS).enumerate() {
+                let start = ((cell / 16 * TS + y) * 256 + cell % 16 * TS) * 4;
+                assert_eq!(&upload[start..start + TS * 4], row.as_flattened());
+            }
+        }
+        assert_eq!(repacked.tile("missing"), atlas.tile(catalog::FALLBACK_TILE));
+        for id in [
+            catalog::SurfaceMaterialId::UNKNOWN,
+            catalog::SurfaceMaterialId::new(u16::MAX),
+        ] {
+            assert!(repacked.tile_material(id).is_none());
+            assert!(repacked.uv_rect_material(id).is_none());
+        }
+    }
+
+    #[test]
+    fn b03_mips_use_the_selected_art_and_preserve_cutout_coverage() {
+        use crate::art::build_catalog_chains;
+        let modern = Atlas::build();
+        let classic = Atlas::build_classic();
+        let mips = build_catalog_chains(&modern).unwrap();
+        let original = build_catalog_chains(&classic).unwrap();
+        assert_eq!(mips.len(), catalog::MATERIAL_COUNT);
+        for (chain, old) in mips.iter().zip(&original) {
+            let tile = modern.tile_material(chain.material).unwrap();
+            assert_eq!(chain.levels[0].pixels.as_slice(), tile.as_flattened());
+            for (level, previous) in chain.levels.iter().zip(&old.levels) {
+                assert!(
+                    level
+                        .pixels
+                        .chunks_exact(4)
+                        .zip(previous.pixels.chunks_exact(4))
+                        .all(|(a, b)| a[3] == b[3])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ore_seams_read_as_different_shapes_even_without_hue() {
+        let atlas = Atlas::build();
+        let mut masks = std::collections::HashSet::new();
+        for key in [
+            "coal_ore",
+            "iron_ore",
+            "copper_ore",
+            "titanium_ore",
+            "uranium_ore",
+            "gold_ore",
+        ] {
+            let mut mask = [0u16; TS];
+            for (i, &[r, g, b, _]) in atlas.tile(key).iter().enumerate() {
+                // Host rock is neutral warm grey. Coal is darker than the
+                // host's deepest cut; metallic facets have stronger chroma.
+                if r < 90 || r.max(g).max(b) - r.min(g).min(b) > 24 || r > 195 {
+                    mask[i / TS] |= 1 << (i % TS);
+                }
+            }
+            let area: u32 = mask.iter().map(|row| row.count_ones()).sum();
+            assert!((20..=100).contains(&area), "{key} area: {area}");
+            assert!(masks.insert(mask), "{key} only changed hue");
+        }
+    }
+
+    #[test]
+    fn art_produces_localized_b04_emission_and_relief() {
+        use crate::art::pbr;
+        let atlas = Atlas::build();
+        for material in catalog::SURFACE_MATERIALS {
+            let tile = atlas.tile_material(material.id).unwrap();
+            let profile = pbr::surface_pbr(material);
+            let mask = pbr::build_emission_map(tile, &profile);
+            let lit = mask.chunks_exact(4).filter(|p| p[0] != 0).count();
+            assert_eq!(
+                lit > 0,
+                material.emission.is_some(),
+                "{} mask",
+                material.key
+            );
+            assert!(lit < TS * TS / 2, "{} lost its housing", material.key);
+        }
+        let off = atlas.tile("furnace_front");
+        let on = atlas.tile("furnace_on");
+        assert_ne!(off, on);
+        for i in 0..TS * TS {
+            if !(3..13).contains(&(i % TS)) || !(7..13).contains(&(i / TS)) {
+                assert_eq!(off[i], on[i], "furnace housing changed when lit");
+            }
+        }
+        for key in ["dirt", "grass_top", "stone", "planks", "vent", "metal"] {
+            let profile = pbr::surface_pbr(catalog::material_by_key(key).unwrap());
+            let normals = pbr::build_normal_map(atlas.tile(key), profile.normal_strength);
+            assert!(normals.chunks_exact(4).any(|n| n[2] < 255), "flat {key}");
+            let orm = pbr::build_orm_map(atlas.tile(key), &profile);
+            assert!(
+                orm.chunks_exact(4).any(|p| p[1] != orm[1]),
+                "flat roughness on {key}"
+            );
+            assert!(
+                orm.chunks_exact(4)
+                    .all(|p| p[0] == 255 && (p[2] > 128) == (key == "metal"))
+            );
+        }
+    }
+
+    #[test]
+    fn suit_and_supply_icons_do_not_alias_their_ingredients() {
+        let atlas = Atlas::build();
+        let mut images = std::collections::HashSet::new();
+        for key in [
+            "oxygen",
+            "oxygen_cell",
+            "fluid_canister",
+            "battery_cell",
+            "hazard_cell",
+            "medkit",
+            "laser",
+        ] {
+            let icon = item_icon(&atlas, key);
+            assert!(opaque_pixels(&icon) > 0 && images.insert(icon), "{key}");
+        }
+        for item in crate::data::ITEMS
+            .iter()
+            .filter(|item| item.equipment.is_some())
+        {
+            let icon = item_icon(&atlas, item.key);
+            assert!(
+                opaque_pixels(&icon) > 0 && images.insert(icon),
+                "{}",
+                item.key
+            );
+            assert_ne!(icon, item_icon(&atlas, item.icon_fn.unwrap()));
+        }
     }
 
     #[test]

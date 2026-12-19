@@ -131,8 +131,9 @@ fn data_techs_unlocked(techs: &[String], id: &str) -> bool {
     crate::data::tech_unlocked(techs, id)
 }
 
-/// Spawns the two suit lights (headlamp and night-vision lamp) once.
+/// Suit lights are despawned with the world, not with the application.
 pub fn setup_suit_lights(mut commands: Commands) {
+    commands.insert_resource(SuitState::default());
     commands.spawn((
         PointLight {
             color: Color::srgb(1.0, 0.93, 0.78),
@@ -164,21 +165,7 @@ pub struct SuitLight {
     pub night: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn suit_input_system(
-    time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mut commands: Commands,
-    research: Res<Research>,
-    mut suit: ResMut<SuitState>,
-    mut player: Query<&mut Player>,
-    mut creatures: Query<(&mut crate::creatures::Creature, &Transform)>,
-    mut feel: ResMut<crate::camera_fx::CameraFeel>,
-    mut screen: ResMut<crate::screen_fx::ScreenFx>,
-    sfx: Res<audio::Sfx>,
-    mut fx: ParticleSystem,
-    mut attrs: Option<ResMut<crate::horizon_rpg::ExosuitAttributes>>,
-) {
+fn tick_suit_cooldowns(time: Res<Time>, mut suit: ResMut<SuitState>) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
     suit.dash_cd = (suit.dash_cd - dt).max(0.0);
     suit.burst_cd = (suit.burst_cd - dt).max(0.0);
@@ -191,6 +178,22 @@ pub fn suit_input_system(
             suit.locked_hint = None;
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn suit_input_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut commands: Commands,
+    research: Res<Research>,
+    mut suit: ResMut<SuitState>,
+    mut player: Query<&mut Player>,
+    mut creatures: Query<(&mut crate::creatures::Creature, &Transform)>,
+    mut feel: ResMut<crate::camera_fx::CameraFeel>,
+    mut screen: ResMut<crate::screen_fx::ScreenFx>,
+    sfx: Res<audio::Sfx>,
+    mut fx: ParticleSystem,
+    mut attrs: Option<ResMut<crate::horizon_rpg::ExosuitAttributes>>,
+) {
     let Ok(mut player) = player.single_mut() else {
         return;
     };
@@ -412,15 +415,19 @@ pub fn suit_light_system(
     let dt = time.delta_secs().clamp(0.0, 0.1);
     // Toggles are only driven on the ground; this system keeps the blends
     // decaying everywhere so leaving a planet does not leave night vision on.
+    let visible = in_planet_mode_local(*mode);
     suit.nv_blend = exp_approach(
         suit.nv_blend,
-        if suit.night_vision { 1.0 } else { 0.0 },
+        if visible && suit.night_vision {
+            1.0
+        } else {
+            0.0
+        },
         3.5,
         dt,
     );
     suit.lamp_on = exp_approach(suit.lamp_on, if suit.headlamp { 1.0 } else { 0.0 }, 5.0, dt);
     screen.night_vision = suit.nv_blend;
-    let visible = in_planet_mode_local(*mode);
     let Ok(player) = player.single() else { return };
     let eye = player.eye();
     let forward = player.look_dir();
@@ -589,10 +596,14 @@ pub struct SuitPlugin;
 impl Plugin for SuitPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SuitState>()
-            .add_systems(Startup, setup_suit_lights)
+            .add_systems(OnEnter(GameState::Playing), setup_suit_lights)
             .add_systems(
                 Update,
-                suit_input_system
+                (
+                    tick_suit_cooldowns,
+                    suit_input_system.run_if(crate::player::ground_controls_active),
+                )
+                    .chain()
                     .in_set(crate::schedule::GameSet::GroundPlayer)
                     .after(crate::player::movement_system)
                     .run_if(in_state(GameState::Playing))

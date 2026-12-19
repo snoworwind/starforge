@@ -392,13 +392,15 @@ pub struct GameFlowPlugin;
 impl Plugin for GameFlowPlugin {
     fn build(&self, app: &mut App) {
         app.init_state::<GameState>()
+            .init_resource::<crate::menu::Artwork>()
             .add_systems(Startup, startup)
             .add_systems(OnEnter(GameState::Loading), crate::on_enter_loading)
             .add_systems(OnExit(GameState::Loading), crate::on_exit_loading)
+            .add_systems(OnExit(GameState::Playing), crate::cleanup_playing)
             .add_systems(
                 Update,
                 (
-                    (crate::smoke_boot, crate::menu_system)
+                    (crate::smoke_boot, crate::menu::menu_system)
                         .chain()
                         .in_set(GameSet::Menu)
                         .run_if(in_state(GameState::Menu)),

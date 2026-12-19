@@ -371,6 +371,63 @@ pub fn world_chunks_dir(name: &str) -> PathBuf {
         .join(format!("{}.chunks", safe_name(name)))
 }
 
+/// Reject lossy file names up front. Otherwise e.g. `alpha/1` can silently
+/// replace an unrelated `alpha_1` world. Backup-only saves are occupied too.
+fn occupied(path: &std::path::Path) -> bool {
+    path.exists()
+        || path.file_name().is_some_and(|name| {
+            path.with_file_name(format!(".{}.bak", name.to_string_lossy()))
+                .exists()
+        })
+}
+
+pub fn validate_new_name(name: &str, character: bool) -> Result<(), &'static str> {
+    let name = name.trim();
+    if name.is_empty() || safe_name(name) != name {
+        return Err("名称不可为空，请使用汉字、字母、数字、空格或 - _ 等字符");
+    }
+    if character {
+        if occupied(&char_path(name)) {
+            return Err("该角色已有存档，请换一个名字");
+        }
+    } else if occupied(&world_path(name)) || world_chunks_dir(name).exists() {
+        return Err("该世界已经存在，请换一个名字或读取已有世界");
+    }
+    Ok(())
+}
+
+pub fn free_character_name() -> String {
+    for i in 1.. {
+        let name = if i == 1 {
+            "探险家".into()
+        } else {
+            format!("探险家-{i}")
+        };
+        if !occupied(&char_path(&name)) {
+            return name;
+        }
+    }
+    unreachable!()
+}
+
+/// A character file's stem is authoritative when saving again, not the name
+/// inside its JSON. Never import an unrelated world's default character.
+pub fn character_for_world(world: &str) -> (String, Option<CharData>) {
+    let mut names = list_chars();
+    names.sort_by_key(|name| name != "探险家");
+    for name in names {
+        if let Some(character) = load_char(&name)
+            && character
+                .world
+                .as_deref()
+                .is_some_and(|w| !w.trim().is_empty() && safe_name(w) == world)
+        {
+            return (name, Some(character));
+        }
+    }
+    (free_character_name(), None)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn save_char(
     p: &Player,
@@ -892,12 +949,20 @@ fn read_bytes_bounded(path: &PathBuf) -> Result<Vec<u8>, std::io::Error> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0x8000); // O_NOFOLLOW (arm/aarch64 Linux)
     }
-    #[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0x20000); // O_NOFOLLOW (x86/x86_64 Linux)
     }
-    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0x0100); // O_NOFOLLOW
@@ -939,7 +1004,10 @@ fn write_bytes(path: &PathBuf, bytes: &[u8]) -> bool {
                 if prev_valid {
                     let bak = parent.join(format!(".{name}.bak"));
                     if let Err(err) = horizon_server_files::durable::write(&bak, &prev) {
-                        bevy::log::warn!("durable backup write failed for {}: {err}", bak.display());
+                        bevy::log::warn!(
+                            "durable backup write failed for {}: {err}",
+                            bak.display()
+                        );
                     }
                 }
             }
@@ -999,11 +1067,18 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &PathBuf) -> Option<T> {
     })
 }
 
-/// List worlds that exist on disk as (name, seed, biome) for the menu.
+/// Browsing the archive must not open sector databases, decode terrain or
+/// allocate the entire contents of the player's interstellar inventory.
+#[derive(Deserialize)]
+struct WorldHeader {
+    seed: u32,
+    biome: String,
+}
+
 pub fn world_summaries() -> Vec<(String, u32, String)> {
     let mut out = Vec::new();
     for name in list_worlds() {
-        if let Some(w) = load_world(&name) {
+        if let Some(w) = read_json::<WorldHeader>(&world_path(&name)) {
             out.push((name, w.seed, w.biome));
         }
     }

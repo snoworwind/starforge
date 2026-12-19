@@ -5,6 +5,7 @@ use crate::{
     frontier::*,
     player::Player,
     quests::Quests,
+    space::FlightMode,
     ui::{Panel, Research, UiState},
 };
 use bevy::prelude::*;
@@ -18,6 +19,8 @@ enum Action {
     Advance(String),
     Survey(String),
     Milestone(String),
+    ResetBearings,
+    Service(post::Service),
 }
 
 fn cargo(ui: &mut egui::Ui, p: &Player, costs: &[(&str, i32)]) {
@@ -34,6 +37,122 @@ fn cargo(ui: &mut egui::Ui, p: &Player, costs: &[(&str, i32)]) {
     }
 }
 
+fn postal_services(ui: &mut egui::Ui, f: &Frontier, action: &mut Option<Action>) {
+    let open = f.post_open();
+    if open {
+        ui.small("风中邮局 · 可随时切换业务，仅结算时选中的一项生效。下方已含加成。");
+    } else {
+        ui.small("首发决定结局与本次奖金。之后可在「补给委托」免费切换长期加成。");
+    }
+    for service in post::Service::ALL {
+        ui.horizontal_wrapped(|ui| {
+            let selected = f.post.service == service;
+            if ui.selectable_label(selected, service.name()).clicked() && !selected {
+                *action = Some(Action::Service(service));
+            }
+            ui.colored_label(egui::Color32::LIGHT_GREEN, service.bonus());
+            if !open {
+                let (credits, research) = service.reward();
+                ui.label(format!(
+                    "首发 Cr {credits} / 数据 ×{research} · {}",
+                    cargo_label(service.cargo())
+                ));
+            }
+        });
+    }
+}
+
+/// Use the same +X right, +Z up projection as the planetary map. Only draw
+/// during the two active scan stages, using at most three pins and one player.
+fn bearings(
+    ui: &mut egui::Ui,
+    f: &Frontier,
+    p: &Player,
+    seed: Option<u32>,
+    limit: usize,
+    action: &mut Option<Action>,
+) {
+    let points = &f.post.points;
+    if points.len() >= limit {
+        ui.colored_label(egui::Color32::LIGHT_GREEN, "已锁定信号，可以领取阶段奖励。");
+        return;
+    }
+    if let Some(seed) = seed {
+        if let Some(hint) = f.post_scan_hint(seed, p.pos.x, p.pos.z) {
+            ui.colored_label(egui::Color32::LIGHT_YELLOW, hint);
+        }
+    } else {
+        ui.label("请先降落并离开驾驶舱，再按 C 扫描。");
+    }
+    let Some(a) = points.first() else {
+        return;
+    };
+    if seed == Some(a.seed) {
+        let (response, painter) = ui.allocate_painter(
+            egui::vec2(ui.available_width(), 126.0),
+            egui::Sense::hover(),
+        );
+        let rect = response.rect;
+        let origin = egui::vec2(a.x, -a.z);
+        let player = egui::vec2(p.pos.x, -p.pos.z) - origin;
+        let ab = points.get(1).map(|b| egui::vec2(b.x, -b.z) - origin);
+        let center = ab.unwrap_or_default() * 0.5;
+        let extent = center
+            .length()
+            .max((player - center).length())
+            .max(post::GAP);
+        let scale = (rect.width().min(rect.height()) * 0.5 - 14.0).max(1.0) / extent;
+        let at = |v: egui::Vec2| rect.center() + (v - center) * scale;
+        let pin = egui::Color32::from_rgb(101, 224, 212);
+        let guide = egui::Stroke::new(1.5, egui::Color32::from_rgb(183, 157, 79));
+        let color = egui::Color32::WHITE;
+        let label = |pos, text| {
+            painter.text(
+                pos,
+                egui::Align2::LEFT_CENTER,
+                text,
+                egui::FontId::proportional(12.0),
+                pin,
+            );
+        };
+        painter.rect_filled(rect, 5.0, egui::Color32::from_rgb(7, 17, 26));
+        let start = at(egui::Vec2::ZERO);
+        if let Some(ab) = ab {
+            let dir = ab.normalized();
+            let axis = dir * rect.width().max(rect.height());
+            let side = egui::vec2(-dir.y, dir.x) * (post::GAP * scale);
+            for offset in [side, -side] {
+                painter.line_segment(
+                    [rect.center() - axis + offset, rect.center() + axis + offset],
+                    guide,
+                );
+            }
+            let end = at(ab);
+            painter.line_segment([start, end], egui::Stroke::new(2.0, pin));
+            painter.circle_filled(end, 4.0, pin);
+            label(end + egui::vec2(6.0, -5.0), "B");
+        } else {
+            painter.circle_stroke(start, post::GAP * scale, guide);
+        }
+        painter.circle_filled(start, 4.0, pin);
+        label(start + egui::vec2(6.0, -5.0), "A");
+        let forward = p.forward();
+        let here = at(player);
+        painter.circle_stroke(here, 6.0, egui::Stroke::new(2.0, color));
+        painter.line_segment(
+            [here, here + egui::vec2(forward.x, -forward.z) * 13.0],
+            egui::Stroke::new(2.0, color),
+        );
+        ui.small("白圈与短线：你和朝向 · 越过任一金色边界后按 C · 上方为 +Z，与 M 地图一致");
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("清空测点，重新选址").clicked() {
+            *action = Some(Action::ResetBearings);
+        }
+        ui.small("仅重测 A、B；不重置已结算阶段和生态图鉴。");
+    });
+}
+
 pub fn panel_system(
     mut contexts: EguiContexts,
     mut ui_state: ResMut<UiState>,
@@ -41,6 +160,8 @@ pub fn panel_system(
     mut player: Query<&mut Player>,
     research: Res<Research>,
     game: Res<crate::space::SpaceGame>,
+    world: Res<crate::world::World>,
+    mode: Res<FlightMode>,
 ) {
     if ui_state.panel != Panel::Frontier {
         return;
@@ -57,6 +178,7 @@ pub fn panel_system(
     let mut open = true;
     let f = &quests.frontier;
     let rank = f.rank();
+    let post_was_open = f.post_open();
     let screen = ctx.content_rect();
     egui::Window::new(egui::RichText::new("边疆公会 · 探索终端").color(egui::Color32::from_rgb(116, 230, 224)))
         .open(&mut open)
@@ -76,7 +198,7 @@ pub fn panel_system(
             ui.horizontal_wrapped(|ui| {
                 ui.heading(RANKS[rank].0);
                 ui.label(format!("声望 {}  ·  信用点 Cr {}", f.reputation, p.credits));
-                ui.label(format!("订单 {}  /  调查 {}/16  /  远征 {}/6", f.completed_orders, f.surveyed.len(), f.completed_routes()));
+                ui.label(format!("订单 {}  /  调查 {}/{}  /  远征 {}/{}", f.completed_orders, f.surveyed.len(), crate::data::BIOMES.len(), f.completed_routes(), EXPEDITIONS.len()));
             });
             if let Some((name, need)) = RANKS.get(rank + 1) {
                 let start = RANKS[rank].1;
@@ -91,13 +213,18 @@ pub fn panel_system(
             ui.separator();
             if p.creative() { ui.colored_label(egui::Color32::LIGHT_YELLOW, "创造模式可浏览内容；生存模式中可接受任务与领取奖励。"); }
             ui.add_enabled_ui(!p.creative() && !p.dead, |ui| {
-                egui::ScrollArea::vertical().id_salt("frontier_scroll").max_height((screen.height() - 250.0).max(120.0)).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("frontier_scroll", tab)).max_height((screen.height() - 250.0).max(120.0)).show(ui, |ui| {
                     match tab {
                         0 => {
+                            if post_was_open {
+                                postal_services(ui, f, &mut action);
+                            } else if ui.button("风中邮局 · 前往远征故事，开通委托加成").clicked() {
+                                tab = 1;
+                            }
                             ui.label("最多同时接受 3 单。交付会消耗角色背包中的全部所需物资；结算后该槽位刷新。无时间限制，可跨星系交付。取消不扣物品，也不发奖励。");
-                            let available = CONTRACTS.iter().filter(|c| c.rank <= rank && c.unlocked(&research.techs)).count();
+                            let (available, offers) = f.board(game.galaxy.seed, &research.techs);
                             ui.small(format!("当前已解锁 {available}/{} 种订单；提高公会等级并研究科技可解锁高级供应链。", CONTRACTS.len()));
-                            for (slot, offer) in f.offers(game.galaxy.seed, &research.techs).into_iter().enumerate() {
+                            for (slot, offer) in offers.into_iter().enumerate() {
                                 let Some(c) = offer else { continue; };
                                 ui.push_id(slot, |ui| {
                                     ui.group(|ui| {
@@ -107,7 +234,8 @@ pub fn panel_system(
                                         ui.small(format!("{} · {}级委托", c.client, c.rank + 1));
                                         ui.label(c.desc);
                                         cargo(ui, &p, c.cargo);
-                                        ui.label(format!("奖励：Cr {} · 研究数据 ×{} · 声望 +{}", c.credits(), c.rank + 1, 8 + c.rank * 4));
+                                        let (credits, research) = f.order_reward(c);
+                                        ui.label(format!("奖励：Cr {credits} · 研究数据 ×{research} · 声望 +{}", 8 + c.rank * 4));
                                         ui.horizontal(|ui| {
                                             if accepted {
                                                 if ui.add_enabled(p.inv.has_items(c.cargo), egui::Button::new("交付物资并结算")).clicked() { action = Some(Action::Deliver(slot)); }
@@ -120,7 +248,7 @@ pub fn panel_system(
                             }
                         }
                         1 => {
-                            ui.label("每条远征分四阶段。交付阶段消耗物资；建设和事件从该阶段开始计数，调查和研究认可已有成果。切换追踪保留所有路线进度。");
+                            ui.label("交付消耗背包物资。测向、建设和事件只计本阶段的新行动；图鉴报告与科技可用已有成果。切换追踪保留所有进度。");
                             for route in EXPEDITIONS {
                                 ui.push_id(route.id, |ui| { ui.group(|ui| {
                                     ui.set_min_width(ui.available_width());
@@ -128,15 +256,41 @@ pub fn panel_system(
                                     let done = stage.is_some_and(|s| s >= route.steps.len());
                                     ui.heading(format!("{}{}", if done { "已完成 · " } else { "" }, route.name));
                                     ui.label(route.desc);
-                                    ui.small(format!("要求：{} · 终章奖励 Cr {} / 研究数据 ×8 / 声望 +30", RANKS[route.rank].0, 1200 + route.rank * 400));
+                                    if route.id == post::ROUTE.id && done {
+                                        ui.colored_label(egui::Color32::LIGHT_GREEN, format!("结局 · {}：{}", f.post.ending.name(), f.post.ending.epilogue()));
+                                        if ui.button("切换邮局业务 → 补给委托").clicked() { tab = 0; }
+                                    } else if route.id == post::ROUTE.id {
+                                        ui.small("入门推荐 · 初始星球即可完成 · 首发二选一：更多信用点或研究数据");
+                                    } else {
+                                        let (credits, data, rep) = f.route_reward(route, route.steps.len() - 1);
+                                        ui.small(format!("要求：{} · 终章奖励 Cr {credits} / 研究数据 ×{data} / 声望 +{rep}", RANKS[route.rank].0));
+                                    }
                                     if let Some(stage) = stage && let Some(step) = route.steps.get(stage) {
-                                        ui.label(egui::RichText::new(format!("阶段 {}/4 · {}", stage + 1, step.title)).strong());
-                                        ui.label(step.story);
-                                        if let Goal::Deliver(costs) = step.goal { cargo(ui, &p, costs); }
+                                        ui.label(egui::RichText::new(format!("阶段 {}/{} · {}", stage + 1, route.steps.len(), step.title)).strong());
+                                        if matches!(step.goal, Goal::Bearings(3)) && f.post.points.len() < 2 {
+                                            ui.label("重新选址：按 C 记录起点 A，直走至少 64m 再扫描 B。唱机已修好，不用再次交付。");
+                                        } else {
+                                            ui.label(step.story);
+                                        }
+                                        match step.goal {
+                                            Goal::Bearings(limit) => bearings(ui, f, &p, (*mode == FlightMode::Planet).then_some(world.seed), limit, &mut action),
+                                            Goal::Dispatch => {
+                                                postal_services(ui, f, &mut action);
+                                                ui.small("熔炉可把铜矿石、铁矿石和沙分别烧成铜锭、铁锭和玻璃。用碳制碳板块，铜锭制铜线圈，线圈加铁锭制电路板。");
+                                            }
+                                            _ => {}
+                                        }
+                                        cargo(ui, &p, f.delivery(step.goal));
                                         let (have, need) = f.route_progress(route, &p, &quests.placed, &research.techs);
                                         ui.add(egui::ProgressBar::new(have as f32 / need.max(1) as f32).text(format!("{have}/{need}")));
-                                        if stage + 1 < route.steps.len() { ui.small("本阶段奖励：Cr 200 · 研究数据 ×2 · 声望 +5"); }
-                                        if ui.add_enabled(have >= need, egui::Button::new("完成阶段并领取奖励")).clicked() { action = Some(Action::Advance(route.id.into())); }
+                                        let (credits, data, rep) = f.route_reward(route, stage);
+                                        ui.small(format!("本阶段奖励：Cr {credits} · 研究数据 ×{data} · 声望 +{rep}"));
+                                        let button = match step.goal {
+                                            Goal::Dispatch => format!("交付并锁定结局：{}", f.post.service.name()),
+                                            Goal::Deliver(_) => "交付物资并领取奖励".into(),
+                                            _ => "完成阶段并领取奖励".into(),
+                                        };
+                                        if ui.add_enabled(have >= need, egui::Button::new(button)).clicked() { action = Some(Action::Advance(route.id.into())); }
                                     }
                                     if !done && ui.add_enabled(rank >= route.rank, egui::Button::new(if stage.is_none() { "开始远征" } else if f.tracked.as_deref() == Some(route.id) { "正在追踪" } else { "追踪这条远征" })).clicked() {
                                         action = Some(Action::Route(route.id.into()));
@@ -144,6 +298,11 @@ pub fn panel_system(
                                     ui.collapsing("查看完整路线", |ui| { for (i, step) in route.steps.iter().enumerate() {
                                         ui.label(format!("{}. {} — {}", i + 1, step.title, step.story));
                                         if let Goal::Deliver(costs) = step.goal { ui.small(cargo_label(costs)); }
+                                        if let Goal::Dispatch = step.goal {
+                                            for service in post::Service::ALL {
+                                                ui.small(format!("{} · {} · {}", service.name(), cargo_label(service.cargo()), service.bonus()));
+                                            }
+                                        }
                                     }});
                                 }); });
                                 ui.add_space(8.0);
@@ -211,6 +370,8 @@ pub fn panel_system(
             Action::Advance(id) => frontier.advance_route(&id, &mut p, placed, &research.techs),
             Action::Survey(id) => frontier.submit_survey(&id, &mut p),
             Action::Milestone(id) => frontier.claim_milestone(&id, &mut p),
+            Action::ResetBearings => frontier.reset_bearings(),
+            Action::Service(service) => frontier.set_service(service),
         };
         match result {
             Ok(()) => {
@@ -219,7 +380,15 @@ pub fn panel_system(
                         "公会晋升：{}！新委托与远征已解锁",
                         RANKS[frontier.rank()].0
                     ));
-                } else if p.credits > credits {
+                }
+                if !post_was_open && frontier.post_open() {
+                    p.toast(format!(
+                        "风中邮局开张 · {} · {}",
+                        frontier.post.service.name(),
+                        frontier.post.service.bonus()
+                    ));
+                }
+                if p.credits > credits {
                     let reward = p.credits - credits;
                     let research_reward = p.inv.count_item("data") - data;
                     p.toast(format!(

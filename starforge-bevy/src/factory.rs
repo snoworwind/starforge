@@ -2472,19 +2472,9 @@ pub fn machine_sync_system(
             if !chunk.machine_scan {
                 continue;
             }
-            for (i, &id) in chunk.data.iter().enumerate() {
-                let def = data::block_by_id(id);
-                if def.machine.is_none() {
-                    continue;
-                }
-                let pos = [
-                    chunk.cx * data::CHUNK + (i % data::CHUNK as usize) as i32,
-                    (i / (data::CHUNK as usize * data::CHUNK as usize)) as i32,
-                    chunk.cz * data::CHUNK
-                        + ((i / data::CHUNK as usize) % data::CHUNK as usize) as i32,
-                ];
+            for (pos, key) in chunk.machines() {
                 if !existing.contains(&pos) {
-                    to_spawn.push((pos, def.key));
+                    to_spawn.push((pos, key));
                 }
             }
             // Avoid rescanning this chunk on unrelated stream updates.
@@ -2633,7 +2623,7 @@ impl Plugin for FactoryPlugin {
                 (
                     factory_system.run_if(ground_mode),
                     turret_system.run_if(ground_mode),
-                    machine_sync_system.run_if(ground_mode),
+                    machine_sync_system.run_if(crate::schedule::ground_scene_mode),
                     lumberbot_visual_system.run_if(ground_mode),
                 )
                     .chain()

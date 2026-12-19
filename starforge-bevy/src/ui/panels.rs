@@ -1,0 +1,502 @@
+//! Shared local styles and layouts. Nothing here changes the menu's egui context.
+use super::{
+    ALERT, AMBER, DIM, EguiIcons, INK, InvAction, MINT, Player, RULE, Research, Slot, WELL, data,
+    item_name, slots::Tile,
+};
+use crate::inventory::{HOTBAR, INV_SLOTS};
+use bevy_egui::egui::{
+    self, Align2, Color32, FontId, Rect, RichText, Stroke, StrokeKind, Ui, vec2,
+};
+use std::collections::HashMap;
+
+pub(super) fn window<'a>(
+    ctx: &egui::Context,
+    title: impl Into<String>,
+    desired: [f32; 2],
+) -> egui::Window<'a> {
+    let screen = ctx.content_rect();
+    let max = vec2(
+        (screen.width() - 52.0).max(120.0),
+        (screen.height() - 84.0).max(80.0),
+    );
+    let size = vec2(desired[0].min(max.x), desired[1].min(max.y));
+    egui::Window::new(RichText::new(title).size(17.0).color(MINT).strong())
+        .frame(
+            egui::Frame::window(&ctx.style_of(egui::Theme::Dark))
+                .fill(Color32::from_rgba_unmultiplied(8, 24, 39, 248))
+                .stroke(Stroke::new(1.0, RULE))
+                .corner_radius(5)
+                .inner_margin(12),
+        )
+        .default_size(size)
+        .max_size(size)
+        .resizable(false)
+        .collapsible(false)
+        .vscroll(true)
+        .hscroll(max.x < 330.0)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+}
+
+pub(super) fn style(ui: &mut Ui) {
+    let style = ui.style_mut();
+    style.spacing.item_spacing = vec2(7.0, 5.0);
+    style.spacing.button_padding = vec2(8.0, 4.0);
+    for key in [egui::TextStyle::Body, egui::TextStyle::Button] {
+        style.text_styles.insert(key, FontId::proportional(14.0));
+    }
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, FontId::proportional(12.0));
+    let v = &mut style.visuals;
+    v.override_text_color = Some(INK);
+    v.selection.bg_fill = Color32::from_rgb(24, 87, 95);
+    v.selection.stroke = Stroke::new(1.0, MINT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, RULE);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(22, 51, 70);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, RULE);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(27, 76, 88);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, MINT);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(73, 67, 48);
+    v.widgets.active.bg_stroke = Stroke::new(1.0, AMBER);
+}
+
+pub(super) fn grid_size(width: f32, columns: usize, cap: f32) -> f32 {
+    ((width + 4.0) / columns as f32 - 4.0)
+        .floor()
+        .clamp(24.0, cap)
+}
+
+pub(super) fn bag(
+    ui: &mut Ui,
+    cache: &EguiIcons,
+    p: &Player,
+    cursor: Option<&Slot>,
+    actions: &mut Vec<InvAction>,
+) {
+    let size = grid_size(ui.available_width(), HOTBAR, 42.0);
+    for (id, range, title) in [
+        ("inv_hotbar", 0..HOTBAR, "快捷栏   1–9  /  0 采矿激光"),
+        ("inv_grid", HOTBAR..INV_SLOTS, "储物"),
+    ] {
+        ui.colored_label(MINT, title);
+        egui::Grid::new(id)
+            .min_col_width(size)
+            .num_columns(HOTBAR)
+            .spacing([4.0, 4.0])
+            .show(ui, |ui| {
+                for i in range {
+                    let Some(stack) = p.inv.slots.get(i) else {
+                        break;
+                    };
+                    let mut tile = Tile::stack(stack.as_ref());
+                    if i < HOTBAR {
+                        tile = tile.digit(i + 1).selected(p.hot_slot() == Some(i));
+                    }
+                    let response = tile.button(ui, cache, size);
+                    if response.secondary_clicked() {
+                        actions.push(InvAction::Right(i));
+                    } else if response.clicked() {
+                        actions.push(if ui.input(|input| input.modifiers.shift) {
+                            InvAction::Shift(i)
+                        } else {
+                            InvAction::Left(i)
+                        });
+                    }
+                    if (i + 1) % HOTBAR == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                cursor.is_some(),
+                egui::Button::new(RichText::new("销毁手持").color(ALERT)),
+            )
+            .clicked()
+        {
+            actions.push(InvAction::Trash);
+        }
+        ui.label(
+            RichText::new("左键取放 · 右键拆半 / 放 1 · Shift + 左键快移")
+                .size(12.0)
+                .color(DIM),
+        );
+    });
+    ui.separator();
+    ui.colored_label(MINT, "外骨骼充能");
+    for &(sys, item, cost, gain) in data::CHARGE_DEFS {
+        let label = match sys {
+            "laser" => "激光",
+            "shield" => "护盾",
+            "hp" => "生命",
+            "o2" => "氧气",
+            _ => "防护",
+        };
+        let cur = p.stats.get(sys);
+        let max = p.stat_max(sys);
+        let have = p.inv.count_item(item);
+        let can = cur < max - 0.01 && have >= cost;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{label}  {cur:.0}/{max:.0}"));
+            if ui
+                .add_enabled(
+                    can,
+                    egui::Button::new(format!("{} ×{cost}  →  +{gain:.0}", item_name(item)))
+                        .small(),
+                )
+                .clicked()
+            {
+                actions.push(InvAction::Charge(sys));
+            }
+            if have < cost && cur < max - 0.01 {
+                ui.colored_label(ALERT, format!("缺 {}", cost - have));
+            }
+        });
+    }
+    ui.separator();
+    ui.colored_label(MINT, "已装配模块");
+    for (slot, label, equipped) in [
+        ("suit", "防护", p.equipment.suit.as_deref()),
+        (
+            "life_support",
+            "生命维持",
+            p.equipment.life_support.as_deref(),
+        ),
+        ("tool", "工具", p.equipment.tool.as_deref()),
+        ("defense", "防御", p.equipment.defense.as_deref()),
+    ] {
+        ui.horizontal(|ui| {
+            ui.colored_label(DIM, label);
+            if let Some(key) = equipped {
+                Tile::item(key).preview(ui, cache, 26.0);
+                ui.label(item_name(key));
+                if ui.small_button("卸下").clicked() {
+                    actions.push(InvAction::Unequip(slot));
+                }
+            } else {
+                ui.colored_label(DIM, "未装备");
+            }
+        });
+    }
+    if let Some(index) = p.hot_slot()
+        && let Some(stack) = p.selected_item()
+        && let Some(item) = data::item_by_key(&stack.item)
+    {
+        if item.equipment.is_some() && ui.button(format!("装备：{}", item.name)).clicked() {
+            actions.push(InvAction::EquipHot(index));
+        }
+        if matches!(item.key, "medkit" | "oxygen_cell" | "hazard_cell")
+            && ui.button(format!("使用：{}", item.name)).clicked()
+        {
+            actions.push(InvAction::ConsumeHot(index));
+        }
+    }
+}
+
+// A single borrowed index per open panel; never clone stacks or scan every slot
+// for every ingredient. Inventory::pay_items remains authoritative on click.
+fn totals(slots: &[Option<Slot>]) -> HashMap<&str, i32> {
+    let mut counts = HashMap::<&str, i32>::with_capacity(slots.len());
+    for s in slots.iter().flatten() {
+        let count = counts.entry(s.item.as_str()).or_default();
+        *count = count.saturating_add(s.n);
+    }
+    counts
+}
+
+pub(super) fn crafting(
+    ui: &mut Ui,
+    cache: &EguiIcons,
+    p: &Player,
+    research: &Research,
+    tab: &mut usize,
+) -> Option<(usize, i32)> {
+    let counts = totals(&p.inv.slots);
+    let mut request = None;
+    ui.colored_label(MINT, "便携合成");
+    ui.label(
+        RichText::new("材料：持有 / 所需  ·  Shift + 点击最多合成 5 次")
+            .size(12.0)
+            .color(DIM),
+    );
+    let tabs = [
+        ("全部", ""),
+        ("材料", "mat"),
+        ("机器", "mach"),
+        ("方块", "blk"),
+        ("可合成", "ready"),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        for (i, &(name, _)) in tabs.iter().enumerate() {
+            ui.selectable_value(tab, i, name);
+        }
+    });
+    let category = tabs.get(*tab).map_or("", |&(_, cat)| cat);
+    let height = (ui.ctx().content_rect().height() - 245.0).clamp(200.0, 510.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("hand_recipes", *tab))
+        .max_height(height)
+        .show(ui, |ui| {
+            let mut empty = true;
+            for (index, r) in data::RECIPES.iter().enumerate() {
+                if r.station != "hand" || !data::recipe_unlocked(&research.techs, r) {
+                    continue;
+                }
+                let Some(out) = data::item_by_key(r.output.0) else {
+                    continue;
+                };
+                if !matches!(category, "" | "ready") && out.cat != category {
+                    continue;
+                }
+                let affordable = r
+                    .inputs
+                    .iter()
+                    .all(|&(key, n)| counts.get(key).copied().unwrap_or_default() >= n);
+                if category == "ready" && !affordable {
+                    continue;
+                }
+                empty = false;
+                ui.separator();
+                let out_n = (r.output.1 as f32 * p.difficulty.drop_mult()).round() as i32;
+                ui.horizontal_wrapped(|ui| {
+                    Tile::item(r.output.0).preview(ui, cache, 32.0);
+                    ui.label(format!("{} ×{out_n}", out.name));
+                    ui.small(format!("{:.1} s", r.time));
+                    if ui
+                        .add_enabled(affordable, egui::Button::new("合成"))
+                        .clicked()
+                    {
+                        let n = if ui.input(|input| input.modifiers.shift) {
+                            5
+                        } else {
+                            1
+                        };
+                        request = Some((index, n));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for &(key, n) in r.inputs {
+                        let have = counts.get(key).copied().unwrap_or_default();
+                        ui.label(
+                            RichText::new(format!("{} {have}/{n}", item_name(key)))
+                                .size(12.0)
+                                .color(if have >= n { MINT } else { ALERT }),
+                        );
+                    }
+                });
+            }
+            if empty {
+                ui.colored_label(
+                    DIM,
+                    if category == "ready" {
+                        "当前材料不足，请查看全部配方"
+                    } else {
+                        "尚未解锁此类便携配方"
+                    },
+                );
+            }
+        });
+    request
+}
+
+// Keep the authored graph positions. Scaling the whole tree down into a fixed
+// 990×440 box made neighbouring buttons overlap and cut off the last rows.
+fn tech_rect(t: &data::Tech) -> Rect {
+    Rect::from_center_size(
+        egui::pos2(22.0 + t.pos.0, 8.0 + t.pos.1 * 0.9),
+        vec2(142.0, 62.0),
+    )
+}
+
+pub(super) fn tech_tree(
+    ui: &mut Ui,
+    cache: &EguiIcons,
+    p: &Player,
+    research: &Research,
+) -> Option<&'static str> {
+    let counts = totals(&p.inv.slots);
+    let mut start = None;
+    let size = data::TECHS
+        .iter()
+        .map(tech_rect)
+        .fold(Rect::NOTHING, Rect::union)
+        .max
+        .to_vec2()
+        + vec2(12.0, 12.0);
+    let height = (ui.ctx().content_rect().height() - 156.0).clamp(150.0, 618.0);
+    egui::ScrollArea::both()
+        .id_salt("tech_canvas")
+        .max_height(height)
+        .show(ui, |ui| {
+            let (resp, painter) = ui.allocate_painter(size, egui::Sense::hover());
+            let project = |t: &data::Tech| tech_rect(t).translate(resp.rect.min.to_vec2());
+            for t in data::TECHS {
+                for &req in t.req {
+                    if let Some(from) = data::TECHS.iter().find(|tech| tech.id == req) {
+                        let color = if data::tech_unlocked(&research.techs, t.id) {
+                            MINT
+                        } else if data::tech_unlocked(&research.techs, req) {
+                            AMBER
+                        } else {
+                            RULE
+                        };
+                        painter.line_segment(
+                            [project(from).center(), project(t).center()],
+                            Stroke::new(1.4, color),
+                        );
+                    }
+                }
+            }
+            for t in data::TECHS {
+                let rect = project(t);
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let done = data::tech_unlocked(&research.techs, t.id);
+                let ready = data::tech_requirements_met(&research.techs, t);
+                let affordable = t
+                    .cost
+                    .iter()
+                    .all(|&(key, n)| counts.get(key).copied().unwrap_or_default() >= n);
+                let active = research
+                    .active
+                    .as_ref()
+                    .filter(|(id, _)| id.as_str() == t.id);
+                let enabled = !done && ready && affordable && research.active.is_none();
+                let response = ui.interact(
+                    rect,
+                    egui::Id::new(("tech", t.id)),
+                    if enabled {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    },
+                );
+                let (status, color) = if done {
+                    ("已解锁".to_owned(), MINT)
+                } else if let Some((_, progress)) = active {
+                    (
+                        format!("研究中 {:.0}%", progress / t.time.max(0.01) * 100.0),
+                        AMBER,
+                    )
+                } else if !ready {
+                    ("前置未解锁".to_owned(), DIM)
+                } else if !affordable {
+                    ("材料不足".to_owned(), ALERT)
+                } else if !enabled {
+                    ("研究队列忙".to_owned(), DIM)
+                } else {
+                    (format!("研究  {:.0} s", t.time), AMBER)
+                };
+                let fill = if response.hovered() {
+                    Color32::from_rgb(23, 58, 75)
+                } else {
+                    WELL
+                };
+                painter.rect(
+                    rect,
+                    4,
+                    fill,
+                    Stroke::new(
+                        if response.hovered() { 2.0 } else { 1.0 },
+                        if enabled || done || response.hovered() {
+                            color
+                        } else {
+                            RULE
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                Tile::item(t.icon).paint(
+                    &painter,
+                    cache,
+                    Rect::from_min_size(rect.min + vec2(6.0, 12.0), vec2(36.0, 36.0)),
+                );
+                painter.text(
+                    rect.min + vec2(48.0, 10.0),
+                    Align2::LEFT_TOP,
+                    t.name,
+                    FontId::proportional(13.0),
+                    INK,
+                );
+                painter.text(
+                    rect.min + vec2(48.0, 34.0),
+                    Align2::LEFT_TOP,
+                    status,
+                    FontId::proportional(12.0),
+                    color,
+                );
+                if enabled && response.clicked() {
+                    start = Some(t.id);
+                }
+                response.on_hover_ui(|ui| {
+                    ui.colored_label(MINT, t.name);
+                    ui.label(t.desc);
+                    for &req in t.req {
+                        if !data::tech_unlocked(&research.techs, req)
+                            && let Some(parent) = data::TECHS.iter().find(|tech| tech.id == req)
+                        {
+                            ui.colored_label(AMBER, format!("前置：{}", parent.name));
+                        }
+                    }
+                    if !done && active.is_none() {
+                        for &(key, n) in t.cost {
+                            let have = counts.get(key).copied().unwrap_or_default();
+                            ui.colored_label(
+                                if have >= n { MINT } else { ALERT },
+                                format!("{}  {have}/{n}", item_name(key)),
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    start
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tech_has_a_distinct_hitbox_inside_the_canvas() {
+        for (idx, node) in data::TECHS.iter().enumerate() {
+            let rect = tech_rect(node);
+            assert!(rect.left() >= 0.0 && rect.top() >= 0.0, "{}", node.id);
+            for other in &data::TECHS[..idx] {
+                assert!(
+                    !rect.intersects(tech_rect(other)),
+                    "{} overlaps {}",
+                    node.id,
+                    other.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inventory_grid_fits_one_or_two_columns() {
+        for width in [250.0, 324.0, 378.0, 400.0, 864.0] {
+            let size = grid_size(width, HOTBAR, 42.0);
+            assert!((24.0..=42.0).contains(&size));
+            assert!(size * 9.0 + 4.0 * 8.0 <= width);
+        }
+    }
+
+    #[test]
+    fn ingredient_totals_include_the_hotbar_and_split_stacks() {
+        let mut slots = vec![None; INV_SLOTS];
+        for (i, n) in [(0, 3), (HOTBAR, 7), (INV_SLOTS - 1, 2)] {
+            slots[i] = Some(Slot {
+                item: "stone".into(),
+                n,
+                stack_id: None,
+            });
+        }
+        let counts = totals(&slots);
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts["stone"], 12);
+    }
+}

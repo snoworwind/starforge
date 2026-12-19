@@ -5,10 +5,12 @@ use crate::audio;
 use crate::creatures::{Creature, spawn_drop};
 use crate::data::{self, CHARGE_DEFS, Difficulty, DropEntry, ids};
 use crate::inventory::{Inventory, Slot};
-use crate::schedule::{GameSet, GameState, ground_mode, in_planet_mode, walk_look_mode};
+use crate::schedule::{GameSet, GameState, ground_mode};
+use crate::space::FlightMode;
 use crate::ui::{Ghost, UiState};
 use crate::world::World;
-use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+use bevy::ecs::schedule::common_conditions::not;
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 
@@ -16,6 +18,9 @@ pub const W: f32 = 0.3;
 pub const H: f32 = 1.8;
 pub const EYE: f32 = 1.62;
 pub const JETPACK_CEILING: f32 = 118.0;
+const COYOTE_TIME: f32 = 0.12;
+const JUMP_BUFFER: f32 = 0.15;
+const MAX_PHYSICS_DT: f32 = 0.1;
 
 /// Test launches keep the desktop cursor available instead of capturing it
 /// for first-person look. Inserted only for explicit test/play harness modes.
@@ -180,6 +185,7 @@ pub struct Player {
     pub was_in_liquid: bool,
     pub jet_fx_t: f32,
     pub water_fx_t: f32,
+    /// Speed at actual ground contact, latched for one frame (including buffered hops).
     pub last_fall_speed: f32,
 }
 
@@ -284,7 +290,37 @@ impl Player {
         self.dead = false;
         self.respawn_timer = 0.0;
         self.dmg_acc = 0.0;
+        self.reset_controls();
+        self.on_ground = false;
+        self.was_ground = false;
+        self.in_liquid = false;
+        self.was_in_liquid = false;
+    }
+
+    fn reset_controls(&mut self) {
+        self.coyote_t = 0.0;
+        self.jump_buffer_t = 0.0;
+        self.last_fall_speed = 0.0;
+        self.jet_fx_t = 0.0;
+        self.water_fx_t = 0.0;
+        self.step_t = 0.0;
+        self.no_laser_t = 0.0;
         self.mining = None;
+    }
+
+    fn take_jump(&mut self) -> bool {
+        if self.jump_buffer_t <= 0.0
+            || (!self.on_ground && self.coyote_t <= 0.0)
+            || self.dead
+            || self.in_liquid
+        {
+            return false;
+        }
+        self.vel.y = 7.4;
+        self.on_ground = false;
+        self.coyote_t = 0.0;
+        self.jump_buffer_t = 0.0;
+        true
     }
 
     /// Apply damage: shield first, then hp. Returns true if the player died.
@@ -346,6 +382,38 @@ impl Player {
 
 // ---------- Input / look ----------
 
+/// A radial commit still owns its final mouse delta. Without the release check
+/// the closing gesture turns the player and can also place a block.
+pub(crate) fn ground_controls_active(
+    mode: Res<FlightMode>,
+    ui: Res<UiState>,
+    console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
+    input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    players: Query<&Player>,
+) -> bool {
+    *mode == FlightMode::Planet
+        && !ui.locked()
+        && !console.as_deref().is_some_and(|c| c.open)
+        && !input.as_deref().is_some_and(|hi| hi.radial.open)
+        && !mouse
+            .as_deref()
+            .is_some_and(|m| m.just_released(MouseButton::Middle))
+        && windows.iter().all(|w| w.focused)
+        && players.single().is_ok_and(|p| !p.dead)
+}
+
+fn turn_player(p: &mut Player, dx: f32, dy: f32) {
+    if dx.is_finite() && dy.is_finite() {
+        p.yaw = crate::tween::wrap_angle(p.yaw - dx);
+        // Clamp only the new input. Compressing the absolute pitch on every
+        // yaw change used to pull the view away from a block under the feet.
+        let limit = std::f32::consts::FRAC_PI_2;
+        p.pitch = (p.pitch - dy).clamp(-limit, limit);
+    }
+}
+
 pub fn look_system(
     time: Res<Time>,
     mouse: Res<AccumulatedMouseMotion>,
@@ -360,15 +428,12 @@ pub fn look_system(
     if horizon_input.as_ref().is_some_and(|hi| hi.radial.open) {
         return;
     }
-    let delta = mouse.delta;
-    if delta.x.abs() > 200.0 || delta.y.abs() > 200.0 {
-        return; // spike discard
-    }
+    let delta = if mouse.delta.is_finite() {
+        mouse.delta.clamp_length_max(720.0)
+    } else {
+        Vec2::ZERO
+    };
     let (dx, dy) = if let Some(hi) = horizon_input.as_deref_mut() {
-        if delta.length_squared() >= 1e-6 {
-            hi.mouse_look
-                .add_motion(f64::from(delta.x), f64::from(delta.y));
-        }
         let opts = starforge_input::LookOptions {
             sensitivity: hi.sensitivity,
             smooth_camera: hi.smooth_camera,
@@ -377,22 +442,31 @@ pub fn look_system(
             invert_y: false,
             yaw_scale: 1.0,
         };
+        // Never feed the cinematic integrator all the time spent in a panel,
+        // flight or loading screen on the first frame back.
+        let now = time.elapsed_secs_f64();
+        let _ = hi.mouse_look.handle_accumulated_movement(
+            now - time.delta_secs_f64().min(0.1),
+            false,
+            false,
+            opts,
+        );
+        hi.mouse_look
+            .add_motion(f64::from(delta.x), f64::from(delta.y));
         let (dyaw, dpitch) = hi
             .mouse_look
-            .handle_accumulated_movement(time.elapsed_secs_f64(), true, true, opts)
+            .handle_accumulated_movement(now, true, true, opts)
             .unwrap_or((0.0, 0.0));
-        let mut out_dx = dyaw as f32 * 0.015;
-        let mut out_dy = dpitch as f32 * 0.015;
+        // MouseLook returns counts scaled by the sensitivity curve. One
+        // scaled count is 0.15 degrees, not 0.015 radians (~6x too fast).
+        let mut out_dx = dyaw as f32 * 0.15_f32.to_radians();
+        let mut out_dy = dpitch as f32 * 0.15_f32.to_radians();
         if hi.gamepad_connected {
             let dz = hi.gamepad_deadzone.clamp(0.05, 0.5);
-            let [rx, ry] = hi.pad_state.right;
+            let Vec2 { x: rx, y: ry } = stick_axis(hi.pad_state.right, dz);
             let dt_s = time.delta_secs().min(0.1);
-            if rx.abs() > dz {
-                out_dx += rx * 2.4 * dt_s;
-            }
-            if ry.abs() > dz {
-                out_dy -= ry * 1.9 * dt_s;
-            }
+            out_dx += rx * 2.4 * dt_s;
+            out_dy -= ry * 1.9 * dt_s;
         }
         (out_dx, out_dy)
     } else {
@@ -405,24 +479,47 @@ pub fn look_system(
         return;
     }
     for mut p in &mut q {
-        p.yaw -= dx;
-        p.pitch -= dy;
-        // 允许看到正下方：旧限制 1.35 软 / 1.55 硬 ≈ 88.8°，永远到不了
-        // 垂直（π/2 ≈ 1.5708）。保持软区手感，硬限放到 90°。
-        let soft = 1.40f32;
-        let hard = std::f32::consts::FRAC_PI_2;
-        p.pitch = if p.pitch > soft {
-            soft + (hard - soft) * (1.0 - (-(p.pitch - soft) * 3.0).exp())
-        } else if p.pitch < -soft {
-            -soft - (hard - soft) * (1.0 - (-(-p.pitch - soft) * 3.0).exp())
-        } else {
-            p.pitch
-        };
-        p.pitch = p.pitch.clamp(-hard, hard);
+        turn_player(&mut p, dx, dy);
     }
 }
 
 // ---------- Movement / physics ----------
+
+fn jump_feedback(
+    p: &Player,
+    commands: &mut Commands,
+    sfx: &audio::Sfx,
+    fx: &mut crate::particles::ParticleSystem,
+    stats: &mut crate::achievements::PlayerStats,
+) {
+    stats.add(crate::achievements::Metric::Jumps, 1.0);
+    audio::play(commands, sfx.jump.clone(), 0.5, None);
+    fx.emit(
+        crate::particles::ParticleStyle::Dust,
+        p.pos + Vec3::Y * 0.08,
+        crate::particles::EmitOptions::default()
+            .count(5)
+            .spread(1.6)
+            .speed(1.0, 2.4)
+            .size_scale(0.9),
+    );
+}
+
+fn stick_axis([x, y]: [f32; 2], deadzone: f32) -> Vec2 {
+    let v = Vec2::new(x, y);
+    let dz = deadzone.clamp(0.05, 0.5);
+    v.normalize_or_zero() * ((v.length() - dz) / (1.0 - dz)).clamp(0.0, 1.0)
+}
+
+/// A tap just above a floor must reach the ground instead of turning into a
+/// jetpack burst. Do not delay a real mid-air thrust over open terrain.
+fn approaching_floor(p: &Player, voxel: impl Fn(i32, i32, i32) -> u8) -> bool {
+    if p.jump_buffer_t <= 0.0 || p.vel.y >= 0.0 {
+        return false;
+    }
+    let down = (-p.vel.y * p.jump_buffer_t + 11.0 * p.jump_buffer_t.powi(2)).min(1.5);
+    contact(p.pos - Vec3::Y * down, &voxel).is_some()
+}
 
 pub fn movement_system(
     time: Res<Time>,
@@ -438,11 +535,16 @@ pub fn movement_system(
     horizon_input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
     exosuit_attrs: Option<Res<crate::horizon_rpg::ExosuitAttributes>>,
 ) {
-    let dt = time.delta_secs();
+    let dt = time.delta_secs().clamp(0.0, MAX_PHYSICS_DT);
     let console_open = console.as_deref().is_some_and(|c| c.open);
     for mut p in &mut q {
-        if p.dead || ui.locked() || console_open {
+        if p.dead
+            || ui.locked()
+            || console_open
+            || horizon_input.as_deref().is_some_and(|hi| hi.radial.open)
+        {
             // 面板/死亡时停喷气音
+            p.reset_controls();
             if let Some(e) = p.jet_entity.take() {
                 commands.entity(e).despawn();
             }
@@ -458,7 +560,9 @@ pub fn movement_system(
         let sprint = horizon_input
             .as_deref()
             .map(|hi| hi.is_sprinting())
-            .unwrap_or_else(|| keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight));
+            .unwrap_or_else(|| {
+                keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight)
+            });
         let attr_speed_mult = exosuit_attrs
             .as_deref()
             .map(|a| (a.move_speed.value() as f32).clamp(0.25, 3.0))
@@ -466,24 +570,21 @@ pub fn movement_system(
         let speed = (if sprint { 7.2 } else { 4.5 }) * attr_speed_mult;
         let f = p.forward();
         let r = Vec3::new(-f.z, 0.0, f.x);
-        let mut wish = Vec3::ZERO;
-        if held(PlayerAction::MoveForward, keys.pressed(KeyCode::KeyW)) {
-            wish += f;
-        }
-        if held(PlayerAction::MoveBack, keys.pressed(KeyCode::KeyS)) {
-            wish -= f;
-        }
-        if held(PlayerAction::MoveRight, keys.pressed(KeyCode::KeyD)) {
-            wish += r;
-        }
-        if held(PlayerAction::MoveLeft, keys.pressed(KeyCode::KeyA)) {
-            wish -= r;
-        }
-        if wish.length_squared() > 0.0 {
-            wish = wish.normalize() * speed;
-        }
+        // Use the pad's analog magnitude instead of combining its digital
+        // direction bits with the same stick a second time.
+        let keyboard = Vec2::new(
+            (keys.pressed(KeyCode::KeyD) as i8 - keys.pressed(KeyCode::KeyA) as i8) as f32,
+            (keys.pressed(KeyCode::KeyW) as i8 - keys.pressed(KeyCode::KeyS) as i8) as f32,
+        );
+        let stick = horizon_input
+            .as_deref()
+            .filter(|hi| hi.gamepad_connected)
+            .map(|hi| stick_axis(hi.pad_state.left, hi.gamepad_deadzone))
+            .unwrap_or_default();
+        let input = (keyboard + stick).clamp_length_max(1.0);
+        let wish = (f * input.y + r * input.x) * speed;
         let accel = if p.on_ground { 12.0 } else { 5.0 };
-        let k = (accel * dt).min(1.0);
+        let k = 1.0 - (-accel * dt).exp();
         p.vel.x += (wish.x - p.vel.x) * k;
         p.vel.z += (wish.z - p.vel.z) * k;
 
@@ -499,30 +600,25 @@ pub fn movement_system(
             (p.pos.y + EYE).floor() as i32,
             p.pos.z.floor() as i32,
         ));
-        let was_liquid = p.in_liquid;
+        p.was_in_liquid = p.in_liquid;
         p.in_liquid = feet.liquid || eye.liquid;
-        // Surface classification samples the block just below the feet so
-        // footsteps know whether they are on grass, sand, metal or snow.
-        let below = data::block_by_id(world.get(
-            p.pos.x.floor() as i32,
-            (p.pos.y - 0.2).floor() as i32,
-            p.pos.z.floor() as i32,
-        ));
-        p.surface = if p.in_liquid {
-            crate::particles::FootSurface::Water
-        } else {
-            crate::particles::FootSurface::from_block_key(below.key)
-        };
-        if !was_liquid && p.in_liquid {
+        // Dry surface comes from the actual supporting voxel after collision.
+        if p.in_liquid {
+            p.surface = crate::particles::FootSurface::Water;
+        }
+        if !p.was_in_liquid && p.in_liquid {
             let fall = (-p.vel.y).max(0.0);
             fx.splash(p.pos + Vec3::Y * 0.2, 0.7 + (fall / 24.0).min(0.9));
             audio::play(&mut commands, sfx.pulse.clone(), 0.5, Some(0.72));
         }
 
+        let mut jetting = false;
         if p.in_liquid {
-            p.vel.x *= (1.0 - 5.0 * dt).max(0.0);
-            p.vel.z *= (1.0 - 5.0 * dt).max(0.0);
-            p.vel.y += (0.0 - p.vel.y) * (3.2 * dt).min(1.0);
+            p.coyote_t = 0.0;
+            p.jump_buffer_t = 0.0;
+            p.vel.x *= (-5.0 * dt).exp();
+            p.vel.z *= (-5.0 * dt).exp();
+            p.vel.y *= (-3.2 * dt).exp();
             let jump_held = held(PlayerAction::Jump, keys.pressed(KeyCode::Space));
             let sneak_held = held(
                 PlayerAction::Sneak,
@@ -558,34 +654,18 @@ pub fn movement_system(
                 .as_deref()
                 .is_some_and(|hi| hi.gamepad_jump_pressed);
             if keys.just_pressed(KeyCode::Space) || gp_jump_edge {
-                p.jump_buffer_t = 0.15;
-            } else {
-                p.jump_buffer_t = (p.jump_buffer_t - dt).max(0.0);
-            }
-            if p.on_ground {
-                p.coyote_t = 0.12;
-            } else {
-                p.coyote_t = (p.coyote_t - dt).max(0.0);
+                p.jump_buffer_t = JUMP_BUFFER;
             }
             let space = held(PlayerAction::Jump, keys.pressed(KeyCode::Space));
-            let can_ground_jump = (p.on_ground || p.coyote_t > 0.0) && p.jump_buffer_t > 0.0;
-            if space && can_ground_jump {
-                p.vel.y = 7.4;
-                p.on_ground = false;
-                p.coyote_t = 0.0;
-                p.jump_buffer_t = 0.0;
-                stats.add(crate::achievements::Metric::Jumps, 1.0);
-                audio::play(&mut commands, sfx.jump.clone(), 0.5, None);
-                fx.emit(
-                    crate::particles::ParticleStyle::Dust,
-                    p.pos + Vec3::Y * 0.08,
-                    crate::particles::EmitOptions::default()
-                        .count(5)
-                        .spread(1.6)
-                        .speed(1.0, 2.4)
-                        .size_scale(0.9),
-                );
-            } else if space && !p.on_ground && p.stats.jet > 0.0 && p.pos.y < JETPACK_CEILING {
+            if p.take_jump() {
+                jump_feedback(&p, &mut commands, &sfx, &mut fx, &mut stats);
+            } else if space
+                && !p.on_ground
+                && p.stats.jet > 0.0
+                && p.pos.y < JETPACK_CEILING
+                && !approaching_floor(&p, |x, y, z| world.get(x, y, z))
+            {
+                jetting = true;
                 p.vel.y = (p.vel.y + 33.0 * dt).min(8.5);
                 p.stats.jet = (p.stats.jet - 28.0 * dt).max(0.0);
                 // 喷气尾焰粒子
@@ -603,11 +683,6 @@ pub fn movement_system(
             }
         }
         // 喷气背包循环音（JS Sound.loops.jet 启停）
-        let jetting = keys.pressed(KeyCode::Space)
-            && !p.on_ground
-            && p.stats.jet > 0.0
-            && !p.in_liquid
-            && p.pos.y < JETPACK_CEILING;
         if jetting && p.jet_entity.is_none() {
             let e = audio::play_jet(&mut commands, sfx.jet.clone(), 0.35);
             p.jet_entity = Some(e);
@@ -620,19 +695,232 @@ pub fn movement_system(
         if p.creative() {
             p.stats.jet = 100.0;
         }
-        // Fall damage feedback: remember the fastest descent so the landing
-        // frame can scale the camera dip and dust burst.
-        if !p.on_ground {
-            p.last_fall_speed = (-p.vel.y).max(p.last_fall_speed);
-        } else {
-            p.last_fall_speed = 0.0;
+        // toasts decay
+        for t in p.toasts.iter_mut() {
+            t.1 -= dt;
         }
-        let horizontal_speed = Vec2::new(p.vel.x, p.vel.z).length();
-        if p.on_ground && horizontal_speed > 1.0 && !p.in_liquid {
-            p.step_t += dt;
+        p.toasts.retain(|t| t.1 > 0.0);
+    }
+}
+
+// The player may touch a voxel face without overlapping its interior. Use the
+// same half-open bounds for walking, head clearance and placement previews.
+fn body_cells(pos: Vec3) -> (IVec3, IVec3) {
+    let half = Vec3::new(W, 0.0, W);
+    // (face + W) - W can round just below the face. Without a skin that
+    // false contact can kick a player standing alongside a wall onto its roof.
+    let skin = Vec3::splat(0.00001);
+    let min = (pos - half + skin).floor().as_ivec3();
+    let max = (pos + half + Vec3::Y * H - skin).ceil().as_ivec3() - IVec3::ONE;
+    (min, max)
+}
+
+struct Contact {
+    top: f32,
+    bottom: f32,
+    id: u8,
+}
+
+fn contact(pos: Vec3, voxel: &impl Fn(i32, i32, i32) -> u8) -> Option<Contact> {
+    let (min, max) = body_cells(pos);
+    let mut hit = Contact {
+        top: f32::NEG_INFINITY,
+        bottom: f32::INFINITY,
+        id: ids::AIR,
+    };
+    for x in min.x..=max.x {
+        for z in min.z..=max.z {
+            for y in min.y..=max.y {
+                let block = data::block_by_id(voxel(x, y, z));
+                if !block.solid {
+                    continue;
+                }
+                let top = y as f32 + block.lowbox.unwrap_or(1.0);
+                if pos.y >= top {
+                    continue;
+                }
+                if top > hit.top {
+                    hit.top = top;
+                    hit.id = block.id;
+                }
+                hit.bottom = hit.bottom.min(y as f32);
+            }
+        }
+    }
+    (hit.id != ids::AIR).then_some(hit)
+}
+
+/// Resolve to the actual contacted face rather than undoing whole substeps.
+/// Return whether a queued jump was spent on touchdown. Its effects are
+/// emitted exactly once by the caller, independently of the substep count.
+fn move_body(
+    p: &mut Player,
+    dt: f32,
+    fall_damage: bool,
+    voxel: impl Fn(i32, i32, i32) -> u8,
+) -> bool {
+    let dt = dt.clamp(0.0, MAX_PHYSICS_DT);
+    p.was_ground = p.on_ground;
+    p.last_fall_speed = 0.0;
+    // Saved worlds or a remote placement may start us inside a solid. A
+    // recovery iteration skips a whole occupied layer, not a 0.05m nudge.
+    for _ in 0..data::WORLD_H {
+        let Some(hit) = contact(p.pos, &voxel) else {
+            break;
+        };
+        p.pos.y = hit.top;
+        p.vel.y = 0.0;
+    }
+    let steps = ((p.vel.abs().max_element() * dt / 0.25).ceil() as usize).clamp(1, 32);
+    let h = dt / steps as f32;
+    let mut jumped = false;
+    for _ in 0..steps {
+        for axis in [0, 2] {
+            let travel = p.vel[axis] * h;
+            if travel == 0.0 {
+                continue;
+            }
+            let mut next = p.pos;
+            next[axis] += travel;
+            if let Some(hit) = contact(next, &voxel) {
+                // Low machinery, belts and half slabs are walkable only with
+                // headroom along BOTH parts of the step, never in mid-air.
+                let lift = Vec3::Y * (hit.top - p.pos.y);
+                if p.on_ground
+                    && lift.y <= 0.51
+                    && contact(p.pos + lift, &voxel).is_none()
+                    && contact(next + lift, &voxel).is_none()
+                {
+                    next.y = hit.top;
+                } else {
+                    next[axis] = if travel > 0.0 {
+                        (next[axis] + W).floor() - W
+                    } else {
+                        (next[axis] - W).ceil() + W
+                    };
+                    p.vel[axis] = 0.0;
+                }
+            }
+            p.pos = next;
+        }
+
+        let grounded = p.on_ground;
+        p.on_ground = false;
+        let target_y = p.pos.y + p.vel.y * h;
+        let mut time_to_floor = h;
+        // Recheck support even after an earlier substep zeroed velocity. A
+        // dash can land, slide, then leave the edge all in one render frame.
+        let probe_y = if p.vel.y <= 0.0 {
+            target_y - 0.0001
+        } else {
+            target_y
+        };
+        let probe = Vec3::new(p.pos.x, probe_y, p.pos.z);
+        if let Some(hit) = contact(probe, &voxel) {
+            if p.vel.y > 0.0 {
+                p.pos.y = hit.bottom - H;
+            } else {
+                if p.vel.y < 0.0 {
+                    time_to_floor = ((p.pos.y - hit.top) / -p.vel.y).clamp(0.0, h);
+                }
+                p.pos.y = hit.top;
+                p.on_ground = !p.in_liquid;
+                if p.on_ground {
+                    p.surface = crate::particles::FootSurface::from_block_key(
+                        data::block_by_id(hit.id).key,
+                    );
+                    if !grounded {
+                        let speed = -p.vel.y;
+                        p.last_fall_speed = p.last_fall_speed.max(speed);
+                        if fall_damage && speed >= 16.0 {
+                            p.damage(((speed - 12.0) / 4.0).floor());
+                        }
+                    }
+                }
+            }
+            p.vel.y = 0.0;
+        } else {
+            p.pos.y = target_y;
+        }
+        if p.pos.y > JETPACK_CEILING {
+            p.pos.y = JETPACK_CEILING;
+            p.vel.y = p.vel.y.min(0.0);
+        }
+        if p.pos.y < -10.0 {
+            p.pos.y = 80.0;
+            p.vel.y = 0.0;
+            p.reset_controls();
+            p.damage(2.0);
+            break;
+        }
+        if p.dead {
+            break;
+        }
+        p.coyote_t = if p.on_ground || grounded {
+            COYOTE_TIME
+        } else {
+            (p.coyote_t - h).max(0.0)
+        };
+        p.jump_buffer_t = (p.jump_buffer_t - time_to_floor).max(0.0);
+        if p.on_ground && p.take_jump() {
+            jumped = true;
+        } else {
+            p.jump_buffer_t = (p.jump_buffer_t - (h - time_to_floor)).max(0.0);
+        }
+    }
+    jumped
+}
+
+pub fn collision_system(
+    time: Res<Time>,
+    mut q: Query<&mut Player>,
+    world: Res<World>,
+    mut commands: Commands,
+    sfx: Res<audio::Sfx>,
+    mut fx: crate::particles::ParticleSystem,
+    mut stats: ResMut<crate::achievements::PlayerStats>,
+    rules: Option<Res<crate::horizon_gameplay::StarforgeGameRules>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
+) {
+    let fall_damage = rules.as_deref().is_none_or(|r| r.bool_rule("fall_damage"));
+    let sprint = input
+        .as_deref()
+        .map(|hi| hi.is_sprinting())
+        .unwrap_or_else(|| keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]));
+    for mut p in &mut q {
+        if p.dead {
+            continue;
+        }
+        let before = p.pos;
+        let jumped = move_body(&mut p, time.delta_secs(), fall_damage, |x, y, z| {
+            world.get(x, y, z)
+        });
+        if p.last_fall_speed > 5.5 {
+            let impact = ((p.last_fall_speed - 5.5) / 22.0).clamp(0.0, 1.0);
+            audio::play(
+                &mut commands,
+                sfx.land.clone(),
+                0.35 + impact * 0.45,
+                Some(1.05 - impact * 0.25),
+            );
+        }
+        if jumped {
+            jump_feedback(&p, &mut commands, &sfx, &mut fx, &mut stats);
+        }
+        if (p.on_ground || p.dead || jumped)
+            && let Some(e) = p.jet_entity.take()
+        {
+            commands.entity(e).despawn();
+        }
+        // Distance on the resolved path, not attempted speed. This also
+        // prevents footsteps while pushing into a wall or feathering a stick.
+        let moved = p.pos.xz().distance(before.xz());
+        if p.on_ground && p.was_ground && moved > 0.0001 {
+            p.step_t += moved / if sprint { 7.2 } else { 4.5 };
             let stride = if sprint { 0.28 } else { 0.38 };
             if p.step_t >= stride {
-                p.step_t = 0.0;
+                p.step_t %= stride;
                 let jitter =
                     1.0 + ((p.pos.x * 12.9898).sin() * 0.5 + (p.pos.z * 7.233).sin() * 0.5) * 0.045;
                 audio::play(
@@ -646,125 +934,6 @@ pub fn movement_system(
         } else {
             p.step_t = 0.0;
         }
-        // toasts decay
-        for t in p.toasts.iter_mut() {
-            t.1 -= dt;
-        }
-        p.toasts.retain(|t| t.1 > 0.0);
-    }
-}
-
-pub fn collision_system(
-    time: Res<Time>,
-    mut q: Query<&mut Player>,
-    world: Res<World>,
-    mut commands: Commands,
-    sfx: Res<audio::Sfx>,
-    feel: Res<crate::camera_fx::CameraFeel>,
-    rules: Option<Res<crate::horizon_gameplay::StarforgeGameRules>>,
-) {
-    // A long frame must not turn one collision step into a several-hundred
-    // metre teleport. This also bounds the recovery loop below.
-    let dt = time.delta_secs().clamp(0.0, 0.1);
-    for mut p in &mut q {
-        if p.dead {
-            continue;
-        }
-        let collides = |px: f32, py: f32, pz: f32| -> bool {
-            let x0 = (px - W).floor() as i32;
-            let x1 = (px + W).floor() as i32;
-            let y0 = py.floor() as i32;
-            let y1 = (py + H).floor() as i32;
-            let z0 = (pz - W).floor() as i32;
-            let z1 = (pz + W).floor() as i32;
-            for x in x0..=x1 {
-                for y in y0..=y1 {
-                    for z in z0..=z1 {
-                        let def = data::block_by_id(world.get(x, y, z));
-                        if !def.solid {
-                            continue;
-                        }
-                        if let Some(lb) = def.lowbox
-                            && py > y as f32 + lb
-                        {
-                            continue; // step over
-                        }
-                        return true;
-                    }
-                }
-            }
-            false
-        };
-        // Sub-step by travel distance so fast falls cannot tunnel through a
-        // one-voxel floor. Each sub-step is at most ~0.32 blocks of motion.
-        let travel = p.vel.length() * dt;
-        let steps = ((travel / 0.32).ceil() as usize).clamp(1, 10);
-        let h = dt / steps as f32;
-        let started_grounded = p.on_ground;
-        let mut landed_this_frame = false;
-        for _ in 0..steps {
-            if p.dead {
-                break;
-            }
-            let mut np = p.pos;
-            np.x += p.vel.x * h;
-            if collides(np.x, p.pos.y, p.pos.z) {
-                np.x = p.pos.x;
-                p.vel.x = 0.0;
-            }
-            np.z += p.vel.z * h;
-            if collides(np.x, p.pos.y, np.z) {
-                np.z = p.pos.z;
-                p.vel.z = 0.0;
-            }
-            np.y = p.pos.y + p.vel.y * h;
-            p.was_ground = p.on_ground;
-            p.on_ground = false;
-            if collides(np.x, np.y, np.z) {
-                if p.vel.y < 0.0 {
-                    p.on_ground = true;
-                    landed_this_frame = true;
-                    if p.vel.y < -12.0
-                        && rules.as_deref().map(|r| r.bool_rule("fall_damage")).unwrap_or(true)
-                    {
-                        let dmg = ((-p.vel.y - 12.0) / 4.0).floor();
-                        p.damage(dmg);
-                    }
-                }
-                np.y = p.pos.y;
-                p.vel.y = 0.0;
-                for _ in 0..2048 {
-                    if !collides(np.x, np.y, np.z) {
-                        break;
-                    }
-                    np.y += 0.05;
-                }
-            }
-            p.pos = np;
-            if p.pos.y > JETPACK_CEILING {
-                p.pos.y = JETPACK_CEILING;
-                p.vel.y = p.vel.y.min(0.0);
-            }
-            if p.pos.y < -10.0 {
-                p.pos.y = 80.0;
-                p.damage(2.0);
-            }
-        }
-        // Landing thump: audio scales with the descent speed recorded before
-        // the first sub-step zeroed the velocity. The camera dip and dust are
-        // produced by `camera_fx::ground_feel_system` on the same transition.
-        if landed_this_frame && !started_grounded {
-            let fall = feel.last_vel_y;
-            if fall < -5.5 {
-                let impact = ((-fall - 5.5) / 22.0).clamp(0.0, 1.0);
-                audio::play(
-                    &mut commands,
-                    sfx.land.clone(),
-                    0.35 + impact * 0.45,
-                    Some(1.05 - impact * 0.25),
-                );
-            }
-        }
     }
 }
 
@@ -776,6 +945,7 @@ pub fn survival_system(
     mut commands: Commands,
     sfx: Res<audio::Sfx>,
     ui: Res<crate::ui::UiState>,
+    console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
     mut exosuit_attrs: Option<ResMut<crate::horizon_rpg::ExosuitAttributes>>,
     rules: Option<Res<crate::horizon_gameplay::StarforgeGameRules>>,
 ) {
@@ -832,7 +1002,7 @@ pub fn survival_system(
             continue;
         }
         // 面板打开时冻结生存消耗（JS: Player.update(dt*0)）
-        if ui.locked() {
+        if ui.locked() || console.as_deref().is_some_and(|c| c.open) {
             continue;
         }
         let biome = world.biome();
@@ -950,26 +1120,27 @@ pub fn camera_system(
         let pitch = Quat::from_rotation_x(p.pitch);
         if mode.third_person {
             let look = p.eye();
-            let mut desired = look - p.forward() * 6.0 + Vec3::Y * 2.2;
-            // Pull the camera in when terrain would clip between the player and
-            // the shoulder position. Sampling the world ray keeps the third
-            // person camera usable inside caves and under overhangs.
-            let from_look = desired - look;
-            let distance = from_look.length();
-            if distance > 0.01 {
-                let dir = from_look / distance;
-                if let Some((_, _, hit)) = world.raycast(look, dir, distance) {
-                    desired = look + dir * (hit - 0.35).max(0.6);
-                }
-            }
-            // Spring the camera into place so walking and turning do not snap.
-            if !mode.smoothed {
+            let aim = p.look_dir();
+            let up = yaw * pitch * Vec3::Y;
+            let desired = look - aim * 5.0 + up * 1.45;
+            if !mode.smoothed || mode.spring.value.distance_squared(desired) > 8.0 * 8.0 {
                 mode.spring.jump(desired);
                 mode.smoothed = true;
             }
-            let position = mode.spring.update(desired, time.delta_secs());
+            // Resolve the actual smoothed path, not just the desired endpoint:
+            // retract immediately at walls but spring back out when clear.
+            let offset = mode.spring.update(desired, time.delta_secs()) - look;
+            let dir = offset.normalize_or_zero();
+            let mut position = look + offset;
+            if let Some((_, _, hit)) = world.raycast(look, dir, offset.length()) {
+                position = look + dir * (hit - 0.32).max(0.0);
+                mode.spring.jump(position);
+            }
             tf.translation = position;
-            tf.look_at(look, Vec3::Y);
+            let reach = world
+                .raycast(look, aim, 22.0)
+                .map_or(22.0, |(_, _, d)| d.max(0.1));
+            tf.look_at(look + aim * reach, up);
         } else {
             mode.smoothed = false;
             tf.translation = p.eye();
@@ -1007,10 +1178,14 @@ pub fn camera_toggle_system(
     mut mode: ResMut<PlayerCameraMode>,
     mut player: Query<&mut Player>,
 ) {
-    if !keys.just_pressed(KeyCode::KeyV) {
+    // Ctrl+V belongs to the blueprint clipboard.
+    if !keys.just_pressed(KeyCode::KeyV)
+        || keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+    {
         return;
     }
     mode.third_person = !mode.third_person;
+    mode.smoothed = false;
     if let Ok(mut p) = player.single_mut() {
         p.toast(if mode.third_person {
             "第三人称镜头"
@@ -1038,45 +1213,42 @@ pub fn mining_system(
     ui: Res<UiState>,
     mut queue: ResMut<BreakQueue>,
     mut fx: crate::particles::ParticleSystem,
-    horizon_input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
+    mut horizon_input: Option<ResMut<crate::horizon_bridge::HorizonInputState>>,
     exosuit_attrs: Option<Res<crate::horizon_rpg::ExosuitAttributes>>,
 ) {
-    let dt = time.delta_secs();
+    let dt = time.delta_secs().min(MAX_PHYSICS_DT);
+    let primary_held = horizon_input
+        .as_deref_mut()
+        .map(|hi| {
+            let clicked = hi.clicks.take_tick() > 0;
+            !hi.radial.open
+                && (clicked
+                    || hi
+                        .held
+                        .is_held(crate::horizon_bridge::PlayerAction::PrimaryMine))
+        })
+        .unwrap_or_else(|| {
+            mouse.pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Left)
+        });
     for (pe, mut p) in &mut q {
         if p.dead || ui.locked() {
             p.mining = None;
             continue;
         }
         let laser_selected = p.hot_idx == -1;
-        let primary_held = horizon_input
-            .as_deref()
-            .map(|hi| !hi.radial.open && hi.held.is_held(crate::horizon_bridge::PlayerAction::PrimaryMine))
-            .unwrap_or_else(|| mouse.pressed(MouseButton::Left));
-        let firing = laser_selected && primary_held;
-        if !firing {
-            // JS：非激光选中 + 左键对准可挖掘方块 → 「需要采矿激光」提示（1s 间隔）
-            if primary_held && !laser_selected {
-                let origin = p.eye();
-                let dir = p.look_dir();
-                let mineable = world
-                    .raycast(origin, dir, 6.0)
-                    .map(|(cell, _, _)| {
-                        let def = data::block_by_id(world.get(cell[0], cell[1], cell[2]));
-                        def.hard.is_finite() && def.hard > 0.0
-                    })
-                    .unwrap_or(false);
-                if mineable {
-                    p.no_laser_t += dt;
-                    if p.no_laser_t > 1.0 {
-                        p.no_laser_t = -1.5;
-                        audio::play(&mut commands, sfx.error.clone(), 0.5, None);
-                        p.toast("需要采矿激光：按 0 或滚轮切换到激光枪");
-                    }
-                } else {
-                    p.no_laser_t = 0.0;
-                }
-            } else {
-                p.no_laser_t = 0.0;
+        p.no_laser_t = (p.no_laser_t - dt).max(0.0);
+        if !laser_selected || !primary_held {
+            if primary_held
+                && !laser_selected
+                && p.no_laser_t == 0.0
+                && let Some(([x, y, z], _, _)) = world.raycast(p.eye(), p.look_dir(), 6.0)
+                && let hard = data::block_by_id(world.get(x, y, z)).hard
+                && hard.is_finite()
+                && hard > 0.0
+            {
+                p.no_laser_t = 2.5;
+                audio::play(&mut commands, sfx.error.clone(), 0.5, None);
+                p.toast("需要采矿激光：按 0 或滚轮切换到激光枪");
             }
             p.mining = None;
             continue;
@@ -1100,13 +1272,13 @@ pub fn mining_system(
         // Creature fire has a longer reach than block mining, but solid
         // terrain must still occlude it. Without this cap the creature pass
         // happened before the block raycast and allowed shots through walls.
-        let obstruction = world
-            .raycast(origin, dir, 22.0)
-            .map(|(_, _, distance)| distance)
-            .unwrap_or(22.0);
-        let mut best = obstruction.min(22.0);
+        let block_hit = world.raycast(origin, dir, 22.0);
+        let mut best = block_hit.map_or(22.0, |(_, _, distance)| distance);
         let mut hit_ent = None;
         for (ent, c, tf) in creatures.p0().iter() {
+            if c.hp <= 0.0 {
+                continue;
+            }
             let center = tf.translation + Vec3::Y * c.height * 0.4;
             let oc = center - origin;
             let tca = oc.dot(dir);
@@ -1116,32 +1288,25 @@ pub fn mining_system(
             let d2 = oc.length_squared() - tca * tca;
             if d2 <= c.radius * c.radius {
                 best = tca;
-                hit_ent = Some(ent);
+                hit_ent = Some((ent, tf.translation));
             }
         }
-        if let Some(ent) = hit_ent {
+        if let Some((ent, pos)) = hit_ent {
             p.mining = None;
-            // Laser impact sparks at the creature silhouette.
-            if let Some((_, _, tf)) = creatures
-                .p0()
-                .iter()
-                .find(|(candidate, _, _)| *candidate == ent)
-            {
-                fx.emit(
-                    crate::particles::ParticleStyle::Electric,
-                    tf.translation + Vec3::Y * 0.6,
-                    crate::particles::EmitOptions::default()
-                        .count(1)
-                        .dir(-dir)
-                        .speed(1.2, 3.0)
-                        .spread(1.4)
-                        .size_scale(0.8),
-                );
-            }
             if let Ok(mut c) = creatures.p1().get_mut(ent) {
                 c.shoot_t += dt;
                 if c.shoot_t >= 0.28 {
-                    c.shoot_t = 0.0;
+                    c.shoot_t -= 0.28;
+                    fx.emit(
+                        crate::particles::ParticleStyle::Electric,
+                        pos + Vec3::Y * 0.6,
+                        crate::particles::EmitOptions::default()
+                            .count(4)
+                            .dir(-dir)
+                            .speed(1.2, 3.0)
+                            .spread(1.4)
+                            .size_scale(0.8),
+                    );
                     let dmg = if p.creative() {
                         4.0
                     } else if laser_mul < 1.0 {
@@ -1158,7 +1323,7 @@ pub fn mining_system(
             if !p.creative() {
                 p.stats.laser = (p.stats.laser - laser_drain * dt).max(0.0);
             }
-        } else if let Some((cell, _normal, dist)) = world.raycast(origin, dir, 6.0) {
+        } else if let Some((cell, _normal, dist)) = block_hit.filter(|(_, _, d)| *d <= 6.0) {
             let def = data::block_by_id(world.get(cell[0], cell[1], cell[2]));
             let hard = def.hard;
             // machines are mineable too (they drop their machine item)
@@ -1178,7 +1343,7 @@ pub fn mining_system(
                 // close never strobes the screen.
                 let hit_point = origin + dir * dist;
                 let normal = Vec3::new(_normal[0] as f32, _normal[1] as f32, _normal[2] as f32);
-                let tint = match data::block_by_id(def.id).key {
+                let tint = match def.key {
                     "iron_ore" | "titanium_ore" | "gold_ore" | "metal" => (0.75, 0.78, 0.82),
                     "crystal" | "ice" | "glass" | "amber" => (0.55, 0.9, 1.0),
                     "uranium_ore" => (0.5, 1.0, 0.5),
@@ -1187,11 +1352,14 @@ pub fn mining_system(
                 };
                 let creative = p.creative();
                 let mult = p.difficulty.drop_mult();
+                if !same {
+                    fx.mining(hit_point, normal, tint);
+                }
                 if let Some(m) = p.mining.as_mut() {
                     m.prog += dt / hard * if creative { 6.0 } else { laser_mul };
                     m.dig_sound_t += dt;
                     if m.dig_sound_t >= 0.22 {
-                        m.dig_sound_t = 0.0;
+                        m.dig_sound_t -= 0.22;
                         audio::play(&mut commands, sfx.dig.clone(), 0.5, None);
                         fx.mining(hit_point, normal, tint);
                     }
@@ -1226,6 +1394,12 @@ pub fn mining_system(
 
 // ---------- Placement ----------
 
+fn placement_clear(pos: Vec3, cell: [i32; 3], height: f32) -> bool {
+    let (min, max) = body_cells(pos);
+    let cell = IVec3::from_array(cell);
+    !cell.cmpge(min).all() || !cell.cmple(max).all() || pos.y >= cell.y as f32 + height
+}
+
 pub fn placement_system(
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -1234,148 +1408,174 @@ pub fn placement_system(
     mut world: ResMut<World>,
     sfx: Res<audio::Sfx>,
     ui: Res<UiState>,
-    ghost: Query<Entity, With<Ghost>>,
+    mut ghost: Query<&mut Ghost>,
     machines: Query<(&crate::factory::Machine, Entity)>,
     mut placed_ev: MessageWriter<crate::quests::PlacedEvent>,
     mut net_ev: MessageWriter<crate::network::BlockChanged>,
     mut stats: ResMut<crate::achievements::PlayerStats>,
     mut horizon_input: Option<ResMut<crate::horizon_bridge::HorizonInputState>>,
 ) {
+    // Consume the edge *before* checking inventory. A click with the laser
+    // selected must not place something after a later slot change.
+    let place_triggered = horizon_input
+        .as_deref_mut()
+        .map(|hi| {
+            let clicked = hi.place_clicks.take_tick() > 0;
+            !hi.radial.open && clicked
+        })
+        .unwrap_or_else(|| mouse.just_pressed(MouseButton::Right));
+    for mut preview in &mut ghost {
+        preview.active = false;
+    }
     for mut p in &mut q {
         if p.dead || ui.locked() {
             continue;
         }
-        // R: cycle placement direction
+        let Some(selected_index) = p.hot_slot() else {
+            continue;
+        };
+        let Some(slot) = p.selected_item() else {
+            continue;
+        };
+        let stocked = slot.n > 0 || p.creative();
+        let Some(block_key) = data::item_by_key(&slot.item).and_then(|d| d.block) else {
+            continue;
+        };
         if keys.just_pressed(KeyCode::KeyR) {
-            let next = (p.effective_dir() + 1) % 4;
-            p.place_dir = Some(next);
-            p.toast(format!("朝向：{}", ["东", "南", "西", "北"][next as usize]));
+            if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+                p.place_dir = None;
+                p.toast("朝向：跟随视角");
+            } else {
+                let next = (p.effective_dir() + 1) % 4;
+                p.place_dir = Some(next);
+                p.toast(format!(
+                    "朝向：{} · Shift+R 恢复自动",
+                    ["东", "南", "西", "北"][next as usize]
+                ));
+            }
         }
-        // snapshot selected slot (owned clone so we can mutate the player later)
-        let selected_index = p.hot_slot();
-        let sel_slot = selected_index.and_then(|index| p.inv.slots[index].clone());
-        let Some((selected_index, slot)) = selected_index.zip(sel_slot) else {
-            continue;
-        };
-        let Some(item_def) = data::item_by_key(&slot.item) else {
-            continue;
-        };
-        let Some(block_key) = item_def.block else {
-            continue;
-        };
         let b_def = data::block_by_key(block_key);
-        let origin = p.eye();
-        let dir = p.look_dir();
-        let hit = world.raycast(origin, dir, 6.0);
-        let target: Option<[i32; 3]> = hit.and_then(|(cell, normal, _)| {
-            let t = [
-                cell[0] + normal[0],
-                cell[1] + normal[1],
-                cell[2] + normal[2],
-            ];
-            if !(0..data::WORLD_H).contains(&t[1]) {
-                return None;
+        let height = b_def.lowbox.unwrap_or(1.0);
+        let Some((cell, normal, _)) = world.raycast(p.eye(), p.look_dir(), 6.0) else {
+            continue;
+        };
+        let t = [
+            cell[0] + normal[0],
+            cell[1] + normal[1],
+            cell[2] + normal[2],
+        ];
+        let clear = normal != [0; 3]
+            && (0..data::WORLD_H).contains(&t[1])
+            && world.get(t[0], t[1], t[2]) == ids::AIR
+            && placement_clear(p.pos, t, height);
+        if !place_triggered || !clear || !stocked {
+            if let Ok(mut preview) = ghost.single_mut() {
+                preview.active = normal != [0; 3];
+                preview.ok = clear && stocked;
+                preview.pos = Vec3::new(
+                    t[0] as f32 + 0.5,
+                    t[1] as f32 + height * 0.5,
+                    t[2] as f32 + 0.5,
+                );
+                preview.scale = Vec3::new(1.0, height, 1.0);
             }
-            if world.get(t[0], t[1], t[2]) != ids::AIR {
-                return None;
-            }
-            let bx0 = (p.pos.x - W).floor() as i32;
-            let bx1 = (p.pos.x + W).floor() as i32;
-            let by0 = p.pos.y.floor() as i32;
-            let by1 = (p.pos.y + H).floor() as i32;
-            let bz0 = (p.pos.z - W).floor() as i32;
-            let bz1 = (p.pos.z + W).floor() as i32;
-            if t[0] >= bx0
-                && t[0] <= bx1
-                && t[1] >= by0
-                && t[1] <= by1
-                && t[2] >= bz0
-                && t[2] <= bz1
-            {
-                return None;
-            }
-            Some(t)
-        });
-        let place_triggered = horizon_input
-            .as_deref_mut()
-            .map(|hi| !hi.radial.open && hi.place_clicks.take_tick() > 0)
-            .unwrap_or_else(|| mouse.just_pressed(MouseButton::Right));
-        if place_triggered
-            && let Some(t) = target
-        {
-            let ok = p.inv.count_item(&slot.item) > 0 || p.creative();
-            if ok {
-                if !p.creative() && p.inv.take_from_slot(selected_index, 1).is_none() {
-                    audio::play(&mut commands, sfx.error.clone(), 0.5, None);
-                    p.toast("物品状态已变化，请重试");
-                    continue;
-                }
-                world.set(t[0], t[1], t[2], b_def.id);
-                stats.add(crate::achievements::Metric::BlocksPlaced, 1.0);
-                if b_def.machine.is_some() {
-                    stats.add(crate::achievements::Metric::MachinesPlaced, 1.0);
-                }
-                net_ev.write(crate::network::BlockChanged {
-                    x: t[0],
-                    y: t[1],
-                    z: t[2],
-                    id: b_def.id,
-                    dir: p.effective_dir(),
-                });
-                if b_def.machine.is_some() {
-                    // avoid duplicates
-                    let exists = machines.iter().any(|(m, _)| m.pos == t);
-                    if !exists {
-                        crate::factory::spawn_machine(
-                            &mut commands,
-                            t,
-                            block_key,
-                            p.effective_dir(),
-                        );
-                    }
-                }
-                placed_ev.write(crate::quests::PlacedEvent {
-                    block: block_key.to_string(),
-                });
-                audio::play(&mut commands, sfx.place.clone(), 0.7, None);
-            } else {
+            if place_triggered {
                 audio::play(&mut commands, sfx.error.clone(), 0.5, None);
-                p.toast("物品不足");
+                p.toast(if stocked {
+                    "空间不足，换个位置放置"
+                } else {
+                    "物品不足"
+                });
+            }
+            continue;
+        }
+        if !p.creative() && p.inv.take_from_slot(selected_index, 1).is_none() {
+            audio::play(&mut commands, sfx.error.clone(), 0.5, None);
+            p.toast("物品状态已变化，请重试");
+            continue;
+        }
+        world.set(t[0], t[1], t[2], b_def.id);
+        stats.add(crate::achievements::Metric::BlocksPlaced, 1.0);
+        if b_def.machine.is_some() {
+            stats.add(crate::achievements::Metric::MachinesPlaced, 1.0);
+        }
+        net_ev.write(crate::network::BlockChanged {
+            x: t[0],
+            y: t[1],
+            z: t[2],
+            id: b_def.id,
+            dir: p.effective_dir(),
+        });
+        if b_def.machine.is_some() {
+            // avoid duplicates
+            let exists = machines.iter().any(|(m, _)| m.pos == t);
+            if !exists {
+                crate::factory::spawn_machine(&mut commands, t, block_key, p.effective_dir());
             }
         }
-        if let Ok(e) = ghost.single() {
-            if let Some(t) = target {
-                let ok = p.inv.count_item(&slot.item) > 0 || p.creative();
-                let lb = b_def.lowbox.unwrap_or(1.0);
-                commands.entity(e).insert((
-                    Ghost {
-                        pos: Vec3::new(
-                            t[0] as f32 + 0.5,
-                            t[1] as f32 + lb * 0.5,
-                            t[2] as f32 + 0.5,
-                        ),
-                        scale: Vec3::new(1.0, lb, 1.0),
-                        ok,
-                        active: true,
-                    },
-                    Visibility::Visible,
-                ));
-            } else {
-                commands.entity(e).insert((
-                    Ghost {
-                        pos: Vec3::ZERO,
-                        scale: Vec3::ONE,
-                        ok: false,
-                        active: false,
-                    },
-                    Visibility::Hidden,
-                ));
-            }
-        }
+        placed_ev.write(crate::quests::PlacedEvent {
+            block: block_key.to_string(),
+        });
+        audio::play(&mut commands, sfx.place.clone(), 0.7, None);
     }
 }
 
 // ---------- Hotbar / drop ----------
+
+fn hotbar_selection(
+    current: i32,
+    keys: &ButtonInput<KeyCode>,
+    wheel: &AccumulatedMouseScroll,
+    input: Option<&mut crate::horizon_bridge::HorizonInputState>,
+    fallback_scroll: &mut starforge_input::ScrollWheelHandler,
+) -> Option<(i32, f32)> {
+    let (queued, scroll) = if let Some(hi) = input {
+        let slot = hi.hotbar.take_tick().last().copied();
+        hi.hotbar.end_tick();
+        (slot, &mut hi.scroll)
+    } else {
+        (None, fallback_scroll)
+    };
+    // Horizon's HotbarQueue only accepts 0..9 (exclusive): Digit0 is our
+    // extra laser slot. Explicit key selections win over a wheel fling.
+    let digits = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ];
+    let digit = if keys.just_pressed(KeyCode::Digit0) {
+        Some(-1)
+    } else {
+        digits
+            .iter()
+            .rposition(|&key| keys.just_pressed(key))
+            .or(queued)
+            .map(|i| i as i32)
+    };
+    if let Some(slot) = digit {
+        *scroll = default();
+        return Some((slot, 0.35));
+    }
+    let y = wheel.delta.y;
+    // Passing zero to the scroll handler clears its fractional remainder.
+    if !y.is_finite() || y == 0.0 {
+        return None;
+    }
+    let lines = match wheel.unit {
+        MouseScrollUnit::Line => f64::from(y),
+        MouseScrollUnit::Pixel => {
+            f64::from(y) / f64::from(MouseScrollUnit::SCROLL_UNIT_CONVERSION_FACTOR)
+        }
+    };
+    let steps = scroll.on_mouse_scroll(0.0, lines).1.rem_euclid(10);
+    (steps != 0).then(|| ((current + 1 + steps).rem_euclid(10) - 1, 0.3))
+}
 
 pub fn hotbar_system(
     keys: Res<ButtonInput<KeyCode>>,
@@ -1388,6 +1588,7 @@ pub fn hotbar_system(
     console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
     icons: Res<crate::ui::IconMaterials>,
     mut horizon_input: Option<ResMut<crate::horizon_bridge::HorizonInputState>>,
+    mut fallback_scroll: Local<starforge_input::ScrollWheelHandler>,
 ) {
     if console.as_deref().is_some_and(|c| c.open) {
         return;
@@ -1396,47 +1597,15 @@ pub fn hotbar_system(
         if p.dead || ui.locked() {
             continue;
         }
-        if let Some(hi) = horizon_input.as_deref_mut() {
-            for slot_idx in hi.hotbar.take_tick() {
-                p.hot_idx = if slot_idx == 9 { -1 } else { slot_idx as i32 };
-                audio::play(&mut commands, sfx.click.clone(), 0.35, None);
-            }
-            hi.hotbar.end_tick();
-        } else {
-            let digits = [
-                (KeyCode::Digit0, -1),
-                (KeyCode::Digit1, 0),
-                (KeyCode::Digit2, 1),
-                (KeyCode::Digit3, 2),
-                (KeyCode::Digit4, 3),
-                (KeyCode::Digit5, 4),
-                (KeyCode::Digit6, 5),
-                (KeyCode::Digit7, 6),
-                (KeyCode::Digit8, 7),
-                (KeyCode::Digit9, 8),
-            ];
-            for (k, n) in digits {
-                if keys.just_pressed(k) {
-                    p.hot_idx = n;
-                    audio::play(&mut commands, sfx.click.clone(), 0.35, None);
-                }
-            }
-        }
-        let wy = wheel.delta.y;
-        let scroll = if let Some(hi) = horizon_input.as_deref_mut() {
-            hi.scroll.on_mouse_scroll(0.0, f64::from(wy)).1.clamp(-1, 1)
-        } else if wy > 0.0 {
-            1
-        } else if wy < 0.0 {
-            -1
-        } else {
-            0
-        };
-        if scroll != 0 {
-            let cur = if p.hot_idx == -1 { 9 } else { p.hot_idx };
-            let next = (cur + scroll + 10) % 10;
-            p.hot_idx = if next == 9 { -1 } else { next };
-            audio::play(&mut commands, sfx.click.clone(), 0.3, None);
+        if let Some((slot, volume)) = hotbar_selection(
+            p.hot_idx,
+            &keys,
+            &wheel,
+            horizon_input.as_deref_mut(),
+            &mut fallback_scroll,
+        ) {
+            p.hot_idx = slot;
+            audio::play(&mut commands, sfx.click.clone(), volume, None);
         }
         // G: drop item
         if keys.just_pressed(KeyCode::KeyG) {
@@ -1446,7 +1615,10 @@ pub fn hotbar_system(
             {
                 let n = if shift { s.n } else { 1 };
                 let dir = p.look_dir();
-                let drop_pos = p.pos + Vec3::new(dir.x * 0.7, -0.15 + dir.y * 0.5, dir.z * 0.7);
+                let reach = world
+                    .raycast(p.eye(), dir, 0.7)
+                    .map_or(0.7, |(_, _, d)| (d - 0.18).max(0.0));
+                let drop_pos = p.eye() + dir * reach;
                 let vel = Vec3::new(dir.x * 6.0, dir.y * 6.0 + 2.2, dir.z * 6.0);
                 let Some(taken) = p.inv.take_from_slot(i, n) else {
                     continue;
@@ -1606,6 +1778,59 @@ pub fn break_system(
 
 // ---------- Cursor grab management ----------
 
+fn clear_ground_input(input: &mut crate::horizon_bridge::HorizonInputState) {
+    input.hotbar.clear();
+    input.clicks.clear();
+    input.place_clicks.clear();
+    input.gamepad_jump_pressed = false;
+    input.scroll = default();
+    input.mouse_look = default();
+}
+
+/// Keep queued flight/UI input out of the next frame on foot. Preserve
+/// velocity while a menu is open so a midair pause can't cancel fall damage.
+fn suspend_controls(
+    mut players: Query<&mut Player>,
+    mut commands: Commands,
+    mut input: Option<ResMut<crate::horizon_bridge::HorizonInputState>>,
+    mut camera: ResMut<PlayerCameraMode>,
+    mode: Res<FlightMode>,
+) {
+    if let Some(hi) = input.as_deref_mut() {
+        clear_ground_input(hi);
+    }
+    for mut p in &mut players {
+        p.reset_controls();
+        if *mode != FlightMode::Planet {
+            p.on_ground = false;
+            p.was_ground = false;
+            p.in_liquid = false;
+            camera.smoothed = false;
+        }
+        if let Some(e) = p.jet_entity.take() {
+            commands.entity(e).despawn();
+        }
+    }
+}
+
+/// Ground-scene visibility can re-show every ground mesh during takeoff.
+/// Explicitly hide tool visuals after the final mode switch, even in atmo.
+fn hide_ground_tools(
+    mut tools: Query<(&mut Visibility, Option<&mut Ghost>), Or<(With<Beam>, With<Ghost>)>>,
+    mode: Res<FlightMode>,
+    mut ui: ResMut<UiState>,
+) {
+    for (mut visibility, ghost) in &mut tools {
+        *visibility = Visibility::Hidden;
+        if let Some(mut ghost) = ghost {
+            ghost.active = false;
+        }
+    }
+    if *mode != FlightMode::Station {
+        ui.prompt = None;
+    }
+}
+
 pub fn cursor_system(
     mut q: Query<(&mut Window, &mut CursorOptions), With<bevy::window::PrimaryWindow>>,
     ui: Res<UiState>,
@@ -1622,17 +1847,16 @@ pub fn cursor_system(
     }
     let console_open = console.as_deref().is_some_and(|c| c.open);
     let radial_open = horizon_input.as_deref().is_some_and(|hi| hi.radial.open);
-    let want_lock = !ui.locked() && !console_open && !radial_open;
-    for (_w, mut opts) in &mut q {
+    for (window, mut opts) in &mut q {
+        let want_lock = window.focused && !ui.locked() && !console_open && !radial_open;
         let mode = if want_lock {
             CursorGrabMode::Locked
         } else {
             CursorGrabMode::None
         };
-        if opts.grab_mode != mode {
+        if opts.grab_mode != mode || opts.visible == want_lock {
             opts.grab_mode = mode;
             opts.visible = !want_lock;
-            println!("CURSOR locked={} visible={}", want_lock, !want_lock);
         }
     }
 }
@@ -1657,7 +1881,12 @@ pub fn beam_system(
         };
         let primary_held = horizon_input
             .as_deref()
-            .map(|hi| !hi.radial.open && hi.held.is_held(crate::horizon_bridge::PlayerAction::PrimaryMine))
+            .map(|hi| {
+                !hi.radial.open
+                    && hi
+                        .held
+                        .is_held(crate::horizon_bridge::PlayerAction::PrimaryMine)
+            })
             .unwrap_or_else(|| mouse.pressed(MouseButton::Left));
         let firing = p.hot_idx == -1 && primary_held && !ui.locked() && !p.dead;
         if !firing {
@@ -1671,10 +1900,14 @@ pub fn beam_system(
             .map(|(_, _, d)| d)
             .unwrap_or(22.0)
             .max(0.3);
-        let mid = origin + dir * (dist * 0.5);
-        tf.translation = mid;
-        tf.rotation = Quat::from_rotation_arc(Vec3::Z, dir);
-        tf.scale = Vec3::new(1.0, 1.0, dist);
+        // Offset the muzzle, not the raycast: the beam should converge on
+        // the reticle rather than filling the middle of the near plane.
+        let right = Vec3::Y.cross(-p.forward());
+        let muzzle = origin + (right * 0.24 - right.cross(dir) * 0.19) * dist.min(1.0);
+        let beam = origin + dir * dist - muzzle;
+        tf.translation = muzzle + beam * 0.5;
+        tf.rotation = Quat::from_rotation_arc(Vec3::Z, beam.normalize());
+        tf.scale = Vec3::new(1.0, 1.0, beam.length());
         *vis = Visibility::Visible;
     }
 }
@@ -1695,7 +1928,7 @@ pub fn prompt_system(
         return;
     };
     // 飞船优先（与登船判定半径一致：JS 4.5）
-    if p.pos.distance(game.ship_pos) < 4.5 {
+    if p.pos.distance(game.ship_pos) <= 4.5 {
         ui_state.prompt = Some("[E] 检查飞船 / 登船".into());
         return;
     }
@@ -1714,7 +1947,14 @@ pub fn prompt_system(
 fn on_enter_playing(
     mut windows: Query<&mut CursorOptions, With<bevy::window::PrimaryWindow>>,
     capture_disabled: Option<Res<CursorCaptureDisabled>>,
+    mut camera: ResMut<PlayerCameraMode>,
+    mut input: Option<ResMut<crate::horizon_bridge::HorizonInputState>>,
 ) {
+    camera.smoothed = false;
+    if let Some(hi) = input.as_deref_mut() {
+        clear_ground_input(hi);
+        hi.radial.cancel();
+    }
     for mut opts in &mut windows {
         let capture = capture_disabled.is_none();
         opts.grab_mode = if capture {
@@ -1749,13 +1989,20 @@ impl Plugin for PlayerPlugin {
             .add_systems(
                 Update,
                 (
-                    movement_system.run_if(ground_mode),
-                    collision_system.run_if(ground_mode),
+                    suspend_controls.run_if(not(ground_controls_active)),
+                    // Sample aim before movement AND tool raycasts. A slot
+                    // selected this frame must own the click this frame.
+                    (
+                        look_system,
+                        movement_system,
+                        collision_system.after(crate::suit::suit_input_system),
+                    )
+                        .chain()
+                        .run_if(ground_controls_active),
                     survival_system.run_if(ground_mode),
-                    mining_system.run_if(ground_mode),
-                    break_system.run_if(ground_mode),
-                    placement_system.run_if(ground_mode),
-                    hotbar_system.run_if(ground_mode),
+                    (hotbar_system, mining_system, break_system, placement_system)
+                        .chain()
+                        .run_if(ground_controls_active),
                 )
                     .chain()
                     .in_set(GameSet::GroundPlayer)
@@ -1764,9 +2011,8 @@ impl Plugin for PlayerPlugin {
             .add_systems(
                 Update,
                 (
-                    look_system.run_if(walk_look_mode),
-                    camera_toggle_system.run_if(in_planet_mode),
-                    camera_system.run_if(in_planet_mode),
+                    camera_toggle_system.run_if(ground_controls_active),
+                    camera_system.run_if(ground_mode),
                 )
                     .chain()
                     .in_set(GameSet::LateLook)
@@ -1780,15 +2026,271 @@ impl Plugin for PlayerPlugin {
             )
             .add_systems(
                 Update,
-                ((
-                    beam_system.run_if(in_planet_mode),
-                    prompt_system.run_if(in_planet_mode),
+                (
+                    (beam_system, prompt_system)
+                        .chain()
+                        .run_if(ground_controls_active),
+                    hide_ground_tools.run_if(not(ground_controls_active)),
                 )
-                    .chain()
-                    .in_set(GameSet::HudGhostPlayer),)
-                    .chain()
+                    .in_set(GameSet::HudGhostPlayer)
                     .run_if(in_state(GameState::Playing)),
             );
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+    use crate::horizon_bridge::{HorizonConsoleUi, HorizonInputState};
+
+    fn player(y: f32) -> Player {
+        let mut p = Player::new(Difficulty::Normal);
+        p.pos = Vec3::new(0.5, y, 0.5);
+        p
+    }
+
+    fn floor(_: i32, y: i32, _: i32) -> u8 {
+        if y == 0 { ids::SAND } else { ids::AIR }
+    }
+
+    #[test]
+    fn short_tap_lands_and_jumps_once_without_holding_or_firing_jet() {
+        let mut p = player(1.45);
+        p.vel.y = -8.0;
+        p.jump_buffer_t = JUMP_BUFFER;
+        assert!(approaching_floor(&p, floor));
+        assert!(!approaching_floor(&p, |_, _, _| ids::AIR));
+        assert!(move_body(&mut p, 0.1, true, floor));
+        assert_eq!(p.last_fall_speed, 8.0);
+        assert!(!p.on_ground && p.vel.y > 0.0);
+        assert_eq!(p.jump_buffer_t, 0.0);
+        p.jump_buffer_t = JUMP_BUFFER;
+        assert!(!p.take_jump(), "jump must consume coyote time too");
+    }
+
+    #[test]
+    fn buffered_jump_uses_contact_time_not_end_of_slow_frame() {
+        for (remaining, jumps) in [(0.035, true), (0.01, false)] {
+            let mut p = player(1.05);
+            p.jump_buffer_t = remaining;
+            p.vel.y = -2.0;
+            assert_eq!(move_body(&mut p, 0.1, true, floor), jumps);
+            assert_eq!(p.on_ground, !jumps);
+        }
+    }
+
+    #[test]
+    fn ledge_grace_is_short_and_single_use() {
+        let ledge = |x, y, z| if x == 0 { floor(x, y, z) } else { ids::AIR };
+        for wait in [0.02, 0.16] {
+            let mut p = player(1.0);
+            p.on_ground = true;
+            p.vel.x = 10.0;
+            move_body(&mut p, 0.1, true, ledge);
+            assert!(!p.on_ground && p.was_ground);
+            for _ in 0..2 {
+                move_body(&mut p, wait * 0.5, true, ledge);
+            }
+            p.jump_buffer_t = JUMP_BUFFER;
+            assert_eq!(p.take_jump(), wait < COYOTE_TIME);
+            assert!(!p.take_jump());
+        }
+    }
+
+    #[test]
+    fn low_fps_fall_snaps_to_surface_and_damages_only_once() {
+        for damage in [false, true] {
+            let mut p = player(2.9);
+            p.vel = Vec3::new(7.2, -40.0, 0.0);
+            move_body(&mut p, 0.4, damage, floor);
+            assert!(p.on_ground && !p.was_ground);
+            assert_eq!(p.surface, crate::particles::FootSurface::Sand);
+            assert_eq!(p.pos.y, 1.0);
+            assert!((p.pos.x - 1.22).abs() < 1e-4);
+            assert_eq!(p.last_fall_speed, 40.0);
+            move_body(&mut p, 0.1, damage, floor);
+            assert!(p.on_ground && p.was_ground);
+            assert_eq!(p.last_fall_speed, 0.0);
+            assert_eq!(p.stats.hp + p.stats.shield, if damage { 7.0 } else { 14.0 });
+        }
+    }
+
+    #[test]
+    fn step_up_needs_headroom_and_does_not_climb_full_walls() {
+        for (block, roof, height) in [
+            (ids::BELT, false, 1.2),
+            (ids::SLAB, false, 1.45),
+            (ids::SLAB, true, 1.0),
+            (ids::STONE, false, 1.0),
+        ] {
+            let mut p = player(1.0);
+            p.on_ground = true;
+            p.vel.x = 8.0;
+            move_body(&mut p, 0.1, true, |x, y, z| {
+                if x == 1 && y == 1 {
+                    block
+                } else if y == 3 && roof {
+                    ids::STONE
+                } else {
+                    floor(x, y, z)
+                }
+            });
+            assert_eq!(p.pos.y, height);
+            assert_eq!(p.pos.x > 1.0, height > 1.0);
+            assert!(p.on_ground);
+        }
+    }
+
+    #[test]
+    fn placement_and_collision_share_face_and_slab_clearance() {
+        let pos = Vec3::new(1.0 - W, 1.45, 0.5);
+        assert!(placement_clear(pos, [1, 1, 0], 1.0));
+        assert!(placement_clear(pos, [0, 1, 0], 0.45));
+        assert!(!placement_clear(pos, [0, 1, 0], 1.0));
+        assert!(!placement_clear(pos, [0, 3, 0], 1.0));
+    }
+
+    #[test]
+    fn wall_contact_does_not_trigger_spawn_recovery_on_next_frame() {
+        let wall = |x, y, z| {
+            if x == 0 && (1..=3).contains(&y) {
+                ids::STONE
+            } else {
+                floor(x, y, z)
+            }
+        };
+        let mut p = player(1.0);
+        p.pos.x = 1.5;
+        p.on_ground = true;
+        for _ in 0..5 {
+            p.vel = Vec3::new(-7.2, -0.4, 1.0);
+            move_body(&mut p, 0.1, true, wall);
+            assert!((p.pos.x - (1.0 + W)).abs() < 1e-5);
+            assert_eq!(p.pos.y, 1.0);
+            assert!(p.on_ground);
+        }
+        assert!(p.pos.z > 0.9);
+    }
+
+    #[test]
+    fn respawn_clears_transient_motion_not_inventory_selection() {
+        let mut p = player(2.0);
+        p.hot_idx = 6;
+        p.last_fall_speed = 40.0;
+        p.on_ground = true;
+        p.in_liquid = true;
+        p.jump_buffer_t = JUMP_BUFFER;
+        p.coyote_t = COYOTE_TIME;
+        p.respawn_at(Vec3::ZERO);
+        assert!(!p.in_liquid && !p.on_ground);
+        assert_eq!(p.last_fall_speed + p.coyote_t + p.jump_buffer_t, 0.0);
+        assert_eq!(p.hot_idx, 6);
+    }
+
+    #[test]
+    fn wheel_handles_idle_frames_pixel_units_and_multiple_notches() {
+        let keys = ButtonInput::default();
+        let mut scroll = default();
+        let mut select = |unit, y| {
+            let wheel = AccumulatedMouseScroll {
+                unit,
+                delta: Vec2::new(0.0, y),
+            };
+            hotbar_selection(-1, &keys, &wheel, None, &mut scroll).map(|s| s.0)
+        };
+        assert_eq!(select(MouseScrollUnit::Pixel, 40.0), None);
+        assert_eq!(select(MouseScrollUnit::Line, 0.0), None);
+        assert_eq!(select(MouseScrollUnit::Pixel, 60.0), Some(0));
+        assert_eq!(select(MouseScrollUnit::Line, -2.0), Some(7));
+        assert_eq!(select(MouseScrollUnit::Line, 3.0), Some(2));
+        assert_eq!(select(MouseScrollUnit::Line, f32::NAN), None);
+    }
+
+    #[test]
+    fn laser_shortcut_wins_over_digit_queue_and_scroll() {
+        let mut hi = HorizonInputState::default();
+        hi.hotbar.push(1);
+        hi.hotbar.push(9);
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::Digit0);
+        let wheel = AccumulatedMouseScroll {
+            delta: Vec2::Y,
+            ..default()
+        };
+        assert_eq!(
+            hotbar_selection(3, &keys, &wheel, Some(&mut hi), &mut default()),
+            Some((-1, 0.35))
+        );
+        assert!(hi.hotbar.is_empty());
+    }
+
+    #[test]
+    fn yaw_does_not_pull_vertical_aim_away_from_feet() {
+        let mut p = player(1.0);
+        turn_player(&mut p, 0.0, 2.0);
+        for _ in 0..100 {
+            turn_player(&mut p, 0.3, 0.0);
+        }
+        assert!(p.yaw.abs() <= std::f32::consts::PI);
+        assert!(p.look_dir().distance(-Vec3::Y) < 1e-5);
+        assert_eq!(stick_axis([0.1, 0.1], 0.18), Vec2::ZERO);
+        assert!((stick_axis([0.6, 0.0], 0.2).x - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cockpit_console_and_radial_discard_ground_edges_and_keep_saved_selection() {
+        let mut app = App::new();
+        app.init_resource::<HorizonInputState>()
+            .init_resource::<HorizonConsoleUi>()
+            .init_resource::<PlayerCameraMode>()
+            .init_resource::<FlightMode>()
+            .init_resource::<UiState>()
+            .add_systems(Update, suspend_controls.run_if(not(ground_controls_active)));
+        let entity = app.world_mut().spawn(player(4.0)).id();
+        for (mode, console, wheel, active) in [
+            (FlightMode::Planet, false, false, true),
+            (FlightMode::Planet, true, false, false),
+            (FlightMode::Planet, false, true, false),
+            (FlightMode::Seated, false, false, false),
+            (FlightMode::Space, false, false, false),
+        ] {
+            *app.world_mut().resource_mut::<FlightMode>() = mode;
+            app.world_mut().resource_mut::<HorizonConsoleUi>().open = console;
+            let mut hi = app.world_mut().resource_mut::<HorizonInputState>();
+            hi.radial.open = wheel;
+            hi.hotbar.push(3);
+            hi.place_clicks.press();
+            let mut p = app.world_mut().get_mut::<Player>(entity).unwrap();
+            p.hot_idx = 5;
+            p.jump_buffer_t = JUMP_BUFFER;
+            p.vel.y = -9.0;
+            app.update();
+            let hi = app.world().resource::<HorizonInputState>();
+            let p = app.world().get::<Player>(entity).unwrap();
+            assert_eq!(hi.hotbar.is_empty(), !active);
+            assert_eq!(hi.place_clicks.count() != 0, active);
+            assert_eq!(p.jump_buffer_t > 0.0, active);
+            assert_eq!(p.hot_idx, 5);
+            assert_eq!(p.vel.y, -9.0);
+        }
+    }
+
+    #[test]
+    fn blueprint_paste_does_not_switch_perspective() {
+        let mut app = App::new();
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::ControlRight);
+        keys.press(KeyCode::KeyV);
+        app.insert_resource(keys)
+            .init_resource::<PlayerCameraMode>()
+            .add_systems(Update, camera_toggle_system);
+        app.update();
+        assert!(!app.world().resource::<PlayerCameraMode>().third_person);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::ControlRight);
+        app.update();
+        assert!(app.world().resource::<PlayerCameraMode>().third_person);
     }
 }
 

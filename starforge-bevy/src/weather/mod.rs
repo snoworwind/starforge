@@ -14,12 +14,13 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::ecs::system::SystemParam;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::light::NotShadowCaster;
 use bevy::mesh::MeshVertexBufferLayoutRef;
-use bevy::pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin};
+use bevy::pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin, MeshPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    AsBindGroup, Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
-    TextureDimension, TextureFormat,
+    AsBindGroup, CompareFunction, Extent3d, RenderPipelineDescriptor, ShaderType,
+    SpecializedMeshPipelineError, TextureDimension, TextureFormat,
 };
 use bevy::shader::ShaderRef;
 
@@ -39,10 +40,9 @@ const DENSITY_W: u32 = 192;
 const DENSITY_H: u32 = 32;
 const DENSITY_D: u32 = 192;
 
-/// Wind drift in UV units per second. The density texture wraps (Repeat), so
-/// a full box-wide drift takes about 4 minutes — slow enough to read as
-/// weather rather than a scrolling texture.
-const WIND_UV_PER_SEC: f32 = 0.0042;
+/// World-space speed, independent of the texture period. The old 0.0042 UV/s
+/// became ~69 m/s when the texture width was expanded to 16 km.
+const WIND_METERS_PER_SEC: Vec2 = Vec2::new(9.0, 1.35);
 
 /// Runtime controls exposed by the in-game cloud tuning panel. The legacy
 /// half-resolution render target is gone (native volumetric fog renders at
@@ -102,7 +102,7 @@ pub struct CloudShellUniform {
     pub center_radius: Vec4,
     /// x/y = cloud bottom/top radius, z = texture world period, w = elapsed time.
     pub shell: Vec4,
-    /// xyz = direction toward sun, w = direct intensity.
+    /// xyz = direction toward sun, w = incident illuminance in lux.
     pub sun: Vec4,
     /// rgb = sun color, w = ambient intensity.
     pub sun_color: Vec4,
@@ -138,6 +138,12 @@ impl Material for CloudShellMaterial {
         AlphaMode::Premultiplied
     }
 
+    fn depth_bias(&self) -> f32 {
+        // Transparent sort uses the mesh center, which is below the camera
+        // even when the visible cloud deck is overhead. Draw behind local FX.
+        -20_000.0
+    }
+
     fn enable_prepass() -> bool {
         false
     }
@@ -150,9 +156,18 @@ impl Material for CloudShellMaterial {
         _pipeline: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         _layout: &MeshVertexBufferLayoutRef,
-        _key: MaterialPipelineKey<Self>,
+        key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
         descriptor.primitive.cull_mode = None;
+        // Opaque geometry can be *inside* the volume. Compare against the
+        // prepass along the ray instead of rejecting the distant proxy sphere.
+        // Without depth prepass retain the conservative hardware depth test.
+        if key.mesh_key.contains(MeshPipelineKey::DEPTH_PREPASS)
+            && let Some(depth) = &mut descriptor.depth_stencil
+        {
+            depth.depth_compare = Some(CompareFunction::Always);
+            depth.depth_write_enabled = Some(false);
+        }
         Ok(())
     }
 }
@@ -166,6 +181,7 @@ pub struct WeatherParticle {
     speed: f32,
     index: u32,
     generation: u32,
+    floor: f32,
 }
 
 #[derive(Component)]
@@ -177,8 +193,10 @@ pub struct SpaceCloud {
 
 #[derive(Resource, Default)]
 pub struct ClimateRuntime {
-    fingerprint: Option<(u64, u32, &'static str, bool, bool)>,
+    fingerprint: Option<(u64, u32, &'static str, bool)>,
     elapsed: f32,
+    wind: Vec2,
+    cloud_active: bool,
     density: Option<Handle<Image>>,
     material: Option<Handle<CloudShellMaterial>>,
     volume: Option<Entity>,
@@ -203,7 +221,10 @@ impl ClimateRuntime {
         }
         self.fingerprint = None;
         self.elapsed = 0.0;
+        self.wind = Vec2::ZERO;
+        self.cloud_active = false;
         self.volume = None;
+        self.density_stats = DensityStats::default();
     }
 }
 
@@ -330,14 +351,40 @@ fn precipitation_active(biome: &str, storm: crate::storms::StormKind) -> bool {
     }
 }
 
-fn particle_position(world: &World, player: Vec3, index: u32, generation: u32) -> Vec3 {
+/// Fade the same weather signal into ground illumination and cloud coverage.
+/// The sandstorm system owns its own fog, and aurora/meteors need clear sky.
+pub(crate) fn storm_cover(storm: Option<&crate::storms::StormState>, altitude: f32) -> f32 {
+    let Some(storm) = storm.filter(|s| s.kind == crate::storms::StormKind::Lightning) else {
+        return 0.0;
+    };
+    storm.intensity.clamp(0.0, 1.0)
+        * smoothstep(0.0, 4.0, storm.remaining)
+        * (1.0 - smoothstep(CLOUD_BOTTOM, CLOUD_TOP, altitude))
+}
+
+const WEATHER_RADIUS: f32 = 28.0;
+
+fn particle_position(
+    world: &World,
+    player: Vec3,
+    index: u32,
+    generation: u32,
+    initial: bool,
+) -> (Vec3, f32) {
     let mut rng = crate::rng::Rng::new(
         world.seed ^ index.wrapping_mul(0x9E37_79B9) ^ generation.wrapping_mul(0x85EB_CA6B),
     );
-    let x = player.x + (rng.next() - 0.5) * 90.0;
-    let z = player.z + (rng.next() - 0.5) * 90.0;
-    let floor = world.g.height_at(x.floor(), z.floor()) as f32 + 1.0;
-    Vec3::new(x, floor.max(player.y - 4.0) + 20.0 + rng.next() * 22.0, z)
+    let x = player.x + (rng.next() - 0.5) * WEATHER_RADIUS * 2.0;
+    let z = player.z + (rng.next() - 0.5) * WEATHER_RADIUS * 2.0;
+    // Drops fall in a fixed column. Sample once per lifetime instead of
+    // evaluating terrain noise every frame; loaded roofs and water count too.
+    let floor = (world.top_at(x.floor() as i32, z.floor() as i32) as f32 + 1.0).max(player.y - 8.0);
+    let height = if initial {
+        rng.next() * 24.0
+    } else {
+        18.0 + rng.next() * 9.0
+    };
+    (Vec3::new(x, floor + height, z), floor)
 }
 
 #[derive(SystemParam)]
@@ -348,18 +395,60 @@ pub struct ClimateAssets<'w> {
     cloud_materials: ResMut<'w, Assets<CloudShellMaterial>>,
 }
 
-/// Cloud shader inputs from the shared celestial snapshot: direction toward
-/// the sun, normalized energy and linear color.
-fn cloud_sun(light: &CelestialLighting) -> (Vec3, f32, Vec3) {
-    (
-        light.to_sun_direction,
-        light.cloud_energy(),
-        Vec3::new(
-            light.sun_color.red,
-            light.sun_color.green,
-            light.sun_color.blue,
+/// One uniform path for spawn, re-entry and ongoing tuning.
+fn cloud_uniform(
+    frame: &VisualFrame,
+    light: &CelestialLighting,
+    clear: Color,
+    tuning: &CloudTuning,
+    debug: CloudDebugMode,
+    runtime: &ClimateRuntime,
+    overcast: f32,
+) -> CloudShellUniform {
+    let sky = clear.to_linear();
+    let color = light.sun_color;
+    let coverage = tuning.coverage.clamp(0.0, 1.0);
+    let density =
+        tuning.density.clamp(0.0, 1.0) * (1.0 - crate::planet_scale::space_fade(frame.eye.y));
+    // The shader integrates incident light in lux and applies view.exposure
+    // once, as Bevy's atmosphere does. Sky tint is already in linear space.
+    let sunlight = light.cloud_energy() * 120_000.0;
+    let fill = (light.ambient_brightness / 72.0).clamp(0.0, 2.0);
+    let sky_light = Vec3::new(sky.red, sky.green, sky.blue) * (0.11 * sunlight + 850.0)
+        + Vec3::new(0.45, 0.60, 1.0) * 5.0;
+    CloudShellUniform {
+        center_radius: frame.planet.center.extend(frame.planet.radius),
+        shell: Vec4::new(
+            frame.planet.radius + CLOUD_BOTTOM,
+            frame.planet.radius + CLOUD_TOP,
+            CLOUD_WIDTH,
+            runtime.elapsed,
         ),
-    )
+        sun: light.to_sun_direction.extend(sunlight),
+        sun_color: Vec4::new(color.red, color.green, color.blue, fill),
+        ambient: sky_light.extend(0.018),
+        quality: Vec4::new(
+            coverage + (1.0 - coverage) * coverage * overcast,
+            density,
+            tuning.raymarch_steps.clamp(4, 64) as f32,
+            0.68,
+        ),
+        wind: Vec4::new(runtime.wind.x, runtime.wind.y, 0.0, 0.0),
+        debug: Vec4::new(debug.shader_mode() as f32, 1.0, 0.0, 0.0),
+    }
+}
+
+fn local_clouds_visible(
+    enabled: bool,
+    mode: FlightMode,
+    density: f32,
+    altitude: f32,
+    debug: CloudDebugMode,
+) -> bool {
+    enabled
+        && mode.ground_scene()
+        && (debug != CloudDebugMode::Off
+            || (density > 0.0 && crate::planet_scale::space_fade(altitude) < 1.0))
 }
 
 /// A02 consumer: the cloud shell reads the shared camera/planet snapshot and
@@ -382,237 +471,127 @@ pub fn climate_system(
     mut runtime: ResMut<ClimateRuntime>,
     mut commands: Commands,
     mut assets: ClimateAssets,
-    mut volume_clouds: Query<
-        (Entity, &mut Transform, &mut Visibility),
-        (With<CloudVolume>, Without<WeatherParticle>),
-    >,
-    mut particles: Query<
-        (
-            Entity,
-            &mut WeatherParticle,
-            &mut Transform,
-            &mut Visibility,
-        ),
-        Without<CloudVolume>,
-    >,
+    volume_clouds: Query<Entity, With<CloudVolume>>,
+    mut particles: Query<(Entity, &mut WeatherParticle, &mut Transform)>,
 ) {
     let show_weather = quality.weather.effective
         && matches!(*mode, FlightMode::Planet | FlightMode::Seated)
         && precipitation_active(world.biome().key, storm.kind);
-    // Fingerprint the *effective* flags so a capability downgrade despawns the
-    // previous climate assets instead of leaving a half-updated scene.
+    // Only cloud capability affects the expensive density field. Toggling
+    // precipitation must not rebuild a million voxels or reset the wind.
     let fingerprint = (
         epoch.0,
         world.seed,
         world.biome().key,
         quality.clouds.effective,
-        quality.weather.effective,
     );
-    if runtime.fingerprint != Some(fingerprint) {
-        for (entity, _, _, _) in &particles {
+    let reset = runtime.fingerprint != Some(fingerprint);
+    if reset {
+        for (entity, _, _) in &particles {
             commands.entity(entity).despawn();
         }
-        for (entity, _, _) in &volume_clouds {
+        for entity in &volume_clouds {
             commands.entity(entity).despawn();
         }
+        runtime.release_after_world(&mut assets.images, &mut assets.cloud_materials);
         runtime.fingerprint = Some(fingerprint);
-        runtime.elapsed = 0.0;
-        runtime.density = None;
-        runtime.material = None;
-        runtime.volume = None;
-        runtime.density_stats = DensityStats::default();
-
-        if quality.clouds.effective {
-            let (density_image, stats) = make_cloud_density_texture(world.seed, world.biome().key);
-            let density = assets.images.add(density_image);
-            runtime.density_stats = stats;
-            let (sun_direction, sun_energy, sun_color) = cloud_sun(&light);
-            let sky = clear.0.to_linear();
-            let material = assets.cloud_materials.add(CloudShellMaterial {
-                params: CloudShellUniform {
-                    center_radius: frame.planet.center.extend(frame.planet.radius),
-                    shell: Vec4::new(
-                        frame.planet.radius + CLOUD_BOTTOM,
-                        frame.planet.radius + CLOUD_TOP,
-                        CLOUD_WIDTH,
-                        0.0,
-                    ),
-                    sun: sun_direction.extend(sun_energy),
-                    sun_color: sun_color.extend(0.55),
-                    ambient: Vec4::new(sky.red, sky.green, sky.blue, 0.018),
-                    quality: Vec4::new(
-                        tuning.coverage,
-                        tuning.density,
-                        tuning.raymarch_steps as f32,
-                        0.72,
-                    ),
-                    wind: Vec4::ZERO,
-                    debug: Vec4::new(debug.mode.shader_mode() as f32, 1.0, 0.0, 0.0),
-                },
-                density: density.clone(),
-            });
-            let volume = spawn_cloud_volume(&mut commands, &mut assets.meshes, &material, &frame);
-            runtime.density = Some(density);
-            runtime.material = Some(material);
-            runtime.volume = Some(volume);
-        }
-
-        if quality.weather.effective {
-            let def = weather_def(world.biome().key);
-            let mesh = assets
-                .meshes
-                .add(Cuboid::new(def.size.x, def.size.y, def.size.z));
-            let material = assets.standard_materials.add(StandardMaterial {
-                base_color: def.color,
-                emissive: def.color.to_linear() * 0.12,
-                unlit: true,
-                alpha_mode: AlphaMode::Blend,
-                cull_mode: None,
-                ..default()
-            });
-            for index in 0..def.count {
-                commands.spawn((
-                    Mesh3d(mesh.clone()),
-                    MeshMaterial3d(material.clone()),
-                    Transform::from_translation(particle_position(&world, frame.eye, index, 0)),
-                    WeatherParticle {
-                        speed: def.speed,
-                        index,
-                        generation: 0,
-                    },
-                    if show_weather {
-                        Visibility::Visible
-                    } else {
-                        Visibility::Hidden
-                    },
-                    crate::InGame,
-                ));
-            }
-        }
-        return;
     }
 
     let dt = time.delta_secs();
     runtime.elapsed += dt;
-    let show_clouds = quality.clouds.effective && mode.ground_scene();
-
-    if mode.ground_scene() && runtime.volume.is_none() && quality.clouds.effective {
-        let density = match runtime.density.clone() {
-            Some(d) => d,
-            None => {
-                let (image, stats) = make_cloud_density_texture(world.seed, world.biome().key);
-                runtime.density_stats = stats;
-                let d = assets.images.add(image);
-                runtime.density = Some(d.clone());
-                d
-            }
-        };
-        let (sun_direction, sun_energy, sun_color) = cloud_sun(&light);
-        let sky = clear.0.to_linear();
-        let material = assets.cloud_materials.add(CloudShellMaterial {
-            params: CloudShellUniform {
-                center_radius: frame.planet.center.extend(frame.planet.radius),
-                shell: Vec4::new(
-                    frame.planet.radius + CLOUD_BOTTOM,
-                    frame.planet.radius + CLOUD_TOP,
-                    CLOUD_WIDTH,
-                    runtime.elapsed,
-                ),
-                sun: sun_direction.extend(sun_energy),
-                sun_color: sun_color.extend(0.55),
-                ambient: Vec4::new(sky.red, sky.green, sky.blue, 0.018),
-                quality: Vec4::new(
-                    tuning.coverage,
-                    tuning.density,
-                    tuning.raymarch_steps as f32,
-                    0.72,
-                ),
-                wind: Vec4::ZERO,
-                debug: Vec4::new(debug.mode.shader_mode() as f32, 1.0, 0.0, 0.0),
-            },
-            density,
-        });
-        runtime.volume = Some(spawn_cloud_volume(
-            &mut commands,
-            &mut assets.meshes,
-            &material,
-            &frame,
-        ));
-        runtime.material = Some(material);
-    }
-
-    // Wind: scroll the repeating density texture in UV space. The texture is
-    // toroidal, so the drift wraps around seamlessly.
-    let wind = Vec3::new(
-        runtime.elapsed * WIND_UV_PER_SEC,
-        0.0,
-        runtime.elapsed * WIND_UV_PER_SEC * 0.15,
+    let overcast = storm_cover(quality.weather.effective.then_some(&*storm), frame.eye.y);
+    let drift = runtime.wind + WIND_METERS_PER_SEC * (dt * (1.0 + overcast) / CLOUD_WIDTH);
+    runtime.wind = drift - drift.floor();
+    let show_clouds = local_clouds_visible(
+        quality.clouds.effective,
+        *mode,
+        tuning.density,
+        frame.eye.y,
+        debug.mode,
     );
-    let sky = clear.0.to_linear();
-    let (sun_direction, sun_energy, sun_color) = cloud_sun(&light);
-    if let Some(mut material) = runtime
-        .material
-        .as_ref()
-        .and_then(|handle| assets.cloud_materials.get_mut(handle))
-    {
-        let high_altitude_fade = 1.0
-            - crate::planet_scale::smoothstep(
-                crate::planet_scale::PLANET_SCALE.sky_space_fade_start,
-                crate::planet_scale::PLANET_SCALE.sky_space_fade_end,
-                frame.eye.y,
-            );
-        material.params.center_radius = frame.planet.center.extend(frame.planet.radius);
-        material.params.shell = Vec4::new(
-            frame.planet.radius + CLOUD_BOTTOM,
-            frame.planet.radius + CLOUD_TOP,
-            CLOUD_WIDTH,
-            runtime.elapsed,
+    runtime.cloud_active = show_clouds;
+    if show_clouds {
+        let params = cloud_uniform(
+            &frame, &light, clear.0, &tuning, debug.mode, &runtime, overcast,
         );
-        material.params.sun = sun_direction.extend(sun_energy);
-        material.params.sun_color = sun_color.extend(0.55);
-        material.params.ambient = Vec4::new(sky.red, sky.green, sky.blue, 0.018);
-        material.params.quality = Vec4::new(
-            tuning.coverage.clamp(0.0, 1.0),
-            tuning.density.clamp(0.0, 1.0) * high_altitude_fade,
-            tuning.raymarch_steps.clamp(4, 64) as f32,
-            0.72,
-        );
-        material.params.wind = wind.extend(0.0);
-        // E01: the debug view is read from the uniform every frame so a switch
-        // does not rebuild the material or the density asset.
-        material.params.debug = Vec4::new(debug.mode.shader_mode() as f32, 1.0, 0.0, 0.0);
-    }
-    for (entity, mut transform, mut visibility) in &mut volume_clouds {
-        if runtime.volume != Some(entity) {
-            continue;
-        }
-        transform.translation = frame.planet.center;
-        *visibility = if show_clouds {
-            Visibility::Visible
+        if let Some(handle) = &runtime.material {
+            if let Some(mut material) = assets.cloud_materials.get_mut(handle) {
+                material.params = params;
+            }
         } else {
-            Visibility::Hidden
-        };
-    }
-
-    for (_, mut particle, mut transform, mut visibility) in &mut particles {
-        *visibility = if show_weather {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-        if !show_weather {
-            continue;
+            let (image, stats) = make_cloud_density_texture(world.seed, world.biome().key);
+            let density = assets.images.add(image);
+            let material = assets.cloud_materials.add(CloudShellMaterial {
+                params,
+                density: density.clone(),
+            });
+            runtime.volume = Some(spawn_cloud_volume(
+                &mut commands,
+                &mut assets.meshes,
+                &material,
+                &frame,
+            ));
+            runtime.material = Some(material);
+            runtime.density = Some(density);
+            runtime.density_stats = stats;
         }
+    }
+    // No pool, visibility writes or terrain lookups during clear weather.
+    if !show_weather {
+        if !reset {
+            for (entity, _, _) in &particles {
+                commands.entity(entity).despawn();
+            }
+        }
+        return;
+    }
+    if reset || particles.is_empty() {
+        let def = weather_def(world.biome().key);
+        let mesh = assets
+            .meshes
+            .add(Cuboid::new(def.size.x, def.size.y, def.size.z));
+        let material = assets.standard_materials.add(StandardMaterial {
+            base_color: def.color,
+            unlit: true,
+            alpha_mode: AlphaMode::Blend,
+            ..default()
+        });
+        for index in 0..def.count {
+            let (position, floor) = particle_position(&world, frame.eye, index, 0, true);
+            let speed = def.speed * (0.85 + 0.3 * hash01(index as i32, 0, 0, world.seed, 1));
+            commands.spawn((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(material.clone()),
+                Transform::from_translation(position),
+                WeatherParticle {
+                    speed,
+                    index,
+                    generation: 0,
+                    floor,
+                },
+                NotShadowCaster,
+                crate::InGame,
+            ));
+        }
+        return;
+    }
+    for (_, mut particle, mut transform) in &mut particles {
         transform.translation.y -= particle.speed * dt;
-        let floor = world.g.height_at(
-            transform.translation.x.floor(),
-            transform.translation.z.floor(),
-        ) as f32
-            + 1.0;
-        if transform.translation.y < floor {
+        let moved = (transform.translation.xz() - frame.eye.xz())
+            .abs()
+            .max_element()
+            > WEATHER_RADIUS + 4.0;
+        if moved || transform.translation.y < particle.floor {
             particle.generation = particle.generation.wrapping_add(1);
-            transform.translation =
-                particle_position(&world, frame.eye, particle.index, particle.generation);
+            let (position, floor) = particle_position(
+                &world,
+                frame.eye,
+                particle.index,
+                particle.generation,
+                moved,
+            );
+            transform.translation = position;
+            particle.floor = floor;
         }
     }
 }
@@ -633,16 +612,19 @@ pub fn collect_cloud_diagnostics(
     let shell_outer = crate::planet_scale::PLANET_SCALE.cloud_top;
     let inner_radius = frame.planet.radius + shell_inner;
     let outer_radius = frame.planet.radius + shell_outer;
-    let center_ray = shell_intervals(
+    let center_ray = diag::visible_intervals(
         frame.eye,
         frame.forward,
         frame.planet.center,
+        frame.planet.radius,
         inner_radius,
         outer_radius,
+        None,
     );
     let effective = runtime
         .material
         .as_ref()
+        .filter(|_| runtime.cloud_active)
         .and_then(|handle| materials.get(handle))
         .map(|material| {
             (
@@ -654,10 +636,10 @@ pub fn collect_cloud_diagnostics(
     let (coverage_effective, density_effective, steps_effective) = effective.unwrap_or_default();
 
     diagnostics.cloud_active = effective.is_some();
-    diagnostics.biome = world
-        .as_deref()
-        .map(|world| world.biome().key.to_string())
-        .unwrap_or_default();
+    let biome = world.as_deref().map_or("", |world| world.biome().key);
+    if diagnostics.biome != biome {
+        biome.clone_into(&mut diagnostics.biome);
+    }
     diagnostics.world_seed = world.as_deref().map(|world| world.seed).unwrap_or(0);
     diagnostics.coverage_requested = tuning.coverage;
     diagnostics.density_requested = tuning.density;
@@ -672,14 +654,16 @@ pub fn collect_cloud_diagnostics(
     diagnostics.shell_outer_altitude = shell_outer;
     diagnostics.center_ray = center_ray;
     diagnostics.density_stats = runtime.density_stats;
-    diagnostics.debug_mode = debug.mode.key().to_string();
-    diagnostics.notes = vec![
-        "density stats are computed once, when the 3D texture is built".to_string(),
-        "the single-interval shader drops `far` when the ray crosses the cloud bottom; E04 decides whether to march it"
-            .to_string(),
-        "cloud_render_width/height are legacy save fields and do not resize any render target (R061)"
-            .to_string(),
-    ];
+    if diagnostics.debug_mode != debug.mode.key() {
+        debug.mode.key().clone_into(&mut diagnostics.debug_mode);
+    }
+    if diagnostics.notes.is_empty() {
+        diagnostics.notes = vec![
+            "density stats are computed once, when the 3D texture is built".to_string(),
+            "near and far share one budget; the CPU ray includes planet occlusion but not GPU scene depth".to_string(),
+            "cloud_render_width/height are legacy save fields and do not resize any render target (R061)".to_string(),
+        ];
+    }
 }
 
 fn spawn_cloud_volume(
@@ -692,9 +676,11 @@ fn spawn_cloud_volume(
         .spawn((
             Mesh3d(
                 meshes.add(
-                    Sphere::new(frame.planet.radius + CLOUD_TOP + 16.0)
+                    // Keep the inscribed facets outside the analytic shell;
+                    // ico(5) lost ~100 m at this radius on high-altitude views.
+                    Sphere::new(frame.planet.radius + CLOUD_TOP + FACE_CULL_MARGIN)
                         .mesh()
-                        .ico(5)
+                        .ico(24)
                         .expect("cloud shell sphere"),
                 ),
             ),
@@ -709,11 +695,35 @@ fn spawn_cloud_volume(
 }
 
 fn sync_cloud_visual_frame(
+    mode: Res<FlightMode>,
     frame: Res<crate::planet_scale::PlanetVisualFrame>,
     runtime: Res<ClimateRuntime>,
     mut materials: ResMut<Assets<CloudShellMaterial>>,
-    mut clouds: Query<(Entity, &mut Transform), With<CloudVolume>>,
+    mut clouds: Query<(&mut Transform, &mut Visibility), With<CloudVolume>>,
 ) {
+    let Some(volume) = runtime.volume else {
+        return;
+    };
+    let Ok((mut transform, mut visibility)) = clouds.get_mut(volume) else {
+        return;
+    };
+    // Flight mode can change after CommonWeather. Never submit a local
+    // shell in orbital coordinates, even on the hand-off frame.
+    let show = runtime.cloud_active && mode.ground_scene();
+    let wanted = if show {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+    if *visibility != wanted {
+        *visibility = wanted;
+    }
+    if !show {
+        return;
+    }
+    if transform.translation != frame.center {
+        transform.translation = frame.center;
+    }
     if let Some(mut material) = runtime
         .material
         .as_ref()
@@ -722,11 +732,6 @@ fn sync_cloud_visual_frame(
         material.params.center_radius = frame.center.extend(frame.radius);
         material.params.shell.x = frame.radius + CLOUD_BOTTOM;
         material.params.shell.y = frame.radius + CLOUD_TOP;
-    }
-    for (entity, mut transform) in &mut clouds {
-        if runtime.volume == Some(entity) {
-            transform.translation = frame.center;
-        }
     }
 }
 
@@ -757,22 +762,36 @@ fn make_cloud_density_texture(seed: u32, biome: &str) -> (Image, DensityStats) {
         });
     let threshold = cloud_threshold(biome);
     let mut bytes = vec![0u8; (DENSITY_W * DENSITY_H * DENSITY_D) as usize];
+    let mut coverage = [0.0; DENSITY_W as usize];
     for z in 0..DENSITY_D {
         let pz = z as f32 / DENSITY_D as f32;
+        // One coverage lookup per column, not one per voxel. Larger connected
+        // groups drive silhouette; the 3D field only carves their edges.
+        for x in 0..DENSITY_W {
+            let p = Vec2::new(x as f32 / DENSITY_W as f32, pz);
+            let cover = worley_fbm2_periodic(p * 22.0, 22.0, biome_seed ^ 0x51A7);
+            coverage[x as usize] = smoothstep(threshold, (threshold + 0.22).min(0.95), cover);
+        }
         for y in 0..DENSITY_H {
             let py = y as f32 / (DENSITY_H - 1) as f32;
             // vertical profile: soft bottom/top, densest mid band
             let profile = smoothstep(0.0, 0.28, py) * (1.0 - smoothstep(0.58, 0.92, py));
+            if profile == 0.0 {
+                continue;
+            }
             for x in 0..DENSITY_W {
                 let px = x as f32 / DENSITY_W as f32;
-                // Preserve roughly the old cloud-system world size after the
-                // field grew from 1.1 km to 16 km.
-                let cover =
-                    worley_fbm2_periodic(Vec2::new(px, pz) * 60.0, 60.0, biome_seed ^ 0x51A7);
-                let cover = smoothstep(threshold, (threshold + 0.22).min(0.95), cover);
-                // 3D detail erosion
-                let detail =
-                    worley_fbm3_periodic(Vec3::new(px, py, pz) * 90.0, 90.0, biome_seed ^ 0xC011);
+                let cover = coverage[x as usize];
+                if cover == 0.0 {
+                    continue;
+                }
+                // A 360 m deck cannot resolve ninety cells vertically. Keep
+                // erosion coherent between layers rather than aliasing noise.
+                let detail = worley_fbm3_periodic(
+                    Vec3::new(px * 44.0, py * 2.0, pz * 44.0),
+                    44.0,
+                    biome_seed ^ 0xC011,
+                );
                 let detail = smoothstep(0.42, 0.78, detail);
                 let density = (cover * (0.30 + 0.70 * detail) * profile).clamp(0.0, 1.0);
                 let at = ((z * DENSITY_H + y) * DENSITY_W + x) as usize;
@@ -836,10 +855,10 @@ fn worley2_periodic(p: Vec2, period: f32, seed: u32) -> f32 {
             let fy = cy as f32 + hash01(cx, cy, 0, seed, 1);
             let ddx = circular_dist(fx, p.x, period);
             let ddy = circular_dist(fy, p.y, period);
-            distance = distance.min((ddx * ddx + ddy * ddy).sqrt());
+            distance = distance.min(ddx * ddx + ddy * ddy);
         }
     }
-    1.0 - (distance / std::f32::consts::SQRT_2).clamp(0.0, 1.0)
+    1.0 - (distance.sqrt() / std::f32::consts::SQRT_2).clamp(0.0, 1.0)
 }
 
 fn worley3_periodic(p: Vec3, period: f32, seed: u32) -> f32 {
@@ -858,11 +877,11 @@ fn worley3_periodic(p: Vec3, period: f32, seed: u32) -> f32 {
                 let ddx = circular_dist(fx, p.x, period);
                 let ddy = circular_dist(fy, p.y, period);
                 let ddz = circular_dist(fz, p.z, period);
-                distance = distance.min((ddx * ddx + ddy * ddy + ddz * ddz).sqrt());
+                distance = distance.min(ddx * ddx + ddy * ddy + ddz * ddz);
             }
         }
     }
-    1.0 - (distance / 1.732_050_8).clamp(0.0, 1.0)
+    1.0 - (distance.sqrt() / 1.732_050_8).clamp(0.0, 1.0)
 }
 
 fn worley_fbm2_periodic(p: Vec2, base_period: f32, seed: u32) -> f32 {
@@ -993,13 +1012,11 @@ pub fn space_cloud_system(
         if scene.galaxy_seed == crate::data::HOME_GALAXY_SEED && planet.def.id == 0 {
             continue;
         }
-        let have: Vec<u8> = existing
-            .iter()
-            .filter(|(_, cloud)| cloud.planet == planet.entity)
-            .map(|(_, cloud)| cloud.layer)
-            .collect();
         for layer in 0..2u8 {
-            if have.contains(&layer) {
+            if existing
+                .iter()
+                .any(|(_, cloud)| cloud.planet == planet.entity && cloud.layer == layer)
+            {
                 continue;
             }
             // 双层云壳：内层较密、外层稀薄，不同转速形成视差
@@ -1030,6 +1047,7 @@ pub fn space_cloud_system(
                 .spawn((
                     Mesh3d(meshes.add(Sphere::new(planet.def.radius * radius_k))),
                     MeshMaterial3d(material),
+                    NotShadowCaster,
                     Transform::from_rotation(Quat::from_rotation_y(
                         planet.def.id as f32 * 1.7 + layer as f32 * 2.4,
                     )),
@@ -1074,7 +1092,9 @@ impl Plugin for WeatherPlugin {
             .add_systems(
                 Update,
                 // 与 JS 原版一致：云壳独立于地面天气链，逐一注册
-                space_cloud_system.run_if(in_state(crate::schedule::GameState::Playing)),
+                space_cloud_system
+                    .after(crate::schedule::GameSet::LateSpaceScene)
+                    .run_if(in_state(crate::schedule::GameState::Playing)),
             )
             .add_systems(
                 Update,
@@ -1098,6 +1118,139 @@ impl Plugin for WeatherPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_visibility_respects_downgrade_altitude_and_debug_views() {
+        let ceiling = crate::planet_scale::PLANET_SCALE.sky_space_fade_end;
+        for mode in [
+            FlightMode::Planet,
+            FlightMode::Seated,
+            FlightMode::Atmo,
+            FlightMode::AtmoLand,
+        ] {
+            assert!(local_clouds_visible(
+                true,
+                mode,
+                0.1,
+                CLOUD_TOP,
+                CloudDebugMode::Off
+            ));
+            assert!(!local_clouds_visible(
+                true,
+                mode,
+                0.1,
+                ceiling,
+                CloudDebugMode::Off
+            ));
+            assert!(!local_clouds_visible(
+                true,
+                mode,
+                0.0,
+                CLOUD_TOP,
+                CloudDebugMode::Off
+            ));
+            assert!(local_clouds_visible(
+                true,
+                mode,
+                0.0,
+                CLOUD_TOP,
+                CloudDebugMode::Faces
+            ));
+            assert!(!local_clouds_visible(
+                false,
+                mode,
+                0.1,
+                CLOUD_TOP,
+                CloudDebugMode::Faces
+            ));
+        }
+        for mode in [FlightMode::Space, FlightMode::Warping, FlightMode::Station] {
+            assert!(!local_clouds_visible(
+                true,
+                mode,
+                1.0,
+                0.0,
+                CloudDebugMode::Interval
+            ));
+        }
+    }
+
+    #[test]
+    fn cloud_uniform_uses_both_wind_axes_lux_and_one_altitude_fade() {
+        let mut frame = VisualFrame::default();
+        let runtime = ClimateRuntime {
+            wind: Vec2::new(0.4, 0.15),
+            ..default()
+        };
+        let mut light = CelestialLighting::default();
+        let tuning = CloudTuning {
+            raymarch_steps: 128,
+            ..default()
+        };
+        let make = |frame: &VisualFrame, light: &CelestialLighting, overcast| {
+            cloud_uniform(
+                frame,
+                light,
+                Color::WHITE,
+                &tuning,
+                CloudDebugMode::Light,
+                &runtime,
+                overcast,
+            )
+        };
+        let clear = make(&frame, &light, 0.0);
+        assert_eq!(clear.wind.xy(), runtime.wind);
+        assert_eq!(clear.sun.truncate(), light.to_sun_direction);
+        assert_eq!(clear.sun.w, light.sun_illuminance_lux);
+        assert_eq!(clear.debug.x, 7.0);
+        assert_eq!(clear.quality.z, 64.0);
+        assert_eq!(clear.quality.y, tuning.density);
+        let stormy = make(&frame, &light, 1.0);
+        assert!(stormy.quality.x > clear.quality.x && stormy.quality.x <= 1.0);
+        frame.eye.y = crate::planet_scale::PLANET_SCALE.sky_space_fade_end;
+        light.sun_illuminance_lux = 0.0;
+        let night = make(&frame, &light, 0.0);
+        assert_eq!(night.sun.w, 0.0);
+        assert_eq!(night.quality.y, 0.0);
+    }
+
+    #[test]
+    fn storms_fade_below_the_cloud_top_and_before_the_event_ends() {
+        use crate::storms::{StormKind, StormState};
+        let mut storm = StormState {
+            kind: StormKind::Lightning,
+            intensity: 1.0,
+            remaining: 8.0,
+            ..default()
+        };
+        assert_eq!(storm_cover(None, 0.0), 0.0);
+        assert_eq!(storm_cover(Some(&storm), CLOUD_BOTTOM), 1.0);
+        assert_eq!(storm_cover(Some(&storm), CLOUD_TOP), 0.0);
+        storm.remaining = 2.0;
+        assert_eq!(storm_cover(Some(&storm), 0.0), 0.5);
+        storm.kind = StormKind::Sandstorm;
+        assert_eq!(storm_cover(Some(&storm), 0.0), 0.0);
+        assert!(precipitation_active("salt", storm.kind));
+        assert!(!precipitation_active("lush", storm.kind));
+    }
+
+    #[test]
+    fn precipitation_recycles_above_the_loaded_roof_in_its_column() {
+        let mut world = World::new(4242, "lush", 3);
+        let eye = Vec3::new(64.5, 35.0, -42.5);
+        let (drop, _) = particle_position(&world, eye, 10, 3, false);
+        let roof = crate::data::WORLD_H - 1;
+        world.set(
+            drop.x.floor() as i32,
+            roof,
+            drop.z.floor() as i32,
+            crate::data::ids::STONE,
+        );
+        let (next, floor) = particle_position(&world, eye, 10, 3, false);
+        assert_eq!(next.xz(), drop.xz());
+        assert_eq!(floor, (roof + 1) as f32);
+        assert!(next.y > floor);
+    }
 
     #[test]
     fn every_biome_has_weather_and_cloud_density() {

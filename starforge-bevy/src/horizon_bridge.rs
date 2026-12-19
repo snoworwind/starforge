@@ -2005,12 +2005,14 @@ impl Plugin for HorizonBridgePlugin {
             )
             .add_systems(
                 PreUpdate,
-                horizon_input_sync_system.run_if(in_state(crate::schedule::GameState::Playing)),
+                horizon_input_sync_system
+                    .after(bevy::input::InputSystems)
+                    .run_if(in_state(crate::schedule::GameState::Playing)),
             )
             .add_systems(
                 Update,
                 (
-                    horizon_perf_tick_system,
+                    horizon_perf_tick_system.before(crate::schedule::GameSet::GroundPlayer),
                     polytone_fluid_fog_system.after(crate::schedule::GameSet::CommonWeather),
                     crate::horizon_gameplay::horizon_gameplay_tick_system
                         .after(crate::schedule::GameSet::CommonWeather)

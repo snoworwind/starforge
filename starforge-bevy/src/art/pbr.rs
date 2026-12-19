@@ -11,13 +11,8 @@
 //!   scaled by the family strength (Bevy 0.19 has no normal-strength scalar).
 //! - **ORM**: `R = 255` (no baked occlusion on purpose, so vertex AO is not
 //!   doubled, R040), `G = roughness`, `B = metallic`.
-//! - **emission**: white mask of the bright texels; the actual HDR color and
-//!   tier scale stay on `StandardMaterial::emissive` so "ordinary surfaces do
-//!   not glow" is a data rule, not an art hope.
-//!
-//! The shipping terrain material currently consumes only the ORM atlas; normal
-//! maps require vertex tangents (C02) and emission wiring is D04/H04, so the
-//! other maps are produced and reviewed in the B04 courtyard first.
+//! - **emission**: bright texels only, with catalog tint and tier packed into
+//!   linear RGB. The material restores the HDR range after sampling.
 
 use bevy::image::{ImageFilterMode, ImageSampler};
 use bevy::prelude::*;
@@ -272,9 +267,12 @@ pub fn emission_tint(pbr: &SurfacePbr) -> Option<LinearRgba> {
 }
 
 fn luma(pixel: Pixel) -> f32 {
-    let r = srgb_to_linear(pixel[0] as f32 / 255.0);
-    let g = srgb_to_linear(pixel[1] as f32 / 255.0);
-    let b = srgb_to_linear(pixel[2] as f32 / 255.0);
+    static LINEAR: std::sync::LazyLock<[f32; 256]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)));
+    let lut = &*LINEAR;
+    let r = lut[pixel[0] as usize];
+    let g = lut[pixel[1] as usize];
+    let b = lut[pixel[2] as usize];
     r * 0.2126 + g * 0.7152 + b * 0.0722
 }
 
@@ -285,10 +283,11 @@ fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
 
 /// Tangent-space normal map for one 16×16 tile, derived from albedo relief.
 pub fn build_normal_map(tile: &[Pixel; 256], strength: f32) -> Vec<u8> {
+    let heights = tile.map(luma);
     let height = |x: i64, y: i64| -> f32 {
         let x = x.rem_euclid(16) as usize;
         let y = y.rem_euclid(16) as usize;
-        luma(tile[y * 16 + x])
+        heights[y * 16 + x]
     };
     let mut out = vec![0u8; 256 * 4];
     for y in 0..16i64 {
@@ -314,11 +313,12 @@ pub fn build_normal_map(tile: &[Pixel; 256], strength: f32) -> Vec<u8> {
 /// B=metallic.
 pub fn build_orm_map(tile: &[Pixel; 256], pbr: &SurfacePbr) -> Vec<u8> {
     let profile = profile(pbr.family);
-    let mean: f32 = tile.iter().map(|pixel| luma(*pixel)).sum::<f32>() / 256.0;
+    let heights = tile.map(luma);
+    let mean = heights.iter().sum::<f32>() / 256.0;
     let (min, max) = pbr.family.roughness_range();
     let mut out = vec![0u8; 256 * 4];
-    for (index, pixel) in tile.iter().enumerate() {
-        let detail = (luma(*pixel) - mean) * 2.0;
+    for (index, height) in heights.into_iter().enumerate() {
+        let detail = (height - mean) * 2.0;
         let roughness = (pbr.roughness + detail * profile.roughness_variance).clamp(min, max);
         let i = index * 4;
         out[i] = 255;
@@ -337,7 +337,7 @@ pub fn build_emission_map(tile: &[Pixel; 256], pbr: &SurfacePbr) -> Vec<u8> {
         return out;
     }
     for (index, pixel) in tile.iter().enumerate() {
-        let coverage = smoothstep(0.55, 0.85, luma(*pixel));
+        let coverage = smoothstep(0.55, 0.85, luma(*pixel)) * (pixel[3] as f32 / 255.0);
         let value = (coverage * 255.0).round() as u8;
         let i = index * 4;
         out[i] = value;
@@ -363,11 +363,7 @@ where
         let Some(cell) = atlas_cell(atlas, material.key) else {
             continue;
         };
-        let Some(tile) = atlas
-            .index
-            .get(material.key)
-            .map(|index| &atlas.tiles[*index])
-        else {
+        let Some(tile) = atlas.tiles.get(cell) else {
             continue;
         };
         let pixels = paint(material, tile);
@@ -394,9 +390,23 @@ pub fn build_normal_atlas(atlas: &Atlas) -> Vec<u8> {
     })
 }
 
+/// One atlas for all emission tiers. Avoid sampling per-surface uniforms or
+/// splitting geometry by tint. The brightest tier is four times diffuse white.
+pub const EMISSION_RANGE: f32 = 4.0;
+
 pub fn build_emission_atlas(atlas: &Atlas) -> Vec<u8> {
     build_atlas_with(atlas, |material, tile| {
-        build_emission_map(tile, &surface_pbr(material))
+        let pbr = surface_pbr(material);
+        let mut pixels = build_emission_map(tile, &pbr);
+        if let Some(tint) = emission_tint(&pbr) {
+            for px in pixels.chunks_exact_mut(4) {
+                let mask = px[0] as f32 / EMISSION_RANGE;
+                px[0] = (mask * tint.red).round() as u8;
+                px[1] = (mask * tint.green).round() as u8;
+                px[2] = (mask * tint.blue).round() as u8;
+            }
+        }
+        pixels
     })
 }
 
@@ -503,7 +513,7 @@ pub fn pbr_audit() -> PbrAuditReport {
                 .to_string(),
             "normal maps need vertex tangents; the shipping terrain mesh gets them in C02"
                 .to_string(),
-            "emission mask is generated, but the HDR tint and real lights are wired by D04/H04"
+            "HDR tint is packed into a linear mask; nearby lamps also share a point-light pool"
                 .to_string(),
         ],
     }
@@ -658,6 +668,7 @@ mod tests {
         assert_eq!(pbr.emission, Some("lamp"));
         let mask = build_emission_map(&bright, &pbr);
         assert_eq!(mask[0], 255);
+        assert_eq!(build_emission_map(&[[255, 255, 255, 0]; 256], &pbr)[0], 0);
         let tint = emission_tint(&pbr).expect("lamp tint");
         assert!(tint.red > 1.0, "lamp tier must exceed LDR range");
         let dark = [[0u8, 0, 0, 0]; 256];

@@ -37,8 +37,9 @@ pub use settings::{
 };
 
 use bevy::camera::{Exposure, Hdr};
+use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::light::{AtmosphereEnvironmentMapLight, DirectionalLightShadowMap};
-use bevy::pbr::AtmosphereSettings;
+use bevy::pbr::{AtmosphereSettings, ContactShadows, ScreenSpaceAmbientOcclusion};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 
@@ -173,6 +174,16 @@ fn apply_capability_fallbacks(
                 .remove::<AtmosphereEnvironmentMapLight>();
         }
         warn!("simulated atmosphere downgrade: camera falls back to ClearColor/fog sky");
+    }
+    if !capabilities.depth_supported() {
+        for entity in &cameras {
+            commands
+                .entity(entity)
+                .remove::<DepthPrepass>()
+                .remove::<ContactShadows>()
+                .remove::<ScreenSpaceAmbientOcclusion>();
+        }
+        warn!("depth prepass unsupported; camera disables DepthPrepass/ContactShadows/SSAO");
     }
 }
 

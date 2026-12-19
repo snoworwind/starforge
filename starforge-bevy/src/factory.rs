@@ -1533,27 +1533,26 @@ fn router_tick(m: &mut Machine, r: &mut RouterState, snap: &mut Snapshot) {
         r.items[i].t = (old_t + BELT_SPEED * TICK).min(max_t.max(old_t));
         if r.items[i].t >= 0.999 {
             let item = r.items[i].item.clone();
-            let dirs: Vec<u8> = if m.kind == MachineKind::Filter {
-                if r.filter.as_deref() == Some(item.as_str()) {
-                    vec![m.dir]
+            let mut moved = false;
+            if m.kind == MachineKind::Filter {
+                let dir = if r.filter.as_deref() == Some(item.as_str()) {
+                    m.dir
                 } else {
-                    vec![(m.dir + 1) % 4]
-                }
+                    (m.dir + 1) % 4
+                };
+                moved = insert_at_direction(m, dir, &item, snap);
             } else {
                 let choices = [(m.dir + 3) % 4, m.dir, (m.dir + 1) % 4];
-                (0..3)
-                    .map(|n| choices[(r.route as usize + n) % 3])
-                    .collect()
-            };
-            let mut moved = false;
-            for dir in dirs {
-                if insert_at_direction(m, dir, &item, snap) {
-                    moved = true;
-                    break;
+                for offset in 0..3 {
+                    let idx = (r.route as usize + offset) % 3;
+                    if insert_at_direction(m, choices[idx], &item, snap) {
+                        r.route = ((idx + 1) % 3) as u8;
+                        moved = true;
+                        break;
+                    }
                 }
             }
             if moved {
-                r.route = (r.route + 1) % 3;
                 r.items.remove(i);
                 continue;
             }

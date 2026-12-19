@@ -3,11 +3,9 @@ resolver = "2"
 members = [
     ".",
     "crates/horizon-addresses",
-    "crates/horizon-anticheat",
     "crates/horizon-antidupe",
     "crates/horizon-assets",
     "crates/horizon-bench",
-    "crates/horizon-bots",
     "crates/horizon-chat-filter",
     "crates/horizon-chunk-store",
     "crates/horizon-client-core",
@@ -15,19 +13,14 @@ members = [
     "crates/horizon-core",
     "crates/horizon-cosmetics",
     "crates/horizon-discord",
-    "crates/horizon-dualsense",
     "crates/horizon-friends",
     "crates/horizon-game-discovery",
-    "crates/horizon-gamecontroller",
     "crates/horizon-guest-stack",
     "crates/horizon-hooks",
-    "crates/horizon-internals",
     "crates/horizon-java-properties",
     "crates/horizon-mcp",
     "crates/horizon-mod-api-gen",
     "crates/horizon-mod-api-macros",
-    "crates/horizon-mod-deps",
-    "crates/horizon-mod-points",
     "crates/horizon-mod-runtime",
     "crates/horizon-mod-source",
     "crates/horizon-mod-surface",
@@ -41,12 +34,9 @@ members = [
     "crates/horizon-prepare",
     "crates/horizon-protocol",
     "crates/horizon-pvp-hud",
-    "crates/horizon-relay",
     "crates/horizon-release-sign",
     "crates/horizon-server-files",
-    "crates/horizon-server-launch",
     "crates/horizon-simd",
-    "crates/horizon-splitscreen",
     "crates/horizon-system",
     "crates/horizon-telemetry",
     "crates/horizon-theme",
@@ -65,7 +55,8 @@ name = "starforge-bevy"
 version = "0.21.0-horizon.21"
 edition = "2024"
 description = "STARFORGE 星穹熔炉 — 体素星际工厂 Bevy 移植版（深度吸收 30 个 Horizon Rust 核心 crate + 6 个 Starforge 适配 crate，共 36 个直接依赖）"
-license = "MIT"
+# Starforge original code is MIT-compatible; combined binary statically links LGPL-3.0-or-later Horizon crates.
+license = "LGPL-3.0-or-later"
 
 [dependencies]
 bevy = { version = "0.19.1", features = ["wav", "jpeg"] }

@@ -89,7 +89,9 @@ pub fn particle_system(
     mut commands: Commands,
     mut shards: Query<(Entity, &mut BreakShard, &mut Transform)>,
 ) {
+    const MAX_BREAK_SHARDS: usize = 120;
     let dt = time.delta_secs();
+    let mut alive: Vec<(Entity, f32)> = Vec::new();
     for (entity, mut shard, mut transform) in &mut shards {
         shard.life -= dt;
         if shard.life <= 0.0 {
@@ -101,6 +103,13 @@ pub fn particle_system(
         transform.rotate_x(shard.spin.x * dt);
         transform.rotate_y(shard.spin.y * dt);
         transform.rotate_z(shard.spin.z * dt);
+        alive.push((entity, shard.life));
+    }
+    if alive.len() > MAX_BREAK_SHARDS {
+        alive.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (entity, _) in alive.into_iter().take(alive.len() - MAX_BREAK_SHARDS) {
+            commands.entity(entity).despawn();
+        }
     }
 }
 

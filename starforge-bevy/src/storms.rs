@@ -438,7 +438,11 @@ pub fn sandstorm_system(
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
     let active = state.kind == StormKind::Sandstorm;
-    state.intensity = exp_approach(state.intensity, if active { 1.0 } else { 0.0 }, 0.6, dt);
+    if active {
+        state.intensity = exp_approach(state.intensity, 1.0, 0.6, dt);
+    } else if state.kind == StormKind::None {
+        state.intensity = exp_approach(state.intensity, 0.0, 0.6, dt);
+    }
     if !active || state.intensity < 0.01 {
         return;
     }
@@ -448,12 +452,17 @@ pub fn sandstorm_system(
     };
     // Fog pressure.
     for mut fog in &mut fog_q {
+        let pressure = state.intensity;
         if let FogFalloff::Linear { start, end } = &mut fog.falloff {
-            let pressure = state.intensity;
             *start = *start * (1.0 - pressure) + 18.0 * pressure;
             *end = *end * (1.0 - pressure) + 260.0 * pressure;
         }
-        fog.color = Color::srgb(0.72, 0.6, 0.4);
+        let base = fog.color.to_srgba();
+        fog.color = Color::srgb(
+            base.red * (1.0 - pressure) + 0.72 * pressure,
+            base.green * (1.0 - pressure) + 0.6 * pressure,
+            base.blue * (1.0 - pressure) + 0.4 * pressure,
+        );
     }
     state.sand_cd -= dt;
     if state.sand_cd > 0.0 {
@@ -502,7 +511,11 @@ pub fn meteor_system(
         return;
     };
     let active = state.kind == StormKind::MeteorShower;
-    state.intensity = exp_approach(state.intensity, if active { 1.0 } else { 0.0 }, 0.7, dt);
+    if active {
+        state.intensity = exp_approach(state.intensity, 1.0, 0.7, dt);
+    } else if state.kind == StormKind::None {
+        state.intensity = exp_approach(state.intensity, 0.0, 0.7, dt);
+    }
     let Ok(player) = player.single() else { return };
 
     if active {

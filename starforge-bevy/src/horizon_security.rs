@@ -203,7 +203,9 @@ pub fn verify_release_checksums(tag_hint: &str) -> String {
                 let keys = trusted_keys();
                 match verify(tag, &sums_bytes, &sig, &keys) {
                     Ok(_) => format!("sig=VALID(tag={tag})"),
-                    Err(_) => format!("sig=UNTRUSTED_OR_MISMATCH(tag={tag})"),
+                    Err(_) => format!(
+                        "sig=UNVERIFIED(tag={tag}; only upstream horizon-rust/horizon keys are bundled)"
+                    ),
                 }
             }
             Err(_) => "sig=INVALID_UTF8".to_string(),

@@ -119,7 +119,7 @@ pub fn wildlife_system(
                 creature.walking = false;
                 creature.vel.x = exp_approach(creature.vel.x, 0.0, 2.5, dt);
                 creature.vel.z = exp_approach(creature.vel.z, 0.0, 2.5, dt);
-            } else if rests_at(night, creature.walking) && night > 0.7 {
+            } else if rests_at(night, !creature.walking) {
                 // Woken by the player: resume wandering briskly.
                 creature.walking = true;
             }
@@ -157,9 +157,10 @@ pub fn wildlife_system(
         // ---------- Footstep dust ----------
         let horizontal_speed = Vec2::new(creature.vel.x, creature.vel.z).length();
         if creature.grounded && creature.walking && horizontal_speed > 0.25 {
-            creature.anim_t += dt * horizontal_speed;
+            // `creatures::creatures_system` already advances `creature.anim_t`;
+            // sample its phase here without double-mutating it.
             let stride = (horizontal_speed * 0.55).max(0.18);
-            if creature.anim_t % stride < dt {
+            if creature.anim_t % stride < dt * 2.0 {
                 let dust = match creature.kind {
                     "crab" | "beetle" => ParticleStyle::Sand,
                     "manta" | "blob" => ParticleStyle::Frost,

@@ -771,8 +771,10 @@ pub fn achievement_check_system(
 
 pub fn achievements_restore_system(
     mut achievements: ResMut<Achievements>,
+    mut stats: ResMut<PlayerStats>,
     quests: Res<crate::quests::Quests>,
 ) {
+    *stats = PlayerStats::default();
     achievements.unlocked.clear();
     achievements.pending.clear();
     for (key, value) in &quests.flags {
@@ -782,7 +784,14 @@ pub fn achievements_restore_system(
     }
 }
 
-pub fn achievements_hotkey_system(keys: Res<ButtonInput<KeyCode>>, mut ui_state: ResMut<UiState>) {
+pub fn achievements_hotkey_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    mode: Res<crate::space::FlightMode>,
+    mut ui_state: ResMut<UiState>,
+) {
+    if mode.space_scene() {
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyJ) {
         if ui_state.panel == Panel::Achievements {
             ui_state.close_panel();
@@ -939,9 +948,15 @@ impl Plugin for AchievementsPlugin {
                     credits_tick_system,
                     achievement_check_system,
                     achievements_hotkey_system,
-                    achievements_panel_system,
                 )
                     .chain()
+                    .run_if(in_state(GameState::Playing)),
+            )
+            .add_systems(
+                Update,
+                achievements_panel_system
+                    .after(crate::schedule::GameSet::UiBeginPass)
+                    .before(crate::schedule::GameSet::UiEndPass)
                     .run_if(in_state(GameState::Playing)),
             );
     }

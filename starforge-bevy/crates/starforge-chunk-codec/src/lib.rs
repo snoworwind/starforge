@@ -154,18 +154,43 @@ impl ChunkSectorDb {
 
     pub fn save_mods_batch(&self, mods: &HashMap<String, Vec<u16>>) -> io::Result<usize> {
         let mut encoded: Vec<(Key, Vec<u8>)> = Vec::with_capacity(mods.len());
+        let mut live_keys = std::collections::HashSet::with_capacity(mods.len());
         for (k, pairs) in mods {
-            let Some((cx_s, cz_s)) = k.split_once(',') else { continue };
-            let (Ok(cx), Ok(cz)) = (cx_s.parse::<i32>(), cz_s.parse::<i32>()) else { continue };
-            encoded.push((Key::chunk(cx, cz), encode_rle_u16(pairs)));
+            let Some((cx_s, cz_s)) = k.split_once(',') else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid chunk mod key: {k}"),
+                ));
+            };
+            let (Ok(cx), Ok(cz)) = (cx_s.parse::<i32>(), cz_s.parse::<i32>()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid chunk coordinates in key: {k}"),
+                ));
+            };
+            let key = Key::chunk(cx, cz);
+            live_keys.insert(key);
+            encoded.push((key, encode_rle_u16(pairs)));
         }
-        let batch: Vec<(Key, Option<&[u8]>)> = encoded
-            .iter()
-            .map(|(k, v)| (*k, Some(v.as_slice())))
+        let stale_keys: Vec<Key> = self
+            .store
+            .keys(KIND_CHUNK)?
+            .into_iter()
+            .filter(|k| !live_keys.contains(k))
             .collect();
-        self.store.write(&batch)?;
-        self.store.sync()?;
-        Ok(batch.len())
+        let mut batch: Vec<(Key, Option<&[u8]>)> =
+            Vec::with_capacity(encoded.len() + stale_keys.len());
+        for (k, v) in &encoded {
+            batch.push((*k, Some(v.as_slice())));
+        }
+        for k in stale_keys {
+            batch.push((k, None));
+        }
+        if !batch.is_empty() {
+            self.store.write(&batch)?;
+            self.store.sync()?;
+        }
+        Ok(encoded.len())
     }
 
     pub fn load_all_mods(&self) -> io::Result<HashMap<String, Vec<u16>>> {
@@ -213,6 +238,40 @@ mod tests {
         assert_eq!(db.save_mods_batch(&mods).unwrap(), 2);
         let loaded = db.load_all_mods().unwrap();
         assert_eq!(loaded, mods);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_mods_batch_purges_removed_chunks() {
+        let tmp = std::env::temp_dir().join(format!("sf_chunk_purge_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let db = ChunkSectorDb::open(&tmp).unwrap();
+        let mut mods = HashMap::new();
+        mods.insert("1,2".to_string(), vec![10u16, 1]);
+        mods.insert("3,4".to_string(), vec![20u16, 2]);
+        assert_eq!(db.save_mods_batch(&mods).unwrap(), 2);
+
+        // Removing a chunk must delete it from SectorStore instead of resurrecting on load.
+        mods.remove("1,2");
+        assert_eq!(db.save_mods_batch(&mods).unwrap(), 1);
+        let loaded = db.load_all_mods().unwrap();
+        assert_eq!(loaded, mods);
+
+        // Clearing all chunks must empty SectorStore completely.
+        mods.clear();
+        assert_eq!(db.save_mods_batch(&mods).unwrap(), 0);
+        assert!(db.load_all_mods().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_mods_batch_rejects_malformed_key() {
+        let tmp = std::env::temp_dir().join(format!("sf_chunk_badkey_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let db = ChunkSectorDb::open(&tmp).unwrap();
+        let mut mods = HashMap::new();
+        mods.insert("not_a_chunk_key".to_string(), vec![10u16, 1]);
+        assert!(db.save_mods_batch(&mods).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

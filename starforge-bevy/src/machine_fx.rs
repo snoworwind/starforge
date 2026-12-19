@@ -49,7 +49,6 @@ pub fn setup_machine_fx(mut commands: Commands, mut fx: ResMut<MachineFx>) {
                 },
                 Transform::default(),
                 MachineLight { slot },
-                crate::InGame,
             ))
             .id();
         fx.light_pool.push(entity);
@@ -112,9 +111,12 @@ pub fn machine_particle_system(
         let rate_scale = if distance > 28.0 { 0.35 } else { 1.0 };
         // Deterministic per-machine phase so they do not all puff together.
         let phase = (entity.index().index() % 97) as f32 * 0.137;
+        let dt = time.delta_secs();
+        let prev_elapsed = (elapsed - dt).max(0.0);
         let tick = |period: f32| -> bool {
-            let t = (elapsed + phase) / period;
-            t.fract() < 0.05 * rate_scale + 0.001
+            let eff_period = period / rate_scale.max(0.05);
+            ((prev_elapsed + phase) / eff_period).floor()
+                < ((elapsed + phase) / eff_period).floor()
         };
         let base = transform.translation;
         match (machine.kind, state) {

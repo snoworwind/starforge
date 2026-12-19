@@ -241,6 +241,7 @@ pub fn horizon_hud_tick_system(
     mut discord: ResMut<DiscordPresenceState>,
     mut emotes: ResMut<ExosuitEmoteState>,
     state: Option<Res<State<crate::schedule::GameState>>>,
+    ui_state: Option<Res<crate::ui::UiState>>,
     net: Option<Res<crate::network::NetworkState>>,
     server_props: Option<Res<crate::horizon_ops::StarforgeServerProps>>,
     world: Option<Res<crate::world::World>>,
@@ -249,7 +250,8 @@ pub fn horizon_hud_tick_system(
     let now = time.elapsed_secs_f64();
     let dt = time.delta_secs();
 
-    if keys.just_pressed(KeyCode::F7) {
+    let ui_locked = ui_state.as_deref().is_some_and(|u| u.locked());
+    if !ui_locked && keys.just_pressed(KeyCode::F7) {
         hud.visible = !hud.visible;
         hud.save_layout();
     }
@@ -534,12 +536,11 @@ pub fn exosuit_emote_pose_system(
 
     if rigs.is_empty() && show_avatar {
         if let Some(art) = npc_art.as_deref() {
-            let appearance = crate::save::Appearance::random(1);
             let parts = crate::char::spawn_humanoid(
                 &mut commands,
                 art,
                 &mut npc_materials,
-                &appearance,
+                &player.appearance,
                 player.pos,
                 player.yaw + std::f32::consts::PI,
                 crate::char::NpcRole::Traveler,

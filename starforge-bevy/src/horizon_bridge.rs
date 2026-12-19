@@ -1343,11 +1343,15 @@ fn horizon_perf_tick_system(
     let dt = time.delta();
     if dt > Duration::ZERO {
         perf.record_frame(dt.as_secs_f32());
+        // Periodic WAL flush every ~600 active frames
+        if perf.total_frames > 0 && perf.total_frames % 600 == 0 {
+            crate::inventory::flush_provenance(Flush::Periodic);
+        }
     }
     if keys.just_pressed(KeyCode::F8) {
         console.open = !console.open;
     }
-    if keys.just_pressed(KeyCode::F9) {
+    if !console.open && keys.just_pressed(KeyCode::F9) {
         match perf.export_hzperf(&profile) {
             Ok(path) => {
                 let msg = format!("[Horizon .hzperf] 已导出: {path}");
@@ -1361,11 +1365,6 @@ fn horizon_perf_tick_system(
                 console.push_history(format!("[Horizon .hzperf] 导出失败: {e}"));
             }
         }
-    }
-
-    // Periodic WAL flush every ~600 frames
-    if perf.total_frames > 0 && perf.total_frames % 600 == 0 {
-        crate::inventory::flush_provenance(Flush::Periodic);
     }
 
     // Exosuit AI Voice Narrator critical suit alerts (rate-limited every 25s)

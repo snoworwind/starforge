@@ -652,7 +652,10 @@ fn start_server(address: SocketAddr, host_name: String, expected_world_id: u64, 
                                     );
                                     continue;
                                 }
-                                let normalized_runs = horizon_chat_filter::normalise::word(&text);
+                                static CHAT_FILTER: std::sync::OnceLock<horizon_chat_filter::Filter> =
+                                    std::sync::OnceLock::new();
+                                let chat_filter = CHAT_FILTER
+                                    .get_or_init(horizon_chat_filter::Filter::default_list);
                                 if let Some(ref m) = active_mute {
                                     if !is_operator {
                                         let msg = match m.until {
@@ -773,8 +776,22 @@ fn start_server(address: SocketAddr, host_name: String, expected_world_id: u64, 
                                         _ => "你已被主机禁言".to_string(),
                                     };
                                     send_to(&socket, addr, &ServerPacket::Notice { text: msg });
-                                } else if !normalized_runs.is_empty() {
-                                    broadcast(&socket, &clients, &ServerPacket::Chat { name, text });
+                                } else if !text.trim().is_empty() {
+                                    if !is_operator && chat_filter.matches(&text) {
+                                        send_to(
+                                            &socket,
+                                            addr,
+                                            &ServerPacket::Notice {
+                                                text: "消息包含受限词汇，已被过滤".to_string(),
+                                            },
+                                        );
+                                    } else {
+                                        broadcast(
+                                            &socket,
+                                            &clients,
+                                            &ServerPacket::Chat { name, text },
+                                        );
+                                    }
                                 }
                             }
                         }

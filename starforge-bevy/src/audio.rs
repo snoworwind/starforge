@@ -1,4 +1,4 @@
-//! 音效库 — Sonniss GDC 2026 素材（assets/audio/Sonniss.com-*.wav，编译期内嵌）。
+//! 音效库 — Sonniss GDC 2026 素材（assets/audio/Sonniss.com-*.wav，运行时按需异步加载）。
 //! 许可证存于 assets/licenses/sonniss_gdc2026_LICENSE.pdf。
 //! 音量主控见 set_master_volume。
 
@@ -62,62 +62,90 @@ pub struct Sfx {
     pub warp: Handle<AudioSource>,
 }
 
-macro_rules! sonniss_wav {
-    ($assets:expr, $name:literal) => {{
-        $assets.add(AudioSource {
-            bytes: Arc::from(include_bytes!(concat!("../assets/audio/", $name)) as &[u8]),
-        })
-    }};
-}
-
-macro_rules! legacy_ogg {
-    ($assets:expr, $name:literal) => {{
-        $assets.add(AudioSource {
-            bytes: Arc::from(include_bytes!(concat!("../assets/audio/", $name)) as &[u8]),
-        })
-    }};
-}
-
 impl Sfx {
-    pub fn build(assets: &mut Assets<AudioSource>, volume: f32) -> Self {
+    /// Load all SFX lazily at runtime via Bevy's `AssetServer` (avoids embedding ~47 MB of WAVs in the binary).
+    pub fn load(asset_server: &AssetServer, volume: f32) -> Self {
         set_master_volume(volume);
         Self {
-            dig: sonniss_wav!(assets, "Sonniss.com-dig.wav"),
-            place: sonniss_wav!(assets, "Sonniss.com-place.wav"),
-            break_block: sonniss_wav!(assets, "Sonniss.com-break-block.wav"),
-            jump: sonniss_wav!(assets, "Sonniss.com-jump.wav"),
-            hurt: sonniss_wav!(assets, "Sonniss.com-hurt.wav"),
-            pickup: sonniss_wav!(assets, "Sonniss.com-pickup.wav"),
-            click: sonniss_wav!(assets, "Sonniss.com-click.wav"),
-            craft: sonniss_wav!(assets, "Sonniss.com-craft.wav"),
+            dig: asset_server.load("audio/Sonniss.com-dig.wav"),
+            place: asset_server.load("audio/Sonniss.com-place.wav"),
+            break_block: asset_server.load("audio/Sonniss.com-break-block.wav"),
+            jump: asset_server.load("audio/Sonniss.com-jump.wav"),
+            hurt: asset_server.load("audio/Sonniss.com-hurt.wav"),
+            pickup: asset_server.load("audio/Sonniss.com-pickup.wav"),
+            click: asset_server.load("audio/Sonniss.com-click.wav"),
+            craft: asset_server.load("audio/Sonniss.com-craft.wav"),
             // Jetpack uses the short hover texture; the ship keeps the
             // separate long engine loop below.
-            jet: sonniss_wav!(assets, "Sonniss.com-jet.wav"),
-            laser_hit: sonniss_wav!(assets, "Sonniss.com-laser-hit.wav"),
-            error: sonniss_wav!(assets, "Sonniss.com-error.wav"),
-            alarm: sonniss_wav!(assets, "Sonniss.com-alarm.wav"),
-            rain: sonniss_wav!(assets, "Sonniss.com-rain.wav"),
-            hover: sonniss_wav!(assets, "Sonniss.com-hover.wav"),
-            ui_open: sonniss_wav!(assets, "Sonniss.com-ui-open.wav"),
-            ui_close: sonniss_wav!(assets, "Sonniss.com-ui-close.wav"),
-            explosion: sonniss_wav!(assets, "Sonniss.com-explosion.wav"),
-            engine_loop: sonniss_wav!(assets, "Sonniss.com-engine-loop.wav"),
-            shoot: sonniss_wav!(assets, "Sonniss.com-shoot.wav"),
-            scan: sonniss_wav!(assets, "Sonniss.com-scan.wav"),
-            research: sonniss_wav!(assets, "Sonniss.com-research.wav"),
-            coin: sonniss_wav!(assets, "Sonniss.com-coin.wav"),
-            takeoff: sonniss_wav!(assets, "Sonniss.com-takeoff.wav"),
-            land_ship: sonniss_wav!(assets, "Sonniss.com-land-ship.wav"),
-            dock: sonniss_wav!(assets, "Sonniss.com-dock.wav"),
+            jet: asset_server.load("audio/Sonniss.com-jet.wav"),
+            laser_hit: asset_server.load("audio/Sonniss.com-laser-hit.wav"),
+            error: asset_server.load("audio/Sonniss.com-error.wav"),
+            alarm: asset_server.load("audio/Sonniss.com-alarm.wav"),
+            rain: asset_server.load("audio/Sonniss.com-rain.wav"),
+            hover: asset_server.load("audio/Sonniss.com-hover.wav"),
+            ui_open: asset_server.load("audio/Sonniss.com-ui-open.wav"),
+            ui_close: asset_server.load("audio/Sonniss.com-ui-close.wav"),
+            explosion: asset_server.load("audio/Sonniss.com-explosion.wav"),
+            engine_loop: asset_server.load("audio/Sonniss.com-engine-loop.wav"),
+            shoot: asset_server.load("audio/Sonniss.com-shoot.wav"),
+            scan: asset_server.load("audio/Sonniss.com-scan.wav"),
+            research: asset_server.load("audio/Sonniss.com-research.wav"),
+            coin: asset_server.load("audio/Sonniss.com-coin.wav"),
+            takeoff: asset_server.load("audio/Sonniss.com-takeoff.wav"),
+            land_ship: asset_server.load("audio/Sonniss.com-land-ship.wav"),
+            dock: asset_server.load("audio/Sonniss.com-dock.wav"),
             // Keep the pre-Sonniss footstep asset for the player's ground steps.
-            step: legacy_ogg!(assets, "step.ogg"),
-            land: sonniss_wav!(assets, "Sonniss.com-land.wav"),
-            creature_die: sonniss_wav!(assets, "Sonniss.com-creature-die.wav"),
-            creature_hit: sonniss_wav!(assets, "Sonniss.com-creature-hit.wav"),
-            open_chest: sonniss_wav!(assets, "Sonniss.com-open-chest.wav"),
-            insert: sonniss_wav!(assets, "Sonniss.com-insert.wav"),
-            pulse: sonniss_wav!(assets, "Sonniss.com-pulse.wav"),
-            warp: sonniss_wav!(assets, "Sonniss.com-warp.wav"),
+            step: asset_server.load("audio/step.ogg"),
+            land: asset_server.load("audio/Sonniss.com-land.wav"),
+            creature_die: asset_server.load("audio/Sonniss.com-creature-die.wav"),
+            creature_hit: asset_server.load("audio/Sonniss.com-creature-hit.wav"),
+            open_chest: asset_server.load("audio/Sonniss.com-open-chest.wav"),
+            insert: asset_server.load("audio/Sonniss.com-insert.wav"),
+            pulse: asset_server.load("audio/Sonniss.com-pulse.wav"),
+            warp: asset_server.load("audio/Sonniss.com-warp.wav"),
+        }
+    }
+
+    /// Lightweight in-memory stub builder for headless unit tests.
+    pub fn build(assets: &mut Assets<AudioSource>, volume: f32) -> Self {
+        set_master_volume(volume);
+        let silent = assets.add(AudioSource {
+            bytes: Arc::from(&[][..]),
+        });
+        Self {
+            dig: silent.clone(),
+            place: silent.clone(),
+            break_block: silent.clone(),
+            jump: silent.clone(),
+            hurt: silent.clone(),
+            pickup: silent.clone(),
+            click: silent.clone(),
+            craft: silent.clone(),
+            jet: silent.clone(),
+            laser_hit: silent.clone(),
+            error: silent.clone(),
+            alarm: silent.clone(),
+            rain: silent.clone(),
+            hover: silent.clone(),
+            ui_open: silent.clone(),
+            ui_close: silent.clone(),
+            explosion: silent.clone(),
+            engine_loop: silent.clone(),
+            shoot: silent.clone(),
+            scan: silent.clone(),
+            research: silent.clone(),
+            coin: silent.clone(),
+            takeoff: silent.clone(),
+            land_ship: silent.clone(),
+            dock: silent.clone(),
+            step: silent.clone(),
+            land: silent.clone(),
+            creature_die: silent.clone(),
+            creature_hit: silent.clone(),
+            open_chest: silent.clone(),
+            insert: silent.clone(),
+            pulse: silent.clone(),
+            warp: silent,
         }
     }
 }
@@ -304,10 +332,10 @@ pub fn play_loop_spatial(
 /// Builds the SFX library once at startup from the settings volume.
 fn build_sfx(
     mut commands: Commands,
-    mut assets: ResMut<Assets<AudioSource>>,
+    asset_server: Res<AssetServer>,
     settings: Res<crate::save::Settings>,
 ) {
-    commands.insert_resource(Sfx::build(&mut assets, settings.volume));
+    commands.insert_resource(Sfx::load(&asset_server, settings.volume));
 }
 
 /// Audio plugin: SFX library + one-shot/loop cleanup + jetpack intro→loop.

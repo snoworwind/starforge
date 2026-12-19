@@ -535,12 +535,14 @@ pub fn save_world_full(
         day_t,
         mods: {
             let serialized = world.serialize_mods();
-            if serialized.is_empty() {
+            let chunks_dir = world_chunks_dir(name);
+            if serialized.is_empty() && !chunks_dir.exists() {
                 serialized
             } else {
-                // Persist modified chunks in Horizon's crash-safe SectorStore (LZ4 + XXH3).
-                // Keep JSON metadata lightweight; fall back to inline JSON if disk store fails.
-                match starforge_chunk_codec::ChunkSectorDb::open(&world_chunks_dir(name))
+                // Persist modified chunks (and purge removed chunk keys) in Horizon's crash-safe
+                // SectorStore (LZ4 + XXH3). Keep JSON metadata lightweight; fall back to inline
+                // JSON if disk store fails.
+                match starforge_chunk_codec::ChunkSectorDb::open(&chunks_dir)
                     .and_then(|db| db.save_mods_batch(&serialized))
                 {
                     Ok(_) => HashMap::new(),

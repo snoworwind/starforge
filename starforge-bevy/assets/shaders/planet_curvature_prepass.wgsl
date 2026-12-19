@@ -42,7 +42,7 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
         vertex_in.normal,
         vertex_in.instance_index
     );
-    let ny = max(abs(flat_normal.y), 0.05) * sign(flat_normal.y);
+    let ny = max(abs(flat_normal.y), 0.05) * select(-1.0, 1.0, flat_normal.y >= 0.0);
     let tangent_x = curve_position(flat + vec3<f32>(1.0, -flat_normal.x / ny, 0.0)) - curved;
     let tangent_z = curve_position(flat + vec3<f32>(0.0, -flat_normal.z / ny, 1.0)) - curved;
     out.world_normal = normalize(cross(tangent_z, tangent_x));

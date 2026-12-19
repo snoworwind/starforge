@@ -121,7 +121,15 @@ pub fn sample_minimap(
 }
 
 /// N toggles the minimap on the ground.
-pub fn minimap_hotkey_system(keys: Res<ButtonInput<KeyCode>>, mut minimap: ResMut<MinimapState>) {
+pub fn minimap_hotkey_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    ui_state: Res<UiState>,
+    mode: Res<crate::space::FlightMode>,
+    mut minimap: ResMut<MinimapState>,
+) {
+    if ui_state.locked() || mode.space_scene() {
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyN) {
         minimap.visible = !minimap.visible;
     }

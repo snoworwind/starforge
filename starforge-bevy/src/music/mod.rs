@@ -106,7 +106,6 @@ fn setup_music(
                 volume: bevy::audio::Volume::Linear(1.0),
                 ..default()
             },
-            crate::InGame,
         ))
         .id();
     commands.insert_resource(MusicManager {
@@ -126,7 +125,7 @@ fn setup_music(
     let ambience_shared = ambience::AmbienceShared::new();
     ambience_shared.set_volume(settings.ambience_volume);
     ambience_shared.set_master(settings.volume);
-    ambience_shared.set_paused(!settings.music);
+    ambience_shared.set_paused(settings.ambience_volume <= 0.0);
     let ambience_handle = ambience_tracks.add(AmbienceTrack {
         shared: ambience_shared.clone(),
     });
@@ -137,7 +136,6 @@ fn setup_music(
             volume: bevy::audio::Volume::Linear(1.0),
             ..default()
         },
-        crate::InGame,
     ));
     commands.insert_resource(AmbienceManager {
         shared: ambience_shared,
@@ -217,6 +215,11 @@ pub fn music_director_system(
     };
     // Underground exploration gets its own palette (silent in space).
     let Ok(player) = player.single() else {
+        manager.shared.set_cave(false);
+        if scene != manager.scene {
+            manager.scene = scene;
+            manager.shared.set_scene(scene);
+        }
         return;
     };
     let mut underground = false;
@@ -356,7 +359,7 @@ pub fn ambience_director_system(
 ) {
     manager.shared.set_volume(settings.ambience_volume);
     manager.shared.set_master(settings.volume);
-    manager.shared.set_paused(!settings.music);
+    manager.shared.set_paused(settings.ambience_volume <= 0.0);
     if let Some(day) = day {
         manager
             .shared
@@ -371,7 +374,7 @@ pub fn ambience_director_system(
         let surface = world
             .g
             .height_at(player.pos.x.floor(), player.pos.z.floor()) as f32;
-        let underground = cave_factor(player.pos.y, surface) > 0.5;
+        let underground = cave_factor(player.pos.y, surface) > 0.5 && !player.in_liquid;
         manager.underground = underground;
         kind = if underground {
             ambience::AmbienceKind::Cave

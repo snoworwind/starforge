@@ -65,7 +65,19 @@ pub fn parked_y_at(world: &VoxelWorld, x: f32, z: f32) -> f32 {
     let mut gy = i32::MIN;
     for dx in -r..=r {
         for dz in -r..=r {
-            gy = gy.max(world.top_at(cx + dx, cz + dz));
+            let wx = cx + dx;
+            let wz = cz + dz;
+            // Skip tree trunks, leaves, foliage and liquids so parked ships rest
+            // on true terrain instead of floating above tree canopies.
+            let mut y = world.top_at(wx, wz);
+            while y > 0 {
+                let d = data::block_by_id(world.get(wx, y, wz));
+                if d.solid && !d.liquid && !d.cross && !matches!(d.key, "log" | "leaves") {
+                    break;
+                }
+                y -= 1;
+            }
+            gy = gy.max(y);
         }
     }
     parked_ship_y(gy.max(0))
@@ -344,6 +356,7 @@ pub fn ship_cam_input_system(
     motion: Res<AccumulatedMouseMotion>,
     mut cam: ResMut<ShipCam>,
     ui: Res<UiState>,
+    settings: Option<Res<crate::save::Settings>>,
     mode: Res<FlightMode>,
     mut player: Query<&mut Player>,
 ) {
@@ -381,8 +394,9 @@ pub fn ship_cam_input_system(
             }
         }
         if mouse.pressed(MouseButton::Right) {
-            cam.free_yaw -= motion.delta.x * 0.0035;
-            cam.free_pitch = (cam.free_pitch - motion.delta.y * 0.0035).clamp(-1.35, 1.35);
+            let sens = crate::player::effective_mouse_sens(settings.as_deref());
+            cam.free_yaw -= motion.delta.x * 0.0035 * sens;
+            cam.free_pitch = (cam.free_pitch - motion.delta.y * 0.0035 * sens).clamp(-1.35, 1.35);
         } else {
             cam.free_yaw = 0.0;
             cam.free_pitch = 0.0;

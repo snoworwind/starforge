@@ -51,7 +51,7 @@ fn shelter_coverage(world: Option<&World>, position: Vec3) -> f32 {
     if first_y >= WORLD_H {
         return 0.0;
     }
-    let last_y = (first_y + 12).min(WORLD_H - 1);
+    let last_y = (first_y + 64).min(WORLD_H - 1);
     let p = position.xz() - Vec2::splat(0.5);
     let cell = p.floor().as_ivec2();
     let t = p - p.floor();
@@ -72,6 +72,63 @@ fn shelter_coverage(world: Option<&World>, position: Vec3) -> f32 {
         }
     }
     coverage.clamp(0.0, 1.0)
+}
+
+/// Estimates how deeply enclosed the camera is inside an underground cave (0 = open/porch, 1 = sealed cavern).
+/// Requires thick non-foliage solid rock overhead (>= 3 blocks) AND enclosing walls around the camera
+/// so outdoor doorways, trees, or single-layer roofs stay unaffected while sealed caves block outdoor daylight.
+fn underground_enclosure(world: Option<&World>, position: Vec3) -> f32 {
+    use crate::data::{WORLD_H, block_by_id};
+    let Some(world) = world else { return 0.0 };
+    let px = position.x.floor() as i32;
+    let py = position.y.floor() as i32;
+    let pz = position.z.floor() as i32;
+    if py < 0 || py >= WORLD_H - 3 {
+        return 0.0;
+    }
+    // Count solid non-tree rock overhead across a 3x3 column above the camera
+    let mut covered_cols = 0u32;
+    let mut total_rock_layers = 0u32;
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            let mut rock = 0u32;
+            let top = (py + 48).min(WORLD_H - 1);
+            for y in (py + 1)..=top {
+                let b = block_by_id(world.get(px + dx, y, pz + dz));
+                if b.solid && !b.transparent && !b.liquid && !matches!(b.key, "log" | "leaves") {
+                    rock += 1;
+                    if rock >= 4 {
+                        break;
+                    }
+                }
+            }
+            if rock >= 3 {
+                covered_cols += 1;
+            }
+            total_rock_layers += rock;
+        }
+    }
+    if covered_cols < 7 {
+        return 0.0;
+    }
+    // Check horizontal enclosure in 4 cardinal directions (within 14 blocks)
+    let mut blocked_dirs = 0u32;
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for step in 1..=14 {
+            let b = block_by_id(world.get(px + dx * step, py, pz + dz * step));
+            if b.solid && !b.transparent && !b.liquid && !matches!(b.key, "log" | "leaves") {
+                blocked_dirs += 1;
+                break;
+            }
+        }
+    }
+    let roof_factor = ((total_rock_layers as f32) / 27.0).clamp(0.0, 1.0);
+    let wall_factor = (blocked_dirs as f32 / 3.0).clamp(0.0, 1.0);
+    // Smoothly ramp to 1.0 when >= 3 walls + thick stone roof enclose the player
+    if blocked_dirs < 3 {
+        return (roof_factor * wall_factor * 0.5).clamp(0.0, 1.0);
+    }
+    (roof_factor * wall_factor).clamp(0.0, 1.0)
 }
 
 /// Eyes adapt more slowly to shade than to a sudden burst of sunlight.
@@ -254,8 +311,8 @@ fn fog_range(altitude: f32, space_scene: bool, overcast: f32) -> (f32, f32) {
         altitude,
     );
     (
-        120.0 * (1.0 - overcast * 0.65) + thin * 1_080.0,
-        2_400.0 * (1.0 - overcast * 0.55) + thin * 5_600.0,
+        420.0 * (1.0 - overcast * 0.72) + thin * 1_600.0,
+        9_600.0 * (1.0 - overcast * 0.65) + thin * 6_400.0,
     )
 }
 
@@ -362,8 +419,14 @@ pub fn daynight_system(
     let (sun_scale, ambient_scale, environment_scale) =
         probe_scales(probe.as_deref().map(|probe| probe.mode).unwrap_or_default());
 
+    let underground = if mode.ground_scene() {
+        underground_enclosure(world.as_deref(), frame.eye)
+    } else {
+        0.0
+    };
+    let sky_vis = 1.0 - underground;
     let sunlight_boost = tuning.sunlight_boost.max(0.0);
-    let power = solar_power(f) * (1.0 - 0.52 * overcast);
+    let power = solar_power(f) * (1.0 - 0.52 * overcast) * sky_vis;
     celestial.daylight = f;
     celestial.ground_sun_visible = false;
     for (mut tf, mut light, mut disk, ground_sun) in &mut sun_q {
@@ -420,7 +483,7 @@ pub fn daynight_system(
     for (mut transform, mut light) in &mut moon_q {
         transform.look_to(moon_direction, Vec3::Y);
         light.illuminance =
-            lux::RAW_SUNLIGHT * 0.002 * (1.0 - smoothstep(0.1, 0.53, f)) * sun_scale;
+            lux::RAW_SUNLIGHT * 0.0045 * (1.0 - smoothstep(0.1, 0.53, f)) * sun_scale * sky_vis;
         light.color = Color::srgb(0.58, 0.70, 1.0);
     }
 
@@ -431,7 +494,8 @@ pub fn daynight_system(
         overcast,
         day.0 >= 0.5,
     );
-    clear.0 = sky;
+    let cave_dark = Color::srgb(0.012, 0.015, 0.022);
+    clear.0 = lerp_color(sky, cave_dark, underground);
     let (start, end) = fog_range(cam_y, mode.space_scene(), overcast);
 
     // Keep these as scene-wide artist controls. Occlusion must be evaluated by
@@ -441,7 +505,7 @@ pub fn daynight_system(
     let atmosphere_fill = if mode.space_scene() {
         tuning.space_atmosphere_fill.max(0.0)
     } else {
-        GROUND_ATMOSPHERE_FILL_BASE * tuning.atmosphere_fill.max(0.0)
+        GROUND_ATMOSPHERE_FILL_BASE * tuning.atmosphere_fill.max(0.0) * sky_vis
     } * environment_scale;
     let mut exposure_ev100 = GROUND_DAY_EXPOSURE_EV100;
     let sheltered = if mode.ground_scene() {
@@ -449,16 +513,20 @@ pub fn daynight_system(
     } else {
         0.0
     };
-    let target_exposure = target_ev100(f, sf, sheltered);
+    let outdoor_exposure = target_ev100(f, sf, sheltered);
+    let cave_exposure = GROUND_DAY_EXPOSURE_EV100 - GROUND_NIGHT_EXPOSURE_BIAS;
+    let target_exposure = outdoor_exposure + (cave_exposure - outdoor_exposure) * underground;
     let mut effective_fill = 0.0;
     let mut has_environment = false;
     for (fill, bloom, fog, exposure) in &mut cameras {
         if let Some(mut fog) = fog {
             fog.falloff = FogFalloff::Linear { start, end };
-            fog.color = fog_color;
+            fog.color = lerp_color(fog_color, cave_dark, underground);
             // Bevy multiplies this by the exposed light energy. A white alpha
             // of 1 wipes out the horizon and samples shadows even in orbit.
-            let scatter = 0.035 * (1.0 - sf) * (1.0 - overcast) * smoothstep(0.38, 0.52, f);
+            // Zero out solar fog scatter inside sealed underground caves.
+            let scatter =
+                0.035 * (1.0 - sf) * (1.0 - overcast) * smoothstep(0.38, 0.52, f) * sky_vis;
             fog.directional_light_color = Color::linear_rgba(1.0, 0.92, 0.8, scatter);
             fog.directional_light_exponent = 8.0;
         }
@@ -483,10 +551,18 @@ pub fn daynight_system(
     let night_amb = Color::srgb(0.40, 0.48, 0.68);
     let fill_day = f + (1.0 - f) * sf;
     let bounce = lerp_color(day_amb, sky, 0.28 * (1.0 - sf));
-    ambient.color = lerp_color(night_amb, bounce, fill_day);
-    // 夜间保留暗部层次，并为阴影中的地形留出可辨识的亮度。
-    // F3 ambient_multiplier 仍可整体缩放。
-    ambient.brightness = ambient_reference_lux(f, sf, has_environment)
+    let outdoor_amb_color = lerp_color(night_amb, bounce, fill_day);
+    let cave_amb_color = Color::srgb(0.32, 0.38, 0.50);
+    ambient.color = lerp_color(outdoor_amb_color, cave_amb_color, underground);
+    // 夜间保留暗部层次，并为阴影中的地形留出可辨识的亮度；
+    // 深入封闭地下洞穴时与地表昼夜脱钩，收敛至恒定微弱洞穴底光，避免日光穿墙和昼夜漂移。
+    let outdoor_amb_lux = ambient_reference_lux(f, sf, has_environment);
+    let cave_amb_lux = 0.045
+        / (Exposure {
+            ev100: cave_exposure,
+        })
+        .exposure();
+    ambient.brightness = (outdoor_amb_lux + (cave_amb_lux - outdoor_amb_lux) * underground)
         * tuning.ambient_multiplier.max(0.0)
         * ambient_scale;
 
@@ -901,7 +977,7 @@ mod tests {
         );
         assert!(
             matches!(&app.world().get::<DistanceFog>(camera).unwrap().falloff,
-            FogFalloff::Linear { start, end } if *start == 120.0 && *end == 2_400.0)
+            FogFalloff::Linear { start, end } if *start == 420.0 && *end == 9_600.0)
         );
 
         *app.world_mut().resource_mut::<FlightMode>() = FlightMode::Space;

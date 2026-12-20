@@ -87,7 +87,9 @@ impl RenderCapabilities {
     /// `STORAGE_BINDING` (it stores its LUTs there), so the game must treat the
     /// sky as optional instead of assuming it rendered.
     pub fn atmosphere_supported(&self) -> bool {
-        self.hdr_supported() && self.hdr_color.storage_binding
+        self.hdr_supported()
+            && self.hdr_color.storage_binding
+            && !self.adapter.to_ascii_lowercase().contains("llvmpipe")
     }
 
     pub fn clouds_supported(&self) -> bool {

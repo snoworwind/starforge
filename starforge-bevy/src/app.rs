@@ -57,6 +57,7 @@ pub struct LaunchOptions {
     /// E01 `--cloud-debug <off|density|interval|...>`; diagnostic only.
     pub cloud_debug: Option<String>,
     pub visual_qa: Option<VisualQaConfig>,
+    pub playtest: Option<crate::playtest::PlaytestConfig>,
 }
 
 impl LaunchOptions {
@@ -84,6 +85,7 @@ impl LaunchOptions {
             render_probe: value_of("--render-probe"),
             cloud_debug: value_of("--cloud-debug"),
             visual_qa: VisualQaConfig::parse(args),
+            playtest: crate::playtest::PlaytestConfig::parse(args),
         }
     }
 }
@@ -396,7 +398,8 @@ pub fn run() {
             DefaultPlugins
                 .set(bevy::render::RenderPlugin {
                     // Never photograph a placeholder while compiling the first terrain pipeline.
-                    synchronous_pipeline_compilation: options.capture_tour.is_some(),
+                    synchronous_pipeline_compilation: options.capture_tour.is_some()
+                        || options.playtest.is_some(),
                     ..default()
                 })
                 // The game world spans hundreds of units, while Bevy's
@@ -414,7 +417,12 @@ pub fn run() {
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "STARFORGE · 星穹熔炉".into(),
-                        resolution: (1280, 720).into(),
+                        resolution: options
+                            .playtest
+                            .as_ref()
+                            .map(|p| p.window_resolution())
+                            .unwrap_or((1280, 720))
+                            .into(),
                         present_mode: PresentMode::AutoVsync,
                         ..default()
                     }),
@@ -504,6 +512,26 @@ pub fn run() {
             appearance: crate::save::Appearance::random(4242),
         });
     }
+    if let Some(pt) = options.playtest.clone() {
+        let (world_name, char_name) = match pt.mode {
+            crate::playtest::PlaytestMode::Sandbox => ("sandbox_sim", "sandbox_tester"),
+            crate::playtest::PlaytestMode::Playthrough => {
+                ("playthrough_test", "playthrough_tester")
+            }
+            crate::playtest::PlaytestMode::Visual1080p => ("visual_1080p", "visual_qa"),
+        };
+        app.insert_resource(crate::WorldRequest {
+            world_name: world_name.into(),
+            char_name: char_name.into(),
+            seed: pt.seed,
+            biome: pt.biome.clone(),
+            difficulty: pt.difficulty,
+            load: false,
+            appearance: crate::save::Appearance::random(pt.seed),
+        });
+        app.insert_resource(pt);
+    }
+    add_plugin_once(&mut app, crate::playtest::PlaytestPlugin);
     if options.smoke {
         app.insert_resource(crate::SmokeFlag { frames: 0 });
     }
@@ -511,6 +539,7 @@ pub fn run() {
         || options.smoke
         || options.visual_qa.is_some()
         || options.capture_tour.is_some()
+        || options.playtest.is_some()
     {
         app.insert_resource(crate::player::CursorCaptureDisabled);
     }

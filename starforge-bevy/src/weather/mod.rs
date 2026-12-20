@@ -856,16 +856,15 @@ fn make_cloud_density_texture(seed: u32, biome: &str) -> (Image, DensityStats) {
         for y in 0..DENSITY_H {
             let py = y as f32 / (DENSITY_H - 1) as f32;
             // vertical profile: soft bottom/top, densest mid band
-            let bottom = smoothstep(0.0, 0.24, py);
-            if bottom == 0.0 || py >= 0.95 {
+            let bottom = smoothstep(0.04, 0.18, py);
+            if bottom == 0.0 || py >= 0.96 {
                 continue;
             }
             for x in 0..DENSITY_W {
                 let px = x as f32 / DENSITY_W as f32;
                 let cover = coverage[x as usize];
-                // Shallow banks taper off earlier at the edges of a cell.
-                // This gives cloud tops a silhouette during ascent.
-                let top = 0.47 + 0.48 * cover;
+                // Flatter cumulus bases with taller sculpted billowing domes.
+                let top = 0.42 + 0.54 * cover;
                 if cover == 0.0 || py >= top {
                     continue;
                 }

@@ -283,6 +283,12 @@ fn d_galaxy_count() -> u32 {
 }
 
 pub fn saves_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("STARFORGE_SAVES_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     // Preserve an existing working-directory save tree so development runs
     // do not strand the user's worlds. For packaged builds, or when launched
     // from a shortcut with no save tree in the working directory, fall back

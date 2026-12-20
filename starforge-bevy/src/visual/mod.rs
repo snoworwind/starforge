@@ -164,7 +164,7 @@ fn apply_capability_fallbacks(
                 .remove::<AtmosphereEnvironmentMapLight>();
         }
         warn!("HDR target unsupported; camera falls back to LDR without Bloom/atmosphere");
-    } else if capabilities.simulated.is_some() && !capabilities.atmosphere_supported() {
+    } else if !capabilities.atmosphere_supported() {
         // On a real device Bevy's AtmospherePlugin refuses to load when the
         // storage-image format is missing; during simulation the adapter still
         // supports it, so remove the components explicitly to exercise the

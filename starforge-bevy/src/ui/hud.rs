@@ -575,7 +575,15 @@ fn dialog_box(ctx: &egui::Context, screen: Rect, dialog: &QuestDialog, bottom: f
     );
 }
 
-fn messages(paint: &Painter, screen: Rect, player: &Player, state: &UiState, top: f32, width: f32) {
+fn messages(
+    paint: &Painter,
+    screen: Rect,
+    player: &Player,
+    state: &UiState,
+    top: f32,
+    width: f32,
+    space_scene: bool,
+) {
     let center = screen.center();
     let reserve = if state.big.is_some() { 128.0 } else { 64.0 };
     let mut y = top.min(center.y - reserve).max(screen.top() + 8.0);
@@ -617,6 +625,15 @@ fn messages(paint: &Painter, screen: Rect, player: &Player, state: &UiState, top
     }
     // Keep the newest messages visible; never build layouts for a backlog.
     for (text, remaining) in player.toasts.iter().rev().take(3) {
+        if space_scene
+            && (text.contains("WASD")
+                || text.contains("W A S D")
+                || text.contains("Tab")
+                || text.contains("图鉴收录")
+                || text.contains("夜幕降临"))
+        {
+            continue;
+        }
         if y + 28.0 >= center.y - 18.0 {
             break;
         }
@@ -1077,7 +1094,15 @@ pub fn hud_system(
         } else {
             (92.0, width)
         };
-        messages(&paint, screen, p, &ui, screen.top() + top, width);
+        messages(
+            &paint,
+            screen,
+            p,
+            &ui,
+            screen.top() + top,
+            width,
+            mode.space_scene(),
+        );
     }
 }
 

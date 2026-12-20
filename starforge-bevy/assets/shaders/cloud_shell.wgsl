@@ -227,12 +227,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // peaks when looking towards the sun, not at the anti-solar point.
     let mu = clamp(dot(params.sun.xyz, ray_direction), -1.0, 1.0);
     let phase = mix(henyey_greenstein(mu, -0.18), henyey_greenstein(mu, params.quality.w), 0.82);
-    let direct_light = params.sun_color.rgb * params.sun.w * phase * view.exposure;
+    let direct_light = params.sun_color.rgb * params.sun.w * phase * view.exposure * 1.35;
     let diffuse_light = params.ambient.rgb * params.sun_color.w * view.exposure;
-    // A broad, nearly isotropic second lobe softens the terminator without
-    // another density or shadow march. Its contribution peaks on cloud rims.
-    let bounce_light = params.sun_color.rgb * (params.sun.w * view.exposure * INV_FOUR_PI * 0.45);
+    // Multi-scattering isotropic bounce brightens sunlit cumulus domes and edges.
+    let bounce_light = params.sun_color.rgb * (params.sun.w * view.exposure * INV_FOUR_PI * 0.72);
     let shade = debug_mode == 0u || debug_mode == 4u;
+    let shell_span = max(params.shell.y - params.shell.x, 1.0);
 
     for (var i = 0u; i < MAX_STEPS; i += 1u) {
         if i >= steps || transmittance < 0.01 {
@@ -242,16 +242,30 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let sample_position = ray_origin + ray_direction * distance_along_ray;
         let density = density_at(sample_position);
         if density > 0.0 {
-            let sample_transmittance = exp(-density * params.ambient.w * step_length);
+            let ext = density * params.ambient.w * step_length;
+            let sample_transmittance = exp(-ext);
             let sample_alpha = 1.0 - sample_transmittance;
             if shade {
                 var light_trans = 1.0;
                 if params.sun.w > 0.0 {
                     light_trans = light_transmittance(sample_position);
                 }
-                let indirect = bounce_light * (sqrt(light_trans) - light_trans);
-                let ambient = diffuse_light * mix(vec3<f32>(0.42, 0.48, 0.62), vec3<f32>(1.0), light_trans);
-                let incoming = direct_light * light_trans + ambient + indirect;
+                // Height gradient inside the cloud deck: cool slate-blue bellies,
+                // bright sunlit silver-white cumulus tops.
+                let h_norm = clamp(
+                    (length(sample_position - params.center_radius.xyz) - params.shell.x) / shell_span,
+                    0.0,
+                    1.0
+                );
+                let height_ao = mix(0.54, 1.12, smoothstep(0.06, 0.75, h_norm));
+                // Beer-powder term carves sculpted puffy volume along cumulus billows.
+                let powder = mix(0.72, 1.18, 1.0 - exp(-ext * 2.4));
+                let lit_energy = light_trans * powder;
+                let indirect = bounce_light * (sqrt(light_trans) - light_trans * 0.65) * height_ao;
+                let belly_tint = vec3<f32>(0.40, 0.49, 0.67);
+                let crown_tint = vec3<f32>(1.04, 1.03, 1.01);
+                let ambient = diffuse_light * mix(belly_tint, crown_tint, clamp(light_trans * height_ao, 0.0, 1.0));
+                let incoming = direct_light * lit_energy * height_ao + ambient + indirect;
                 radiance += transmittance * incoming * sample_alpha;
             }
             transmittance *= sample_transmittance;
@@ -259,6 +273,28 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
         used_steps = i + 1u;
         path += step_length;
+    }
+
+    // Subtle high-altitude wispy cirrus streaks above the cumulus deck (shipping path only)
+    if debug_mode == 0u && transmittance > 0.06 && ray_direction.y > 0.05 {
+        let cirrus_uv = ray_direction.xz / (ray_direction.y + 0.14) * vec2<f32>(1.15, 2.6)
+            + vec2<f32>(params.wind.x * 1.6, params.wind.y * 0.9);
+        let c1 = sin(cirrus_uv.x * 1.9 + sin(cirrus_uv.y * 1.3)) * 0.5 + 0.5;
+        let c2 = cos(cirrus_uv.y * 2.7 - sin(cirrus_uv.x * 2.4)) * 0.5 + 0.5;
+        let cirrus = smoothstep(0.68, 0.96, c1 * c2)
+            * smoothstep(0.05, 0.28, ray_direction.y)
+            * (0.14 + 0.16 * clamp(params.quality.x, 0.0, 1.0));
+        let cirrus_col = (params.sun_color.rgb * params.sun.w * INV_FOUR_PI * 0.55 + params.ambient.rgb * params.sun_color.w * 0.9) * view.exposure;
+        radiance += transmittance * cirrus_col * cirrus;
+        transmittance *= (1.0 - cirrus);
+    }
+
+    // Gentle horizon aerial fade so distant clouds melt naturally into the sky
+    if debug_mode == 0u {
+        let horizon_fade = 1.0 - smoothstep(5500.0, 15500.0, interval.x);
+        let alpha = (1.0 - transmittance) * horizon_fade;
+        radiance *= horizon_fade;
+        transmittance = 1.0 - alpha;
     }
 
     // E01 diagnostic views. All of them write opaque colors so a capture can

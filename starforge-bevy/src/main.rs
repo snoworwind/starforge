@@ -38,6 +38,7 @@ mod particles;
 mod photo;
 mod planet_scale;
 mod player;
+mod playtest;
 mod quests;
 mod rendering;
 mod rng;
@@ -313,6 +314,8 @@ fn loading_system(
     mut meshes: ResMut<Assets<Mesh>>,
     mut stdmats: ResMut<Assets<StandardMaterial>>,
     mut curved_mats: ResMut<Assets<materials::CurvedTerrainMaterial>>,
+    mut water_mats: ResMut<Assets<materials::WaterMaterial>>,
+    mut lod_water_mats: ResMut<Assets<materials::CurvedWaterMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut scattering_mediums: ResMut<Assets<ScatteringMedium>>,
     atlas: Res<AtlasRes>,
@@ -325,8 +328,14 @@ fn loading_system(
     let Some(mut ls) = loading else { return };
     // build terrain materials once
     if ls.mats.is_none() {
-        let mats =
-            TerrainMaterials::build(&mut stdmats, &mut curved_mats, &mut images, &atlas.atlas);
+        let mats = TerrainMaterials::build(
+            &mut stdmats,
+            &mut curved_mats,
+            &mut water_mats,
+            &mut lod_water_mats,
+            &mut images,
+            &atlas.atlas,
+        );
         commands.insert_resource(mats.clone());
         ls.mats = Some(mats);
     }

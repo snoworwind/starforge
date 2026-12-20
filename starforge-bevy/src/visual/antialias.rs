@@ -41,6 +41,7 @@ impl AntiAlias {
         match self {
             Self::Auto
                 if caps.simulated.is_none()
+                    && !caps.adapter.to_ascii_lowercase().contains("llvmpipe")
                     && caps.depth_supported()
                     && caps.hdr_supported()
                     && caps.depth.texture_binding

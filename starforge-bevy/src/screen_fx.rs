@@ -341,7 +341,10 @@ pub fn screen_fx_draw_system(
     };
     flash(egui::Color32::from_rgb(120, 255, 180), fx.heal_flash);
     flash(egui::Color32::from_rgb(90, 210, 255), fx.shield_flash);
-    flash(egui::Color32::from_rgb(255, 235, 150), fx.discovery_flash);
+    flash(
+        egui::Color32::from_rgb(255, 235, 150),
+        fx.discovery_flash * 0.45,
+    );
     flash(egui::Color32::from_rgb(180, 150, 255), fx.level_flash);
     flash(egui::Color32::from_rgb(235, 240, 255), fx.lightning * 0.9);
 

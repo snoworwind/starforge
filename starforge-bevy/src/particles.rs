@@ -1200,7 +1200,7 @@ pub fn particle_system(
     for (entity, mut particle, mut transform, mut material) in &mut particles {
         particle.life -= dt;
         if particle.life <= 0.0 {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
             continue;
         }
         active += 1;

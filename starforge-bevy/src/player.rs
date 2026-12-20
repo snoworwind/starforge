@@ -422,11 +422,21 @@ fn turn_player(p: &mut Player, dx: f32, dy: f32) {
     }
 }
 
+#[inline]
+pub(crate) fn effective_mouse_sens(settings: Option<&crate::save::Settings>) -> f32 {
+    settings
+        .map(|s| s.mouse_sens)
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.05, 5.0)
+}
+
 pub fn look_system(
     time: Res<Time>,
     mouse: Res<AccumulatedMouseMotion>,
     mut q: Query<&mut Player>,
     ui: Res<UiState>,
+    settings: Option<Res<crate::save::Settings>>,
     console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
     mut horizon_input: Option<ResMut<crate::horizon_bridge::HorizonInputState>>,
 ) {
@@ -441,6 +451,7 @@ pub fn look_system(
     } else {
         Vec2::ZERO
     };
+    let sens_mul = effective_mouse_sens(settings.as_deref());
     let (dx, dy) = if let Some(hi) = horizon_input.as_deref_mut() {
         let opts = starforge_input::LookOptions {
             sensitivity: hi.sensitivity,
@@ -465,10 +476,11 @@ pub fn look_system(
             .mouse_look
             .handle_accumulated_movement(now, true, true, opts)
             .unwrap_or((0.0, 0.0));
-        // MouseLook returns counts scaled by the sensitivity curve. One
-        // scaled count is 0.15 degrees, not 0.015 radians (~6x too fast).
-        let mut out_dx = dyaw as f32 * 0.15_f32.to_radians();
-        let mut out_dy = dpitch as f32 * 0.15_f32.to_radians();
+        // MouseLook returns counts scaled by the baseline sensitivity curve
+        // (1.0x == ~0.00217 rad/count). Scale linearly by Settings.mouse_sens
+        // so the UI multiplier (0.05x..5.0x) takes immediate effect.
+        let mut out_dx = dyaw as f32 * 0.15_f32.to_radians() * sens_mul;
+        let mut out_dy = dpitch as f32 * 0.15_f32.to_radians() * sens_mul;
         if hi.gamepad_connected {
             let dz = hi.gamepad_deadzone.clamp(0.05, 0.5);
             let Vec2 { x: rx, y: ry } = stick_axis(hi.pad_state.right, dz);
@@ -481,7 +493,7 @@ pub fn look_system(
         if delta.length_squared() < 1e-6 {
             return;
         }
-        (delta.x * 0.0024, delta.y * 0.0024)
+        (delta.x * 0.0024 * sens_mul, delta.y * 0.0024 * sens_mul)
     };
     if dx.abs() < 1e-7 && dy.abs() < 1e-7 {
         return;
@@ -2330,6 +2342,64 @@ mod control_tests {
             assert_eq!(p.jump_buffer_t > 0.0, active);
             assert_eq!(p.hot_idx, 5);
             assert_eq!(p.vel.y, -9.0);
+        }
+    }
+
+    #[test]
+    fn mouse_sens_scales_ground_look_proportionally() {
+        fn run_look(mouse_sens: f32, with_horizon_input: bool) -> (f32, f32) {
+            let mut app = App::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_millis(16));
+            app.insert_resource(time)
+                .insert_resource(AccumulatedMouseMotion {
+                    delta: Vec2::new(40.0, -20.0),
+                })
+                .init_resource::<UiState>()
+                .insert_resource(crate::save::Settings {
+                    mouse_sens,
+                    ..Default::default()
+                })
+                .add_systems(Update, look_system);
+            if with_horizon_input {
+                app.init_resource::<HorizonInputState>();
+            }
+            let entity = app.world_mut().spawn(player(4.0)).id();
+            app.update();
+            let p = app.world().get::<Player>(entity).unwrap();
+            (p.yaw, p.pitch)
+        }
+
+        for with_hi in [true, false] {
+            let (yaw_half, pitch_half) = run_look(0.5, with_hi);
+            let (yaw_one, pitch_one) = run_look(1.0, with_hi);
+            let (yaw_double, pitch_double) = run_look(2.0, with_hi);
+            assert!(yaw_one.abs() > 1e-4, "with_hi={with_hi}: yaw must move");
+            assert!(pitch_one.abs() > 1e-4, "with_hi={with_hi}: pitch must move");
+            assert!(
+                (yaw_half / yaw_one - 0.5).abs() < 1e-3,
+                "with_hi={with_hi}: expected 0.5x yaw, got {} vs {}",
+                yaw_half,
+                yaw_one
+            );
+            assert!(
+                (pitch_half / pitch_one - 0.5).abs() < 1e-3,
+                "with_hi={with_hi}: expected 0.5x pitch, got {} vs {}",
+                pitch_half,
+                pitch_one
+            );
+            assert!(
+                (yaw_double / yaw_one - 2.0).abs() < 1e-3,
+                "with_hi={with_hi}: expected 2.0x yaw, got {} vs {}",
+                yaw_double,
+                yaw_one
+            );
+            assert!(
+                (pitch_double / pitch_one - 2.0).abs() < 1e-3,
+                "with_hi={with_hi}: expected 2.0x pitch, got {} vs {}",
+                pitch_double,
+                pitch_one
+            );
         }
     }
 

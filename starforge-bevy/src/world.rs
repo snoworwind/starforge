@@ -1433,20 +1433,53 @@ impl World {
                 return false;
             }
             let below = data::block_by_id(self.get(wx, y - 1, wz));
-            below.solid && !below.liquid
+            if !(below.solid && !below.liquid) {
+                return false;
+            }
+            // Ensure player body & eye height are clear of solid blocks
+            !data::block_by_id(self.get(wx, y + 1, wz)).solid
+                && !data::block_by_id(self.get(wx, y + 2, wz)).solid
         };
-        // 就近优先：搜索半径从 8 缓慢增长，避免随机跳得很远（旧代码 20→420 会跳到远处）
+        let valid_open = |wx: i32, wz: i32| -> bool {
+            if !valid(wx, wz) {
+                return false;
+            }
+            let y = self.top_at(wx, wz);
+            // Require at least 3 of 4 cardinal neighbors to be clear at eye level
+            // so the player does not spawn staring directly into a sheer cliff wall.
+            let mut open_sides = 0;
+            for (ox, oz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                if !data::block_by_id(self.get(wx + ox, y + 1, wz + oz)).solid
+                    && !data::block_by_id(self.get(wx + ox, y + 2, wz + oz)).solid
+                {
+                    open_sides += 1;
+                }
+            }
+            open_sides >= 3
+        };
+        // 就近优先：先找视野开阔的安全平地，再降级到基础合法陆地
+        let mut fallback: Option<(i32, i32)> = None;
         for r in 0..120 {
             let range = (8 + r * 2) as f32;
             let wx = x + ((rng.next() * range * 2.0 - range) as i32);
             let wz = z + ((rng.next() * range * 2.0 - range) as i32);
-            if valid(wx, wz) {
+            if valid_open(wx, wz) {
                 return Vec3::new(
                     wx as f32 + 0.5,
                     self.top_at(wx, wz) as f32 + 2.0,
                     wz as f32 + 0.5,
                 );
             }
+            if fallback.is_none() && valid(wx, wz) {
+                fallback = Some((wx, wz));
+            }
+        }
+        if let Some((wx, wz)) = fallback {
+            return Vec3::new(
+                wx as f32 + 0.5,
+                self.top_at(wx, wz) as f32 + 2.0,
+                wz as f32 + 0.5,
+            );
         }
         for gx in (-256..=256).step_by(8) {
             for gz in (-256..=256).step_by(8) {
@@ -3773,7 +3806,7 @@ fn evict_far_chunks(world: &mut World, pcx: i32, pcz: i32, commands: &mut Comman
 /// Replace a chunk's mesh handle in place when possible. Keeping the entity
 /// alive avoids an extraction frame in which the old entity has been removed
 /// but the replacement has not reached the renderer yet.
-fn upsert_chunk_mesh(
+fn upsert_chunk_mesh<M: Material>(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     existing: Option<Entity>,
@@ -3781,7 +3814,7 @@ fn upsert_chunk_mesh(
     cz: i32,
     world_seed: u32,
     vm: Option<VoxelMesh>,
-    mat: Handle<StandardMaterial>,
+    mat: Handle<M>,
     y_min: f32,
 ) -> Option<Entity> {
     let Some(vm) = vm else {

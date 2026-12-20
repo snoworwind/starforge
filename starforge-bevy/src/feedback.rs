@@ -113,7 +113,7 @@ pub fn particle_system(
     for (entity, mut shard, mut transform) in &mut shards {
         shard.life -= dt;
         if shard.life <= 0.0 {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
             continue;
         }
         // Exact constant-acceleration integration. At most 120 short
@@ -144,7 +144,7 @@ pub fn particle_system(
         let excess = alive.len() - MAX_BREAK_SHARDS;
         let (expired, _, _) = alive.select_nth_unstable_by(excess, |a, b| a.1.total_cmp(&b.1));
         for &(entity, _) in expired.iter() {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
         }
     }
 }

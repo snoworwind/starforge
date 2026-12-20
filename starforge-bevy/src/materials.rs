@@ -48,6 +48,66 @@ impl MaterialExtension for PlanetCurveExtension {
 
 pub type CurvedTerrainMaterial = ExtendedMaterial<StandardMaterial, PlanetCurveExtension>;
 
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+pub struct WaterReflectionUniform {
+    pub sun_dir_time: Vec4,
+    pub sky_zenith: Vec4,
+    pub sky_horizon: Vec4,
+    pub sun_color_cloud: Vec4,
+}
+
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
+pub struct WaterReflectionExtension {
+    #[uniform(100)]
+    pub water: WaterReflectionUniform,
+}
+
+impl MaterialExtension for WaterReflectionExtension {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/water_reflection.wgsl".into()
+    }
+
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        _descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        Ok(())
+    }
+}
+
+pub type WaterMaterial = ExtendedMaterial<StandardMaterial, WaterReflectionExtension>;
+
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
+pub struct CurvedWaterReflectionExtension {
+    #[uniform(100)]
+    pub curve: PlanetCurveUniform,
+    #[uniform(101)]
+    pub water: WaterReflectionUniform,
+}
+
+impl MaterialExtension for CurvedWaterReflectionExtension {
+    fn vertex_shader() -> ShaderRef {
+        "shaders/lod_water_reflection.wgsl".into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        "shaders/lod_water_reflection.wgsl".into()
+    }
+
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        _descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        Ok(())
+    }
+}
+
+pub type CurvedWaterMaterial = ExtendedMaterial<StandardMaterial, CurvedWaterReflectionExtension>;
+
 /// Shared terrain material handles (one instance per world so the atlas
 /// upload is shared by every chunk mesh).
 #[derive(Resource, Clone)]
@@ -57,13 +117,14 @@ pub struct TerrainMaterials {
     pub transparent: Handle<StandardMaterial>,
     pub emissive: Handle<StandardMaterial>,
     pub special: Handle<StandardMaterial>,
-    pub water: Handle<StandardMaterial>,
+    pub water: Handle<WaterMaterial>,
     /// 远景模拟地形（顶点色直接作为地表色，无图集纹理——JS farMesh 同口径）。
     /// Vertex alpha is rewritten on the CPU every frame for the far-hole ring.
     pub far: Handle<CurvedTerrainMaterial>,
     /// Opaque, fully rough material for hierarchical LOD sections. Keeping it
     /// separate from `far` avoids transparent-section sorting seams.
     pub lod: Handle<CurvedTerrainMaterial>,
+    pub lod_water: Handle<CurvedWaterMaterial>,
     pub atlas_image: Handle<Image>,
     /// B04 ORM atlas (R=occlusion 255, G=roughness, B=metallic), aligned with
     /// the albedo UV rects. Linear data, Nearest sampling so cells cannot
@@ -77,6 +138,8 @@ impl TerrainMaterials {
     pub fn build(
         materials: &mut Assets<StandardMaterial>,
         curved_materials: &mut Assets<CurvedTerrainMaterial>,
+        water_materials: &mut Assets<WaterMaterial>,
+        lod_water_materials: &mut Assets<CurvedWaterMaterial>,
         images: &mut Assets<Image>,
         atlas: &crate::textures::Atlas,
     ) -> Self {
@@ -126,22 +189,28 @@ impl TerrainMaterials {
             ..opaque_material.clone()
         });
         let special = materials.add(opaque_material);
-        let water = materials.add(StandardMaterial {
-            // The biome tint and alpha already live in the water mesh's vertex
-            // colors. StandardMaterial multiplies them by base_color, so a
-            // second tint here made pools almost black and halved their alpha.
-            base_color: Color::WHITE,
-            base_color_texture: Some(atlas_image.clone()),
-            double_sided: true,
-            cull_mode: None,
-            alpha_mode: AlphaMode::Blend,
-            // Dielectric ripples share the normal atlas and tangent stream.
-            // The old blue metallic surface also turned volcanic pools dark.
-            normal_map_texture: Some(normal_atlas.clone()),
-            perceptual_roughness: 0.18,
-            reflectance: 0.35,
-            metallic: 0.0,
-            ..default()
+        let default_water_uniform = WaterReflectionUniform {
+            sun_dir_time: Vec4::new(0.45, 0.72, 0.52, 0.0),
+            sky_zenith: Vec4::new(0.14, 0.34, 0.72, 1.0),
+            sky_horizon: Vec4::new(0.56, 0.72, 0.88, 0.0),
+            sun_color_cloud: Vec4::new(1.0, 0.96, 0.88, 0.55),
+        };
+        let water = water_materials.add(ExtendedMaterial {
+            base: StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(atlas_image.clone()),
+                double_sided: true,
+                cull_mode: None,
+                alpha_mode: AlphaMode::Blend,
+                normal_map_texture: Some(normal_atlas.clone()),
+                perceptual_roughness: 0.14,
+                reflectance: 0.5,
+                metallic: 0.0,
+                ..default()
+            },
+            extension: WaterReflectionExtension {
+                water: default_water_uniform,
+            },
         });
         let far = curved_materials.add(ExtendedMaterial {
             base: StandardMaterial {
@@ -159,11 +228,26 @@ impl TerrainMaterials {
                 base_color: Color::WHITE,
                 double_sided: true,
                 cull_mode: None,
-                perceptual_roughness: 1.0,
-                reflectance: 0.1,
+                perceptual_roughness: 0.96,
+                reflectance: 0.12,
                 ..default()
             },
             extension: PlanetCurveExtension::default(),
+        });
+        let lod_water = lod_water_materials.add(ExtendedMaterial {
+            base: StandardMaterial {
+                base_color: Color::WHITE,
+                double_sided: true,
+                cull_mode: None,
+                perceptual_roughness: 0.12,
+                reflectance: 0.55,
+                metallic: 0.0,
+                ..default()
+            },
+            extension: CurvedWaterReflectionExtension {
+                curve: PlanetCurveUniform::default(),
+                water: default_water_uniform,
+            },
         });
         Self {
             solid,
@@ -174,6 +258,7 @@ impl TerrainMaterials {
             water,
             far,
             lod,
+            lod_water,
             atlas_image,
             orm_atlas,
             normal_atlas,
@@ -185,6 +270,7 @@ fn sync_planet_curve_materials(
     frame: Res<crate::planet_scale::PlanetVisualFrame>,
     handles: Option<Res<TerrainMaterials>>,
     mut materials: ResMut<Assets<CurvedTerrainMaterial>>,
+    mut lod_water_mats: Option<ResMut<Assets<CurvedWaterMaterial>>>,
 ) {
     let Some(handles) = handles else { return };
     let uniform = PlanetCurveUniform {
@@ -192,8 +278,6 @@ fn sync_planet_curve_materials(
         profile: Vec4::new(frame.datum_y, frame.flat_radius, frame.full_radius, 0.0),
     };
     for handle in [&handles.far, &handles.lod] {
-        // Assets::get_mut queues a GPU material re-upload. A still camera
-        // should not invalidate both curved materials every frame.
         if materials
             .get(handle)
             .is_some_and(|m| m.extension.curve != uniform)
@@ -202,37 +286,98 @@ fn sync_planet_curve_materials(
             material.extension.curve = uniform;
         }
     }
+    if let Some(lw) = lod_water_mats.as_deref_mut()
+        && lw
+            .get(&handles.lod_water)
+            .is_some_and(|m| m.extension.curve != uniform)
+        && let Some(mut material) = lw.get_mut(&handles.lod_water)
+    {
+        material.extension.curve = uniform;
+    }
 }
 
 /// Water and lava share a mesh bucket. Use the current planet's profile
 /// even after switching worlds with the same material handles.
+#[allow(clippy::too_many_arguments)]
 fn sync_liquid_material(
     world: Option<Res<crate::world::World>>,
     handles: Option<Res<TerrainMaterials>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    time: Option<Res<Time>>,
+    celestial: Option<Res<crate::visual::CelestialLighting>>,
+    cloud_tuning: Option<Res<crate::weather::CloudTuning>>,
+    mut water_materials: ResMut<Assets<WaterMaterial>>,
+    mut lod_water_materials: Option<ResMut<Assets<CurvedWaterMaterial>>>,
 ) {
     let (Some(world), Some(handles)) = (world, handles) else {
         return;
     };
     let molten = world.biome().lava;
-    let Some(liquid) = materials.get(&handles.water) else {
-        return;
-    };
-    if liquid.emissive_texture.is_some() == molten {
-        return;
-    }
-    let Some(mut liquid) = materials.get_mut(&handles.water) else {
-        return;
-    };
-    if molten {
-        // Emission follows the same ripples and stays visible underground.
-        liquid.emissive_texture = Some(handles.atlas_image.clone());
-        liquid.emissive = LinearRgba::rgb(3.8, 0.76, 0.08);
-        liquid.perceptual_roughness = 0.42;
+    let t = time.as_deref().map(Time::elapsed_secs).unwrap_or(0.0);
+    let (sun_dir, daylight, sun_col) = if let Some(c) = celestial.as_deref() {
+        let dir = c.to_sun_direction.normalize_or_zero();
+        let dir = if dir.length_squared() > 0.1 {
+            dir
+        } else {
+            Vec3::new(0.45, 0.72, 0.52).normalize()
+        };
+        let dl = (dir.y * 2.4 + 0.18).clamp(0.0, 1.0);
+        let sc = c.sun_color;
+        (dir, dl, Vec3::new(sc.red, sc.green, sc.blue))
     } else {
-        liquid.emissive_texture = None;
-        liquid.emissive = LinearRgba::BLACK;
-        liquid.perceptual_roughness = 0.18;
+        (
+            Vec3::new(0.45, 0.72, 0.52).normalize(),
+            1.0,
+            Vec3::new(1.0, 0.96, 0.88),
+        )
+    };
+    let cloud_cov = cloud_tuning
+        .as_deref()
+        .map(|ct| ct.coverage.clamp(0.0, 1.0))
+        .unwrap_or(0.55);
+
+    // Calibrate zenith & horizon reflection colors to daylight phase.
+    let dusk = (1.0_f32 - (daylight - 0.25_f32).abs() * 3.5_f32).clamp(0.0, 1.0);
+    let day_zenith = Vec3::new(0.12, 0.32, 0.72);
+    let night_zenith = Vec3::new(0.012, 0.022, 0.055);
+    let zenith = night_zenith.lerp(day_zenith, daylight);
+
+    let day_horizon = Vec3::new(0.58, 0.75, 0.92);
+    let dusk_horizon = Vec3::new(0.88, 0.48, 0.24);
+    let night_horizon = Vec3::new(0.025, 0.042, 0.085);
+    let horizon = night_horizon
+        .lerp(day_horizon, daylight)
+        .lerp(dusk_horizon, dusk * 0.55);
+
+    let uniform = WaterReflectionUniform {
+        sun_dir_time: sun_dir.extend(t),
+        sky_zenith: zenith.extend(daylight),
+        sky_horizon: horizon.extend(if molten { 1.0 } else { 0.0 }),
+        sun_color_cloud: sun_col.extend(cloud_cov),
+    };
+
+    if let Some(mut liquid) = water_materials.get_mut(&handles.water) {
+        if liquid.base.emissive_texture.is_some() != molten {
+            if molten {
+                liquid.base.emissive_texture = Some(handles.atlas_image.clone());
+                liquid.base.emissive = LinearRgba::rgb(3.8, 0.76, 0.08);
+                liquid.base.perceptual_roughness = 0.42;
+            } else {
+                liquid.base.emissive_texture = None;
+                liquid.base.emissive = LinearRgba::BLACK;
+                liquid.base.perceptual_roughness = 0.14;
+            }
+        }
+        liquid.extension.water = uniform;
+    }
+    if let Some(lw_mats) = lod_water_materials.as_deref_mut()
+        && let Some(mut lw) = lw_mats.get_mut(&handles.lod_water)
+    {
+        if molten {
+            lw.base.emissive = LinearRgba::rgb(3.2, 0.65, 0.06);
+        } else {
+            lw.base.emissive = LinearRgba::BLACK;
+        }
+        lw.extension.water = uniform;
     }
 }
 
@@ -299,22 +444,40 @@ pub fn lamp_pool_system(
             // JS: l.position.set(x+0.5, y+0.9, z+0.5) —— 光必须跟随灯块
             // A ceiling fixture needs to shine from below its block, into the
             // room. Ground and exposed fixtures keep the source near center.
-            let hanging = world.get(cell[0], cell[1] + 1, cell[2]) != crate::data::ids::AIR
-                && world.get(cell[0], cell[1] - 1, cell[2]) == crate::data::ids::AIR;
+            // Offset PointLight toward an adjacent open air face so solid lamp blocks
+            // do not self-occlude their own light inside underground caves.
+            let is_air = |dx: i32, dy: i32, dz: i32| {
+                !crate::data::block_by_id(world.get(cell[0] + dx, cell[1] + dy, cell[2] + dz)).solid
+            };
+            let offset = if !is_air(0, 1, 0) && is_air(0, -1, 0) {
+                Vec3::new(0.0, -0.72, 0.0)
+            } else if is_air(0, 1, 0) {
+                Vec3::new(0.0, 0.72, 0.0)
+            } else if is_air(0, 0, -1) {
+                Vec3::new(0.0, 0.0, -0.72)
+            } else if is_air(0, 0, 1) {
+                Vec3::new(0.0, 0.0, 0.72)
+            } else if is_air(1, 0, 0) {
+                Vec3::new(0.72, 0.0, 0.0)
+            } else if is_air(-1, 0, 0) {
+                Vec3::new(-0.72, 0.0, 0.0)
+            } else {
+                Vec3::ZERO
+            };
             tf.translation = Vec3::new(
                 cell[0] as f32 + 0.5,
-                cell[1] as f32 + if hanging { -0.15 } else { 0.5 },
+                cell[1] as f32 + 0.5,
                 cell[2] as f32 + 0.5,
-            );
-            let (color, intensity) = match id {
-                ids::LAMP => (Color::srgb_u8(255, 217, 160), 12_000.0),
-                ids::CRYSTAL_LAMP => (Color::srgb_u8(155, 231, 255), 11_000.0),
-                ids::CRYSTAL => (Color::srgb_u8(127, 232, 224), 6_000.0),
-                _ => (Color::srgb_u8(78, 232, 184), 2_500.0),
+            ) + offset;
+            let (color, intensity, range) = match id {
+                ids::LAMP => (Color::srgb_u8(255, 217, 160), 28_000.0, 14.0),
+                ids::CRYSTAL_LAMP => (Color::srgb_u8(155, 231, 255), 26_000.0, 14.0),
+                ids::CRYSTAL => (Color::srgb_u8(127, 232, 224), 11_000.0, 10.0),
+                _ => (Color::srgb_u8(78, 232, 184), 6_000.0, 8.5),
             };
             l.color = color;
             l.intensity = intensity;
-            l.range = 9.0;
+            l.range = range;
             // Keep local fixtures from lighting the far side of walls. Only
             // the two nearest lamps need cubemap shadows around the player.
             l.shadow_maps_enabled = matches!(id, ids::LAMP | ids::CRYSTAL_LAMP)
@@ -333,19 +496,23 @@ pub struct MaterialsPlugin;
 
 impl Plugin for MaterialsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(MaterialPlugin::<CurvedTerrainMaterial>::default())
-            .add_systems(
-                Update,
-                lamp_pool_system
-                    .in_set(crate::schedule::GameSet::CommonLamp)
-                    .run_if(in_state(crate::schedule::GameState::Playing)),
-            )
-            .add_systems(
-                PostUpdate,
-                (sync_planet_curve_materials, sync_liquid_material)
-                    .after(crate::planet_scale::update_visual_frame)
-                    .before(bevy::transform::TransformSystems::Propagate),
-            );
+        app.add_plugins((
+            MaterialPlugin::<CurvedTerrainMaterial>::default(),
+            MaterialPlugin::<WaterMaterial>::default(),
+            MaterialPlugin::<CurvedWaterMaterial>::default(),
+        ))
+        .add_systems(
+            Update,
+            lamp_pool_system
+                .in_set(crate::schedule::GameSet::CommonLamp)
+                .run_if(in_state(crate::schedule::GameState::Playing)),
+        )
+        .add_systems(
+            PostUpdate,
+            (sync_planet_curve_materials, sync_liquid_material)
+                .after(crate::planet_scale::update_visual_frame)
+                .before(bevy::transform::TransformSystems::Propagate),
+        );
     }
 }
 
@@ -357,27 +524,35 @@ mod tests {
     fn liquid_emission_changes_planets_without_allocating_new_maps() {
         let mut app = App::new();
         let mut materials = Assets::<StandardMaterial>::default();
+        let mut water_materials = Assets::<WaterMaterial>::default();
+        let mut lod_water_materials = Assets::<CurvedWaterMaterial>::default();
         let mut images = Assets::<Image>::default();
         let handles = TerrainMaterials::build(
             &mut materials,
             &mut Assets::default(),
+            &mut water_materials,
+            &mut lod_water_materials,
             &mut images,
             &crate::textures::Atlas::build(),
         );
         let water = handles.water.clone();
         let atlas = handles.atlas_image.clone();
         app.insert_resource(handles)
-            .insert_resource(materials)
+            .insert_resource(water_materials)
+            .insert_resource(lod_water_materials)
             .add_systems(Update, sync_liquid_material);
         for (key, molten) in [("ocean", false), ("volcanic", true), ("lush", false)] {
             app.insert_resource(crate::world::World::new(7, key, 1));
             app.update();
-            let assets = app.world().resource::<Assets<StandardMaterial>>();
+            let assets = app.world().resource::<Assets<WaterMaterial>>();
             let liquid = assets.get(&water).unwrap();
-            assert_eq!(liquid.emissive_texture.as_ref(), molten.then_some(&atlas));
-            assert_eq!(liquid.emissive.red > 0.0, molten);
-            assert_eq!(liquid.metallic, 0.0);
-            assert!(liquid.normal_map_texture.is_some());
+            assert_eq!(
+                liquid.base.emissive_texture.as_ref(),
+                molten.then_some(&atlas)
+            );
+            assert_eq!(liquid.base.emissive.red > 0.0, molten);
+            assert_eq!(liquid.base.metallic, 0.0);
+            assert!(liquid.base.normal_map_texture.is_some());
         }
     }
 }

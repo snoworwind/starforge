@@ -27,9 +27,13 @@ cargo run --locked -- --smoke
 
 ## 原生 Bevy 实机截图
 
-![野外相遇](starforge-bevy/docs/screenshots/encounter.png)
+![飞船掠过海岸线与群岛上空](starforge-bevy/docs/screenshots/coastal-flight.png)
 
-工程师、植物学家与漫步兽在种子 4242 的原生游戏场景中合影。角色用 2.5 厘米的体素搭建，眨眼和注视由独立关节驱动。[查看停泊飞船](starforge-bevy/docs/screenshots/lander.png) · [查看星球轨道](starforge-bevy/docs/screenshots/orbit.png) · [截图复现与画面选项](starforge-bevy/README.md#画面与角色)
+![行星雷暴警报下，飞船在云层上方飞行](starforge-bevy/docs/screenshots/storm-clouds.png)
+
+![飞船在星空中驶向霜白](starforge-bevy/docs/screenshots/deep-space.png)
+
+[画面与角色设置](starforge-bevy/README.md#画面与角色)
 
 ## GitHub 自动发布
 

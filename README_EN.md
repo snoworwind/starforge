@@ -16,9 +16,11 @@ See [`starforge-bevy/README.md`](starforge-bevy/README.md) for the feature list,
 
 The native game ships with seven original animated rigs, 33 synthesized sound cues and voxel characters built on a 2.5 cm grid. The game generates spacecraft, orbital habitats, asteroids and planets. All 62 default terrain surfaces use individually filtered mipmaps. The 3D camera supports adaptive TAA with FXAA fallback, SMAA High, FXAA and unfiltered output. Classic pixel art remains available in settings.
 
-![A staged field portrait of two crew members and a strider in native Bevy](starforge-bevy/docs/screenshots/encounter.png)
+![Spacecraft flying over a coastline and islands](starforge-bevy/docs/screenshots/coastal-flight.png)
 
-[Parked ship](starforge-bevy/docs/screenshots/lander.png) · [Planetary orbit](starforge-bevy/docs/screenshots/orbit.png)
+![Flying above the clouds during a planetary storm warning](starforge-bevy/docs/screenshots/storm-clouds.png)
+
+![Spacecraft approaching a planet in deep space](starforge-bevy/docs/screenshots/deep-space.png)
 
 Run `cargo run --locked -- --capture-tour target/tour` in `starforge-bevy` for native PNG captures. This uses a disposable seed 4242 world. The field portrait arranges two villagers and a local strider on a patch of open ground. Set `STARFORGE_TOUR_MOTION=1` to capture 36 consecutive frames there at a fixed simulation rate of 12 Hz.
 

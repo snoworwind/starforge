@@ -33,7 +33,7 @@ cargo run --locked -- --smoke
 
 ## GitHub 自动发布
 
-推送与 `starforge-bevy/Cargo.toml` 版本一致的 `v*` 标签（如 `v0.21.0-horizon.21`）后，
+推送与 `starforge-bevy/Cargo.toml` 版本一致的 `v*` 标签（如 `v0.1.0-alpha.2`）后，
 GitHub Actions 会运行检查与测试、构建 Windows x64 版本，并自动发布包含可执行文件、
 仓库内素材和许可证的 ZIP 及 SHA-256 校验文件。支持手动重跑和预发布标签。
 配置与操作见 [`发布说明`](starforge-bevy/RELEASING.md)。

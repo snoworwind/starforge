@@ -52,7 +52,7 @@ members = [
 
 [package]
 name = "starforge-bevy"
-version = "0.21.0-horizon.21"
+version = "0.1.0-alpha.2"
 rust-version = "1.95"
 edition = "2024"
 description = "STARFORGE 星穹熔炉 — 体素星际工厂 Bevy 移植版（深度吸收 30 个 Horizon Rust 核心 crate + 6 个 Starforge 适配 crate，共 36 个直接依赖）"

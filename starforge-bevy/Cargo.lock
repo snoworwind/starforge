@@ -6513,7 +6513,7 @@ dependencies = [
 
 [[package]]
 name = "starforge-bevy"
-version = "0.21.0-horizon.21"
+version = "0.1.0-alpha.2"
 dependencies = [
  "bevy",
  "bevy_egui",

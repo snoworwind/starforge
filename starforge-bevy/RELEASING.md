@@ -16,7 +16,7 @@ GitHub Release，也可在 GitHub 的 **Actions → Release → Run workflow** �
    git push origin v0.1.1
    ```
 
-版本号以 Cargo 清单为准。例如 `0.21.0-horizon.21` 对应 `v0.21.0-horizon.21`。带预发布后缀的版本会标记为 **Pre-release**，不会设为 Latest。
+版本号以 Cargo 清单为准。例如 `0.1.0-alpha.2` 对应 `v0.1.0-alpha.2`。带预发布后缀的版本会标记为 **Pre-release**，不会设为 Latest。
 
 ## 流程与产物
 

@@ -9,6 +9,8 @@
 //! all of them therefore see the same coherent frame (one-frame latency is the
 //! documented contract, and `prev_view_proj` supports reprojection history).
 
+mod antialias;
+pub use antialias::AntiAlias;
 mod capabilities;
 mod diagnostics;
 mod frame;
@@ -37,8 +39,9 @@ pub use settings::{
 };
 
 use bevy::camera::{Exposure, Hdr};
+use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::light::{AtmosphereEnvironmentMapLight, DirectionalLightShadowMap};
-use bevy::pbr::AtmosphereSettings;
+use bevy::pbr::{AtmosphereSettings, ContactShadows, ScreenSpaceAmbientOcclusion};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 
@@ -174,6 +177,16 @@ fn apply_capability_fallbacks(
         }
         warn!("simulated atmosphere downgrade: camera falls back to ClearColor/fog sky");
     }
+    if !capabilities.depth_supported() {
+        for entity in &cameras {
+            commands
+                .entity(entity)
+                .remove::<DepthPrepass>()
+                .remove::<ContactShadows>()
+                .remove::<ScreenSpaceAmbientOcclusion>();
+        }
+        warn!("depth prepass unsupported; camera disables DepthPrepass/ContactShadows/SSAO");
+    }
 }
 
 fn log_first_frame(frame: Res<VisualFrame>, exposure: Query<&Exposure, With<Camera3d>>) {
@@ -198,6 +211,7 @@ pub struct VisualPlugin;
 
 impl Plugin for VisualPlugin {
     fn build(&self, app: &mut App) {
+        antialias::install(app);
         app.init_resource::<WorldEpoch>()
             .init_resource::<VisualLifecycle>()
             .init_resource::<VisualLifecycleDiagnostics>()

@@ -585,6 +585,7 @@ pub fn stats_tick_system(
     research: Res<Research>,
     codex: Res<crate::codex::Codex>,
     world: Option<Res<crate::world::World>>,
+    ui: Option<Res<crate::ui::UiState>>,
     mut local: Local<StatsTickLocal>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
@@ -607,8 +608,12 @@ pub fn stats_tick_system(
     }
     stats.last_pos = Some(player.pos);
     stats.max(Metric::MaxAltitude, player.pos.y as f64);
-    stats.add(Metric::PlaySeconds, dt as f64);
-    if let Some(ship) = ship.as_ref() {
+    if !ui.as_deref().is_some_and(|u| u.locked()) {
+        stats.add(Metric::PlaySeconds, dt as f64);
+    }
+    if mode.ship_cam()
+        && let Some(ship) = ship.as_ref()
+    {
         let flown = ship.speed.abs() as f64 * dt as f64;
         if flown > 0.0 {
             stats.add(Metric::DistanceFlown, flown);
@@ -649,11 +654,13 @@ pub fn stats_tick_system(
     stats.max(Metric::TechsResearched, research.techs.len() as f64);
     let (codex_found, _) = codex.total();
     stats.max(Metric::CodexEntries, codex_found as f64);
-    if let Some(world) = world.as_deref()
-        && stats.biomes.insert(world.biome().key.to_string())
-    {
-        let seen = stats.biomes.len() as f64;
-        stats.max(Metric::BiomesSeen, seen);
+    if let Some(world) = world.as_deref() {
+        let key = world.biome().key;
+        if !stats.biomes.contains(key) {
+            stats.biomes.insert(key.to_string());
+            let seen = stats.biomes.len() as f64;
+            stats.max(Metric::BiomesSeen, seen);
+        }
     }
     let days = (player.play_time as f64 / 480.0).floor();
     stats.max(Metric::DaysSurvived, days);
@@ -710,6 +717,12 @@ pub fn achievement_check_system(
     mut commands: Commands,
     sfx: Res<crate::audio::Sfx>,
 ) {
+    if !stats.is_changed() && !achievements.is_changed() {
+        return;
+    }
+    if player.single().is_err() {
+        return;
+    }
     let mut unlocked_now: Vec<&'static AchievementDef> = Vec::new();
     for def in ACHIEVEMENTS {
         if achievements.unlocked.contains(def.id) {
@@ -758,8 +771,10 @@ pub fn achievement_check_system(
 
 pub fn achievements_restore_system(
     mut achievements: ResMut<Achievements>,
+    mut stats: ResMut<PlayerStats>,
     quests: Res<crate::quests::Quests>,
 ) {
+    *stats = PlayerStats::default();
     achievements.unlocked.clear();
     achievements.pending.clear();
     for (key, value) in &quests.flags {
@@ -769,7 +784,14 @@ pub fn achievements_restore_system(
     }
 }
 
-pub fn achievements_hotkey_system(keys: Res<ButtonInput<KeyCode>>, mut ui_state: ResMut<UiState>) {
+pub fn achievements_hotkey_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    mode: Res<crate::space::FlightMode>,
+    mut ui_state: ResMut<UiState>,
+) {
+    if mode.space_scene() {
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyJ) {
         if ui_state.panel == Panel::Achievements {
             ui_state.close_panel();
@@ -926,9 +948,15 @@ impl Plugin for AchievementsPlugin {
                     credits_tick_system,
                     achievement_check_system,
                     achievements_hotkey_system,
-                    achievements_panel_system,
                 )
                     .chain()
+                    .run_if(in_state(GameState::Playing)),
+            )
+            .add_systems(
+                Update,
+                achievements_panel_system
+                    .after(crate::schedule::GameSet::UiBeginPass)
+                    .before(crate::schedule::GameSet::UiEndPass)
                     .run_if(in_state(GameState::Playing)),
             );
     }

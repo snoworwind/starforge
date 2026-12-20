@@ -1,0 +1,19 @@
+[package]
+name = "horizon-optifine"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+rust-version = "1.88"
+description = "OptiFine-format resource pack files: .properties, the name, range, biome and block matchers, paths and the optifine/ folders; CEM entity models and connected-texture rules, and the Fusion mod's connected-texture format"
+
+[dependencies]
+horizon-core = { path = "../horizon-core" }
+horizon-assets = { path = "../horizon-assets" }
+log = "0.4"
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
+
+[dev-dependencies]
+zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
+# `cpu_seconds` for cem_expr_bench.
+horizon-system = { path = "../horizon-system" }
+

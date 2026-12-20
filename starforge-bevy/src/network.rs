@@ -68,6 +68,8 @@ enum ClientPacket {
         version: u16,
         name: String,
         world_id: u64,
+        #[serde(default)]
+        host_token: Option<u64>,
     },
     State {
         player: NetPlayer,
@@ -173,6 +175,7 @@ pub struct BlockChanged {
 #[derive(Resource)]
 pub struct NetworkState {
     pub address: String,
+    pub invite_code: String,
     pub name: String,
     pub status: String,
     pub role: ConnectionRole,
@@ -197,6 +200,7 @@ impl Default for NetworkState {
     fn default() -> Self {
         Self {
             address: DEFAULT_ADDR.to_string(),
+            invite_code: String::new(),
             name: "探险家".to_string(),
             status: "未连接".to_string(),
             role: ConnectionRole::Offline,
@@ -243,6 +247,7 @@ impl NetworkState {
         self.pending_block_count = 0;
         self.block_versions.clear();
         self.snapshot_seq = 0;
+        self.invite_code.clear();
         self.status = "未连接".to_string();
     }
 
@@ -259,6 +264,9 @@ struct ServerClient {
     name: String,
     last_seen: Instant,
     state: Option<NetPlayer>,
+    is_operator: bool,
+    mute: Option<horizon_server_files::chat_guard::Mute>,
+    last_chat_at: Option<Instant>,
     block_window: Instant,
     block_count: usize,
     unacked_blocks: HashMap<u64, PendingLiveBlock>,
@@ -308,9 +316,38 @@ fn resolve_addr(address: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| "地址无效".to_string())
 }
 
+const LZ4_MAGIC: &[u8; 4] = b"SFLZ";
+
 fn encode<T: Serialize>(packet: &T) -> Option<Vec<u8>> {
-    let bytes = serde_json::to_vec(packet).ok()?;
-    (bytes.len() <= MAX_PACKET).then_some(bytes)
+    let raw = serde_json::to_vec(packet).ok()?;
+    // Transparently LZ4-compress large packets (e.g. WorldDelta) while staying
+    // 100% backwards-compatible with raw JSON packets.
+    if raw.len() > 512 {
+        let compressed = lz4_flex::compress_prepend_size(&raw);
+        if compressed.len() + 4 < raw.len() && compressed.len() + 4 <= MAX_PACKET {
+            let mut framed = Vec::with_capacity(4 + compressed.len());
+            framed.extend_from_slice(LZ4_MAGIC);
+            framed.extend_from_slice(&compressed);
+            return Some(framed);
+        }
+    }
+    (raw.len() <= MAX_PACKET).then_some(raw)
+}
+
+const MAX_DECOMPRESSED_PACKET: usize = 256 * 1024;
+
+fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Option<T> {
+    if bytes.len() >= 8 && &bytes[..4] == LZ4_MAGIC {
+        let len_bytes: [u8; 4] = bytes[4..8].try_into().ok()?;
+        let uncompressed_len = u32::from_le_bytes(len_bytes) as usize;
+        if uncompressed_len > MAX_DECOMPRESSED_PACKET {
+            return None;
+        }
+        let decompressed = lz4_flex::decompress(&bytes[8..], uncompressed_len).ok()?;
+        serde_json::from_slice(&decompressed).ok()
+    } else {
+        serde_json::from_slice(bytes).ok()
+    }
 }
 
 fn send_to(socket: &UdpSocket, addr: SocketAddr, packet: &ServerPacket) {
@@ -366,7 +403,15 @@ fn valid_block(update: &BlockUpdate) -> bool {
         && update.dir <= 3
 }
 
-fn start_server(address: SocketAddr, host_name: String) -> Result<Sender<()>, String> {
+fn start_server(
+    address: SocketAddr,
+    host_name: String,
+    expected_world_id: u64,
+    host_op_token: u64,
+    max_players: usize,
+    motd: String,
+    chat_rate_limit_ms: u64,
+) -> Result<Sender<()>, String> {
     let socket = UdpSocket::bind(address).map_err(|e| format!("无法监听 {address}：{e}"))?;
     socket
         .set_nonblocking(true)
@@ -376,7 +421,10 @@ fn start_server(address: SocketAddr, host_name: String) -> Result<Sender<()>, St
         .name("starforge-net-host".to_string())
         .spawn(move || {
             let mut clients: HashMap<SocketAddr, ServerClient> = HashMap::new();
-            let mut world_id: Option<u64> = None;
+            let mut muted_ips: HashMap<(std::net::IpAddr, String), horizon_server_files::chat_guard::Mute> = HashMap::new();
+            let mut muted_names: HashMap<String, horizon_server_files::chat_guard::Mute> = HashMap::new();
+            let mut ip_limiter = starforge_net_limits::Limiter::new(starforge_net_limits::Rates::default(), true);
+            let world_id: u64 = expected_world_id;
             let mut block_log: HashMap<(u32, usize, i32, i32, i32), BlockUpdate> = HashMap::new();
             let mut next_id = 1u64;
             let mut block_seq = 0u64;
@@ -395,7 +443,10 @@ fn start_server(address: SocketAddr, host_name: String) -> Result<Sender<()>, St
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                         Err(_) => break,
                     };
-                    let Ok(packet) = serde_json::from_slice::<ClientPacket>(&buf[..len]) else {
+                    if !clients.contains_key(&addr) && !ip_limiter.allow_join(addr.ip(), Instant::now()) {
+                        continue;
+                    }
+                    let Some(packet) = decode::<ClientPacket>(&buf[..len]) else {
                         continue;
                     };
                     match packet {
@@ -403,6 +454,7 @@ fn start_server(address: SocketAddr, host_name: String) -> Result<Sender<()>, St
                             version,
                             name,
                             world_id: requested_world,
+                            host_token,
                         } => {
                             if version != PROTOCOL_VERSION {
                                 send_to(
@@ -414,22 +466,18 @@ fn start_server(address: SocketAddr, host_name: String) -> Result<Sender<()>, St
                                 );
                                 continue;
                             }
-                            if let Some(active_world) = world_id {
-                                if active_world != requested_world {
-                                    send_to(
-                                        &socket,
-                                        addr,
-                                        &ServerPacket::Reject {
-                                            reason: "本地世界与主机不一致，请读取相同世界"
-                                                .to_string(),
-                                        },
-                                    );
-                                    continue;
-                                }
-                            } else {
-                                world_id = Some(requested_world);
+                            if world_id != requested_world {
+                                send_to(
+                                    &socket,
+                                    addr,
+                                    &ServerPacket::Reject {
+                                        reason: "本地世界与主机不一致，请读取相同世界"
+                                            .to_string(),
+                                    },
+                                );
+                                continue;
                             }
-                            if !clients.contains_key(&addr) && clients.len() >= MAX_PLAYERS {
+                            if !clients.contains_key(&addr) && clients.len() >= max_players {
                                 send_to(
                                     &socket,
                                     addr,
@@ -463,6 +511,11 @@ fn start_server(address: SocketAddr, host_name: String) -> Result<Sender<()>, St
                                     in_flight_pages: Vec::with_capacity(WORLD_DELTA_WINDOW),
                                     retry_cursor: 0,
                                 });
+                                let now_ms = horizon_server_files::chat_guard::now_millis();
+                                muted_ips.retain(|_, m| m.active(now_ms));
+                                muted_names.retain(|_, m| m.active(now_ms));
+                                let is_op = addr.ip().is_loopback() && host_token == Some(host_op_token);
+                                let lower_name = final_name.to_ascii_lowercase();
                                 clients.insert(
                                     addr,
                                     ServerClient {
@@ -470,6 +523,16 @@ fn start_server(address: SocketAddr, host_name: String) -> Result<Sender<()>, St
                                         name: final_name.clone(),
                                         last_seen: Instant::now(),
                                         state: None,
+                                        is_operator: is_op,
+                                        mute: if is_op {
+                                            None
+                                        } else {
+                                            muted_ips
+                                                .get(&(addr.ip(), lower_name.clone()))
+                                                .or_else(|| muted_names.get(&lower_name))
+                                                .cloned()
+                                        },
+                                        last_chat_at: None,
                                         block_window: Instant::now(),
                                         block_count: 0,
                                         unacked_blocks: HashMap::new(),
@@ -488,6 +551,15 @@ fn start_server(address: SocketAddr, host_name: String) -> Result<Sender<()>, St
                                 },
                             );
                             if joined {
+                                if !motd.is_empty() {
+                                    send_to(
+                                        &socket,
+                                        addr,
+                                        &ServerPacket::Notice {
+                                            text: format!("[MOTD] {motd}"),
+                                        },
+                                    );
+                                }
                                 broadcast(
                                     &socket,
                                     &clients,
@@ -557,9 +629,177 @@ fn start_server(address: SocketAddr, host_name: String) -> Result<Sender<()>, St
                                 client.last_seen = Instant::now();
                                 client.name.clone()
                             };
+                            let now_ms = horizon_server_files::chat_guard::now_millis();
+                            let (is_operator, active_mute, flood_blocked) = if let Some(client) = clients.get_mut(&addr) {
+                                let op = client.is_operator;
+                                let mute = client.mute.as_ref().filter(|m| m.active(now_ms)).cloned();
+                                let blocked = if !op && chat_rate_limit_ms > 0 {
+                                    let too_fast = client.last_chat_at.is_some_and(|t| {
+                                        t.elapsed() < Duration::from_millis(chat_rate_limit_ms)
+                                    });
+                                    if !too_fast {
+                                        client.last_chat_at = Some(Instant::now());
+                                    }
+                                    too_fast
+                                } else {
+                                    false
+                                };
+                                (op, mute, blocked)
+                            } else {
+                                (false, None, false)
+                            };
                             let text = clean_chat(&text);
                             if !text.is_empty() {
-                                broadcast(&socket, &clients, &ServerPacket::Chat { name, text });
+                                if flood_blocked {
+                                    send_to(
+                                        &socket,
+                                        addr,
+                                        &ServerPacket::Notice {
+                                            text: "发言/指令过快，请稍后再试".to_string(),
+                                        },
+                                    );
+                                    continue;
+                                }
+                                static CHAT_FILTER: std::sync::OnceLock<horizon_chat_filter::Filter> =
+                                    std::sync::OnceLock::new();
+                                let chat_filter = CHAT_FILTER
+                                    .get_or_init(horizon_chat_filter::Filter::default_list);
+                                if let Some(ref m) = active_mute
+                                    && !is_operator {
+                                        let msg = match m.until {
+                                            Some(u) if u > now_ms => format!(
+                                                "你已被临时禁言，剩余 {}",
+                                                horizon_server_files::chat_guard::duration_text(u - now_ms)
+                                            ),
+                                            _ => "你已被主机禁言".to_string(),
+                                        };
+                                        send_to(&socket, addr, &ServerPacket::Notice { text: msg });
+                                        continue;
+                                    }
+                                if text.starts_with('/') {
+                                    let mut parts = text.split_whitespace();
+                                    let cmd = parts.next().unwrap_or("");
+                                    let reply = match cmd {
+                                        "/help" => "命令: /help, /players, /ping, /mute <玩家>, /tempmute <玩家> <分钟>, /unmute <玩家>".to_string(),
+                                        "/players" => {
+                                            let list: Vec<&str> = clients.values().map(|c| c.name.as_str()).collect();
+                                            format!("在线玩家 ({}/{}): {}", list.len(), max_players, list.join(", "))
+                                        }
+                                        "/ping" => "pong (Horizon LZ4 + RateLimit + UnicodeNorm + MuteGuard 运行中)".to_string(),
+                                        "/mute" => {
+                                            if !is_operator {
+                                                "权限不足：仅房主可执行 /mute".to_string()
+                                            } else if let Some(target) = parts.next() {
+                                                let mut hit = false;
+                                                for (c_addr, c) in clients.iter_mut() {
+                                                    if c.name.eq_ignore_ascii_case(target) && !c.is_operator {
+                                                        let m = horizon_server_files::chat_guard::Mute {
+                                                            uuid: format!("p{}", c.id),
+                                                            name: c.name.clone(),
+                                                            until: None,
+                                                            by: Some(name.clone()),
+                                                            reason: Some("host mute".to_string()),
+                                                        };
+                                                        let lc = c.name.to_ascii_lowercase();
+                                                        muted_ips.retain(|_, existing| existing.active(now_ms));
+                                                        muted_names.retain(|_, existing| existing.active(now_ms));
+                                                        muted_ips.insert((c_addr.ip(), lc.clone()), m.clone());
+                                                        muted_names.insert(lc, m.clone());
+                                                        c.mute = Some(m);
+                                                        hit = true;
+                                                    }
+                                                }
+                                                if hit { format!("已永久禁言玩家 {target}") } else { format!("未找到可禁言玩家 {target}") }
+                                            } else {
+                                                "用法: /mute <玩家名>".to_string()
+                                            }
+                                        }
+                                        "/tempmute" => {
+                                            if !is_operator {
+                                                "权限不足：仅房主可执行 /tempmute".to_string()
+                                            } else {
+                                                match (parts.next(), parts.next().and_then(|m| m.parse::<i64>().ok())) {
+                                                    (Some(target), Some(mins)) if mins > 0 => {
+                                                        let dur_ms = (mins.saturating_mul(60_000))
+                                                            .min(horizon_server_files::duration::MAX_DURATION);
+                                                        let until = now_ms.saturating_add(dur_ms);
+                                                        let mut hit = false;
+                                                        for (c_addr, c) in clients.iter_mut() {
+                                                            if c.name.eq_ignore_ascii_case(target) && !c.is_operator {
+                                                                let m = horizon_server_files::chat_guard::Mute {
+                                                                    uuid: format!("p{}", c.id),
+                                                                    name: c.name.clone(),
+                                                                    until: Some(until),
+                                                                    by: Some(name.clone()),
+                                                                    reason: Some("tempmute".to_string()),
+                                                                };
+                                                                let lc = c.name.to_ascii_lowercase();
+                                                                muted_ips.retain(|_, existing| existing.active(now_ms));
+                                                                muted_names.retain(|_, existing| existing.active(now_ms));
+                                                                muted_ips.insert((c_addr.ip(), lc.clone()), m.clone());
+                                                                muted_names.insert(lc, m.clone());
+                                                                c.mute = Some(m);
+                                                                hit = true;
+                                                            }
+                                                        }
+                                                        let dur_label = horizon_server_files::chat_guard::duration_text(dur_ms);
+                                                        if hit { format!("已临时禁言 {target} ({dur_label})") } else { format!("未找到可禁言玩家 {target}") }
+                                                    }
+                                                    _ => "用法: /tempmute <玩家名> <分钟数>".to_string(),
+                                                }
+                                            }
+                                        }
+                                        "/unmute" => {
+                                            if !is_operator {
+                                                "权限不足：仅房主可执行 /unmute".to_string()
+                                            } else if let Some(target) = parts.next() {
+                                                let mut hit = false;
+                                                let target_lc = target.to_ascii_lowercase();
+                                                if muted_names.remove(&target_lc).is_some() {
+                                                    hit = true;
+                                                }
+                                                muted_ips.retain(|(_, uname), m| m.active(now_ms) && uname != &target_lc);
+                                                muted_names.retain(|_, m| m.active(now_ms));
+                                                for c in clients.values_mut() {
+                                                    if c.name.eq_ignore_ascii_case(target) {
+                                                        c.mute = None;
+                                                        hit = true;
+                                                    }
+                                                }
+                                                if hit { format!("已解除禁言 {target}") } else { format!("未找到玩家 {target}") }
+                                            } else {
+                                                "用法: /unmute <玩家名>".to_string()
+                                            }
+                                        }
+                                        other => format!("未知命令 '{other}'（输入 /help 查看）"),
+                                    };
+                                    send_to(&socket, addr, &ServerPacket::Notice { text: reply });
+                                } else if let Some(m) = active_mute {
+                                    let msg = match m.until {
+                                        Some(u) if u > now_ms => format!(
+                                            "你已被临时禁言，剩余 {}",
+                                            horizon_server_files::chat_guard::duration_text(u - now_ms)
+                                        ),
+                                        _ => "你已被主机禁言".to_string(),
+                                    };
+                                    send_to(&socket, addr, &ServerPacket::Notice { text: msg });
+                                } else if !text.trim().is_empty() {
+                                    if !is_operator && chat_filter.matches(&text) {
+                                        send_to(
+                                            &socket,
+                                            addr,
+                                            &ServerPacket::Notice {
+                                                text: "消息包含受限词汇，已被过滤".to_string(),
+                                            },
+                                        );
+                                    } else {
+                                        broadcast(
+                                            &socket,
+                                            &clients,
+                                            &ServerPacket::Chat { name, text },
+                                        );
+                                    }
+                                }
                             }
                         }
                         ClientPacket::Block { mut update } => {
@@ -759,6 +999,7 @@ fn start_client(
     server: SocketAddr,
     name: String,
     world_id: u64,
+    host_token: Option<u64>,
 ) -> Result<(Sender<ClientCommand>, Receiver<ClientEvent>), String> {
     let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("无法创建联机套接字：{e}"))?;
     socket
@@ -776,6 +1017,7 @@ fn start_client(
                 version: PROTOCOL_VERSION,
                 name,
                 world_id,
+                host_token,
             };
             if let Some(bytes) = encode(&hello) {
                 let _ = socket.send(&bytes);
@@ -801,8 +1043,7 @@ fn start_client(
                     match socket.recv(&mut buf) {
                         Ok(len) => {
                             last_receive = Instant::now();
-                            if let Ok(packet) = serde_json::from_slice::<ServerPacket>(&buf[..len])
-                            {
+                            if let Some(packet) = decode::<ServerPacket>(&buf[..len]) {
                                 if matches!(&packet, ServerPacket::Welcome { .. }) {
                                     welcomed = true;
                                     last_ping = Instant::now();
@@ -844,10 +1085,63 @@ fn begin_connection(
     role: ConnectionRole,
     address: SocketAddr,
     world_id: u64,
+    server_props: Option<&crate::horizon_ops::StarforgeServerProps>,
 ) -> Result<(), String> {
     net.stop_transport();
+    let mut host_token: Option<u64> = None;
+    let bind_addr = if role == ConnectionRole::Host {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        h.write_u64(world_id);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x5A17_9C3D_1234_5678);
+        h.write_u64(nanos);
+        let op_token = h.finish().max(1);
+        host_token = Some(op_token);
+        let port = server_props
+            .map(|p| p.server_port())
+            .unwrap_or(address.port());
+        let addr = if address.port() == 17889 {
+            SocketAddr::new(address.ip(), port)
+        } else {
+            address
+        };
+        let max_players = server_props.map(|p| p.max_players()).unwrap_or(MAX_PLAYERS);
+        let motd = server_props.map(|p| p.motd()).unwrap_or_default();
+        let chat_limit = server_props.map(|p| p.chat_rate_limit_ms()).unwrap_or(650);
+        net.server_stop = Some(start_server(
+            addr,
+            clean_name(&net.name),
+            world_id,
+            op_token,
+            max_players,
+            motd,
+            chat_limit,
+        )?);
+        addr
+    } else {
+        address
+    };
+    let address = bind_addr;
     if role == ConnectionRole::Host {
-        net.server_stop = Some(start_server(address, clean_name(&net.name))?);
+        let mut endpoints: Vec<SocketAddr> = horizon_friends::reach::interface_addresses(true)
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, address.port()))
+            .collect();
+        if endpoints.is_empty() {
+            endpoints.push(SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                address.port(),
+            ));
+        }
+        if let Ok(inv) = horizon_friends::invite::Invite::new(address.port(), endpoints, None) {
+            net.invite_code = inv.encode();
+            net.chat
+                .push(format!("Horizon 联机邀请码：{}", net.invite_code));
+        }
     }
     let server = if role == ConnectionRole::Host {
         let ip = if address.ip().is_unspecified() {
@@ -859,7 +1153,7 @@ fn begin_connection(
     } else {
         address
     };
-    match start_client(server, clean_name(&net.name), world_id) {
+    match start_client(server, clean_name(&net.name), world_id, host_token) {
         Ok((command, events)) => {
             net.command = Some(command);
             net.events = Some(Mutex::new(events));
@@ -985,7 +1279,7 @@ pub fn network_system(
     mut net: ResMut<NetworkState>,
     mut commands: Commands,
     npc_art: Res<crate::char::NpcArt>,
-    mut npc_materials: ResMut<Assets<StandardMaterial>>,
+    mut npc_meshes: ResMut<Assets<Mesh>>,
     player: Query<&Player>,
     ship: Res<ShipState>,
     mode: Res<FlightMode>,
@@ -1115,7 +1409,7 @@ pub fn network_system(
                 let parts = crate::char::spawn_humanoid(
                     &mut commands,
                     &npc_art,
-                    &mut npc_materials,
+                    &mut npc_meshes,
                     &appearance,
                     Vec3::from(remote.pos),
                     remote.yaw,
@@ -1228,6 +1522,7 @@ pub fn network_ui_system(
     world: Res<World>,
     game: Res<SpaceGame>,
     mut commands: Commands,
+    server_props: Option<Res<crate::horizon_ops::StarforgeServerProps>>,
 ) {
     if ui_state.panel != Panel::Network {
         return;
@@ -1268,7 +1563,7 @@ pub fn network_ui_system(
                     ui.label("地址");
                     ui.text_edit_singleline(&mut net.address);
                 });
-                ui.small("主机填写监听地址（推荐 0.0.0.0:17889）；成员填写主机 IP:端口。双方需读取相同世界。");
+                ui.small("主机填写监听地址（推荐 0.0.0.0:17889）；成员填写主机 IP:端口 或直接粘贴 Horizon 邀请码。双方需读取相同世界。");
                 ui.horizontal(|ui| {
                     if ui.button("创建主机").clicked() {
                         action = Action::Host;
@@ -1285,6 +1580,20 @@ pub fn network_ui_system(
                         action = Action::Disconnect;
                     }
                 });
+                if !net.invite_code.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label("邀请码");
+                        let mut code_view = net.invite_code.clone();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut code_view)
+                                .desired_width(240.0)
+                                .interactive(false),
+                        );
+                        if ui.button("复制").clicked() {
+                            ui.ctx().copy_text(net.invite_code.clone());
+                        }
+                    });
+                }
                 ui.collapsing("在线玩家", |ui| {
                     for player in &net.players {
                         ui.label(format!(
@@ -1326,20 +1635,43 @@ pub fn network_ui_system(
         Action::None => {}
         Action::Host => match resolve_addr(&net.address) {
             Ok(addr) => {
-                if let Err(e) = begin_connection(&mut net, ConnectionRole::Host, addr, world_id) {
+                if let Err(e) = begin_connection(
+                    &mut net,
+                    ConnectionRole::Host,
+                    addr,
+                    world_id,
+                    server_props.as_deref(),
+                ) {
                     net.status = e;
                 }
             }
             Err(e) => net.status = e,
         },
-        Action::Join => match resolve_addr(&net.address) {
-            Ok(addr) => {
-                if let Err(e) = begin_connection(&mut net, ConnectionRole::Client, addr, world_id) {
-                    net.status = e;
+        Action::Join => {
+            let target = match horizon_friends::invite::parse_detailed(net.address.trim()) {
+                Ok(horizon_friends::invite::Parsed::Long(inv)) => inv
+                    .endpoints
+                    .first()
+                    .copied()
+                    .ok_or_else(|| "Horizon 邀请码中不含有效直连端点".to_string()),
+                Ok(_) => Err("短码需要中继服务器，请使用完整 Horizon 邀请码或 IP:端口".to_string()),
+                Err(_) => resolve_addr(&net.address),
+            };
+            match target {
+                Ok(addr) => {
+                    if let Err(e) = begin_connection(
+                        &mut net,
+                        ConnectionRole::Client,
+                        addr,
+                        world_id,
+                        server_props.as_deref(),
+                    ) {
+                        net.status = e;
+                    }
                 }
+                Err(e) => net.status = e,
             }
-            Err(e) => net.status = e,
-        },
+        }
         Action::Disconnect => {
             let entities: Vec<Entity> = net
                 .remote_entities
@@ -1556,9 +1888,18 @@ mod tests {
         let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = probe.local_addr().unwrap();
         drop(probe);
-        let stop = start_server(addr, "测试主机".to_string()).unwrap();
-        let (c1, e1) = start_client(addr, "甲".to_string(), 77).unwrap();
-        let (c2, e2) = start_client(addr, "乙".to_string(), 77).unwrap();
+        let stop = start_server(
+            addr,
+            "测试主机".to_string(),
+            77,
+            12345,
+            MAX_PLAYERS,
+            String::new(),
+            650,
+        )
+        .unwrap();
+        let (c1, e1) = start_client(addr, "甲".to_string(), 77, Some(12345)).unwrap();
+        let (c2, e2) = start_client(addr, "乙".to_string(), 77, None).unwrap();
 
         let wait_for = |rx: &Receiver<ClientEvent>, pred: &dyn Fn(&ServerPacket) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(3);

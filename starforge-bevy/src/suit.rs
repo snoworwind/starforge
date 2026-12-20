@@ -22,7 +22,7 @@ pub const BURST_COOLDOWN: f32 = 7.0;
 pub const BURST_SHIELD_COST: f32 = 2.0;
 pub const BURST_RADIUS: f32 = 6.5;
 pub const RECYCLE_COOLDOWN: f32 = 9.0;
-pub const RECYCLE_SHIELD_COST: f32 = 18.0;
+pub const RECYCLE_SHIELD_COST: f32 = 3.0;
 pub const RECYCLE_O2_GAIN: f32 = 24.0;
 pub const MEDKIT_COOLDOWN: f32 = 2.0;
 pub const MEDKIT_HEAL: f32 = 4.0;
@@ -131,8 +131,9 @@ fn data_techs_unlocked(techs: &[String], id: &str) -> bool {
     crate::data::tech_unlocked(techs, id)
 }
 
-/// Spawns the two suit lights (headlamp and night-vision lamp) once.
+/// Suit lights are despawned with the world, not with the application.
 pub fn setup_suit_lights(mut commands: Commands) {
+    commands.insert_resource(SuitState::default());
     commands.spawn((
         PointLight {
             color: Color::srgb(1.0, 0.93, 0.78),
@@ -164,20 +165,7 @@ pub struct SuitLight {
     pub night: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn suit_input_system(
-    time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mut commands: Commands,
-    research: Res<Research>,
-    mut suit: ResMut<SuitState>,
-    mut player: Query<&mut Player>,
-    mut creatures: Query<(&mut crate::creatures::Creature, &Transform)>,
-    mut feel: ResMut<crate::camera_fx::CameraFeel>,
-    mut screen: ResMut<crate::screen_fx::ScreenFx>,
-    sfx: Res<audio::Sfx>,
-    mut fx: ParticleSystem,
-) {
+fn tick_suit_cooldowns(time: Res<Time>, mut suit: ResMut<SuitState>) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
     suit.dash_cd = (suit.dash_cd - dt).max(0.0);
     suit.burst_cd = (suit.burst_cd - dt).max(0.0);
@@ -190,6 +178,22 @@ pub fn suit_input_system(
             suit.locked_hint = None;
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn suit_input_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut commands: Commands,
+    research: Res<Research>,
+    mut suit: ResMut<SuitState>,
+    mut player: Query<&mut Player>,
+    mut creatures: Query<(&mut crate::creatures::Creature, &Transform)>,
+    mut feel: ResMut<crate::camera_fx::CameraFeel>,
+    mut screen: ResMut<crate::screen_fx::ScreenFx>,
+    sfx: Res<audio::Sfx>,
+    mut fx: ParticleSystem,
+    mut attrs: Option<ResMut<crate::horizon_rpg::ExosuitAttributes>>,
+) {
     let Ok(mut player) = player.single_mut() else {
         return;
     };
@@ -214,6 +218,9 @@ pub fn suit_input_system(
             }
             suit.dash_cd = DASH_COOLDOWN;
             suit.dash_t = 0.32;
+            if let Some(a) = attrs.as_deref_mut() {
+                a.apply_effect("starforge:dash_boost", "冲刺加速", 60, 0, 0x38_BD_F8);
+            }
             let look = player.look_dir();
             let mut direction = Vec3::new(look.x, 0.0, look.z).normalize_or_zero();
             if direction.length_squared() < 1e-4 {
@@ -262,6 +269,9 @@ pub fn suit_input_system(
         } else {
             player.stats.shield -= BURST_SHIELD_COST;
             suit.burst_cd = BURST_COOLDOWN;
+            if let Some(a) = attrs.as_deref_mut() {
+                a.apply_effect("starforge:overcharge", "激光超载", 120, 0, 0x38_BD_F8);
+            }
             let origin = player.pos + Vec3::Y * 0.9;
             let mut hits = 0;
             for (mut creature, transform) in &mut creatures {
@@ -334,9 +344,10 @@ pub fn suit_input_system(
 
     // ---------- Medkit ----------
     if keys.just_pressed(KeyCode::KeyH) {
+        let max_hp = player.stat_max("hp");
         if !suit.ready(Ability::Medkit) {
             audio::play(&mut commands, sfx.error.clone(), 0.3, Some(1.3));
-        } else if player.stats.hp >= 8.0 {
+        } else if player.stats.hp >= max_hp {
             player.toast("生命值已满");
         } else if player.inv.count_item("medkit") < 1 {
             player.toast("需要医疗包（背包中未找到）");
@@ -344,8 +355,11 @@ pub fn suit_input_system(
         } else {
             player.inv.remove_item("medkit", 1);
             let before = player.stats.hp;
-            player.stats.hp = (player.stats.hp + MEDKIT_HEAL).min(8.0);
+            player.stats.hp = (player.stats.hp + MEDKIT_HEAL).min(max_hp);
             suit.medkit_cd = MEDKIT_COOLDOWN;
+            if let Some(a) = attrs.as_deref_mut() {
+                a.apply_effect("starforge:medkit_regen", "外骨骼修复", 120, 0, 0x4A_DE_80);
+            }
             audio::play(&mut commands, sfx.craft.clone(), 0.55, Some(1.25));
             fx.heal(player.eye(), (player.stats.hp - before) / MEDKIT_HEAL);
             player.toast("医疗包：外骨骼修复完成");
@@ -401,15 +415,19 @@ pub fn suit_light_system(
     let dt = time.delta_secs().clamp(0.0, 0.1);
     // Toggles are only driven on the ground; this system keeps the blends
     // decaying everywhere so leaving a planet does not leave night vision on.
+    let visible = in_planet_mode_local(*mode);
     suit.nv_blend = exp_approach(
         suit.nv_blend,
-        if suit.night_vision { 1.0 } else { 0.0 },
+        if visible && suit.night_vision {
+            1.0
+        } else {
+            0.0
+        },
         3.5,
         dt,
     );
     suit.lamp_on = exp_approach(suit.lamp_on, if suit.headlamp { 1.0 } else { 0.0 }, 5.0, dt);
     screen.night_vision = suit.nv_blend;
-    let visible = in_planet_mode_local(*mode);
     let Ok(player) = player.single() else { return };
     let eye = player.eye();
     let forward = player.look_dir();
@@ -578,10 +596,14 @@ pub struct SuitPlugin;
 impl Plugin for SuitPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SuitState>()
-            .add_systems(Startup, setup_suit_lights)
+            .add_systems(OnEnter(GameState::Playing), setup_suit_lights)
             .add_systems(
                 Update,
-                suit_input_system
+                (
+                    tick_suit_cooldowns,
+                    suit_input_system.run_if(crate::player::ground_controls_active),
+                )
+                    .chain()
                     .in_set(crate::schedule::GameSet::GroundPlayer)
                     .after(crate::player::movement_system)
                     .run_if(in_state(GameState::Playing))
@@ -594,6 +616,8 @@ impl Plugin for SuitPlugin {
             .add_systems(
                 Update,
                 suit_hud_system
+                    .after(crate::schedule::GameSet::UiBeginPass)
+                    .before(crate::schedule::GameSet::UiEndPass)
                     .run_if(in_state(GameState::Playing))
                     .run_if(in_planet_mode),
             );

@@ -1,11 +1,10 @@
 //! 空间站 — 顶部悬停泊入 / 站内服务（贸易·购船·换船）/ 离站。
 
-use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
-use bevy_world_serialization::prelude::WorldAssetRoot;
 
 use crate::data;
 use crate::quests::{BigMessageEvent, FlagEvent};
+use crate::space::station_mesh::{self, station_model_for_seed};
 use crate::space::{FlightCamera, FlightMode, SHIP_R, ShipAsset, ShipState, SpaceGame};
 use crate::ui::{Panel, UiState};
 
@@ -15,9 +14,9 @@ const DOCK_PAD_YAW: f32 = 0.0;
 /// 泊入触发半径（相对站顶停泊点）。
 const STATION_DOCK_R: f32 = 48.0;
 /// 悬停泊位高出站顶的高度。
-const STATION_HOVER_MARGIN: f32 = 18.0;
+pub(crate) const STATION_HOVER_MARGIN: f32 = 18.0;
 /// 站顶离站/读档出口的偏移（相对站顶停泊点）。
-const DOCK_EXIT: [f32; 3] = [0.0, 25.0, 0.0];
+const DOCK_EXIT: [f32; 3] = [0.0, STATION_DOCK_R + 22.0, 0.0];
 
 /// 站内存档位置：站顶停泊点上方（读档不再重泊入）。
 pub fn station_exit_pos(station_pos: Vec3, seed: u32) -> Vec3 {
@@ -58,168 +57,32 @@ pub struct StationShield;
 #[derive(Component)]
 pub struct StationGateLight;
 
-/// Visual-only modular station parts. Collision remains in `station_cols()`.
+/// Visual-only modular station parts. The collision proxy shares the same layout.
 #[derive(Component)]
 pub struct StationModule;
 
-// ---------- 站体模型与碰撞（按模型实际包围盒） ----------
-
-/// 空间站模型在场景空间（未施加生成旋转/缩放前）的包围盒。
-/// 数值来自对 glTF 节点链的实测（POSITION 访问器场景空间 min/max）。
-/// `bounds` 为总体包围盒（用于泊入判定/灯光）；`boxes` 为逐网格碰撞盒，
-/// 让镂空/悬空区域可以自由穿越（不碰撞）。
-pub struct StationModel {
-    pub path: &'static str,
-    pub scale: f32,
-    pub rotation: Quat,
-    pub bounds: ([f32; 3], [f32; 3]),
-    pub boxes: &'static [([f32; 3], [f32; 3])],
-}
-
-/// 按星系种子取空间站模型参数（与 spawn_station_model 同一映射，单一事实来源）。
-pub fn station_model_for_seed(seed: u32) -> StationModel {
-    if seed == data::HOME_GALAXY_SEED {
-        StationModel {
-            path: "models/external/stations/space_station/scene.gltf",
-            scale: 11.0,
-            rotation: Quat::IDENTITY,
-            bounds: ([-7.44, -14.64, -10.37], [7.08, 7.80, 7.14]),
-            // 环形站：外环 + 内环 + 中央塔 + 上下壳体，中心镂空区不碰撞。
-            boxes: &[
-                ([-7.10, -1.75, -7.20], [7.10, 1.75, 7.20]), // 外环（上下）
-                ([-4.65, -2.25, -4.75], [4.65, 2.25, 4.75]), // 内环
-                ([-5.80, -10.60, -6.20], [5.80, 1.05, 5.25]), // 中部壳体
-                ([-4.45, -7.85, -4.10], [4.45, 7.85, 4.10]), // 核心塔
-                ([-6.85, -14.50, -8.60], [7.10, 1.40, 6.70]), // 下部基座
-                ([-1.00, -6.90, -1.20], [1.00, 6.90, 1.20]), // 顶部塔柱
-            ],
-        }
-    } else {
-        match seed % 3 {
-            0 => StationModel {
-                path: "models/external/stations/space_station_3/scene.gltf",
-                scale: 30.0,
-                rotation: Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
-                bounds: ([-10.82, -11.67, -9.84], [9.69, 11.16, 9.40]),
-                // 主壳体按 72% 收缩，外围细杆/天线不参与碰撞。
-                boxes: &[([-7.80, -8.30, -7.00], [6.70, 7.80, 6.50])],
-            },
-            1 => StationModel {
-                path: "models/external/stations/space_station_4/scene.gltf",
-                scale: 5.0,
-                rotation: Quat::IDENTITY,
-                bounds: ([-24.83, -18.70, -21.10], [26.89, 15.51, 20.06]),
-                // 主船体收缩到约 70%，周边小部件（推进器/天线）不参与碰撞，
-                // 站体轮廓内的镂空/悬空区域可自由飞越。
-                boxes: &[
-                    ([-17.00, -13.60, -14.90], [19.10, 10.40, 13.90]),
-                    ([-5.70, -4.80, -4.80], [5.70, 4.80, 4.80]), // 侧翼组件
-                ],
-            },
-            _ => StationModel {
-                path: "models/external/stations/helveta/scene.gltf",
-                scale: 0.28,
-                rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
-                bounds: ([-3.48, -0.26, -1.73], [2.67, 0.60, 1.34]),
-                boxes: &[([-3.48, -0.26, -1.73], [2.67, 0.60, 1.34])],
-            },
-        }
-    }
-}
-
-impl StationModel {
-    /// 站体世界空间包围盒中心与半尺寸（随模型旋转/缩放）。
-    fn world_box(&self, station_pos: Vec3) -> (Vec3, Vec3) {
-        let mn = Vec3::from(self.bounds.0);
-        let mx = Vec3::from(self.bounds.1);
-        let center = station_pos + self.rotation * ((mn + mx) * 0.5 * self.scale);
-        let half = (mx - mn) * 0.5 * self.scale;
-        (center, half)
-    }
-
-    /// 顶部停泊点：站顶上方悬停位置。
-    pub fn hover_point(&self, station_pos: Vec3) -> Vec3 {
-        let (center, half) = self.world_box(station_pos);
-        center + self.rotation * Vec3::Y * (half.y + STATION_HOVER_MARGIN)
-    }
-}
-
-/// 空间站实体碰撞（飞船按半径 SHIP_R 的球处理，站体为模型 OBB）。
+/// Station collision in metre-sized local coordinates. Leave the spaces
+/// between the spokes navigable, even with the largest class of freighter.
 pub fn resolve_station_collision(
     pos: &mut Vec3,
     station_pos: Vec3,
     shield_up: bool,
     seed: u32,
 ) -> bool {
-    let mut corrected = false;
-    // 主动防护盾：站体上方气泡（沿用旧逻辑）。
     if shield_up {
-        let m = station_model_for_seed(seed);
-        let (mn, mx) = m.bounds;
-        let local = m.rotation.inverse() * (*pos - station_pos) / m.scale;
-        let inside_bay = local.x >= mn[0]
-            && local.x <= mx[0]
-            && local.y >= mn[1]
-            && local.y <= mx[1]
-            && local.z >= mn[2]
-            && local.z <= mx[2];
-        if !inside_bay {
-            let center = station_pos + Vec3::new(0.0, 20.0, -20.0);
-            let delta = *pos - center;
-            let distance = delta.length();
-            if distance < 213.0 && distance > 1e-4 {
-                *pos = center + delta * (213.0 / distance);
-                return true;
-            }
+        let center = station_pos + Vec3::new(0., 20., -20.);
+        let delta = *pos - center;
+        if delta.length_squared() < 213.0 * 213.0 {
+            *pos = center + delta.try_normalize().unwrap_or(Vec3::Y) * 213.;
+            return true;
         }
     }
-    // 模型逐网格碰撞盒：飞船位置变换到站体局部空间，逐盒做 球 vs AABB 推挤。
-    let m = station_model_for_seed(seed);
-    let inv_rot = m.rotation.inverse();
-    let r = SHIP_R / m.scale;
-    for &(mn, mx) in m.boxes {
-        let local = inv_rot * (*pos - station_pos) / m.scale;
-        let qx = local.x.clamp(mn[0], mx[0]);
-        let qy = local.y.clamp(mn[1], mx[1]);
-        let qz = local.z.clamp(mn[2], mx[2]);
-        let d = Vec3::new(local.x - qx, local.y - qy, local.z - qz);
-        let d2 = d.length_squared();
-        if d2 >= r * r {
-            continue;
-        }
-        let push = if d2 > 1e-9 {
-            d.normalize() * (r - d2.sqrt())
-        } else {
-            let pens = [
-                local.x - mn[0],
-                mx[0] - local.x,
-                local.y - mn[1],
-                mx[1] - local.y,
-                local.z - mn[2],
-                mx[2] - local.z,
-            ];
-            let mut mi = 0;
-            for i in 1..6 {
-                if pens[i] < pens[mi] {
-                    mi = i;
-                }
-            }
-            let mut v = Vec3::ZERO;
-            match mi {
-                0 => v.x = -(pens[0] + r),
-                1 => v.x = pens[1] + r,
-                2 => v.y = -(pens[2] + r),
-                3 => v.y = pens[3] + r,
-                4 => v.z = -(pens[4] + r),
-                _ => v.z = pens[5] + r,
-            }
-            v
-        };
-        let pushed = m.rotation * ((local + push) * m.scale);
-        *pos = station_pos + pushed;
-        corrected = true;
+    let mut local = *pos - station_pos;
+    if station_model_for_seed(seed).resolve(&mut local, SHIP_R) {
+        *pos = station_pos + local;
+        return true;
     }
-    corrected
+    false
 }
 
 /// 靠近空间站顶部即触发泊入（无需进入机库）。
@@ -369,18 +232,14 @@ fn build_pilots(offers: &[BuyOffer], station_pos: Vec3, seed: u32) -> Vec<PilotN
     out
 }
 
-/// 外部空间站模型。模型按星系种子轮换：家园使用基础站，后续星系
-/// 使用其余 CC-BY 模型；碰撞/泊入按模型实际包围盒（station_model_for_seed）。
+/// Spawn only the four batched station meshes and the shield.
 pub fn spawn_station_model(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     mats: &mut Assets<StandardMaterial>,
-    asset_server: &AssetServer,
     pos: Vec3,
     galaxy_seed: u32,
 ) -> Entity {
-    let m = station_model_for_seed(galaxy_seed);
-    let (path, scale, rotation) = (m.path, m.scale, m.rotation);
     let root = commands
         .spawn((
             Transform::from_translation(pos),
@@ -388,58 +247,8 @@ pub fn spawn_station_model(
             crate::InGame,
         ))
         .id();
-    if crate::app::asset_file_exists(path) {
-        let model = commands
-            .spawn((
-                WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(path))),
-                Transform::from_rotation(rotation).with_scale(Vec3::splat(scale)),
-                crate::InGame,
-            ))
-            .id();
-        crate::space::attach_external_animation(commands, model, path);
-        commands.entity(root).add_child(model);
-    } else {
-        // Match the existing collision boxes so an asset-free station has a
-        // visible hull and keeps the same docking and service coordinates.
-        let hull = mats.add(StandardMaterial {
-            base_color: Color::srgb(0.2, 0.28, 0.34),
-            metallic: 0.65,
-            perceptual_roughness: 0.55,
-            ..default()
-        });
-        for &(minimum, maximum) in m.boxes {
-            let minimum = Vec3::from(minimum);
-            let maximum = Vec3::from(maximum);
-            let module = commands
-                .spawn((
-                    Mesh3d(meshes.add(Cuboid::from_size((maximum - minimum) * scale))),
-                    MeshMaterial3d(hull.clone()),
-                    Transform::from_translation(rotation * ((minimum + maximum) * 0.5 * scale))
-                        .with_rotation(rotation),
-                    StationModule,
-                    crate::InGame,
-                ))
-                .id();
-            commands.entity(root).add_child(module);
-        }
-        let beacon = commands
-            .spawn((
-                Mesh3d(meshes.add(Sphere::new(3.0))),
-                MeshMaterial3d(mats.add(StandardMaterial {
-                    base_color: Color::srgb(0.15, 0.8, 1.0),
-                    emissive: LinearRgba::new(0.05, 0.6, 1.0, 1.0) * 3.0,
-                    unlit: true,
-                    ..default()
-                })),
-                Transform::from_translation(m.hover_point(pos) - pos - Vec3::Y * 6.0),
-                StationModule,
-                crate::InGame,
-            ))
-            .id();
-        commands.entity(root).add_child(beacon);
-    }
+    station_model_for_seed(galaxy_seed).spawn(commands, meshes, mats, root);
 
-    // 交互系统使用独立的防护盾实体，不依赖外部模型的材质节点。
     let shield = commands
         .spawn((
             Mesh3d(meshes.add(Sphere::new(213.0))),
@@ -459,46 +268,6 @@ pub fn spawn_station_model(
         .id();
     commands.entity(root).add_child(shield);
 
-    // 站体氛围灯：外部模型自发光偏弱，补几盏彩色灯让站体更生动。
-    let (center, half) = m.world_box(pos);
-    let radius = half.x.max(half.z);
-    for (dx, dz, color) in [
-        (0.7f32, 0.0f32, Color::srgb(0.15, 0.75, 0.9)),
-        (-0.7, 0.0, Color::srgb(0.95, 0.42, 0.16)),
-        (0.0, 0.7, Color::srgb(0.35, 0.9, 0.55)),
-        (0.0, -0.7, Color::srgb(0.9, 0.7, 0.3)),
-    ] {
-        let lp = center + m.rotation * Vec3::new(half.x * dx, 0.0, half.z * dz);
-        let light = commands
-            .spawn((
-                PointLight {
-                    color,
-                    intensity: 6000.0,
-                    range: radius * 1.6,
-                    shadow_maps_enabled: false,
-                    ..default()
-                },
-                Transform::from_translation(lp),
-                crate::InGame,
-            ))
-            .id();
-        commands.entity(root).add_child(light);
-    }
-    // 停泊区顶部照明
-    let top_light = commands
-        .spawn((
-            PointLight {
-                color: Color::srgb(0.6, 0.85, 1.0),
-                intensity: 8000.0,
-                range: radius * 1.2,
-                shadow_maps_enabled: false,
-                ..default()
-            },
-            Transform::from_translation(m.hover_point(pos) + Vec3::Y * 4.0),
-            crate::InGame,
-        ))
-        .id();
-    commands.entity(root).add_child(top_light);
     root
 }
 
@@ -522,6 +291,10 @@ pub fn station_defense_system(
     defense.warn_cd = (defense.warn_cd - time.delta_secs()).max(0.0);
     let active = defense.active();
     let pulse = 0.12 + (time.elapsed_secs() * 6.0).sin() * 0.035;
+    // Idle shields must not dirty the material pool every frame.
+    if !active && !was_active {
+        return;
+    }
     for (material, mut visibility) in &mut shield {
         *visibility = if active {
             Visibility::Visible
@@ -599,7 +372,7 @@ pub fn ship_switch_system(
     mut ship_asset: ResMut<ShipAsset>,
     mut ship_state: ResMut<ShipState>,
     mut game: ResMut<SpaceGame>,
-    asset_server: Res<AssetServer>,
+    mut ship_library: ResMut<crate::space::ShipLibrary>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
@@ -635,31 +408,26 @@ pub fn ship_switch_system(
                 fresh
             }
         };
-        let cls = data::ship_class_by_key(&e.cls);
+        let cls = data::ship_class_by_key(&new_data.cls);
         let pos = ship_state.pos;
         let yaw = ship_state.yaw;
         if let Some(old_e) = ship_asset.entity.take() {
             commands.entity(old_e).despawn();
         }
-        for f in ship_asset.flames.drain(..) {
-            commands.entity(f).despawn();
-        }
-        let (ent, flames) = crate::space::spawn_external_ship(
+        let ent = ship_library.spawn(
             &mut commands,
             &mut meshes,
             &mut mats,
-            &asset_server,
             pos,
             yaw,
             cls,
-            Some(&new_data.model),
+            &new_data.model,
         );
         ship_asset.entity = Some(ent);
-        ship_asset.flames = flames;
         ship_asset.data = new_data;
         // 船体生命随等级（JS VIS_HP）
-        ship_state.hp = crate::space::vis_hp(&e.cls);
-        ship_state.hp_max = crate::space::vis_hp(&e.cls);
+        ship_state.hp = crate::space::vis_hp(cls.key);
+        ship_state.hp_max = crate::space::vis_hp(cls.key);
         ship_state.fire_cd = 0.0;
     }
 }
@@ -770,7 +538,7 @@ pub fn station_system(
                 st.phase = StationPhase::Idle;
                 ship.speed = 30.0;
                 *next_mode = FlightMode::Space;
-                crate::audio::play(&mut commands, sfx.laser_hit.clone(), 0.5, None);
+                crate::audio::play(&mut commands, sfx.takeoff.clone(), 0.5, None);
             }
         }
         StationPhase::Idle => {}
@@ -781,7 +549,7 @@ pub fn station_system(
 pub fn station_npc_spawn_system(
     mode: Res<FlightMode>,
     mut st: ResMut<StationState>,
-    asset_server: Res<AssetServer>,
+    mut ship_library: ResMut<crate::space::ShipLibrary>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
@@ -792,31 +560,22 @@ pub fn station_npc_spawn_system(
     if st.pilot_respawn > 0.0 {
         return;
     }
-    if !st.pilots.iter().any(|p| p.ship_entity.is_none()) {
-        return;
-    }
-    let pilots = st.pilots.clone();
-    for (i, pil) in pilots.iter().enumerate() {
-        let orig = &mut st.pilots[i];
-        if orig.ship_entity.is_some() {
+    for (i, pil) in st.pilots.iter_mut().enumerate() {
+        if pil.ship_entity.is_some() {
             continue;
         }
         let cls = data::ship_class_by_key(&pil.cls);
-        let (ship_e, flames) = crate::space::spawn_external_ship(
+        let ship_e = ship_library.spawn(
             &mut commands,
             &mut meshes,
             &mut mats,
-            &asset_server,
             pil.pos,
             std::f32::consts::PI,
             cls,
-            Some(&pil.model),
+            &pil.model,
         );
-        orig.ship_entity = Some(ship_e);
-        orig.rest = 45.0 + i as f32 * 15.0;
-        for f in flames {
-            commands.entity(f).despawn();
-        }
+        pil.ship_entity = Some(ship_e);
+        pil.rest = 45.0 + i as f32 * 15.0;
     }
 }
 
@@ -835,6 +594,7 @@ impl Plugin for StationPlugin {
                 (
                     station_system,
                     station_defense_system,
+                    station_mesh::rotate,
                     station_npc_spawn_system,
                     ship_switch_system,
                 )

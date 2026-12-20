@@ -1,6 +1,6 @@
 # STARFORGE 美术风格与尺度规范（B01）
 
-> 版本：1；对应 `ART_STYLE_VERSION = 1`（`src/art/style.rs`）。
+> 版本 2，对应 `ART_STYLE_VERSION = 2`（`src/art/style.rs`）。
 > 适用范围：B/C/D/E/F/G/H/I/J 所有新增与替换资产。本文是执行规范，不描述尚未制作的资产。
 > 资产清单以 `--art-audit` 生成的 `target/art-audit/art-manifest.json` 和 `src/art/manifest.rs` 为准；
 > README/CREDITS 只作为来源登记，不作为“代码实际引用了什么”的依据。
@@ -13,7 +13,7 @@
    |---|---:|---|
    | 方块 | 1.0 m | `data.rs` 网格 |
    | 玩家眼高 | 1.62 m | `player.rs EYE` |
-   | 人形目标身高 | 1.9 m | `char.rs npc_scale` |
+   | 人形目标身高 | 1.9 m | `char.rs 人形基准` |
    | 门净空 | 2.0 m | `world.rs stamp_hut` 门洞两格 |
    | 小屋墙高 | 3.0 m | `world.rs stamp_hut` 墙体 |
    | 停泊船体 Y 包络 | 1.25 m | `space.rs SHIP_BOX[1]` |
@@ -62,7 +62,7 @@
 3. 图集 fallback：每级独立 padding，gutter 从源分辨率 4 起精确减半（4/2/1），最深有效 mip 为 `log2(gutter)`；cell 尺寸同比例缩小，因此内层 UV 在所有打包层级完全一致。`verify_bleed` 检查每级每个 padding 像素都等于其内层边缘像素，双线性足迹永不读取邻 tile（R013）。
 4. 数组路径按 `materials × mip 链` 计字节；路由 `TextureArray → PaddedAtlas → ClassicAtlas` 由 `RenderCapabilities::texture_route()` 依据实际 `max_texture_array_layers`/`max_texture_dimension_2d` 与格式 filterable 决定，附拒绝原因（R117）。参考机（RTX 4060）：`max_array=2048, route=TextureArray, compression=bc7`；`--simulate-low-device`（array=1）回退 `PaddedAtlas`。
 5. `--texture-audit` 写 `target/art-audit/texture-pipeline.json`（逐材质尺寸/字节/覆盖误差、padding、路由与原因）和 `texture-contact-sheet.bmp`（L0/L1/L2 最近邻放大堆叠）。硬失败：padding 违例、表层覆盖率阶跃 >0.15、UV 不恒定、法线归一化失败。
-6. 经典 16×16 Nearest 图集仍是当前发布路径；数组/精致图集的实际绑定归 B04/C02，本工具只产出工件、预算与路由证据。
+6. 实际地形上传由 `src/textures/terrain_image.rs` 完成。默认对每块 16×16 的颜色、法线、ORM 和自发光贴图分开生成 5 级 mip，纹素使用最近邻，层级间线性混合。切孔材质修正覆盖率，混合玻璃保留连续透明度。经典模式使用单层最近邻图集。上面的设备路由为能力评估。
 
 ### 3.3 PBR 家族与材质庭院（B04）
 
@@ -75,23 +75,12 @@
 4. `--visual-qa --visual-qa-scene B04` 生成 PBR 家族庭院：13 家族 × 球/方块/斜坡/薄片/室内物件 5 形态 + 一间带灯房间，9 个机位覆盖正午/阴天（`LightingProbeMode::Overcast`）/暖夕阳/夜灯/室内与金属/岩石/木材/发光近景；每个 pose 的 `day_time` 写入 manifest。判读：同机位下 roughness 高低应改变反射大小、金属应有环境反射而非黑块、发光只出现在 Energy/Crystal/Foliage 发光材质。
 5. 当前仍是 16×16 旧图集上的参数化；B04 后续/B05 制作 64/128 源时只替换源像素，家族参数、地图生成与庭院判读方式不变。
 
-## 4. 资产 manifest 与审计
+## 4. 资产清单与审计
 
-1. 每个被代码引用的资产在 `src/art/manifest.rs` 有一条目：稳定 key、类别、运行时路径、来源、许可证、许可证文件、角色（`live`/`reserve`/`optional_download`）、风格版本、用途备注。
-   - `live`：当前代码路径实际加载；
-   - `reserve`：随仓库分发但当前不实例化（例如 Kenney 船，等待最小素材 fallback 接线或删除决策）；
-   - `optional_download`：README 要求下载的大模型，缺失不算失败。
-2. 目录与文件命名：只允许小写 ASCII、`_` 与 `-`；路径区分大小写（打包/Linux）。审计对每个已存在资产做**逐段大小写检查**，Windows 下大小写错误也会被记为失败。
-3. 运行：
-
-   ```powershell
-   cargo run --locked -- --art-audit
-   # ART_AUDIT_OK / ART_AUDIT_FAIL；JSON: target/art-audit/art-manifest.json
-   ```
-
-   报告包含：缺失的必发资产、路径大小写不匹配、找不到的许可证文件、`models/`+`shaders/` 下未被 manifest 引用的 `.glb/.gltf/.wgsl`。缺必发资产或大小写错误返回退出码 2。
-4. 新增资产必须先登记 manifest 再接线代码；删除或降级资产必须把对应条目改为 `reserve` 或在同一次变更中删除，不能让 dead file 默默留下。
-5. 外部 CC-BY 下载物：缺包时按最小素材路径运行，不得伪造“视觉验收通过”；许可与署名由 K04/B06 与 `CREDITS.md` 合并核对。
+1. `src/art/manifest.rs` 的 v3 清单记录每项从磁盘加载的资源，包括 key、类别、路径、来源、许可、风格版本和用途。程序化几何、嵌入的字体及主视觉在 [素材登记簿](../CREDITS.md) 中说明。
+2. `cargo run --locked -- --art-audit` 生成 `target/art-audit/art-manifest.json`，检查七个 GLB、33 个音效和四个着色器。缺失、目录大小写错误、未登记的媒体文件或材质绑定错误均返回退出码 2。
+3. 修改生物时保持米制尺度、脚底原点和 **Idle / Walk / React / Strike** 四段动作的顺序。飞船机头向 −Z，喷口向 +Z。空间站可通行区域和泊位沿用模型的尺寸参数。用 `--capture-tour target/tour` 核对实际停泊与轨道画面。
+4. 新增或移除资源时同步更新生成器、加载表和测试。在 `starforge-bevy/` 下运行两个生成器的 `--check` 校验，避免发行包与源码不一致。安装目录下曾经下载的模型无需保留。
 
 ## 5. 校准架与证据
 
@@ -99,7 +88,7 @@
 
 - `terrain`：草/土/沙/石/玄武岩/雪/冰；
 - `machines`：熔炉/矿机/装配机/反应堆/太阳能/电池方块及其机器实体；
-- `characters`：五种原创体素职业 NPC 固定队列（居民、矿工、工程师、植物学家、制图师），脚底对齐 1.9 m；
+- `characters`：五种原创方块风职业 NPC 固定队列（居民、矿工、工程师、植物学家、制图师），脚底对齐平台，身高约 1.9 m；
 - `building`：7×7 原木角柱 + 木板墙/屋顶 + 2 格门 + 玻璃窗 + 室内灯；
 - `overview`：全部家族同屏 + 1..5 格高尺度梯。
 
@@ -113,5 +102,22 @@
 | 石头像塑料 | roughness/色彩空间/法线强度 | 固定曝光 → 显示 roughness → 还原线性 → 降低微法线和高光 |
 | 金属变纯黑 | 环境反射、metallic 通道 | 灰球对照 → 恢复环境图 → 查 B 通道与贴图线性 |
 | 模型近看正常远处乱闪 | 细面、mip、高光、LOD | 去共面 → normal 方差/roughness → LOD 轮廓 → 时间序列复查 |
-| 新资源只在开发机显示 | 大小写/路径/忽略文件 | `--art-audit` → 干净目录安装 → 可见 fallback → 补包 |
+| 新资源只在开发机显示 | 大小写/路径/忽略文件 | `--art-audit` → 干净目录安装 → 检查启动同步 → 核对发行清单 |
 | 换色影响所有实例 | 共享材质被直接修改 | 区分共享材质/实例参数 → 有界 variant → 多人外观回归 |
+
+## 7. 角色近景与抗锯齿验收
+
+角色的局部网格以 2.5 厘米为一格，纵向 40 格对应世界中的一米。站立时朝 +Z，+Y 向上。角色和地形都保留清楚的方形轮廓。衣领、帽檐、手套和工具用少量外伸的体素表现厚度。
+
+| 模块 | 造型与复核要点 |
+|---|---|
+| [体素网格](../src/char/voxel.rs) | `fill` 和 `cut` 使用左闭右开区间。后画覆盖先画，同一关节内只生成可见面。在每个面角采样相邻体素，合并同色且遮蔽梯度连续的面 |
+| [头部](../src/char/head.rs) | 保留方脸、像素眉眼、小幅笑线和两颊色块。眼睛随独立关节眨动。检查帽檐、发梢、护目镜和耳罩在六种发型下是否遮眼 |
+| [服装](../src/char/torso.rs) | 用邮差挎带、矿工吊带、维修夹克、芽纹围裙和测绘肩带区分职业。第三人称同时检查背挂装备、马尾和肩颈的接缝 |
+| [四肢](../src/char/limbs.rs) | 张开的方手套用于招呼，另一只手持工具。手套随前臂一起运动。检查靴底、裤脚和袖口的衔接 |
+| [动作](../src/char.rs) | 以实际位移推进步态。约 10 米以内开始注意玩家，距离小于 5.7 米且朝向合适时招手。离开 8 米后可重新触发 |
+
+- 先检查头盔和额发是否遮住眼睛，再看眨眼时亮点和眼睛是否同步收合。裸头与戴盔两个版本都需要核对。
+- 每个人形模型有 13 个可见关节网格实例，共用 9 份几何和一份衣料材质。左右腿复用几何，工具跟随手臂关节。袖口、腰带和胸牌的细节并入对应关节网格。避免在相邻关节的接缝处放置共面表面。
+- 用 `--capture-tour` 检查自然光下的目光、笑容、手势和衣领。角色合影用于构图复核，刷怪与村民实际位置仍由正常世界生成控制。
+- 用同一分辨率比较「关闭」与「自动」的飞船机翼、树冠和阴影。快速转向后再切到太空，检查时域残影。SMAA、FXAA 与 TAA 互斥，暂停菜单即时切换。切换到单帧算法时要去除时域抖动和运动向量预通道，保留 SSAO 所需的深度预通道。

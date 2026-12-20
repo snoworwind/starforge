@@ -41,7 +41,7 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
         vertex_in.normal,
         vertex_in.instance_index
     );
-    let ny = max(abs(flat_normal.y), 0.05) * sign(flat_normal.y);
+    let ny = max(abs(flat_normal.y), 0.05) * select(-1.0, 1.0, flat_normal.y >= 0.0);
     let slope_x = -flat_normal.x / ny;
     let slope_z = -flat_normal.z / ny;
     let tangent_x = curve_position(flat + vec3<f32>(1.0, slope_x, 0.0)) - curved;

@@ -1,0 +1,16 @@
+[package]
+name = "horizon-antidupe"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+rust-version = "1.89"
+description = "The dedicated server's opt-in item provenance ledger"
+
+[dependencies]
+horizon-core = { path = "../horizon-core" }
+serde = { version = "1", features = ["derive"] }
+toml = "1.1"
+crc32fast = "1"
+sha2 = "0.10.9"
+log = "0.4"
+

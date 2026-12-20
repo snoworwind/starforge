@@ -300,7 +300,9 @@ impl Plugin for BlueprintPlugin {
         app.init_resource::<BlueprintClipboard>()
             .add_systems(
                 Update,
-                blueprint_system.run_if(in_state(GameState::Playing)),
+                blueprint_system
+                    .run_if(in_state(GameState::Playing))
+                    .run_if(crate::schedule::ground_mode),
             )
             .add_systems(
                 Update,

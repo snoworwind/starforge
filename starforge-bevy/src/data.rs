@@ -997,8 +997,18 @@ pub const BLOCKS: &[Block] = &[
     block!(91, "turret", "自动防御炮塔", 1.8, Tiles::full("assembler_top", "metal", "metal_dark"), &[DropEntry { item: "turret_b", n: 1, chance: 1.0 }], machine: Some("turret"), lowbox: Some(0.72)),
 ];
 
+const BLOCK_INDEX_BY_ID: [usize; 256] = {
+    let mut table = [0usize; 256];
+    let mut i = 0;
+    while i < BLOCKS.len() {
+        table[BLOCKS[i].id as usize] = i;
+        i += 1;
+    }
+    table
+};
+
 pub fn block_by_id(id: u8) -> &'static Block {
-    BLOCKS.iter().find(|b| b.id == id).unwrap_or(&BLOCKS[0])
+    &BLOCKS[BLOCK_INDEX_BY_ID[id as usize]]
 }
 
 pub fn block_by_key(key: &str) -> &'static Block {
@@ -1225,7 +1235,7 @@ pub fn item_by_key(key: &str) -> Option<&'static Item> {
     ITEMS.iter().find(|i| i.key == key)
 }
 
-/// 生态动物体型类型（JS BIOMES[].animal.type：strider/crab/blob）。
+/// 生态动物体型，六种轮廓分别对应一套骨架与动作。
 pub fn biome_animal_kind(biome_key: &str) -> &'static str {
     match biome_key {
         "lush" | "fungal" => "strider",

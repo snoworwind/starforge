@@ -1,0 +1,8 @@
+[package]
+name = "starforge-net-limits"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "Per-IP and per-subnet token-bucket rate limiter absorbed from horizon-relay"
+
+[dependencies]

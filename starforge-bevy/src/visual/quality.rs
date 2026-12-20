@@ -97,6 +97,15 @@ pub struct ResolvedQuality {
 }
 
 impl ResolvedQuality {
+    /// A shadowed point light costs six views; prioritize the nearest room.
+    pub fn fixture_shadow_budget(&self) -> usize {
+        match self.tier {
+            QualityTier::Low => 0,
+            QualityTier::Medium => 1,
+            QualityTier::High => 2,
+        }
+    }
+
     pub fn feature(&self, feature: VisualFeature) -> &FeatureResolution {
         match feature {
             VisualFeature::Clouds => &self.clouds,

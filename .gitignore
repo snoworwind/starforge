@@ -11,7 +11,7 @@ save/
 starforge-bevy/target/
 starforge-bevy/saves/
 
-# 本地下载的模型素材包（体积较大，不纳入仓库）
+# 忽略旧版遗留的本地素材，避免重新引入已退役资源
 /models/
 starforge-bevy/assets/models/external/
 
@@ -30,5 +30,5 @@ starforge-bevy/shadow_log_out.txt
 # DSH 运行时目录（本机工具生成，勿提交）
 .dsh-vision-router/
 
-# 起源星地球模型素材包（体积较大，不纳入仓库，需从本地 models/earth.zip 解压）
+# 旧版起源星下载目录，当前不再读取
 starforge-bevy/assets/models/earth/

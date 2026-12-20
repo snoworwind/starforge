@@ -571,13 +571,15 @@ impl Plugin for CodexPlugin {
             .add_systems(OnEnter(GameState::Playing), codex_restore_system)
             .add_systems(
                 Update,
-                (
-                    codex_scan_system,
-                    codex_reward_system,
-                    codex_hotkey_system,
-                    codex_panel_system,
-                )
+                (codex_scan_system, codex_reward_system, codex_hotkey_system)
                     .chain()
+                    .run_if(in_state(GameState::Playing)),
+            )
+            .add_systems(
+                Update,
+                codex_panel_system
+                    .after(crate::schedule::GameSet::UiBeginPass)
+                    .before(crate::schedule::GameSet::UiEndPass)
                     .run_if(in_state(GameState::Playing)),
             );
     }

@@ -27,8 +27,8 @@ pub use catalog::{
 };
 #[allow(unused_imports)]
 pub use manifest::{
-    ArtAsset, ArtAuditReport, ArtCategory, ArtRole, ArtSource, MANIFEST_SCHEMA_VERSION, audit,
-    builtin_manifest, run_audit,
+    ArtAsset, ArtAuditReport, ArtCategory, MANIFEST_SCHEMA_VERSION, audit, builtin_manifest,
+    run_audit,
 };
 #[allow(unused_imports)]
 pub use style::{
@@ -48,8 +48,7 @@ pub use texture_pipeline::{
 use std::path::{Path, PathBuf};
 
 /// Where `--art-audit` reads from: an explicit `STARFORGE_ASSET_DIR` override,
-/// otherwise the checked-in source tree in a development checkout (licenses and
-/// gitignored packs live there), otherwise the runtime asset root.
+/// otherwise the checked-in source tree in a development checkout, otherwise the runtime asset root.
 ///
 /// Returns `(root, is_source_tree)`.
 pub fn audit_root(runtime_root: &Path, override_active: bool) -> (PathBuf, bool) {

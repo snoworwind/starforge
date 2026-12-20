@@ -1,4 +1,6 @@
-# Bevy 代码大规模审查报告
+# Bevy 代码大规模审查报告（历史记录）
+
+> 下文的 44 项测试及 P0–P3 进度对应早期 Bevy 审查。后续代码和资产流程已有调整。现行运行和测试方法见 [README](README.md)，素材来源见 [CREDITS](CREDITS.md)，资源核对步骤见 [制作记录](ASSETS_RESEARCH.md)。
 
 审查范围：`starforge-bevy/src` 全部 Bevy/Rust 模块、系统注册与状态切换、地形流式加载、存档、原生 UDP 联机、实体生命周期，以及现有单元测试。基线为 Bevy 0.19.1；审查前 `cargo check` 和 `cargo test --all-targets` 均通过。
 
@@ -33,7 +35,7 @@
 
 补充 Bevy App 集成测试：Loading → Playing、Planet ↔ Space、返回菜单、空间站进出、断联重连；为 `InGame` 实体数量和资源存在性建立断言；增加真实窗口/无窗口 smoke 测试。
 
-第二轮已落实：无窗口 smoke 已覆盖 Loading → Playing、地面→太空切换、区块隐藏、清屏和保存断言；新增飞行/弹道回归测试，并修复 NPC 场景动画初始化、泊入方向和交互提示生命周期。
+第二轮已落实：当时的 smoke 已覆盖 Loading → Playing、地面→太空切换、区块隐藏、清屏和保存断言；新增飞行/弹道回归测试，并修复 NPC 场景动画初始化、泊入方向和交互提示生命周期。
 
 ### P2（性能与可维护性）
 

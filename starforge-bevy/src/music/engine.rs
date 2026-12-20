@@ -210,7 +210,7 @@ impl MusicShared {
     }
 
     pub fn set_volume(&self, volume: f32) {
-        Self::set_f32(&self.volume, volume.clamp(0.0, 1.0));
+        Self::set_f32(&self.volume, crate::audio::unit_gain(volume));
     }
 
     pub fn volume(&self) -> f32 {
@@ -218,7 +218,7 @@ impl MusicShared {
     }
 
     pub fn set_master(&self, master: f32) {
-        Self::set_f32(&self.master, master.clamp(0.0, 1.0));
+        Self::set_f32(&self.master, crate::audio::unit_gain(master));
     }
 
     pub fn master(&self) -> f32 {
@@ -911,7 +911,7 @@ impl Layer {
     }
 
     /// Process one 16th-note step worth of triggers.
-    fn step_trigger(&mut self, step: u32, intensity: f32, danger: f32, danger_pulse: bool) {
+    fn step_trigger(&mut self, step: u32, intensity: f32) {
         let in_bar = step % 16;
         // Bass rhythm: root on the beat, extra eighth notes when driving.
         if in_bar.is_multiple_of(4) {
@@ -988,10 +988,6 @@ impl Layer {
         }
         if drum_step.tom > 0.05 {
             self.drums.trigger(DrumKind::Tom, drum_step.tom * drum_gain);
-        }
-        // Danger heartbeat on the offbeats.
-        if danger_pulse && danger > 0.25 {
-            self.drums.trigger(DrumKind::Kick, 0.5 * danger);
         }
     }
 
@@ -1105,7 +1101,8 @@ impl Layer {
 pub struct MusicEngine {
     shared: Arc<MusicShared>,
     sample_rate: f32,
-    sample_counter: u32,
+    samples_to_step: f32,
+    warp_phase: f32,
     // Two arrangement layers: `layers[0]` is the target, `layers[1]` fades out.
     layers: [Layer; 2],
     fade: f32,
@@ -1118,7 +1115,7 @@ pub struct MusicEngine {
     delay_feedback: f32,
     last_delay: [f32; 2],
     reverb: Reverb,
-    chorus: Chorus,
+    chorus: [Chorus; 2],
     compressor: Compressor,
     limiter: Limiter,
     dc_l: DcBlocker,
@@ -1142,7 +1139,8 @@ impl MusicEngine {
         let mut engine = Self {
             shared,
             sample_rate,
-            sample_counter: 0,
+            samples_to_step: 0.0,
+            warp_phase: 0.0,
             layers: [
                 Layer::new(sample_rate, seed),
                 Layer::new(sample_rate, seed ^ 0xDEAD),
@@ -1156,9 +1154,9 @@ impl MusicEngine {
             delay_feedback: 0.32,
             last_delay: [0.0; 2],
             reverb: Reverb::new(sample_rate),
-            chorus: Chorus::new(sample_rate),
+            chorus: [Chorus::new(sample_rate), Chorus::new(sample_rate)],
             compressor: Compressor::new(sample_rate, -14.0, 3.0),
-            limiter: Limiter::new(0.92),
+            limiter: Limiter::new(crate::audio::MUSIC_PEAK),
             dc_l: DcBlocker::default(),
             dc_r: DcBlocker::default(),
             volume: Smoothed::new(0.0, 400.0),
@@ -1209,6 +1207,7 @@ impl MusicEngine {
             // Swap: current layer becomes the fading previous one.
             self.layers.swap(0, 1);
             self.layers[0].configure(palette, context, seed, day);
+            self.samples_to_step = 0.0;
             self.layers[0].gain = 0.0;
             self.fade = 0.0;
             self.fade_time = match scene {
@@ -1228,11 +1227,12 @@ impl MusicEngine {
         }
         self.intensity.set(self.shared.intensity());
         self.danger.set(self.shared.danger());
-        if self.shared.paused() {
+        let level = self.shared.volume() * self.shared.master();
+        if self.shared.paused() || level == 0.0 {
             // Pausing must be instant (menus are silent immediately).
             self.volume.jump(0.0);
         } else {
-            self.volume.set(self.shared.volume() * self.shared.master());
+            self.volume.set(level);
         }
     }
 
@@ -1243,6 +1243,10 @@ impl MusicEngine {
             self.control_tick();
         }
         self.control_accum = (self.control_accum + 1) % CONTROL_INTERVAL;
+        let gain = self.volume.next();
+        if gain == 0.0 {
+            return [0.0; 2];
+        }
         let intensity = self.intensity.next().clamp(0.0, 1.0);
         let danger = self.danger.next().clamp(0.0, 1.0);
         let warping = self.shared.warping();
@@ -1252,18 +1256,21 @@ impl MusicEngine {
         // Advance arrangement steps on a swung 16th-note grid.
         let palette = self.layers[0].palette;
         let samples_per_step = self.sample_rate * (60.0 / palette.bpm) / 4.0;
-        let phase = (self.sample_counter as f32 % samples_per_step) / samples_per_step;
-        let odd_step = self.layers[0].step % 2 == 1;
-        let trigger_at = if odd_step { palette.swing } else { 0.0 };
-        let delta = 1.0 / samples_per_step;
-        let step_now = self.layers[0].active && phase >= trigger_at && phase < trigger_at + delta;
+        // Keep a bounded fractional countdown. A global f32 sample counter
+        // loses single-frame precision after ~6 min, and matching a narrow
+        // modulo window could double-trigger swung steps in the same beat.
+        let step_now = self.layers[0].active && self.samples_to_step <= 0.0;
         let bar_boundary = step_now && self.layers[0].step.is_multiple_of(16);
         let chord_boundary = bar_boundary && self.layers[0].step.is_multiple_of(16 * 4);
 
         // Danger heartbeat pulse at ~72 bpm, only when danger is meaningful.
         let beat_period = 60.0 / 72.0;
         self.danger_beat = (self.danger_beat + dt) % beat_period;
-        let danger_pulse = danger > 0.25 && self.danger_beat < dt;
+        if danger > 0.25 && self.danger_beat < dt {
+            // The heartbeat is not quantized: its sample almost never
+            // coincides with the first sample of a sixteenth note.
+            self.layers[0].drums.trigger(DrumKind::Kick, 0.5 * danger);
+        }
 
         if step_now {
             let layer = &mut self.layers[0];
@@ -1276,9 +1283,16 @@ impl MusicEngine {
             if chord_boundary && step > 0 {
                 layer.advance_chord(intensity, seed);
             }
-            layer.step_trigger(step, intensity, danger, danger_pulse);
+            layer.step_trigger(step, intensity);
             layer.step = layer.step.wrapping_add(1);
+            let swing = if step.is_multiple_of(2) {
+                palette.swing
+            } else {
+                -palette.swing
+            };
+            self.samples_to_step += samples_per_step * (1.0 + swing);
         }
+        self.samples_to_step -= 1.0;
 
         // Crossfade equal-power between layers.
         self.fade = (self.fade + dt / self.fade_time).min(1.0);
@@ -1291,11 +1305,11 @@ impl MusicEngine {
 
         let mut left = 0.0;
         let mut right = 0.0;
-        for index in 0..2 {
-            if !self.layers[index].active {
+        for layer in &mut self.layers {
+            if !layer.active {
                 continue;
             }
-            let (l, r) = self.layers[index].process(dt, intensity);
+            let (l, r) = layer.process(dt, intensity);
             left += l;
             right += r;
         }
@@ -1303,9 +1317,8 @@ impl MusicEngine {
         // Warp riser: swept noise + rising sine layered on top.
         if self.warp_amount > 0.001 {
             let sweep = self.warp_amount;
-            let phase =
-                (self.sample_counter as f32 * (40.0 + sweep * 800.0) / self.sample_rate).fract();
-            let riser = Osc::sine(phase) * 0.12 * sweep;
+            self.warp_phase = (self.warp_phase + (40.0 + sweep * 800.0) * dt).fract();
+            let riser = Osc::sine(self.warp_phase) * 0.12 * sweep;
             let noise = self.noise.white() * 0.05 * sweep;
             left += riser + noise;
             right += riser + noise * 0.9;
@@ -1323,26 +1336,25 @@ impl MusicEngine {
 
         // Chorus widens pads; disabled in warp/combat for tightness.
         let chorus_mix = if warping { 0.0 } else { 0.22 };
-        self.chorus.mix = chorus_mix;
-        left = self.chorus.process(left, dt);
-        right = self.chorus.process(right, dt);
+        self.chorus[0].mix = chorus_mix;
+        self.chorus[1].mix = chorus_mix;
+        left = self.chorus[0].process(left, dt);
+        right = self.chorus[1].process(right, dt);
 
         // Reverb send.
         self.reverb.mix = palette.reverb_mix;
         let mono = (left + right) * 0.5;
-        self.reverb.mix_in(mono, &mut [left, right]);
+        let mut wet = [left, right];
+        self.reverb.mix_in(mono, &mut wet);
+        [left, right] = wet;
 
         // Dynamics.
         left = self.compressor.process(left);
         right = self.compressor.process(right);
         left = self.dc_l.process(left);
         right = self.dc_r.process(right);
-        let gain = self.volume.next();
-        left = self.limiter.process(left * gain);
-        right = self.limiter.process(right * gain);
-
-        self.sample_counter = self.sample_counter.wrapping_add(1);
-        [left, right]
+        // Keep the user's volume law linear even when the score is hot.
+        self.limiter.process_stereo([left, right]).map(|x| x * gain)
     }
 
     fn next_sample(&mut self) -> f32 {
@@ -1435,11 +1447,27 @@ mod tests {
             assert!(samples.iter().all(|s| s.is_finite()), "{scene:?}");
             assert!(peak(&samples) > 0.0005, "{scene:?} was silent");
             assert!(
-                peak(&samples) <= 1.0,
+                peak(&samples) <= crate::audio::MUSIC_PEAK,
                 "{scene:?} clipped: {}",
                 peak(&samples)
             );
         }
+    }
+
+    #[test]
+    fn swing_delays_the_offbeat_without_changing_pair_duration() {
+        let mut engine = MusicEngine::new(MusicShared::new(), 44_100.0);
+        engine.layers[0].palette.swing = 0.12;
+        let straight = 44_100.0 * (60.0 / engine.layers[0].palette.bpm) / 4.0;
+        engine.render_frame();
+        let first = engine.samples_to_step + 1.0;
+        assert_eq!(engine.layers[0].step, 1);
+        assert!(first > straight);
+        engine.samples_to_step = 0.0;
+        engine.render_frame();
+        let second = engine.samples_to_step + 1.0;
+        assert_eq!(engine.layers[0].step, 2);
+        assert!((first + second - 2.0 * straight).abs() < 0.01);
     }
 
     #[test]

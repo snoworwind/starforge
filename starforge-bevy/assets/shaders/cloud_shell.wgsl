@@ -2,10 +2,13 @@
 #import bevy_pbr::{
     mesh_bindings::mesh,
     mesh_functions,
-    mesh_view_bindings::{view, depth_prepass_texture},
+    mesh_view_bindings::view,
     forward_io::{Vertex, VertexOutput, FragmentOutput},
     view_transformations::{position_world_to_clip, position_ndc_to_world},
 }
+#ifdef DEPTH_PREPASS
+#import bevy_pbr::mesh_view_bindings::depth_prepass_texture
+#endif
 
 struct CloudShellUniform {
     center_radius: vec4<f32>,
@@ -26,10 +29,8 @@ var density_texture: texture_3d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(2)
 var density_sampler: sampler;
 
-const PI: f32 = 3.14159265359;
 const INV_FOUR_PI: f32 = 0.07957747155;
 const MAX_STEPS: u32 = 64u;
-const LIGHT_STEPS: u32 = 4u;
 
 @vertex
 fn vertex(vertex_in: Vertex) -> VertexOutput {
@@ -56,26 +57,32 @@ fn ray_sphere(origin: vec3<f32>, direction: vec3<f32>, radius: f32) -> vec2<f32>
     return vec2<f32>(-b - root, -b + root);
 }
 
-fn shell_interval(origin: vec3<f32>, direction: vec3<f32>) -> vec2<f32> {
+// Split at the clear inner band. An oblique view from above or inside can
+// see the far bank over the limb. Never march through the solid planet.
+fn shell_intervals(origin: vec3<f32>, direction: vec3<f32>, limit: f32) -> vec4<f32> {
     let outer = ray_sphere(origin, direction, params.shell.y);
-    if outer.y <= 0.0 {
-        return vec2<f32>(1.0, 0.0);
+    let start = max(outer.x, 0.0);
+    var end = min(outer.y, limit);
+    if end <= start {
+        return vec4<f32>(0.0);
     }
-    var start = max(outer.x, 0.0);
-    var end = outer.y;
-    let inner = ray_sphere(origin, direction, params.shell.x);
-    let radius = length(origin - params.center_radius.xyz);
-    if radius < params.shell.x {
-        start = max(start, inner.y);
-    } else if radius < params.shell.y {
-        start = 0.0;
-        if inner.x > 0.0 {
-            end = min(end, inner.x);
+    if dot(origin - params.center_radius.xyz, direction) < 0.0 {
+        let ground = ray_sphere(origin, direction, params.center_radius.w);
+        if ground.y > 0.0 {
+            end = min(end, max(ground.x, 0.0));
         }
-    } else if inner.x > start && inner.x < end {
-        end = inner.x;
     }
-    return vec2<f32>(start, end);
+    if end <= start {
+        return vec4<f32>(0.0);
+    }
+    let inner = ray_sphere(origin, direction, params.shell.x);
+    if inner.y <= start || inner.x >= end || inner.y <= inner.x {
+        return vec4<f32>(start, end, 0.0, 0.0);
+    }
+    if inner.x <= start {
+        return vec4<f32>(min(inner.y, end), end, 0.0, 0.0);
+    }
+    return vec4<f32>(start, inner.x, min(inner.y, end), end);
 }
 
 fn density_at(world_position: vec3<f32>) -> f32 {
@@ -87,10 +94,11 @@ fn density_at(world_position: vec3<f32>) -> f32 {
     let normal = local / radius;
     // Azimuthal-equidistant coordinates around the local tangent point avoid
     // the longitude singularity directly above the visual planet center.
-    let tangent_length = length(normal.xz);
-    let tangent_direction = normal.xz / max(tangent_length, 0.00001);
-    let surface_angle = acos(clamp(normal.y, -1.0, 1.0));
-    let surface = tangent_direction * surface_angle * params.center_radius.w
+    // asin(r)/r in the visible tangent patch. This is finite at the zenith,
+    // where acos(normal.y) lost precision, and avoids a trig call per lookup.
+    let r2 = dot(normal.xz, normal.xz);
+    let arc_scale = 1.0 + r2 * (0.16666667 + r2 * (0.075 + r2 * 0.04464286));
+    let surface = normal.xz * arc_scale * params.center_radius.w
         + params.center_radius.xz;
     let height = (radius - params.shell.x) / (params.shell.y - params.shell.x);
     let uvw = vec3<f32>(
@@ -98,7 +106,9 @@ fn density_at(world_position: vec3<f32>) -> f32 {
         height,
         surface.y / params.shell.z + params.wind.y
     );
-    let raw = textureSample(density_texture, density_sampler, uvw).r;
+    // The 3D texture has a single mip. No implicit derivatives inside the
+    // nonuniform, early-terminating raymarch.
+    let raw = textureSampleLevel(density_texture, density_sampler, uvw, 0.0).r;
     // Coverage shifts the erosion threshold without introducing a hard boundary.
     let threshold = mix(0.62, 0.18, clamp(params.quality.x, 0.0, 1.0));
     return smoothstep(threshold, min(0.98, threshold + 0.22), raw) * params.quality.y;
@@ -111,9 +121,14 @@ fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
 }
 
 fn light_transmittance(world_position: vec3<f32>) -> f32 {
-    let step_length = 55.0;
+    let thickness = params.shell.y - params.shell.x;
+    let exit_distance = ray_sphere(world_position, params.sun.xyz, params.shell.y).y;
+    // Cap grazing paths at two deck thicknesses; near a bright cloud top
+    // distribute the same budget over only the remaining sunlit layer.
+    let light_steps = clamp(1u + u32(params.quality.z) / 12u, 2u, 4u);
+    let step_length = clamp(exit_distance, 0.0, 2.0 * thickness) / f32(light_steps);
     var optical_depth = 0.0;
-    for (var i = 0u; i < LIGHT_STEPS; i += 1u) {
+    for (var i = 0u; i < light_steps; i += 1u) {
         let sample_position = world_position + params.sun.xyz * (f32(i) + 0.5) * step_length;
         optical_depth += density_at(sample_position) * params.ambient.w * step_length;
     }
@@ -124,9 +139,16 @@ fn light_transmittance(world_position: vec3<f32>) -> f32 {
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var out: FragmentOutput;
     let debug_mode = u32(params.debug.x);
+    // With sampled depth, always use the exit face. The entry face can slip
+    // behind the near clip plane as we cross an inscribed proxy facet.
+#ifdef DEPTH_PREPASS
+    let kept_face = !is_front;
+#else
+    // With hardware depth only, use the nearer face for outside views.
     let camera_radius = length(view.world_position - params.center_radius.xyz);
     let camera_inside_outer = camera_radius < params.shell.y + 16.0;
     let kept_face = (camera_inside_outer && !is_front) || (!camera_inside_outer && is_front);
+#endif
     // E01 mode 8: visualize the face filter itself (green = kept, red = culled)
     // before any early return, so the culling rule can be verified on screen.
     if (debug_mode == 8u) {
@@ -137,83 +159,116 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         );
         return out;
     }
-    if (!kept_face) {
+    if !kept_face {
         out.color = vec4<f32>(0.0);
         return out;
     }
 
-    let pixel = vec2<i32>(in.position.xy);
-    let dimensions = vec2<f32>(textureDimensions(depth_prepass_texture));
-    let uv = in.position.xy / dimensions;
+    let uv = (in.position.xy - view.viewport.xy) / view.viewport.zw;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let far_world = position_ndc_to_world(vec3<f32>(ndc, 0.000001));
     let ray_origin = view.world_position;
     let ray_direction = normalize(far_world - ray_origin);
-    var interval = shell_interval(ray_origin, ray_direction);
-    let interval_before_depth = interval;
-
-    let scene_depth = textureLoad(depth_prepass_texture, pixel, 0);
+    var scene_depth = 0.0;
+    var scene_limit = 1e20;
+#ifdef DEPTH_PREPASS
+    scene_depth = textureLoad(depth_prepass_texture, vec2<i32>(in.position.xy), 0);
     if scene_depth > 0.0 {
         let scene_world = position_ndc_to_world(vec3<f32>(ndc, scene_depth));
-        interval.y = min(interval.y, distance(scene_world, ray_origin));
-    }
-    if interval.y <= interval.x {
-        if (debug_mode == 2u) {
-            // Empty interval marker; the E01 report records how often this
-            // happens instead of hiding it behind the background sky.
-            out.color = vec4<f32>(0.0, 0.0, 0.3, 1.0);
+        scene_limit = distance(scene_world, ray_origin);
+        // Most ground pixels terminate well below cloud base. Reject before
+        // sphere intersections and the noise hash, retaining diagnostic views.
+        if debug_mode == 0u && length(ray_origin - params.center_radius.xyz) + scene_limit <= params.shell.x {
+            out.color = vec4<f32>(0.0);
             return out;
         }
+    }
+#endif
+    let interval = shell_intervals(ray_origin, ray_direction, scene_limit);
+    let near_length = interval.y - interval.x;
+    let far_length = interval.w - interval.z;
+    if debug_mode == 2u || debug_mode == 6u {
+        let range = 1.0 / 4000.0;
+        if debug_mode == 2u {
+            out.color = vec4<f32>(interval.x * range, interval.y * range, far_length * range, 1.0);
+        } else {
+            let before = shell_intervals(ray_origin, ray_direction, 1e20);
+            out.color = vec4<f32>(select(0.0, 0.6, scene_depth > 0.0), before.y * range, interval.y * range, 1.0);
+        }
+        return out;
+    }
+    if near_length <= 0.0 {
         out.color = vec4<f32>(0.0);
+        return out;
+    }
+    if debug_mode == 7u {
+        let light_trans = light_transmittance(ray_origin + ray_direction * interval.x);
+        out.color = vec4<f32>(vec3<f32>(light_trans), 1.0);
         return out;
     }
 
     let steps = u32(clamp(params.quality.z, 4.0, f32(MAX_STEPS)));
-    let step_length = (interval.y - interval.x) / f32(steps);
-    let jitter = fract(sin(dot(in.position.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
-    var distance_along_ray = interval.x + jitter * step_length;
+    // Both banks share one budget. Skip the empty gap exactly rather than
+    // spending samples in clear air or doubling the cost of grazing rays.
+    let step_length = (near_length + far_length) / f32(steps);
+    // PCG3D hash absorbed from Horizon (`horizon-client-render/src/hdr.wgsl`) to eliminate banding
+    var h = vec3<u32>(u32(in.position.x), u32(in.position.y), u32(params.quality.z));
+    h = h * 1664525u + vec3<u32>(1013904223u);
+    h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
+    h ^= h >> vec3<u32>(16u);
+    h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
+    let jitter = f32(h.x & 0x00ffffffu) * (1.0 / 16777216.0);
+    var path = (0.2 + 0.6 * jitter) * step_length;
     var transmittance = 1.0;
     var radiance = vec3<f32>(0.0);
     var max_density = 0.0;
     var used_steps = 0u;
-    let phase = henyey_greenstein(dot(params.sun.xyz, -ray_direction), params.quality.w);
+    // Both vectors point *away* from the viewer/sample. Forward scattering
+    // peaks when looking towards the sun, not at the anti-solar point.
+    let mu = clamp(dot(params.sun.xyz, ray_direction), -1.0, 1.0);
+    let phase = mix(henyey_greenstein(mu, -0.18), henyey_greenstein(mu, params.quality.w), 0.82);
+    let direct_light = params.sun_color.rgb * params.sun.w * phase * view.exposure;
+    let diffuse_light = params.ambient.rgb * params.sun_color.w * view.exposure;
+    // A broad, nearly isotropic second lobe softens the terminator without
+    // another density or shadow march. Its contribution peaks on cloud rims.
+    let bounce_light = params.sun_color.rgb * (params.sun.w * view.exposure * INV_FOUR_PI * 0.45);
+    let shade = debug_mode == 0u || debug_mode == 4u;
 
     for (var i = 0u; i < MAX_STEPS; i += 1u) {
-        if i >= steps || distance_along_ray > interval.y || transmittance < 0.01 {
+        if i >= steps || transmittance < 0.01 {
             break;
         }
+        let distance_along_ray = select(interval.x + path, interval.z + (path - near_length), path >= near_length);
         let sample_position = ray_origin + ray_direction * distance_along_ray;
         let density = density_at(sample_position);
-        if density > 0.0005 {
-            let light_trans = light_transmittance(sample_position);
-            let direct = params.sun_color.rgb * params.sun.w * phase * light_trans * 4.5;
-            let ambient = params.ambient.rgb * params.sun_color.w * (0.45 + 0.55 * light_trans);
+        if density > 0.0 {
             let sample_transmittance = exp(-density * params.ambient.w * step_length);
             let sample_alpha = 1.0 - sample_transmittance;
-            radiance += transmittance * (direct + ambient) * sample_alpha;
+            if shade {
+                var light_trans = 1.0;
+                if params.sun.w > 0.0 {
+                    light_trans = light_transmittance(sample_position);
+                }
+                let indirect = bounce_light * (sqrt(light_trans) - light_trans);
+                let ambient = diffuse_light * mix(vec3<f32>(0.42, 0.48, 0.62), vec3<f32>(1.0), light_trans);
+                let incoming = direct_light * light_trans + ambient + indirect;
+                radiance += transmittance * incoming * sample_alpha;
+            }
             transmittance *= sample_transmittance;
             max_density = max(max_density, density);
         }
         used_steps = i + 1u;
-        distance_along_ray += step_length;
+        path += step_length;
     }
 
     // E01 diagnostic views. All of them write opaque colors so a capture can
     // be compared directly against mode 0 without background bleed.
-    let range = 1.0 / 4000.0;
     if (debug_mode == 1u) {
         out.color = vec4<f32>(vec3<f32>(max_density), 1.0);
-    } else if (debug_mode == 2u) {
-        out.color = vec4<f32>(
-            interval_before_depth.x * range,
-            interval_before_depth.y * range,
-            interval.y * range,
-            1.0,
-        );
     } else if (debug_mode == 3u) {
         out.color = vec4<f32>(vec3<f32>(transmittance), 1.0);
     } else if (debug_mode == 4u) {
-        out.color = vec4<f32>(radiance / (1.0 + radiance), 1.0);
+        out.color = vec4<f32>(radiance / (vec3<f32>(1.0) + radiance), 1.0);
     } else if (debug_mode == 5u) {
         out.color = vec4<f32>(
             f32(used_steps) / max(f32(steps), 1.0),
@@ -221,16 +276,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             0.0,
             1.0,
         );
-    } else if (debug_mode == 6u) {
-        out.color = vec4<f32>(
-            select(0.0, 0.6, scene_depth > 0.0),
-            interval_before_depth.y * range,
-            interval.y * range,
-            1.0,
-        );
-    } else if (debug_mode == 7u) {
-        let light_trans = light_transmittance(ray_origin + ray_direction * interval.x);
-        out.color = vec4<f32>(vec3<f32>(light_trans), 1.0);
     } else {
         out.color = vec4<f32>(radiance, 1.0 - transmittance);
     }

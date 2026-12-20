@@ -20,11 +20,11 @@ impl Contract {
     pub fn unlocked(&self, techs: &[String]) -> bool {
         data::tech_unlocked(techs, self.tech)
             && self.cargo.iter().all(|(item, _)| {
-                let recipes: Vec<_> = data::RECIPES
+                let mut recipes = data::RECIPES
                     .iter()
                     .filter(|r| r.output.0 == *item)
-                    .collect();
-                recipes.is_empty() || recipes.iter().any(|r| data::recipe_unlocked(techs, r))
+                    .peekable();
+                recipes.peek().is_none() || recipes.any(|r| data::recipe_unlocked(techs, r))
             })
     }
 
@@ -356,6 +356,8 @@ pub const CONTRACTS: &[Contract] = &[
 #[derive(Clone, Copy, Debug)]
 pub enum Goal {
     Deliver(&'static [(&'static str, i32)]),
+    Bearings(usize),
+    Dispatch,
     Event(&'static str, u32),
     Build(&'static str, u32),
     Survey(u32),
@@ -387,7 +389,11 @@ macro_rules! step {
     };
 }
 
+pub mod post;
+pub mod relay;
+
 pub const EXPEDITIONS: &[Expedition] = &[
+    post::ROUTE,
     Expedition {
         id: "shelter",
         name: "长夜里的灯",
@@ -604,6 +610,10 @@ pub struct Frontier {
     pub surveyed: BTreeSet<String>,
     pub milestones: BTreeSet<String>,
     pub village_deliveries: u32,
+    #[serde(skip_serializing_if = "post::Post::is_empty")]
+    pub post: post::Post,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<relay::Run>,
 }
 
 pub fn item_name(id: &str) -> &str {
@@ -628,6 +638,26 @@ fn transact(
 ) -> Result<(), &'static str> {
     if p.creative() || p.dead {
         return Err("请在生存模式且存活时结算");
+    }
+    // Inventory mutations emit provenance records even on clones. Preflight
+    // the tight case before calling pay_items: all guild rewards fit one data
+    // stack, and Inventory removes the last matching slot first.
+    if p.inv.room_for("data") < research {
+        if !p.inv.has_items(costs) {
+            return Err("交付物资不足；只检查角色背包");
+        }
+        let frees_slot = costs.iter().any(|&(id, n)| {
+            p.inv
+                .slots
+                .iter()
+                .rev()
+                .flatten()
+                .find(|s| s.item == id)
+                .is_some_and(|s| s.n <= n)
+        });
+        if !frees_slot {
+            return Err("请为研究数据留出背包空间");
+        }
     }
     let mut inv: Inventory = p.inv.clone();
     if !inv.pay_items(costs) {
@@ -656,16 +686,17 @@ impl Frontier {
         }
     }
 
-    pub fn offers(&self, seed: u32, techs: &[String]) -> [Option<&'static Contract>; 3] {
+    pub fn board(&self, seed: u32, techs: &[String]) -> (usize, [Option<&'static Contract>; 3]) {
+        let rank = self.rank();
         let pool: Vec<_> = CONTRACTS
             .iter()
-            .filter(|c| c.rank <= self.rank() && c.unlocked(techs))
+            .filter(|c| c.rank <= rank && c.unlocked(techs))
             .collect();
         let mut chosen = BTreeSet::new();
         for id in self.active.iter().flatten() {
             chosen.insert(id.as_str());
         }
-        std::array::from_fn(|slot| {
+        let offers = std::array::from_fn(|slot| {
             if let Some(id) = &self.active[slot] {
                 return CONTRACTS.iter().find(|c| c.id == id);
             }
@@ -681,7 +712,12 @@ impl Frontier {
                 }
             }
             None
-        })
+        });
+        (pool.len(), offers)
+    }
+
+    pub fn offers(&self, seed: u32, techs: &[String]) -> [Option<&'static Contract>; 3] {
+        self.board(seed, techs).1
     }
 
     pub fn accept(&mut self, slot: usize, seed: u32, techs: &[String]) -> Result<(), &'static str> {
@@ -700,7 +736,8 @@ impl Frontier {
             .and_then(|s| s.as_deref())
             .ok_or("请先接受委托")?;
         let c = CONTRACTS.iter().find(|c| c.id == id).ok_or("委托已失效")?;
-        transact(p, c.cargo, c.credits(), c.rank as i32 + 1)?;
+        let (credits, research) = self.order_reward(c);
+        transact(p, c.cargo, credits, research)?;
         self.reputation = self.reputation.saturating_add(8 + c.rank as u32 * 4);
         self.completed_orders = self.completed_orders.saturating_add(1);
         self.active[slot] = None;
@@ -714,12 +751,21 @@ impl Frontier {
         }
     }
 
+    /// A pulse may serve both investigations. Only a new *atlas* entry returns
+    /// true: the scanner uses the result to index `samples` and display 0..3.
     pub fn scan(&mut self, biome: &str, sample: Sample) -> bool {
+        self.record_sample(biome, sample, true)
+    }
+
+    fn record_sample(&mut self, biome: &str, sample: Sample, live: bool) -> bool {
         if !data::BIOMES.iter().any(|b| b.key == biome)
             || !sample.x.is_finite()
             || !sample.z.is_finite()
         {
             return false;
+        }
+        if live && let Some(limit) = self.post_scan_limit() {
+            self.post.record(&sample, limit);
         }
         let points = self.samples.entry(biome.into()).or_default();
         if points.len() >= 3
@@ -792,13 +838,17 @@ impl Frontier {
             return (1, 1);
         };
         match step.goal {
-            Goal::Deliver(costs) => (
-                costs
-                    .iter()
-                    .map(|(id, n)| p.inv.count_item(id).min(*n).max(0) as u32)
-                    .sum(),
-                costs.iter().map(|(_, n)| *n as u32).sum(),
-            ),
+            Goal::Deliver(_) | Goal::Dispatch => {
+                let costs = self.delivery(step.goal);
+                (
+                    costs
+                        .iter()
+                        .map(|(id, n)| p.inv.count_item(id).min(*n).max(0) as u32)
+                        .sum(),
+                    costs.iter().map(|(_, n)| *n as u32).sum(),
+                )
+            }
+            Goal::Bearings(n) => (self.post.points.len().min(n) as u32, n as u32),
             Goal::Event(_, n) | Goal::Build(_, n) => (
                 self.counter(step.goal, placed)
                     .saturating_sub(progress.baseline)
@@ -824,22 +874,12 @@ impl Frontier {
         if have < need {
             return Err("阶段目标尚未达成");
         }
-        let costs = match step.goal {
-            Goal::Deliver(c) => c,
-            _ => &[],
-        };
-        let last = stage + 1 == route.steps.len();
-        transact(
-            p,
-            costs,
-            if last {
-                1200 + route.rank as i32 * 400
-            } else {
-                200
-            },
-            if last { 8 } else { 2 },
-        )?;
-        self.reputation = self.reputation.saturating_add(if last { 30 } else { 5 });
+        let (credits, research, reputation) = self.route_reward(route, stage);
+        transact(p, self.delivery(step.goal), credits, research)?;
+        if matches!(step.goal, Goal::Dispatch) {
+            self.post.ending = self.post.service;
+        }
+        self.reputation = self.reputation.saturating_add(reputation);
         let baseline = route
             .steps
             .get(stage + 1)
@@ -852,6 +892,31 @@ impl Frontier {
             },
         );
         Ok(())
+    }
+
+    pub fn delivery(&self, goal: Goal) -> &'static [(&'static str, i32)] {
+        match goal {
+            Goal::Deliver(cargo) => cargo,
+            Goal::Dispatch => self.post.service.cargo(),
+            _ => &[],
+        }
+    }
+
+    /// Shared by the terminal and the actual transaction.
+    pub fn route_reward(&self, route: &Expedition, stage: usize) -> (i32, i32, u32) {
+        if stage + 1 != route.steps.len() {
+            (200, 2, 5)
+        } else if route.id == post::ROUTE.id {
+            let (credits, research) = if self.post_open() {
+                self.post.ending
+            } else {
+                self.post.service
+            }
+            .reward();
+            (credits, research, 30)
+        } else {
+            (1200 + route.rank as i32 * 400, 8, 30)
+        }
     }
 
     pub fn completed_routes(&self) -> u32 {
@@ -921,9 +986,12 @@ impl Frontier {
         let old = std::mem::take(&mut self.samples);
         for (biome, points) in old {
             for point in points.into_iter().take(64) {
-                self.scan(&biome, point);
+                // Revalidating old atlas points is not a live scan.
+                self.record_sample(&biome, point, false);
             }
         }
+        self.post.sanitize(self.routes.get(post::ROUTE.id));
+        self.sanitize_relays();
         self.surveyed.retain(|id| survey_spec(id).is_some());
         self.milestones
             .retain(|id| MILESTONES.iter().any(|m| m.id == id));
@@ -1066,11 +1134,20 @@ pub const MILESTONES: &[Milestone] = &[
     milestone!(
         "pioneer",
         "边疆编年史",
-        "完成全部 6 条远征",
+        "完成任意 6 条远征",
         Metric::Routes,
         6,
         4000,
         20
+    ),
+    milestone!(
+        "all_seven",
+        "七封来信",
+        "完成全部 7 条远征，包括风中邮局的任一结局",
+        Metric::Routes,
+        7,
+        1800,
+        12
     ),
     milestone!(
         "guardian",
@@ -1150,6 +1227,21 @@ mod tests {
                             assert!(data::item_by_key(id).is_some() && *n > 0);
                         }
                     }
+                    Goal::Bearings(n) => {
+                        assert_eq!(r.id, post::ROUTE.id);
+                        assert!((2..=3).contains(&n));
+                    }
+                    Goal::Dispatch => {
+                        assert_eq!(r.id, post::ROUTE.id);
+                        for service in post::Service::ALL {
+                            for (id, n) in service.cargo() {
+                                assert!(data::item_by_key(id).is_some() && *n > 0);
+                                assert!(data::RECIPES.iter().any(|recipe| {
+                                    recipe.output.0 == *id && data::recipe_unlocked(&[], recipe)
+                                }));
+                            }
+                        }
+                    }
                     Goal::Event(id, n) => assert!(EVENTS.contains(&id) && n > 0),
                     Goal::Build(id, n) => {
                         assert!(data::BLOCKS.iter().any(|b| b.key == id) && n > 0)
@@ -1174,8 +1266,8 @@ mod tests {
             assert!(ids.insert(m.id) && m.need > 0 && m.credits > 0 && m.data > 0);
         }
         assert_eq!(CONTRACTS.len(), 30);
-        assert_eq!(EXPEDITIONS.len(), 6);
-        assert_eq!(MILESTONES.len(), 12);
+        assert_eq!(EXPEDITIONS.len(), 7);
+        assert_eq!(MILESTONES.len(), 13);
     }
 
     #[test]
@@ -1236,13 +1328,15 @@ mod tests {
         p.inv.slots = vec![
             Some(Slot {
                 item: "stone".into(),
-                n: 250
+                n: 250,
+                stack_id: None
             });
             36
         ];
         p.inv.slots[0] = Some(Slot {
             item: "carbon".into(),
             n: 250,
+            stack_id: None,
         });
         let inv = p.inv.slots.clone();
         assert!(f.finish_order(0, &mut p).is_err());
@@ -1262,6 +1356,7 @@ mod tests {
         p.inv.slots = vec![Some(Slot {
             item: "fuel".into(),
             n: 2,
+            stack_id: None,
         })];
         f.finish_order(0, &mut p).unwrap();
         assert_eq!(p.inv.count_item("fuel"), 0);
@@ -1404,9 +1499,14 @@ mod tests {
             for step in route.steps {
                 p.inv = Inventory::default();
                 match step.goal {
-                    Goal::Deliver(costs) => {
-                        for (item, n) in costs {
+                    Goal::Deliver(_) | Goal::Dispatch => {
+                        for (item, n) in f.delivery(step.goal) {
                             p.inv.add_item(item, *n);
+                        }
+                    }
+                    Goal::Bearings(_) => {
+                        for (x, z) in [(0.0, 0.0), (64.0, 0.0), (64.0, 64.0)] {
+                            f.scan("lush", Sample { seed: 11, x, z });
                         }
                     }
                     Goal::Event(id, n) => {
@@ -1429,7 +1529,9 @@ mod tests {
             assert!(f.advance_route(route.id, &mut p, &placed, &techs).is_err());
             assert_eq!(p.credits, credits);
         }
-        assert_eq!(f.completed_routes(), 6);
+        assert_eq!(f.completed_routes(), EXPEDITIONS.len() as u32);
+        f.claim_milestone("all_seven", &mut p).unwrap();
+        assert!(f.claim_milestone("all_seven", &mut p).is_err());
     }
 
     #[test]
@@ -1457,7 +1559,8 @@ mod tests {
         p.inv.slots = vec![
             Some(Slot {
                 item: "stone".into(),
-                n: 250
+                n: 250,
+                stack_id: None
             });
             36
         ];

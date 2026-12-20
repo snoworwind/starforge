@@ -34,7 +34,7 @@ def package_release(repo, tag, target, binary, output):
             "starforge-bevy/assets/models/earth/",
         ))
     ]
-    for group in ("models", "shaders", "licenses"):
+    for group in ("models", "audio", "shaders", "licenses"):
         if not any(path.startswith("starforge-bevy/assets/" + group + "/") for path in assets):
             raise ValueError("No versioned assets in " + group)
 
@@ -49,7 +49,8 @@ def package_release(repo, tag, target, binary, output):
             destination = package / Path(relative).relative_to("starforge-bevy")
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(repo / relative, destination)
-        for document in ("README.md", "CREDITS.md", "LICENSE", "RELEASING.md"):
+        for document in ("README.md", "CREDITS.md", "LICENSE", "RELEASING.md",
+                         "THIRD_PARTY_NOTICES.md", "FRONTIER_EXPANSION.md"):
             shutil.copyfile(repo / "starforge-bevy" / document, package / document)
         archive = Path(shutil.make_archive(
             str(output / name), "zip", root_dir=temporary, base_dir=name

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use crate::player::Player;
 use crate::save::Settings;
 use crate::space::{FlightMode, ShipState};
+use ambience::AmbienceKind;
 use engine::{MusicDecoder, MusicScene, MusicShared, Stinger};
 use theory::Key;
 
@@ -106,7 +107,6 @@ fn setup_music(
                 volume: bevy::audio::Volume::Linear(1.0),
                 ..default()
             },
-            crate::InGame,
         ))
         .id();
     commands.insert_resource(MusicManager {
@@ -126,7 +126,7 @@ fn setup_music(
     let ambience_shared = ambience::AmbienceShared::new();
     ambience_shared.set_volume(settings.ambience_volume);
     ambience_shared.set_master(settings.volume);
-    ambience_shared.set_paused(!settings.music);
+    ambience_shared.set_paused(settings.ambience_volume <= 0.0);
     let ambience_handle = ambience_tracks.add(AmbienceTrack {
         shared: ambience_shared.clone(),
     });
@@ -137,7 +137,6 @@ fn setup_music(
             volume: bevy::audio::Volume::Linear(1.0),
             ..default()
         },
-        crate::InGame,
     ));
     commands.insert_resource(AmbienceManager {
         shared: ambience_shared,
@@ -190,6 +189,7 @@ pub fn music_director_system(
     mode: Res<FlightMode>,
     settings: Res<Settings>,
     world: Option<Res<crate::world::World>>,
+    ambience: Option<Res<AmbienceManager>>,
     day: Option<Res<crate::daynight::DayTime>>,
     player: Query<&Player>,
     ship: Option<Res<ShipState>>,
@@ -217,17 +217,24 @@ pub fn music_director_system(
     };
     // Underground exploration gets its own palette (silent in space).
     let Ok(player) = player.single() else {
+        manager.shared.set_cave(false);
+        manager.shared.set_warping(false);
+        manager.intensity = 0.0;
+        manager.danger = 0.0;
+        manager.shared.set_intensity(0.0);
+        manager.shared.set_danger(0.0);
+        manager.last_mode = FlightMode::Planet;
+        manager.combat_cooldown = 0.0;
+        stingers.clear();
+        if scene != manager.scene {
+            manager.scene = scene;
+            manager.shared.set_scene(scene);
+        }
         return;
     };
-    let mut underground = false;
-    if let Some(world) = world.as_deref()
-        && !mode.space_scene()
-    {
-        let surface = world
-            .g
-            .height_at(player.pos.x.floor(), player.pos.z.floor()) as f32;
-        underground = cave_factor(player.pos.y, surface) > 0.5 && !player.in_liquid;
-    }
+    // Reuse the ambience director's terrain probe and entrance hysteresis.
+    let underground =
+        *mode == FlightMode::Planet && ambience.as_deref().is_some_and(|a| a.underground);
     if underground && scene == MusicScene::Planet {
         scene = MusicScene::Cave;
     }
@@ -277,11 +284,13 @@ pub fn music_director_system(
         target_intensity = hostile_visitors * 0.9;
     }
     // Mining laser and active jetpack add a touch of urgency.
-    if player.hot_idx == -1
-        && player.mining.is_some()
-        && matches!(*mode, FlightMode::Planet | FlightMode::Seated)
-    {
-        target_intensity = target_intensity.max(0.18);
+    if *mode == FlightMode::Planet {
+        if player.hot_idx == -1 && player.mining.is_some() {
+            target_intensity = target_intensity.max(0.18);
+        }
+        if player.jet_entity.is_some() {
+            target_intensity = target_intensity.max(0.24);
+        }
     }
     if *mode == FlightMode::Warping {
         target_intensity = 1.0;
@@ -343,6 +352,21 @@ pub fn planet_key_preview(seed: u32, biome_key: &str) -> Key {
     theory::key_for_context(biome_key, seed)
 }
 
+fn ground_bed(key: &str, immersed: bool, depth: f32, previous: AmbienceKind) -> AmbienceKind {
+    let threshold = if previous == AmbienceKind::Cave {
+        0.35
+    } else {
+        0.65
+    };
+    if immersed {
+        AmbienceKind::Submerged
+    } else if depth > threshold {
+        AmbienceKind::Cave
+    } else {
+        AmbienceKind::for_biome(key)
+    }
+}
+
 /// Chooses the environmental bed from the current world state.
 #[allow(clippy::too_many_arguments)]
 pub fn ambience_director_system(
@@ -352,44 +376,69 @@ pub fn ambience_director_system(
     world: Option<Res<crate::world::World>>,
     day: Option<Res<crate::daynight::DayTime>>,
     player: Query<&Player>,
+    storm: Option<Res<crate::storms::StormState>>,
+    ship: Option<Res<ShipState>>,
     mut manager: ResMut<AmbienceManager>,
 ) {
     manager.shared.set_volume(settings.ambience_volume);
     manager.shared.set_master(settings.volume);
-    manager.shared.set_paused(!settings.music);
+    manager.shared.set_paused(settings.ambience_volume <= 0.0);
     if let Some(day) = day {
         manager
             .shared
             .set_night(1.0 - crate::daynight::day_factor(day.0));
     }
-    let mut kind = ambience::AmbienceKind::None;
-    let mut intensity = 0.45f32;
-    if *state.get() == crate::GameState::Playing
-        && !mode.space_scene()
-        && let (Some(world), Ok(player)) = (world.as_deref(), player.single())
-    {
-        let surface = world
-            .g
-            .height_at(player.pos.x.floor(), player.pos.z.floor()) as f32;
-        let underground = cave_factor(player.pos.y, surface) > 0.5;
-        manager.underground = underground;
-        kind = if underground {
-            ambience::AmbienceKind::Cave
-        } else {
-            ambience::AmbienceKind::for_biome(world.biome().key)
-        };
-        if player.stats.haz < 50.0 {
-            intensity += 0.18;
+    let mut kind = AmbienceKind::None;
+    let mut intensity = 0.45;
+    if *state.get() == crate::GameState::Playing {
+        match *mode {
+            FlightMode::Station => kind = AmbienceKind::Station,
+            FlightMode::Space | FlightMode::Warping => {}
+            FlightMode::Atmo | FlightMode::AtmoLand => {
+                kind = AmbienceKind::Wind;
+                intensity = ship
+                    .as_deref()
+                    .map_or(0.3, |s| 0.25 + s.speed.abs() / 120.0);
+            }
+            FlightMode::Planet | FlightMode::Seated => {
+                if let (Some(world), Ok(player)) = (world.as_deref(), player.single()) {
+                    let surface = world
+                        .g
+                        .height_at(player.pos.x.floor(), player.pos.z.floor())
+                        as f32;
+                    let eye = player.eye().floor().as_ivec3();
+                    let immersed = player.in_liquid
+                        && crate::data::block_by_id(world.get(eye.x, eye.y, eye.z)).liquid;
+                    let depth = cave_factor(player.pos.y, surface);
+                    kind = ground_bed(world.biome().key, immersed, depth, manager.kind);
+                    if *mode == FlightMode::Seated {
+                        intensity = 0.12;
+                    } else if kind == AmbienceKind::Submerged {
+                        intensity = 0.4 + player.vel.length() * 0.05;
+                    } else if kind == AmbienceKind::Cave {
+                        intensity = 0.32 + depth * 0.25;
+                    } else {
+                        if player.stats.haz < 50.0 {
+                            intensity += 0.18;
+                        }
+                        if player.pos.y > crate::data::SEA_Y + 400.0 {
+                            intensity += 0.1;
+                        }
+                        if let Some(storm) = storm.as_deref()
+                            && matches!(
+                                storm.kind,
+                                crate::storms::StormKind::Lightning
+                                    | crate::storms::StormKind::Sandstorm
+                            )
+                        {
+                            intensity += 0.48 * storm.intensity;
+                        }
+                    }
+                }
+            }
         }
-        if player.in_liquid {
-            intensity += 0.12;
-        }
-        if player.pos.y > crate::data::SEA_Y + 400.0 {
-            intensity += 0.1;
-        }
-    } else {
-        manager.underground = false;
     }
+    manager.underground = kind == AmbienceKind::Cave;
     manager.shared.set_intensity(intensity.min(1.0));
     if kind != manager.kind {
         manager.kind = kind;
@@ -408,10 +457,11 @@ impl Plugin for MusicPlugin {
             .add_systems(
                 Update,
                 (
-                    music_director_system.run_if(resource_exists::<MusicManager>),
                     ambience_director_system.run_if(resource_exists::<AmbienceManager>),
+                    music_director_system.run_if(resource_exists::<MusicManager>),
                 )
-                    .chain(),
+                    .chain()
+                    .after(crate::schedule::GameSet::LateSwitchFlow),
             );
     }
 }
@@ -419,6 +469,16 @@ impl Plugin for MusicPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immersion_takes_priority_and_cave_boundary_has_hysteresis() {
+        use AmbienceKind::*;
+        assert_eq!(ground_bed("lush", true, 1.0, Cave), Submerged);
+        assert_eq!(ground_bed("lush", false, 0.5, Cave), Cave);
+        assert_eq!(ground_bed("lush", false, 0.5, Forest), Forest);
+        assert_eq!(ground_bed("lush", false, 0.9, Forest), Cave);
+        assert_eq!(ground_bed("lush", false, 0.1, Cave), Forest);
+    }
 
     #[test]
     fn cave_factor_is_zero_above_and_one_deep_below() {

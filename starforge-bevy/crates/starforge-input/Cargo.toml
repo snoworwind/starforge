@@ -1,0 +1,9 @@
+[package]
+name = "starforge-input"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "Bounded input queues, mouse look smoothing, scroll accumulator, and multi-device held-key tracking absorbed from horizon-client-input"
+
+[dependencies]
+log = "0.4"

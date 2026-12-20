@@ -318,7 +318,10 @@ pub fn build_chain(
         levels.push(next);
     }
     let mut coverage_error: f32 = 0.0;
-    if class == ChannelClass::Albedo {
+    // Only cutouts use the shadow pass's coverage threshold. The glass
+    // bucket blends fractional opacity; binarizing mips would make its
+    // highlights flicker and window panes disappear.
+    if class == ChannelClass::Albedo && !matches!(material_key(material), "glass" | "water") {
         let target = threshold_coverage(&levels[0].pixels, ALPHA_CUTOFF);
         for level in levels.iter_mut().skip(1) {
             if level.width.max(level.height) < CUTOUT_MIN_LEVEL_SIZE {
@@ -749,6 +752,9 @@ pub struct CoverageStats {
 pub fn coverage_stats(chains: &[MipChain]) -> Vec<CoverageStats> {
     let mut out = Vec::new();
     for chain in chains {
+        if matches!(material_key(chain.material), "glass" | "water") {
+            continue;
+        }
         let base = threshold_coverage(&chain.levels[0].pixels, ALPHA_CUTOFF);
         if base <= 0.0 || base >= 1.0 {
             continue;

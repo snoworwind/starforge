@@ -1,9 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/horizon-addresses",
+    "crates/horizon-antidupe",
+    "crates/horizon-assets",
+    "crates/horizon-bench",
+    "crates/horizon-chat-filter",
+    "crates/horizon-chunk-store",
+    "crates/horizon-client-core",
+    "crates/horizon-client-input",
+    "crates/horizon-core",
+    "crates/horizon-cosmetics",
+    "crates/horizon-discord",
+    "crates/horizon-friends",
+    "crates/horizon-game-discovery",
+    "crates/horizon-guest-stack",
+    "crates/horizon-hooks",
+    "crates/horizon-java-properties",
+    "crates/horizon-mcp",
+    "crates/horizon-mod-api-gen",
+    "crates/horizon-mod-api-macros",
+    "crates/horizon-mod-runtime",
+    "crates/horizon-mod-source",
+    "crates/horizon-mod-surface",
+    "crates/horizon-narrator",
+    "crates/horizon-optifine",
+    "crates/horizon-perf",
+    "crates/horizon-perf-format",
+    "crates/horizon-perf-share",
+    "crates/horizon-platform",
+    "crates/horizon-polytone",
+    "crates/horizon-prepare",
+    "crates/horizon-protocol",
+    "crates/horizon-pvp-hud",
+    "crates/horizon-release-sign",
+    "crates/horizon-server-files",
+    "crates/horizon-simd",
+    "crates/horizon-system",
+    "crates/horizon-telemetry",
+    "crates/horizon-theme",
+    "crates/horizon-threads",
+    "crates/horizon-world",
+    "crates/starforge-chunk-codec",
+    "crates/starforge-commands",
+    "crates/starforge-cull",
+    "crates/starforge-dynres",
+    "crates/starforge-input",
+    "crates/starforge-net-limits",
+]
+
 [package]
 name = "starforge-bevy"
-version = "0.1.0-alpha.1"
+version = "0.21.0-horizon.21"
+rust-version = "1.95"
 edition = "2024"
-description = "STARFORGE 星穹熔炉 — 体素星际工厂 Bevy 移植版"
-license = "MIT"
+description = "STARFORGE 星穹熔炉 — 体素星际工厂 Bevy 移植版（深度吸收 30 个 Horizon Rust 核心 crate + 6 个 Starforge 适配 crate，共 36 个直接依赖）"
+# Starforge original code is MIT-compatible; combined binary statically links LGPL-3.0-or-later Horizon crates.
+license = "LGPL-3.0-or-later"
 
 [dependencies]
 bevy = { version = "0.19.1", features = ["wav", "jpeg"] }
@@ -12,6 +66,46 @@ bevy_world_serialization = "0.19"
 rodio = { version = "0.22", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
+
+# Absorbed Horizon Rust core crates (LGPL-3.0-or-later, isolated in workspace members)
+horizon-core = { path = "crates/horizon-core" }
+horizon-simd = { path = "crates/horizon-simd" }
+horizon-threads = { path = "crates/horizon-threads" }
+horizon-antidupe = { path = "crates/horizon-antidupe" }
+horizon-bench = { path = "crates/horizon-bench" }
+horizon-chat-filter = { path = "crates/horizon-chat-filter" }
+horizon-client-core = { path = "crates/horizon-client-core" }
+horizon-client-input = { path = "crates/horizon-client-input" }
+horizon-cosmetics = { path = "crates/horizon-cosmetics" }
+horizon-discord = { path = "crates/horizon-discord" }
+horizon-friends = { path = "crates/horizon-friends" }
+horizon-hooks = { path = "crates/horizon-hooks" }
+horizon-java-properties = { path = "crates/horizon-java-properties" }
+horizon-mcp = { path = "crates/horizon-mcp" }
+horizon-mod-runtime = { path = "crates/horizon-mod-runtime" }
+horizon-mod-source = { path = "crates/horizon-mod-source" }
+horizon-narrator = { path = "crates/horizon-narrator" }
+horizon-optifine = { path = "crates/horizon-optifine" }
+horizon-assets = { path = "crates/horizon-assets" }
+horizon-perf = { path = "crates/horizon-perf" }
+horizon-perf-format = { path = "crates/horizon-perf-format" }
+horizon-platform = { path = "crates/horizon-platform" }
+horizon-polytone = { path = "crates/horizon-polytone" }
+horizon-pvp-hud = { path = "crates/horizon-pvp-hud" }
+horizon-release-sign = { path = "crates/horizon-release-sign" }
+horizon-server-files = { path = "crates/horizon-server-files" }
+horizon-system = { path = "crates/horizon-system" }
+horizon-telemetry = { path = "crates/horizon-telemetry" }
+horizon-theme = { path = "crates/horizon-theme" }
+horizon-world = { path = "crates/horizon-world" }
+starforge-chunk-codec = { path = "crates/starforge-chunk-codec" }
+starforge-commands = { path = "crates/starforge-commands" }
+starforge-cull = { path = "crates/starforge-cull" }
+starforge-dynres = { path = "crates/starforge-dynres" }
+starforge-input = { path = "crates/starforge-input" }
+starforge-net-limits = { path = "crates/starforge-net-limits" }
 
 [profile.dev]
 opt-level = 1

@@ -465,7 +465,9 @@ pub fn spec(key: &str) -> Option<&'static SettingSpec> {
 pub fn apply_mode_for(key: &str) -> Option<ApplyMode> {
     match key {
         "pixelated" => Some(ApplyMode::Restart),
-        "clouds" | "weather" | "music" | "show_fps" | "lod_mode" => Some(ApplyMode::Immediate),
+        "clouds" | "weather" | "music" | "show_fps" | "anti_alias" | "lod_mode" => {
+            Some(ApplyMode::Immediate)
+        }
         "cloud_render_width" | "cloud_render_height" => Some(ApplyMode::Legacy),
         other => spec(other).map(|spec| spec.apply),
     }
@@ -671,6 +673,7 @@ pub fn reset_visual_settings(settings: &mut Settings) {
     settings.clouds = defaults.clouds;
     settings.weather = defaults.weather;
     settings.pixelated = defaults.pixelated;
+    settings.anti_alias = defaults.anti_alias;
     settings.cloud_coverage = defaults.cloud_coverage;
     settings.cloud_density = defaults.cloud_density;
     settings.cloud_raymarch_steps = defaults.cloud_raymarch_steps;

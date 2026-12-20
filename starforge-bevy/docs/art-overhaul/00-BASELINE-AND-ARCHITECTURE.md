@@ -1,5 +1,7 @@
 # 00 · 现状审计与视觉工程架构
 
+> 本文沿用 [2026 年 9 月的规划基线](README.md)。当前运行方式和资产来源见 [项目说明](../../README.md) 与 [素材登记](../../CREDITS.md)。
+
 ## 0.1 事实、风险与建议必须分开
 
 以下行号来自编制时基线，文件路径相对 `starforge-bevy/`。`已确认` 指本次读到的代码事实；`待验证` 指潜在问题；不根据 README 宣称功能缺失或已完成。
@@ -31,7 +33,7 @@
 | CI | `.github/workflows/` fmt/check/clippy/test，全targets/features，Linux runner | 无法据此证明 Windows GPU 效果通过；必须新增真实渲染验证 |
 | 本机探针 | `examples/shadow_probe.rs` 存在但根.gitignore忽略整个examples；当前代码没有创建方向光 | 不能把它当正式阴影验收；正式测试目录需受版本控制，临时探针不计交付 |
 
-README 仍提到旧 TerrainExtension、250 半径、旧 shader 文件名及 vendored 云库；当前清单与依赖没有对应 vendor 云接入。只将其记为文档漂移，实施时确认资产许可历史后修订，不能贸然删除现有署名。已有审计报告中的“通过”属于报告当时的版本，不是本次重测结果。
+基线记录的文档偏差涉及地形曲率、着色器命名和云库。现行实现以 `src/planet_scale.rs`、`src/weather/` 和 `assets/shaders/` 为准。上表中的角色与太空路径也已变更，详见[制作记录](../../ASSETS_RESEARCH.md)。
 
 ## 0.2 非功能边界
 

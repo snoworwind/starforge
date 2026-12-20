@@ -600,11 +600,8 @@ pub struct Reverb {
     comb_len: [usize; 8],
     comb_index: [usize; 8],
     comb_low: [f32; 8],
-    allpass: [Vec<f32>; 4],
-    allpass_len: [usize; 4],
-    allpass_index: [usize; 4],
-    left_offset: usize,
-    right_offset: usize,
+    allpass: [Vec<f32>; 8],
+    allpass_index: [usize; 8],
     pub room: f32,
     pub damp: f32,
     pub mix: f32,
@@ -628,25 +625,17 @@ impl Reverb {
             buffer.iter_mut().for_each(|s| *s = 0.0);
         }
         let allpass = std::array::from_fn(|i| {
-            let len = (ALLPASS_TUNING[i] as f32 * scale) as usize;
+            let stereo_offset = if i < 4 { 0 } else { 23 };
+            let len = ((ALLPASS_TUNING[i % 4] + stereo_offset) as f32 * scale) as usize;
             vec![0.0; len.max(1)]
         });
-        let mut allpass_len = [0usize; 4];
-        let mut allpass_index = [0usize; 4];
-        for (i, buffer) in allpass.iter().enumerate() {
-            allpass_len[i] = buffer.len();
-            allpass_index[i] = 0;
-        }
         Self {
             combs,
             comb_len,
             comb_index,
             comb_low: [0.0; 8],
             allpass,
-            allpass_len,
-            allpass_index,
-            left_offset: (23.0 * scale) as usize,
-            right_offset: (61.0 * scale) as usize,
+            allpass_index: [0; 8],
             room: 0.72,
             damp: 0.35,
             mix: 0.18,
@@ -665,7 +654,7 @@ impl Reverb {
     }
 
     fn allpass(&mut self, i: usize, input: f32) -> f32 {
-        let len = self.allpass_len[i];
+        let len = self.allpass[i].len();
         let idx = self.allpass_index[i];
         let buffered = self.allpass[i][idx];
         let out = -input + buffered;
@@ -688,7 +677,7 @@ impl Reverb {
         }
         for i in 0..4 {
             left = self.allpass(i, left);
-            right = self.allpass(i, right);
+            right = self.allpass(i + 4, right);
         }
         (left, right)
     }
@@ -797,7 +786,9 @@ impl Compressor {
     }
 }
 
-/// Transparent-enough soft clipper used as the final safety net.
+/// Stereo-linked peak protection. Attack in the offending sample, then
+/// release over ~80 ms at 44.1 kHz. Linking prevents a transient on one
+/// side from moving a centered source off axis.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Limiter {
     gain: f32,
@@ -814,15 +805,20 @@ impl Limiter {
 
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
-        let peak = x.abs();
-        let target = if peak > self.ceiling {
-            self.ceiling / peak
-        } else {
-            1.0
-        };
-        let rate = if target < self.gain { 0.4 } else { 0.003 };
-        self.gain += (target - self.gain) * rate;
-        (x * self.gain).clamp(-1.0, 1.0)
+        self.process_stereo([x, 0.0])[0]
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        if !frame[0].is_finite() || !frame[1].is_finite() {
+            return [0.0; 2];
+        }
+        let peak = frame[0].abs().max(frame[1].abs());
+        self.gain += (1.0 - self.gain) * 0.00028;
+        if peak * self.gain > self.ceiling {
+            self.gain = self.ceiling / peak;
+        }
+        frame.map(|x| (x * self.gain).clamp(-self.ceiling, self.ceiling))
     }
 }
 
@@ -1312,8 +1308,18 @@ mod tests {
         for i in 0..10_000 {
             let x = (i as f32 * 0.37).sin() * 4.0;
             let y = limiter.process(x);
-            assert!(y.abs() <= 1.0);
+            assert!(y.abs() <= 0.9);
         }
+    }
+
+    #[test]
+    fn stereo_peak_is_linked_even_on_the_first_sample() {
+        let mut limiter = Limiter::new(0.4);
+        let [l, r] = limiter.process_stereo([4.0, -2.0]);
+        assert!((l - 0.4).abs() < 1e-6 && (r + 0.2).abs() < 1e-6);
+        assert_eq!(limiter.process_stereo([f32::NAN, 0.0]), [0.0; 2]);
+        let quiet = limiter.process(0.3);
+        assert!(quiet > 0.03 && quiet < 0.1);
     }
 
     #[test]

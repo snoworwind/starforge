@@ -1,0 +1,11 @@
+[package]
+name = "horizon-pvp-hud"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+rust-version = "1.85"
+description = "PvP & HUD's HUD widgets: their lines, sizes and places (docs/pvp.md)"
+
+[dependencies]
+horizon-client-core = { path = "../horizon-client-core" }
+

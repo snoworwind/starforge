@@ -1,4 +1,4 @@
-//! Creatures (simple wandering voxel animals) and dropped-item entities.
+//! Animated fauna, ruin guards, persistent herd streaming and dropped items.
 
 use crate::data;
 use crate::inventory::Slot;
@@ -53,7 +53,7 @@ pub struct Creature {
     pub home: Vec3,
     pub jump_t: f32,
     pub kind: &'static str,
-    /// 模型基准缩放（spawn 时按实测包围盒换算；动画必须乘性应用，不能覆盖）
+    /// 模型基准缩放。出场、卸载与受击反馈在此基础上叠加。
     pub scale: f32,
     /// 模型原点离脚底的偏移（贴地时 origin.y = 地面 + 1 + foot，脚底正好在方块顶面）
     pub foot: f32,
@@ -63,7 +63,7 @@ pub struct Creature {
     pub speed: f32,
     /// 散步/休息状态（JS state：walk 2~7s → idle 1.5~4.5s 循环）
     pub walking: bool,
-    /// 动画相位
+    /// 出生动画偏移和累计行走距离，供足迹特效采样。
     pub anim_t: f32,
     /// 淡入计时
     pub spawn_t: f32,
@@ -77,27 +77,6 @@ pub struct Creature {
     pub attack_cd: f32,
 }
 
-/// A visual limb owned by a procedural creature body.
-/// Static GLB animals in the original asset set have no skeleton, so limbs are
-/// separate child entities and can be driven from the gameplay velocity.
-#[derive(Component)]
-struct CreatureLimb {
-    owner: Entity,
-    base_translation: Vec3,
-    base_rotation: Quat,
-    swing_axis: Vec3,
-    phase: f32,
-    amplitude: f32,
-    lift: f32,
-}
-
-#[derive(Component)]
-struct CreatureBodyPart {
-    owner: Entity,
-    base_translation: Vec3,
-    phase: f32,
-}
-
 /// Animation graph prepared before a creature scene is instantiated.
 ///
 /// The glTF scene owns the `AnimationPlayer`, so this component stays on the
@@ -107,15 +86,13 @@ struct CreatureAnimationSetup {
     graph: Handle<AnimationGraph>,
     idle: AnimationNodeIndex,
     walk: AnimationNodeIndex,
+    react: AnimationNodeIndex,
+    strike: AnimationNodeIndex,
 }
 
 #[derive(Resource, Default)]
 pub struct CreatureAnimationLibrary {
-    alpaca: Option<CreatureAnimationSetup>,
-    deer: Option<CreatureAnimationSetup>,
-    fox: Option<CreatureAnimationSetup>,
-    wolf: Option<CreatureAnimationSetup>,
-    sentinel: Option<CreatureAnimationSetup>,
+    by_model: HashMap<&'static str, CreatureAnimationSetup>,
 }
 
 /// Link an instantiated animation player back to its gameplay entity. This
@@ -125,63 +102,41 @@ pub(crate) struct CreatureAnimationTarget {
     owner: Entity,
     idle: AnimationNodeIndex,
     walk: AnimationNodeIndex,
+    react: AnimationNodeIndex,
+    strike: AnimationNodeIndex,
+    phase: f32,
+    previous_hit: f32,
+    previous_attack: f32,
+    alarmed: bool,
+    last_position: Vec3,
 }
 
 fn creature_animation_setup(
-    kind: &str,
+    model: &'static str,
     asset_server: &AssetServer,
     graphs: &mut Assets<AnimationGraph>,
     library: &mut CreatureAnimationLibrary,
-) -> Option<CreatureAnimationSetup> {
-    let (cache, model, idle_index, walk_index) = match kind {
-        // The asset keeps these clips in a stable order; use handles rather
-        // than names so graph construction does not depend on glTF metadata.
-        "blob" | "beetle" | "manta" => (
-            &mut library.alpaca,
-            "models/creatures/quaternius_alpaca.gltf",
-            6,
-            12,
-        ),
-        "strider" => (
-            &mut library.deer,
-            "models/creatures/quaternius_deer.gltf",
-            6,
-            12,
-        ),
-        "hopper" => (
-            &mut library.fox,
-            "models/creatures/quaternius_fox.gltf",
-            5,
-            11,
-        ),
-        "crab" => (
-            &mut library.wolf,
-            "models/creatures/quaternius_wolf.gltf",
-            5,
-            11,
-        ),
-        "sentinel" => (
-            &mut library.sentinel,
-            "models/creatures/sentinel.glb",
-            40,
-            90,
-        ),
-        _ => return None,
-    };
-    if let Some(animation) = cache {
-        return Some(animation.clone());
-    }
-    let (graph, nodes) = AnimationGraph::from_clips([
-        asset_server.load(GltfAssetLabel::Animation(idle_index).from_asset(model)),
-        asset_server.load(GltfAssetLabel::Animation(walk_index).from_asset(model)),
-    ]);
-    let animation = CreatureAnimationSetup {
-        graph: graphs.add(graph),
-        idle: nodes[0],
-        walk: nodes[1],
-    };
-    *cache = Some(animation.clone());
-    Some(animation)
+) -> CreatureAnimationSetup {
+    library
+        .by_model
+        .entry(model)
+        .or_insert_with(|| {
+            // tools/forge_fauna.py exports the same four slots on every rig.
+            let (graph, nodes) = AnimationGraph::from_clips([
+                asset_server.load(GltfAssetLabel::Animation(0).from_asset(model)),
+                asset_server.load(GltfAssetLabel::Animation(1).from_asset(model)),
+                asset_server.load(GltfAssetLabel::Animation(2).from_asset(model)),
+                asset_server.load(GltfAssetLabel::Animation(3).from_asset(model)),
+            ]);
+            CreatureAnimationSetup {
+                graph: graphs.add(graph),
+                idle: nodes[0],
+                walk: nodes[1],
+                react: nodes[2],
+                strike: nodes[3],
+            }
+        })
+        .clone()
 }
 
 /// Attach the graph to the player generated inside a creature's glTF scene.
@@ -189,20 +144,25 @@ fn creature_animation_ready(
     ready: On<WorldInstanceReady>,
     mut commands: Commands,
     children: Query<&Children>,
-    setups: Query<&CreatureAnimationSetup>,
+    setups: Query<(&CreatureAnimationSetup, &Creature, &Transform)>,
     mut players: Query<&mut AnimationPlayer>,
 ) {
-    let Ok(setup) = setups.get(ready.entity) else {
+    let Ok((setup, creature, transform)) = setups.get(ready.entity) else {
         return;
     };
     for child in children.iter_descendants(ready.entity) {
         let Ok(mut player) = players.get_mut(child) else {
             continue;
         };
+        // A stable phase offset also differentiates sentinels with anim_t=0.
+        let phase =
+            (creature.anim_t + creature.home.x * 0.371 + creature.home.z * 0.153).rem_euclid(1.0);
         let mut transitions = AnimationTransitions::new();
         transitions
             .play(&mut player, setup.idle, Duration::ZERO)
-            .repeat();
+            .repeat()
+            .set_seek_time(phase * 6.4)
+            .set_speed(0.9 + phase * 0.2);
         commands.entity(child).insert((
             AnimationGraphHandle(setup.graph.clone()),
             transitions,
@@ -210,35 +170,106 @@ fn creature_animation_ready(
                 owner: ready.entity,
                 idle: setup.idle,
                 walk: setup.walk,
+                react: setup.react,
+                strike: setup.strike,
+                phase,
+                previous_hit: 0.0,
+                previous_attack: 0.0,
+                alarmed: false,
+                last_position: transform.translation,
             },
         ));
     }
 }
 
-/// Follow the existing creature AI state with skeletal idle/walk clips.
+/// Playback follows actual horizontal travel. An AI pushing against a cliff
+/// should scan its surroundings instead of running in place.
 pub fn creature_animation_system(
+    time: Res<Time>,
     mut players: Query<(
         &mut AnimationPlayer,
         &mut AnimationTransitions,
-        &CreatureAnimationTarget,
+        &mut CreatureAnimationTarget,
     )>,
-    creatures: Query<&Creature>,
+    creatures: Query<(&Creature, &Transform)>,
+    observers: Query<&Player>,
 ) {
-    for (mut player, mut transitions, target) in &mut players {
-        let Ok(creature) = creatures.get(target.owner) else {
+    let observer = observers.single().ok();
+    let dt = time.delta_secs().max(0.0001);
+    for (mut player, mut transitions, mut target) in &mut players {
+        let Ok((creature, transform)) = creatures.get(target.owner) else {
             continue;
         };
-        let desired = if creature.walking {
-            target.walk
-        } else {
-            target.idle
-        };
-        if transitions.get_main_animation() != Some(desired) {
-            transitions
-                .play(&mut player, desired, Duration::from_millis(180))
+        let position = transform.translation;
+        let speed = position.xz().distance(target.last_position.xz()) / dt;
+        target.last_position = position;
+
+        // Rising edges only. The guard recoils once on acquiring a target,
+        // then braces its torso and keeps its scanner trained during pursuit.
+        let alarmed = observer.is_some_and(|p| {
+            let d2 = position.distance_squared(p.pos);
+            if creature.kind == "sentinel" {
+                d2 < 16.0 * 16.0
+            } else {
+                d2 < crate::wildlife::STARTLE_RADIUS.powi(2) && p.vel.length_squared() > 5.5 * 5.5
+            }
+        });
+        let hurt = creature.hit_t > target.previous_hit;
+        let attack = creature.attack_cd > target.previous_attack;
+        let startled = alarmed && !target.alarmed;
+        target.previous_hit = creature.hit_t;
+        target.previous_attack = creature.attack_cd;
+        target.alarmed = alarmed;
+        let current = transitions.get_main_animation();
+        let acting = current.is_some_and(|node| {
+            (node == target.react || node == target.strike)
+                && player
+                    .animation(node)
+                    .is_some_and(|clip| !clip.is_finished())
+        });
+        if attack || (!acting && (hurt || startled)) {
+            let action = if attack { target.strike } else { target.react };
+            transitions.play(&mut player, action, Duration::from_millis(60));
+            continue;
+        }
+        if acting {
+            continue;
+        }
+
+        let moving = creature.walking && speed > 0.1;
+        let desired = if moving { target.walk } else { target.idle };
+        if current != Some(desired) {
+            let clip = transitions
+                .play(&mut player, desired, Duration::from_millis(150))
                 .repeat();
+            if moving {
+                // Start from the same point on the stride after a reaction.
+                clip.set_seek_time((creature.anim_t * 0.61 + target.phase).rem_euclid(0.5));
+            } else {
+                clip.set_seek_time((time.elapsed_secs() + target.phase * 6.4).rem_euclid(6.4))
+                    .set_speed(0.9 + target.phase * 0.2);
+            }
+        }
+        if moving && let Some(clip) = player.animation_mut(desired) {
+            let nominal = if creature.kind == "sentinel" {
+                SENTINEL_SPEED
+            } else {
+                species_speed(creature.kind) * 1.8
+            };
+            let pace = (speed / nominal).clamp(0.5, 1.95);
+            let eased = pace + (clip.speed() - pace) * (-14.0 * dt).exp();
+            clip.set_speed(eased);
         }
     }
+}
+
+/// glTF uses +Z forward. Slerp picks the shorter arc across the ±π seam.
+fn face_toward(rotation: Quat, heading: Vec3, dt: f32) -> Quat {
+    if heading.xz().length_squared() < 0.0001 {
+        return rotation;
+    }
+    let yaw = Quat::from_rotation_y(heading.x.atan2(heading.z));
+    rotation.slerp(yaw, 1.0 - (-12.0 * dt).exp()).normalize()
 }
 
 impl Creature {
@@ -332,6 +363,7 @@ struct Herd {
 #[derive(Resource)]
 pub struct CreatureSpawner {
     pub timer: f32,
+    maintenance_t: f32,
     cells: HashMap<(i32, i32), CellState>,
     herds: HashMap<u64, Herd>,
 }
@@ -340,6 +372,7 @@ impl Default for CreatureSpawner {
     fn default() -> Self {
         Self {
             timer: 0.0,
+            maintenance_t: 0.0,
             cells: HashMap::new(),
             herds: HashMap::new(),
         }
@@ -390,6 +423,8 @@ impl CreatureSpawner {
     /// 读档恢复：兽群（位置/血量/领地）与击杀记录全部还原；被杀动物不会复活。
     /// 行为参数由 nid 确定性派生（JS herdParams）；物化时按当前生态取物种。
     pub fn restore(&mut self, world_seed: u32, herds: &[HerdSave], cells: &[CellSave]) {
+        self.maintenance_t = 0.0;
+        self.timer = 0.0;
         self.cells.clear();
         for c in cells.iter().take(100_000) {
             if c.cx.unsigned_abs() > 1_000_000 || c.cz.unsigned_abs() > 1_000_000 {
@@ -460,7 +495,7 @@ impl CreatureSpawner {
                 },
             );
         }
-        println!(
+        debug!(
             "CREATURE restore herds={} cells={}",
             herds.len(),
             cells.len()
@@ -468,17 +503,19 @@ impl CreatureSpawner {
     }
 }
 
-/// 模型参数：(模型路径, 缩放, 脚底偏移)。模型来自带骨骼动画的 Quaternius glTF。
-/// 这些模型的脚底在 y≈0，统一缩放到约 2 格高，适配原有命中盒和地形贴地逻辑。
+/// All original rigs use metres, +Z forward and the ground as origin.
+/// The mantle floats above the ground in the rig itself.
 pub fn creature_model(kind: &str) -> (&'static str, f32, f32) {
-    match kind {
-        "strider" => ("models/creatures/quaternius_deer.gltf", 0.52, 0.0),
-        "hopper" => ("models/creatures/quaternius_fox.gltf", 0.52, 0.0),
-        "crab" => ("models/creatures/quaternius_wolf.gltf", 0.5, 0.0),
-        "beetle" | "manta" => ("models/creatures/quaternius_alpaca.gltf", 0.5, 0.0),
-        "blob" => ("models/creatures/quaternius_alpaca.gltf", 0.44, 0.0),
-        _ => ("models/creatures/quaternius_deer.gltf", 0.52, 0.0),
-    }
+    let model = match kind {
+        "hopper" => "models/creatures/hopper.glb",
+        "crab" => "models/creatures/crab.glb",
+        "beetle" => "models/creatures/beetle.glb",
+        "manta" => "models/creatures/manta.glb",
+        "blob" => "models/creatures/blob.glb",
+        "sentinel" => "models/creatures/sentinel.glb",
+        _ => "models/creatures/strider.glb",
+    };
+    (model, 1.0, 0.0)
 }
 
 fn species_speed(kind: &str) -> f32 {
@@ -488,339 +525,6 @@ fn species_speed(kind: &str) -> f32 {
         "manta" => 1.05,
         "blob" => 0.35,
         _ => 1.8,
-    }
-}
-
-fn rgb_color(value: u32) -> Color {
-    Color::srgb_u8(
-        ((value >> 16) & 0xff) as u8,
-        ((value >> 8) & 0xff) as u8,
-        (value & 0xff) as u8,
-    )
-}
-
-fn creature_part(
-    commands: &mut Commands,
-    root: Entity,
-    mesh: Handle<Mesh>,
-    material: Handle<StandardMaterial>,
-    transform: Transform,
-) -> Entity {
-    let e = commands
-        .spawn((
-            Mesh3d(mesh),
-            MeshMaterial3d(material),
-            transform,
-            crate::InGame,
-        ))
-        .id();
-    commands.entity(root).add_child(e);
-    e
-}
-
-fn creature_body_part(
-    commands: &mut Commands,
-    root: Entity,
-    owner: Entity,
-    mesh: Handle<Mesh>,
-    material: Handle<StandardMaterial>,
-    translation: Vec3,
-    scale: Vec3,
-    phase: f32,
-) {
-    let e = commands
-        .spawn((
-            Mesh3d(mesh),
-            MeshMaterial3d(material),
-            Transform::from_translation(translation).with_scale(scale),
-            CreatureBodyPart {
-                owner,
-                base_translation: translation,
-                phase,
-            },
-            crate::InGame,
-        ))
-        .id();
-    commands.entity(root).add_child(e);
-}
-
-fn creature_limb(
-    commands: &mut Commands,
-    root: Entity,
-    owner: Entity,
-    mesh: Handle<Mesh>,
-    material: Handle<StandardMaterial>,
-    translation: Vec3,
-    rotation: Quat,
-    size: Vec3,
-    swing_axis: Vec3,
-    phase: f32,
-    amplitude: f32,
-    lift: f32,
-) {
-    let e = commands
-        .spawn((
-            Mesh3d(mesh),
-            MeshMaterial3d(material),
-            Transform::from_translation(translation)
-                .with_rotation(rotation)
-                .with_scale(size),
-            CreatureLimb {
-                owner,
-                base_translation: translation,
-                base_rotation: rotation,
-                swing_axis,
-                phase,
-                amplitude,
-                lift,
-            },
-            crate::InGame,
-        ))
-        .id();
-    commands.entity(root).add_child(e);
-}
-
-/// Spawn a modular animal body. The old deer/crab assets are single static
-/// meshes, so this gives every visible leg its own transform and animation.
-fn spawn_procedural_creature(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    root: Entity,
-    kind: &str,
-    body_hex: u32,
-    legs_hex: u32,
-    eye_hex: u32,
-) {
-    let body = materials.add(StandardMaterial {
-        base_color: rgb_color(body_hex),
-        perceptual_roughness: 0.82,
-        metallic: if matches!(kind, "crab" | "beetle") {
-            0.2
-        } else {
-            0.0
-        },
-        ..default()
-    });
-    let legs = materials.add(StandardMaterial {
-        base_color: rgb_color(legs_hex),
-        perceptual_roughness: 0.74,
-        metallic: 0.12,
-        ..default()
-    });
-    let eye = materials.add(StandardMaterial {
-        base_color: rgb_color(eye_hex),
-        emissive: rgb_color(eye_hex).to_linear() * 2.0,
-        unlit: true,
-        ..default()
-    });
-    let shell = materials.add(StandardMaterial {
-        base_color: rgb_color(body_hex),
-        perceptual_roughness: 0.46,
-        metallic: 0.42,
-        ..default()
-    });
-
-    match kind {
-        "crab" | "beetle" => {
-            creature_body_part(
-                commands,
-                root,
-                root,
-                meshes.add(Sphere::new(1.0)),
-                body.clone(),
-                Vec3::new(0.0, 0.72, 0.0),
-                Vec3::new(1.05, 0.5, 0.85),
-                0.0,
-            );
-            creature_body_part(
-                commands,
-                root,
-                root,
-                meshes.add(Sphere::new(1.0)),
-                shell,
-                Vec3::new(0.0, 1.02, 0.08),
-                Vec3::new(0.82, 0.3, 0.63),
-                0.8,
-            );
-            for side in [-1.0f32, 1.0] {
-                for (i, z) in [-0.58f32, 0.0, 0.58].into_iter().enumerate() {
-                    creature_limb(
-                        commands,
-                        root,
-                        root,
-                        meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-                        legs.clone(),
-                        Vec3::new(side * 0.78, 0.38, z),
-                        Quat::from_rotation_y(side * 0.82),
-                        Vec3::new(0.18, 0.18, 0.68),
-                        Vec3::Y,
-                        (i as f32 * 1.9)
-                            + if side < 0.0 {
-                                0.0
-                            } else {
-                                std::f32::consts::PI
-                            },
-                        0.45,
-                        0.06,
-                    );
-                }
-                creature_part(
-                    commands,
-                    root,
-                    meshes.add(Sphere::new(0.18)),
-                    legs.clone(),
-                    Transform::from_xyz(side * 0.52, 0.92, -0.76),
-                );
-                creature_part(
-                    commands,
-                    root,
-                    meshes.add(Sphere::new(0.1)),
-                    eye.clone(),
-                    Transform::from_xyz(side * 0.32, 1.22, -0.68),
-                );
-            }
-        }
-        "manta" => {
-            creature_body_part(
-                commands,
-                root,
-                root,
-                meshes.add(Sphere::new(1.0)),
-                body.clone(),
-                Vec3::new(0.0, 0.82, 0.0),
-                Vec3::new(1.35, 0.38, 0.8),
-                0.0,
-            );
-            for side in [-1.0f32, 1.0] {
-                for (i, z) in [-0.45f32, 0.45].into_iter().enumerate() {
-                    creature_limb(
-                        commands,
-                        root,
-                        root,
-                        meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-                        legs.clone(),
-                        Vec3::new(side * 0.94, 0.58, z),
-                        Quat::from_rotation_z(side * 0.55),
-                        Vec3::new(0.72, 0.14, 0.28),
-                        Vec3::Y,
-                        (i as f32 * std::f32::consts::PI) + if side < 0.0 { 0.0 } else { 1.4 },
-                        0.28,
-                        0.04,
-                    );
-                }
-                creature_part(
-                    commands,
-                    root,
-                    meshes.add(Sphere::new(0.1)),
-                    eye.clone(),
-                    Transform::from_xyz(side * 0.38, 1.05, -0.55),
-                );
-            }
-        }
-        "blob" => {
-            creature_body_part(
-                commands,
-                root,
-                root,
-                meshes.add(Sphere::new(1.0)),
-                body.clone(),
-                Vec3::new(0.0, 0.78, 0.0),
-                Vec3::new(0.9, 0.72, 0.9),
-                0.0,
-            );
-            for (i, (x, z)) in [
-                (-0.48f32, -0.42f32),
-                (0.48, -0.42),
-                (-0.52, 0.38),
-                (0.52, 0.38),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                creature_limb(
-                    commands,
-                    root,
-                    root,
-                    meshes.add(Sphere::new(1.0)),
-                    legs.clone(),
-                    Vec3::new(x, 0.34, z),
-                    Quat::IDENTITY,
-                    Vec3::splat(0.28),
-                    Vec3::X,
-                    i as f32 * 1.57,
-                    0.25,
-                    0.08,
-                );
-            }
-            for side in [-1.0f32, 1.0] {
-                creature_part(
-                    commands,
-                    root,
-                    meshes.add(Sphere::new(0.1)),
-                    eye.clone(),
-                    Transform::from_xyz(side * 0.3, 1.0, -0.7),
-                );
-            }
-        }
-        _ => {
-            // Strider / hopper：四足身体，脚相位交错，移动时形成真正的对角步态。
-            let body_scale = if kind == "hopper" {
-                Vec3::new(0.82, 0.72, 1.05)
-            } else {
-                Vec3::new(0.72, 0.92, 0.82)
-            };
-            creature_body_part(
-                commands,
-                root,
-                root,
-                meshes.add(Sphere::new(1.0)),
-                body.clone(),
-                Vec3::new(0.0, 0.98, 0.0),
-                body_scale,
-                0.0,
-            );
-            creature_body_part(
-                commands,
-                root,
-                root,
-                meshes.add(Sphere::new(1.0)),
-                shell,
-                Vec3::new(0.0, 1.12, -0.66),
-                Vec3::new(0.45, 0.48, 0.48),
-                0.7,
-            );
-            for side in [-1.0f32, 1.0] {
-                for (i, z) in [-0.48f32, 0.48].into_iter().enumerate() {
-                    creature_limb(
-                        commands,
-                        root,
-                        root,
-                        meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-                        legs.clone(),
-                        Vec3::new(side * 0.5, 0.38, z),
-                        Quat::from_rotation_z(side * 0.12),
-                        Vec3::new(0.2, if kind == "hopper" { 0.95 } else { 1.15 }, 0.2),
-                        Vec3::X,
-                        (i as f32 * std::f32::consts::PI)
-                            + if side < 0.0 {
-                                0.0
-                            } else {
-                                std::f32::consts::PI
-                            },
-                        0.42,
-                        0.1,
-                    );
-                }
-                creature_part(
-                    commands,
-                    root,
-                    meshes.add(Sphere::new(0.1)),
-                    eye.clone(),
-                    Transform::from_xyz(side * 0.2, 1.38, -0.96),
-                );
-            }
-        }
     }
 }
 
@@ -838,7 +542,11 @@ fn ease_in_out(t: f32) -> f32 {
 /// 世界生成式兽群掷骰：掷中即产生兽群记录（永久占据名额并计入密度）。
 fn register_cell(spawner: &mut CreatureSpawner, world: &World, cx: i32, cz: i32, count: i32) {
     let key = (cx, cz);
-    if spawner.cells.contains_key(&key) {
+    if let Some(cell) = spawner.cells.get(&key)
+        && (cell.initialized || cell.mask != 0)
+    {
+        // A cell only rolls one herd. Never re-roll a saved kill against a
+        // different set of candidate columns as chunks stream back in.
         return;
     }
     let mut rnd = Rng::new(crate::rng::batch_seed(world.seed, cx, cz));
@@ -884,12 +592,6 @@ fn register_cell(spawner: &mut CreatureSpawner, world: &World, cx: i32, cz: i32,
         0
     } else {
         rnd.range(cands.len())
-    };
-    let cands = if herd_roll {
-        // 保留候选供兽群引用（避免 move 后借用冲突）
-        cands
-    } else {
-        cands
     };
     spawner.cells.insert(
         key,
@@ -954,23 +656,28 @@ fn materialize_herd(
     };
     let kind = data::biome_animal_kind(world.biome().key);
     let (model, scale, y_off) = creature_model(kind);
-    // 命中盒按新模型的统一目标高度估算，避免旧静态网格的尺寸参数残留。
-    let hh = match kind {
-        "crab" | "beetle" => 1.95,
-        "blob" | "manta" => 1.75,
-        _ => 2.2,
+    // The player ray uses a sphere at 40% of this height. Centre on the
+    // solid torso, not on the highest frond or tip of a wing.
+    let (height, radius) = match kind {
+        "hopper" => (1.95, 0.64),
+        "crab" => (1.66, 0.76),
+        "beetle" => (1.92, 0.72),
+        "blob" => (1.42, 0.56),
+        "manta" => (2.25, 0.65),
+        _ => (2.2, 0.67),
     };
-    let animation = creature_animation_setup(kind, asset_server, graphs, library);
+    let animation = creature_animation_setup(model, asset_server, graphs, library);
     let e = commands
         .spawn((
             WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(model))),
             Transform::from_translation(Vec3::new(h.x, gy as f32 + 1.0 + y_off, h.z))
+                .with_rotation(Quat::from_rotation_y(h.dir.cos().atan2(h.dir.sin())))
                 .with_scale(Vec3::splat(0.001)), // 淡入起点
             Visibility::default(),
             Creature {
                 hp: h.hp.max(1.0),
-                radius: 0.6,
-                height: hh + 0.3,
+                radius,
+                height,
                 shoot_t: 0.0,
                 ai_t: h.timer,
                 dir: Vec3::new(h.dir.cos(), 0.0, h.dir.sin()),
@@ -993,18 +700,14 @@ fn materialize_herd(
                 attack_cd: 0.0,
             },
             crate::InGame,
+            animation,
         ))
+        .observe(creature_animation_ready)
         .id();
-    if let Some(animation) = animation {
-        commands
-            .entity(e)
-            .insert(animation)
-            .observe(creature_animation_ready);
-    }
     if let Some(hh) = spawner.herds.get_mut(&nid) {
         hh.entity = Some(e);
     }
-    println!(
+    debug!(
         "CREATURE materialize herd {nid} kind={kind} at ({:.1},{:.1})",
         h.x, h.z
     );
@@ -1023,68 +726,61 @@ pub fn creature_spawn_system(
     mut creatures: Query<(Entity, &mut Creature, &Transform)>,
     world: Res<World>,
     player: Query<&Player>,
+    rules: Option<Res<crate::horizon_gameplay::StarforgeGameRules>>,
 ) {
+    if !rules
+        .as_deref()
+        .map(|r| r.bool_rule("spawn_mobs"))
+        .unwrap_or(true)
+    {
+        return;
+    }
     let dt = time.delta_secs();
     let Ok(p) = player.single() else { return };
     let Some(animal) = world.biome().animal else {
         return;
     };
-    let pcx = (p.pos.x / CRE_CELL).floor() as i32;
-    let pcz = (p.pos.z / CRE_CELL).floor() as i32;
-    // 1. 注册玩家周边 BUCKET_R 格内的候选细胞（确定性；已注册的跳过）
-    for dx in -BUCKET_R..=BUCKET_R {
-        for dz in -BUCKET_R..=BUCKET_R {
-            let (cx, cz) = (pcx + dx, pcz + dz);
-            let needs_init = spawner
-                .cells
-                .get(&(cx, cz))
-                .map(|cell| !cell.initialized)
-                .unwrap_or(true);
-            if needs_init {
-                let saved_mask = spawner
-                    .cells
-                    .remove(&(cx, cz))
-                    .map(|cell| cell.mask)
-                    .unwrap_or(0);
-                register_cell(&mut spawner, &world, cx, cz, animal.4);
-                if saved_mask != 0
-                    && let Some(cell) = spawner.cells.get_mut(&(cx, cz))
-                {
-                    cell.mask = saved_mask;
+    // Streaming and spawning are independent of simulation frame rate. A
+    // short maintenance step still lets a player cancel a 0.8s fade-out.
+    spawner.timer -= dt;
+    spawner.maintenance_t -= dt;
+    if spawner.maintenance_t > 0.0 {
+        return;
+    }
+    spawner.maintenance_t = 0.16;
+    let active = creatures.iter().count();
+    let mut spawned_this_tick = None;
+    if spawner.timer <= 0.0 {
+        spawner.timer = SPAWN_INTERVAL;
+        let pcx = (p.pos.x / CRE_CELL).floor() as i32;
+        let pcz = (p.pos.z / CRE_CELL).floor() as i32;
+        for dx in -BUCKET_R..=BUCKET_R {
+            for dz in -BUCKET_R..=BUCKET_R {
+                let (cx, cz) = (pcx + dx, pcz + dz);
+                // Never cache an empty cell simply because the terrain is
+                // still being streamed. Retry when its centre has loaded.
+                let chunk =
+                    |i: i32| (i * CRE_CELL as i32 + CRE_CELL as i32 / 2).div_euclid(data::CHUNK);
+                if world.get_chunk(chunk(cx), chunk(cz)).is_some() {
+                    register_cell(&mut spawner, &world, cx, cz, animal.4);
                 }
             }
         }
-    }
-    // 2. 周期补足（1.2s）：活跃数低于目标密度时，物化最近的 24~128m 内休眠兽群
-    spawner.timer -= dt;
-    // Commands::spawn 在本系统返回后才会进入 Query；记录本帧刚提交的兽群，
-    // 避免下面的句柄校验把它误判为“实体已丢失”并重复物化。
-    let mut spawned_this_tick: Vec<u64> = Vec::new();
-    if spawner.timer <= 0.0 {
-        spawner.timer = SPAWN_INTERVAL;
-        let active = creatures.iter().filter(|(_, c, _)| !c.fading).count();
-        println!(
-            "CREATURE tick player=({:.0},{:.0}) active={active} herds={}",
-            p.pos.x,
-            p.pos.z,
-            spawner.herds.len()
-        );
         if active < TARGET_DENSITY.min(CRE_CAP) {
             let mut best: Option<(f32, u64)> = None;
             for (nid, h) in &spawner.herds {
                 if h.entity.is_some() {
                     continue;
                 }
-                let d = ((h.x - p.pos.x).powi(2) + (h.z - p.pos.z).powi(2)).sqrt();
-                if (SPAWN_MIN..=SPAWN_MAX).contains(&d)
-                    && best.map(|(bd, _)| d < bd).unwrap_or(true)
+                let d = Vec2::new(h.x, h.z).distance_squared(p.pos.xz());
+                if (SPAWN_MIN * SPAWN_MIN..=SPAWN_MAX * SPAWN_MAX).contains(&d)
+                    && best.is_none_or(|b| (d, *nid) < b)
                 {
                     best = Some((d, *nid));
                 }
             }
-            if let Some((d, nid)) = best {
-                println!("CREATURE topup active={active} spawn herd {nid} d={d:.0}");
-                if materialize_herd(
+            if let Some((_, nid)) = best
+                && materialize_herd(
                     &mut spawner,
                     nid,
                     &mut commands,
@@ -1092,35 +788,38 @@ pub fn creature_spawn_system(
                     &mut graphs,
                     &mut animation_library,
                     &world,
-                ) {
-                    spawned_this_tick.push(nid);
-                }
+                )
+            {
+                spawned_this_tick = Some(nid);
             }
         }
     }
 
-    // 3. 卸载休眠（>128m：回写位置/血量并淡出；实体淡出完成后由 despawn 系统清空 entity）/ 重载（<96m）
-    let mut to_reload: Vec<u64> = Vec::new();
+    // 卸载休眠（>128m：回写位置/血量并淡出；实体淡出完成后由 despawn 系统清空 entity）/ 重载（<96m）
+    let mut budget = CRE_CAP
+        .saturating_sub(active + usize::from(spawned_this_tick.is_some()))
+        .min(4);
+    let mut to_reload = Vec::new();
     for (nid, h) in &mut spawner.herds {
-        if spawned_this_tick.contains(nid) {
+        if spawned_this_tick == Some(*nid) {
             continue;
         }
-        let d = ((h.x - p.pos.x).powi(2) + (h.z - p.pos.z).powi(2)).sqrt();
+        let d = Vec2::new(h.x, h.z).distance_squared(p.pos.xz());
         if let Some(e) = h.entity {
             match creatures.get_mut(e) {
                 Ok((_, mut c, tf)) => {
-                    if d < RELOAD_D && c.fading {
+                    let d = tf.translation.xz().distance_squared(p.pos.xz());
+                    if d < RELOAD_D * RELOAD_D && c.fading {
                         // 高速穿越时玩家可能在淡出完成前折返；取消卸载，
                         // 否则生物会在眼前消失且要等下一轮生成才能回来。
                         c.fading = false;
                         c.fade_t = 0.0;
-                    } else if d > UNLOAD_D && !c.fading {
+                    } else if d > UNLOAD_D * UNLOAD_D && !c.fading {
                         h.x = tf.translation.x;
                         h.z = tf.translation.z;
                         h.hp = c.hp;
                         c.fading = true; // 淡出 0.8s 后卸载（数据已回写）
                         c.fade_t = 0.0;
-                        println!("CREATURE unload herd {nid} d={d:.0} (fade-out)");
                     }
                 }
                 Err(_) => {
@@ -1128,17 +827,20 @@ pub fn creature_spawn_system(
                     // 清掉僵尸 Entity 句柄，否则该兽群会永久被认为“已物化”，
                     // 这正是生物偶发消失后不再刷新的根因。
                     h.entity = None;
-                    if d < RELOAD_D {
-                        to_reload.push(*nid);
+                    if budget > 0 && d < RELOAD_D * RELOAD_D {
+                        to_reload.push((d, *nid));
                     }
                 }
             }
-        } else if d < RELOAD_D {
-            to_reload.push(*nid);
+        } else if budget > 0 && d < RELOAD_D * RELOAD_D {
+            to_reload.push((d, *nid));
         }
     }
-    for nid in to_reload {
-        materialize_herd(
+    // Stable nearest-first order prevents a large warm save from creating
+    // dozens of skinned scenes in one frame or exceeding the population cap.
+    to_reload.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    for (_, nid) in to_reload {
+        if materialize_herd(
             &mut spawner,
             nid,
             &mut commands,
@@ -1146,7 +848,12 @@ pub fn creature_spawn_system(
             &mut graphs,
             &mut animation_library,
             &world,
-        );
+        ) {
+            budget -= 1;
+            if budget == 0 {
+                break;
+            }
+        }
     }
 }
 
@@ -1187,21 +894,26 @@ pub fn creature_system(
         // 每次开始散步只做小角度转向（±0.75 rad），不再每 1~4s 乱转
         c.ai_t -= dt;
         if c.ai_t <= 0.0 {
-            let mut rng =
-                Rng::new((tf.translation.x as u32).wrapping_mul(31) + time.elapsed_secs() as u32);
+            let mut rng = Rng::new(
+                (c.home.x.floor() as i32 as u32).wrapping_mul(31)
+                    ^ (c.home.z.floor() as i32 as u32).wrapping_mul(79)
+                    ^ time.elapsed_secs() as u32,
+            );
             if c.walking {
                 c.walking = false;
                 c.ai_t = 1.5 + rng.next() * 3.0; // 休息
-                c.vel = Vec3::ZERO;
+                c.vel.x = 0.;
+                c.vel.z = 0.;
             } else {
                 c.walking = true;
                 c.ai_t = 2.0 + rng.next() * 5.0; // 散步
                 let turn = (rng.next() - 0.5) * 1.5;
                 let yaw = c.dir.x.atan2(c.dir.z) + turn;
-                c.dir = Vec3::new(yaw.cos(), 0.0, yaw.sin());
-                c.vel = c.dir * c.speed;
+                c.dir = Vec3::new(yaw.sin(), 0.0, yaw.cos());
+                c.vel.x = c.dir.x * c.speed;
+                c.vel.z = c.dir.z * c.speed;
                 // strider 跳跃：低概率、初速 4.6（约 0.5 格，避免过高）
-                if c.kind == "strider" && rng.next() < 0.05 {
+                if c.kind == "strider" && c.grounded && rng.next() < 0.05 {
                     c.vel.y = 4.6;
                 }
             }
@@ -1214,7 +926,14 @@ pub fn creature_system(
             // loaded, dry, non-tree surface and the step is small enough.  The
             // old code sampled `top_at` after moving, so a tree canopy or a
             // water column became an instant elevator.
-            let candidate = pos + Vec3::new(c.vel.x * dt, 0.0, c.vel.z * dt);
+            // Brake during a sharp turn. This also avoids backwards sliding
+            // as the head and body turn away from a blocked column.
+            let horizontal = c.vel.xz();
+            let alignment = (tf.rotation * Vec3::Z)
+                .xz()
+                .dot(horizontal.normalize_or_zero());
+            let step = dt * alignment.clamp(0.12, 1.);
+            let candidate = pos + Vec3::new(c.vel.x * step, 0.0, c.vel.z * step);
             let next_ground =
                 world.creature_ground_at(candidate.x.floor() as i32, candidate.z.floor() as i32);
             let step_ok = match (current_ground, next_ground) {
@@ -1246,7 +965,9 @@ pub fn creature_system(
                 c.attack_cd = 1.2;
                 p.damage(if c.kind == "beetle" { 2.0 } else { 1.0 });
             }
-        } else if matches!(c.kind, "manta" | "blob") && player_dist < 4.0 {
+        } else if (matches!(c.kind, "manta" | "blob") && player_dist < 4.0)
+            || (c.kind == "strider" && c.aggro_t > 5.0)
+        {
             // Timid fauna flees rather than sharing the same passive wander AI.
             c.walking = true;
             let away = pos - player_pos;
@@ -1256,15 +977,16 @@ pub fn creature_system(
         }
         // home 领地（JS 野生生物 26 格外折返）
         if (pos - c.home).xz().length() > 26.0 {
-            c.dir = (c.home - pos).normalize_or_zero();
-            c.vel = c.dir * c.speed * 0.8;
+            let home = c.home - pos;
+            c.dir = Vec3::new(home.x, 0., home.z).normalize_or_zero();
+            c.vel.x = c.dir.x * c.speed * 0.8;
+            c.vel.z = c.dir.z * c.speed * 0.8;
         }
         if !c.grounded {
             c.vel.y -= 22.0 * dt;
         }
         pos += Vec3::Y * c.vel.y * dt;
-        // 贴地：原点 = 地面 + 1 + foot（脚底正好在方块顶面）——
-        // 修复旧实现把原点钳到 地面+1，导致 origin 在脚底上方 0.5+ 格的模型（鹿/蟹）半身陷入地下
+        // 所有物种以地表为原点，悬浮、跳动交给骨骼动画。
         if ground.is_none() {
             ground = world.creature_ground_at(pos.x.floor() as i32, pos.z.floor() as i32);
         }
@@ -1272,10 +994,7 @@ pub fn creature_system(
             // The streaming ring is still catching up.  Do not snap to an
             // unloaded column (which would otherwise look like a terrain
             // teleport); hold position until the real chunk is available.
-            pos.x = tf.translation.x;
-            pos.z = tf.translation.z;
-            c.vel.y = c.vel.y.min(0.0);
-            tf.translation = pos;
+            c.vel.y = 0.0;
             continue;
         };
         let floor_y = ground as f32 + 1.0 + c.foot;
@@ -1290,78 +1009,24 @@ pub fn creature_system(
         if (pos - player_pos).xz().length() < 1.0 && (pos.y - player_pos.y).abs() < 2.0 {
             pos -= c.dir * dt * 2.0;
         }
+        let travelled = pos.xz().distance(tf.translation.xz());
         tf.translation = pos;
-        // 朝向 + 动画（休息时无行走摆动，仅呼吸）
-        let moving = c.walking && c.vel.xz().length_squared() > 0.01;
-        if moving {
-            let yaw = c.vel.x.atan2(c.vel.z);
-            c.anim_t += dt * 2.0;
-            if c.kind == "blob" {
-                // 史莱姆：弹跳移动
-                tf.translation.y += (c.anim_t * 6.0).sin().abs() * 0.1;
-                tf.rotation = Quat::from_rotation_y(yaw);
-            } else {
-                // The glTF walk clip already animates the skeleton.  Tilting
-                // the gameplay root here as well makes the whole body sway
-                // twice, which is especially noticeable on deer/wolves.
-                tf.rotation = Quat::from_rotation_y(yaw);
-            }
+        let heading = if c.walking {
+            c.anim_t += travelled;
+            c.vel
         } else {
-            c.anim_t += dt;
-            let yaw = c.dir.x.atan2(c.dir.z);
-            tf.rotation = Quat::from_rotation_y(yaw);
-        }
-        // 合成缩放：基准 × 淡入 × 呼吸 × 受击脉冲 × 淡出（全部乘性，不覆盖基准）
+            c.dir
+        };
+        tf.rotation = face_toward(tf.rotation, heading, dt);
+        // Body compression and recoil are animated locally, not on the collider.
         let fade_in = ease_in_out((c.spawn_t / FADE_IN_T).min(1.0));
         let fade_out = if c.fading {
             (1.0 - ease_in_out((c.fade_t / FADE_OUT_T).min(1.0))).max(0.001)
         } else {
             1.0
         };
-        // Keep a subtle idle pulse, but never scale a walking skeleton on the
-        // gameplay root: the clip owns its own body motion.
-        let breath = if moving {
-            1.0
-        } else {
-            1.0 + (c.anim_t * 3.0).sin() * 0.015
-        };
-        let hit = if c.hit_t > 0.0 {
-            1.0 + (c.hit_t / 0.25) * 0.18
-        } else {
-            1.0
-        };
-        tf.scale = Vec3::splat((c.scale * fade_in * breath * hit * fade_out).max(0.001));
+        tf.scale = Vec3::splat((c.scale * fade_in * fade_out).max(0.001));
     }
-}
-
-/// Low-volume ambient calls keep the wildlife space feeling inhabited without
-/// attaching a separate audio source to every animal.
-pub fn creature_sound_system(
-    time: Res<Time>,
-    mut commands: Commands,
-    creatures: Query<(&Creature, &Transform)>,
-    sfx: Res<crate::audio::Sfx>,
-    mut next_call: Local<f32>,
-) {
-    let dt = time.delta_secs();
-    *next_call -= dt;
-    let Some(position) = creatures
-        .iter()
-        .find_map(|(c, tf)| (c.hp > 0.0 && c.walking).then_some(tf.translation))
-    else {
-        return;
-    };
-    if *next_call > 0.0 {
-        return;
-    }
-    *next_call = 5.0 + (time.elapsed_secs().sin().abs() * 4.0);
-    crate::audio::play_spatial(
-        &mut commands,
-        sfx.creature_hit.clone(),
-        position,
-        0.08,
-        Some(0.78 + time.elapsed_secs().cos().abs() * 0.34),
-    );
 }
 
 /// Despawn dead creatures（击杀 → 掉落 + 兽群标记不复活；淡出完成 → 仅卸载休眠）。
@@ -1385,13 +1050,15 @@ pub fn creature_despawn_system(
                 if let Some(h) = spawner.herds.get_mut(&nid) {
                     h.entity = None;
                 }
-                println!("CREATURE fade-done herd {nid} dormant");
+                debug!("CREATURE fade-done herd {nid} dormant");
             }
             commands.entity(e).despawn();
             continue;
         }
         let mut rng = crate::rng::Rng::new(
-            (tf.translation.x as u32).wrapping_mul(31) ^ (tf.translation.z as u32).wrapping_mul(57),
+            (tf.translation.x as u32).wrapping_mul(31)
+                ^ (tf.translation.z as u32).wrapping_mul(57)
+                ^ e.to_bits() as u32,
         );
         if c.kind == "sentinel" {
             flags.write(crate::quests::FlagEvent {
@@ -1469,7 +1136,7 @@ pub fn creature_despawn_system(
             );
             // 击杀：细胞掩码记录永久消失（读档不重生）+ 从兽群表移除（补员/重载绝不复活）
             if let Some(nid) = c.nid {
-                println!("CREATURE kill herd {nid} (permanent, mask set)");
+                debug!("CREATURE kill herd {nid} (permanent, mask set)");
                 if let Some(h) = spawner.herds.get(&nid) {
                     let (cx, cz, cand) = (h.cx, h.cz, h.cand);
                     if let Some(st) = spawner.cells.get_mut(&(cx, cz)) {
@@ -1487,6 +1154,16 @@ pub fn creature_despawn_system(
         }
         commands.entity(e).despawn();
     }
+}
+
+const SENTINEL_SPEED: f32 = 4.7;
+
+fn guards_ruin(c: &Creature, x: i32, z: i32) -> bool {
+    // Ruins are keyed by horizontal location. Comparing a moving guard's 3D
+    // position to y=0 used to spawn another every two seconds on high terrain.
+    c.kind == "sentinel"
+        && c.hp > 0.0
+        && c.home.xz().distance_squared(Vec2::new(x as f32, z as f32)) < 30.0 * 30.0
 }
 
 /// 遗迹守卫生成计时。
@@ -1533,41 +1210,37 @@ pub fn sentinel_system(
             }
         }
         if let Some((cell, _)) = nearest {
-            let has = creatures.iter().any(|(_, c, tf)| {
-                c.kind == "sentinel"
-                    && tf
-                        .translation
-                        .distance(Vec3::new(cell[0] as f32, 0.0, cell[2] as f32))
-                        < 30.0
-            });
+            let has = creatures
+                .iter()
+                .any(|(_, c, _)| guards_ruin(c, cell[0], cell[2]));
             if !has {
                 let x = cell[0];
                 let z = cell[2];
                 let Some(top) = world.creature_ground_at(x, z) else {
                     return;
                 };
+                let (model, scale, foot) = creature_model("sentinel");
                 let animation = creature_animation_setup(
-                    "sentinel",
+                    model,
                     &asset_server,
                     &mut graphs,
                     &mut animation_library,
                 );
-                let entity = commands
+                commands
                     .spawn((
-                        WorldAssetRoot(asset_server.load(
-                            GltfAssetLabel::Scene(0).from_asset("models/creatures/sentinel.glb"),
-                        )),
-                        // 骷髅实测高 2.17，目标 1.9 格（脚底即模型原点，无需偏移）
+                        WorldAssetRoot(
+                            asset_server.load(GltfAssetLabel::Scene(0).from_asset(model)),
+                        ),
                         Transform::from_translation(Vec3::new(
                             x as f32 + 0.5,
-                            top as f32 + 1.0,
+                            top as f32 + 1.0 + foot,
                             z as f32 + 0.5,
                         ))
-                        .with_scale(Vec3::splat(1.9 / 2.17)),
+                        .with_scale(Vec3::splat(scale)),
                         Creature {
                             hp: 10.0,
-                            radius: 0.6,
-                            height: 1.8,
+                            radius: 0.72,
+                            height: 1.9,
                             shoot_t: 0.0,
                             ai_t: 0.0,
                             dir: Vec3::X,
@@ -1576,11 +1249,11 @@ pub fn sentinel_system(
                             home: Vec3::new(x as f32 + 0.5, top as f32 + 1.0, z as f32 + 0.5),
                             jump_t: 0.0,
                             kind: "sentinel",
-                            scale: 1.9 / 2.17,
-                            foot: 0.0,
+                            scale,
+                            foot,
                             nid: None,
-                            speed: 2.4,
-                            walking: true,
+                            speed: SENTINEL_SPEED,
+                            walking: false,
                             anim_t: 0.0,
                             spawn_t: 1.0,
                             fading: false,
@@ -1590,26 +1263,25 @@ pub fn sentinel_system(
                             attack_cd: 0.0,
                         },
                         crate::InGame,
+                        animation,
                     ))
-                    .id();
-                if let Some(animation) = animation {
-                    commands
-                        .entity(entity)
-                        .insert(animation)
-                        .observe(creature_animation_ready);
-                }
+                    .observe(creature_animation_ready);
             }
         }
     }
     // 守卫 AI：追击 + 接触伤害 + 远离消失
-    for (_e, mut c, mut tf) in &mut creatures {
-        if c.kind != "sentinel" {
+    for (entity, mut c, mut tf) in &mut creatures {
+        if c.kind != "sentinel" || c.hp <= 0.0 {
             continue;
         }
+        c.walking = false;
+        c.vel = Vec3::ZERO;
+        c.hit_t = (c.hit_t - dt).max(0.);
+        c.attack_cd = (c.attack_cd - dt).max(0.);
         let dist = tf.translation.distance(ppos);
         if dist < 16.0 {
             let dir = (ppos - tf.translation).normalize_or_zero();
-            let next = tf.translation + dir * 4.7 * dt; // speed 1.8 × 2.6 追击
+            let next = tf.translation + dir * c.speed * dt;
             let from_ground = world.creature_ground_at(
                 tf.translation.x.floor() as i32,
                 tf.translation.z.floor() as i32,
@@ -1617,24 +1289,28 @@ pub fn sentinel_system(
             let to_ground = world.creature_ground_at(next.x.floor() as i32, next.z.floor() as i32);
             if let (Some(from), Some(to)) = (from_ground, to_ground)
                 && (to - from).abs() <= 1
+                && (ppos - tf.translation).xz().length_squared() > 1.0
             {
+                c.walking = true;
+                c.vel = dir * c.speed;
                 tf.translation.x = next.x;
                 tf.translation.z = next.z;
                 tf.translation.y = to as f32 + 1.0;
             }
-            let yaw = dir.x.atan2(dir.z);
-            tf.rotation = Quat::from_rotation_y(yaw);
+            tf.rotation = face_toward(tf.rotation, dir, dt);
             if can_melee_player(*mode, ppos - tf.translation, 1.9) {
                 *dmg_cd -= dt;
                 if *dmg_cd <= 0.0 {
                     *dmg_cd = 1.15;
+                    c.attack_cd = 1.15;
                     if let Ok(mut pp) = player.single_mut() {
                         pp.damage(2.0);
                     }
                 }
             }
         } else if dist > 40.0 {
-            c.hp = -1.0; // 标记消失
+            // Unloading a guard must not grant combat loot or quest credit.
+            commands.entity(entity).despawn();
         }
     }
 }
@@ -1737,14 +1413,15 @@ pub fn drops_system(
         }
     }
     // 同类合并（JS: dist²<1.2 合并，n 相加、age 重置）
-    let mut merged: Vec<usize> = Vec::new();
+    let mut merged_mask = vec![false; snap.len()];
+    let mut merged_count = 0usize;
     let mut removed = std::collections::HashSet::new();
     for i in 0..snap.len() {
-        if merged.contains(&i) {
+        if merged_mask[i] {
             continue;
         }
         for j in (i + 1)..snap.len() {
-            if merged.contains(&j) {
+            if merged_mask[j] {
                 continue;
             }
             let (_, di, pi) = &snap[i];
@@ -1758,20 +1435,19 @@ pub fn drops_system(
                     snap[i].1.age = 0.0;
                     commands.entity(snap[j].0).despawn();
                     removed.insert(snap[j].0);
-                    merged.push(j);
+                    merged_mask[j] = true;
+                    merged_count += 1;
                 }
             }
         }
     }
     // 掉落上限（JS DROP_CAP 90：超限最旧入包）
-    let surviving_count = snap.len().saturating_sub(merged.len());
+    let surviving_count = snap.len().saturating_sub(merged_count);
     if surviving_count > DROP_CAP {
         // Entries already merged into an earlier drop are pending despawn.
         // Counting/collecting one of those entries again can duplicate its
         // items because the surviving entry already includes its quantity.
-        let mut order: Vec<usize> = (0..snap.len())
-            .filter(|idx| !merged.contains(idx))
-            .collect();
+        let mut order: Vec<usize> = (0..snap.len()).filter(|idx| !merged_mask[*idx]).collect();
         order.sort_by(|a, b| {
             snap[*b]
                 .1
@@ -1891,6 +1567,7 @@ pub fn slot(item: &str, n: i32) -> Slot {
     Slot {
         item: item.to_string(),
         n,
+        stack_id: None,
     }
 }
 
@@ -1908,9 +1585,8 @@ impl Plugin for CreaturesPlugin {
                 (
                     creature_spawn_system.run_if(creature_mode),
                     creature_system.run_if(creature_mode),
-                    creature_sound_system.run_if(creature_mode),
-                    creature_animation_system.run_if(creature_mode),
                     sentinel_system.run_if(creature_mode),
+                    creature_animation_system.run_if(creature_mode),
                 )
                     .chain()
                     .in_set(GameSet::GroundCreatures)
@@ -1932,6 +1608,76 @@ impl Plugin for CreaturesPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_species_has_its_own_self_contained_motion_and_reaction_rig() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        for kind in [
+            "strider", "hopper", "crab", "beetle", "manta", "blob", "sentinel",
+        ] {
+            let (model, scale, foot) = creature_model(kind);
+            assert_eq!(model, format!("models/creatures/{kind}.glb"));
+            assert_eq!((scale, foot), (1.0, 0.0));
+            let file = std::fs::read(root.join(model)).unwrap();
+            let word = |start: usize| {
+                u32::from_le_bytes(file[start..start + 4].try_into().unwrap()) as usize
+            };
+            assert_eq!(&file[..4], b"glTF");
+            assert_eq!(word(4), 2);
+            assert_eq!(word(8), file.len());
+            let json: serde_json::Value = serde_json::from_slice(&file[20..20 + word(12)]).unwrap();
+            assert_eq!(json["meshes"].as_array().unwrap().len(), 1);
+            assert_eq!(json["skins"].as_array().unwrap().len(), 1);
+            assert!(json["buffers"][0]["uri"].is_null());
+            for (i, name) in ["Idle", "Walk", "React", "Strike"].into_iter().enumerate() {
+                let clip = &json["animations"][i];
+                assert_eq!(clip["name"], name);
+                assert!(!clip["channels"].as_array().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn steering_uses_the_short_arc_and_is_frame_rate_independent() {
+        let initial = Quat::from_rotation_y(3.1);
+        let target = Quat::from_rotation_y(-3.1) * Vec3::Z;
+        let mut rotation = initial;
+        for _ in 0..12 {
+            rotation = face_toward(rotation, target, 1.0 / 120.0);
+            assert!((rotation * Vec3::Z).z < -0.99);
+        }
+        let one = face_toward(initial, target, 0.1);
+        assert!(one.dot(rotation).abs() > 0.99999);
+        assert_eq!(face_toward(one, Vec3::Y, 0.1), one);
+    }
+
+    #[test]
+    fn a_high_ruin_only_needs_one_sentinel() {
+        let mut guard = Creature::new(Vec3::new(32.5, 81.0, -23.5));
+        guard.kind = "sentinel";
+        assert!(guards_ruin(&guard, 32, -24));
+        assert!(!guards_ruin(&guard, 32, 100));
+        guard.hp = 0.0;
+        assert!(!guards_ruin(&guard, 32, -24));
+    }
+
+    #[test]
+    fn streamed_cell_preserves_saved_kill_mask() {
+        let world = test_world(51);
+        let mut spawner = CreatureSpawner::default();
+        spawner.restore(
+            world.seed,
+            &[],
+            &[CellSave {
+                cx: 2,
+                cz: -1,
+                mask: 4,
+            }],
+        );
+        register_cell(&mut spawner, &world, 2, -1, 10);
+        assert_eq!(spawner.cells[&(2, -1)].mask, 4);
+        assert!(spawner.herds.is_empty());
+    }
 
     fn drop_test_app() -> App {
         let mut app = App::new();
@@ -2032,6 +1778,7 @@ mod tests {
             *slot = Some(Slot {
                 item: "iron".into(),
                 n: 250,
+                stack_id: None,
             });
         }
         player.inv.slots[0].as_mut().unwrap().n = 249;

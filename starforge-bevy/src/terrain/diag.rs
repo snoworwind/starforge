@@ -17,7 +17,7 @@ pub const TERRAIN_DIAGNOSTICS_SCHEMA_VERSION: u32 = 2;
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct NearCoverage {
     pub view_dist: i32,
-    /// Generation ring (`view_dist + 2` in `stream_world_step`).
+    /// Generation ring (`view_dist + 2` in `stream_system`).
     pub load_radius_chunks: i32,
     /// Meshing ring (`view_dist + 1`).
     pub mesh_radius_chunks: i32,
@@ -181,7 +181,7 @@ pub fn coverage_bands(view_dist: i32) -> Vec<CoverageBand> {
             owner: "near_chunks",
             min_meters: 0.0,
             max_meters: mesh_radius_meters,
-            source: "world::stream_world_step (chunk meshes)",
+            source: "world::stream_system (chunk meshes)",
             surface_only: false,
         },
         CoverageBand {
@@ -268,7 +268,8 @@ pub fn collect_terrain_diagnostics(
         for cz in pcz - view_dist..=pcz + view_dist {
             for cx in pcx - view_dist..=pcx + view_dist {
                 if let Some(chunk) = world.get_chunk(cx, cz) {
-                    if !chunk.has_render_mesh() || chunk.dirty {
+                    // A fully mined, clean chunk legitimately has no mesh.
+                    if chunk.dirty {
                         near.missing_view_chunks += 1;
                     }
                 } else {

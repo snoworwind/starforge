@@ -22,6 +22,8 @@ class PackageReleaseTests(unittest.TestCase):
             "assets/licenses/test.txt": b"asset license",
             "assets/fonts/test.ttf": b"font",
             "assets/audio/test.wav": b"audio",
+            "THIRD_PARTY_NOTICES.md": b"components",
+            "FRONTIER_EXPANSION.md": b"guild",
             "README.md": b"instructions",
             "CREDITS.md": b"credits",
             "LICENSE": b"MIT",
@@ -55,6 +57,14 @@ class PackageReleaseTests(unittest.TestCase):
         checksum = Path(str(archive) + ".sha256").read_bytes()
         expected_checksum = hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name + "\n"
         self.assertEqual(checksum, expected_checksum.encode("utf-8"))
+
+    def test_missing_audio_bank_fails(self):
+        binary = self.repo / "starforge-bevy.exe"
+        binary.write_bytes(b"test executable")
+        subprocess.run(["git", "rm", "--cached", "-q", "starforge-bevy/assets/audio/test.wav"],
+                       cwd=self.repo, check=True)
+        with self.assertRaisesRegex(ValueError, "audio"):
+            package_release(self.repo, "v0.1.0", WINDOWS_TARGET, binary, self.repo / "dist")
 
     def test_missing_executable_fails(self):
         with self.assertRaisesRegex(ValueError, "executable"):

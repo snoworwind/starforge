@@ -536,6 +536,7 @@ pub fn machine_refund(state: &MachineState) -> Vec<(String, i32)> {
         }
         _ => {}
     }
+    crate::inventory::record_factory_refund(&out);
     out
 }
 
@@ -752,6 +753,7 @@ impl MachineState {
                 (slot.n > 0).then(|| Slot {
                     item: slot.item.clone(),
                     n: slot.n.clamp(1, max),
+                    stack_id: slot.stack_id,
                 })
             })
         };
@@ -1026,6 +1028,14 @@ fn slots_accept(slots: &[Option<Slot>], item: &str) -> bool {
 
 /// Try to insert 1 unit of `item`. Returns true on success.
 pub fn machine_insert(m: &Machine, state: &mut MachineState, item: &str) -> bool {
+    let ok = machine_insert_inner(m, state, item);
+    if ok {
+        crate::inventory::record_factory_transfer(m.pos, item, 1);
+    }
+    ok
+}
+
+fn machine_insert_inner(m: &Machine, state: &mut MachineState, item: &str) -> bool {
     if !can_machine_accept(m, item, state) {
         return false;
     }
@@ -1045,6 +1055,7 @@ pub fn machine_insert(m: &Machine, state: &mut MachineState, item: &str) -> bool
                         f.fuel = Some(Slot {
                             item: item.to_string(),
                             n: 1,
+                            stack_id: None,
                         })
                     }
                     _ => return false,
@@ -1058,6 +1069,7 @@ pub fn machine_insert(m: &Machine, state: &mut MachineState, item: &str) -> bool
                         f.input = Some(Slot {
                             item: item.to_string(),
                             n: 1,
+                            stack_id: None,
                         })
                     }
                     _ => return false,
@@ -1070,6 +1082,7 @@ pub fn machine_insert(m: &Machine, state: &mut MachineState, item: &str) -> bool
                     f.fuel = Some(Slot {
                         item: item.to_string(),
                         n: 1,
+                        stack_id: None,
                     })
                 }
                 _ => return false,
@@ -1106,6 +1119,7 @@ pub fn machine_insert(m: &Machine, state: &mut MachineState, item: &str) -> bool
                     b.fuel = Some(Slot {
                         item: item.to_string(),
                         n: 1,
+                        stack_id: None,
                     })
                 }
                 _ => return false,
@@ -1132,6 +1146,7 @@ fn insert_into_slots(slots: &mut [Option<Slot>], item: &str) -> bool {
             *s = Some(Slot {
                 item: item.to_string(),
                 n: 1,
+                stack_id: None,
             });
             return true;
         }
@@ -1297,6 +1312,7 @@ fn furnace_tick(
                     f.output = Some(Slot {
                         item: out_item.to_string(),
                         n: 0,
+                        stack_id: None,
                     });
                 }
                 if let Some(o) = f.output.as_mut() {
@@ -1361,6 +1377,7 @@ fn miner_tick(
             s.output = Some(Slot {
                 item: drop.to_string(),
                 n: 0,
+                stack_id: None,
             });
         }
         if let Some(o) = s.output.as_mut() {
@@ -1426,6 +1443,7 @@ fn crafter_tick(
                 c.output = Some(Slot {
                     item: out_item.to_string(),
                     n: 0,
+                    stack_id: None,
                 });
             }
             if let Some(o) = c.output.as_mut() {
@@ -1547,27 +1565,26 @@ fn router_tick(m: &mut Machine, r: &mut RouterState, snap: &mut Snapshot) {
         r.items[i].t = (old_t + BELT_SPEED * TICK).min(max_t.max(old_t));
         if r.items[i].t >= 0.999 {
             let item = r.items[i].item.clone();
-            let dirs: Vec<u8> = if m.kind == MachineKind::Filter {
-                if r.filter.as_deref() == Some(item.as_str()) {
-                    vec![m.dir]
+            let mut moved = false;
+            if m.kind == MachineKind::Filter {
+                let dir = if r.filter.as_deref() == Some(item.as_str()) {
+                    m.dir
                 } else {
-                    vec![(m.dir + 1) % 4]
-                }
+                    (m.dir + 1) % 4
+                };
+                moved = insert_at_direction(m, dir, &item, snap);
             } else {
                 let choices = [(m.dir + 3) % 4, m.dir, (m.dir + 1) % 4];
-                (0..3)
-                    .map(|n| choices[(r.route as usize + n) % 3])
-                    .collect()
-            };
-            let mut moved = false;
-            for dir in dirs {
-                if insert_at_direction(m, dir, &item, snap) {
-                    moved = true;
-                    break;
+                for offset in 0..3 {
+                    let idx = (r.route as usize + offset) % 3;
+                    if insert_at_direction(m, choices[idx], &item, snap) {
+                        r.route = ((idx + 1) % 3) as u8;
+                        moved = true;
+                        break;
+                    }
                 }
             }
             if moved {
-                r.route = (r.route + 1) % 3;
                 r.items.remove(i);
                 continue;
             }
@@ -1654,6 +1671,7 @@ fn colony_tick(
             colony.output = Some(Slot {
                 item: "data".into(),
                 n: 2,
+                stack_id: None,
             });
         }
         _ => {}
@@ -2070,6 +2088,9 @@ pub fn factory_system(
     sfx: Res<crate::audio::Sfx>,
     research: Option<Res<crate::ui::Research>>,
     mut flag_ev: MessageWriter<crate::quests::FlagEvent>,
+    mut gen_by_buf: Local<HashMap<Entity, f32>>,
+    mut use_by_buf: Local<HashMap<Entity, f32>>,
+    mut sat_by_buf: Local<HashMap<Entity, f32>>,
 ) {
     acc.0 += time.delta_secs();
     if acc.0 < TICK {
@@ -2079,14 +2100,23 @@ pub fn factory_system(
     // frame may catch up over following frames without making factories run
     // permanently slower than the rest of the game.
     acc.0 = (acc.0 - TICK).min(TICK * 4.0);
+    if q.is_empty() {
+        *power = Power {
+            sat: 1.0,
+            ..Power::default()
+        };
+        return;
+    }
 
     // 阶段 A：快照
     let mut snap = Snapshot::new(&q);
     let day_f = daynight::day_factor(day.0);
     let mut gen_total = 0.0;
     let mut used = 0.0;
-    let mut gen_by: HashMap<Entity, f32> = HashMap::new();
-    let mut use_by: HashMap<Entity, f32> = HashMap::new();
+    let gen_by = &mut *gen_by_buf;
+    let use_by = &mut *use_by_buf;
+    gen_by.clear();
+    use_by.clear();
     let wind_t = time.elapsed_secs();
     let Some(mut world) = world else { return };
     {
@@ -2216,7 +2246,8 @@ pub fn factory_system(
             snap.machines.insert(e, m.clone());
         }
     }
-    let mut sat_by: HashMap<Entity, f32> = HashMap::new();
+    let sat_by = &mut *sat_by_buf;
+    sat_by.clear();
     let mut battery_flow = 0.0;
     let mut served_total = 0.0;
     for component in power_components(&snap) {
@@ -2366,8 +2397,9 @@ pub fn factory_system(
                 {
                     m.active = true;
                     ms.heal_acc += TICK * machine_sat;
+                    let hp_cap = p.stat_max("hp");
                     while ms.heal_acc >= 1.0
-                        && p.stats.hp < 8.0
+                        && p.stats.hp < hp_cap
                         && p.inv.count_item("sodium") >= 1
                         && p.inv.count_item("oxygen") >= 1
                     {
@@ -2375,7 +2407,7 @@ pub fn factory_system(
                         let removed_sodium = p.inv.remove_item("sodium", 1);
                         let removed_oxygen = p.inv.remove_item("oxygen", 1);
                         debug_assert!(removed_sodium && removed_oxygen);
-                        p.stats.hp = (p.stats.hp + 3.0).min(8.0);
+                        p.stats.hp = (p.stats.hp + 3.0).min(hp_cap);
                         p.toast("医疗站：生命 +3");
                     }
                     ms.heal_acc = ms.heal_acc.min(0.999);
@@ -2435,9 +2467,13 @@ pub fn machine_sync_system(
     mut world: ResMut<GameWorld>,
     machines: Query<(Entity, &Machine)>,
     mut commands: Commands,
+    mut existing_buf: Local<std::collections::HashSet<[i32; 3]>>,
+    mut replacements_buf: Local<Vec<([i32; 3], &'static str)>>,
 ) {
-    let mut existing = std::collections::HashSet::new();
-    let mut replacements = Vec::new();
+    let existing = &mut *existing_buf;
+    let replacements = &mut *replacements_buf;
+    existing.clear();
+    replacements.clear();
     for (e, m) in &machines {
         // `World::get` intentionally returns AIR for an unloaded chunk. Do
         // not interpret that streaming placeholder as a deleted machine.
@@ -2470,34 +2506,24 @@ pub fn machine_sync_system(
     // silently stop after the player returns.
     let needs_scan = world.chunks.values().any(|chunk| chunk.machine_scan);
     if needs_scan {
-        let mut to_spawn = replacements;
+        let to_spawn = replacements;
         for chunk in world.chunks.values_mut() {
             if !chunk.machine_scan {
                 continue;
             }
-            for (i, &id) in chunk.data.iter().enumerate() {
-                let def = data::block_by_id(id);
-                if def.machine.is_none() {
-                    continue;
-                }
-                let pos = [
-                    chunk.cx * data::CHUNK + (i % data::CHUNK as usize) as i32,
-                    (i / (data::CHUNK as usize * data::CHUNK as usize)) as i32,
-                    chunk.cz * data::CHUNK
-                        + ((i / data::CHUNK as usize) % data::CHUNK as usize) as i32,
-                ];
+            for (pos, key) in chunk.machines() {
                 if !existing.contains(&pos) {
-                    to_spawn.push((pos, def.key));
+                    to_spawn.push((pos, key));
                 }
             }
             // Avoid rescanning this chunk on unrelated stream updates.
             chunk.machine_scan = false;
         }
         for (pos, key) in to_spawn {
-            spawn_machine(&mut commands, pos, key, 0);
+            spawn_machine(&mut commands, *pos, key, 0);
         }
     } else {
-        for (pos, key) in replacements {
+        for &(pos, key) in replacements.iter() {
             spawn_machine(&mut commands, pos, key, 0);
         }
     }
@@ -2636,7 +2662,7 @@ impl Plugin for FactoryPlugin {
                 (
                     factory_system.run_if(ground_mode),
                     turret_system.run_if(ground_mode),
-                    machine_sync_system.run_if(ground_mode),
+                    machine_sync_system.run_if(crate::schedule::ground_scene_mode),
                     lumberbot_visual_system.run_if(ground_mode),
                 )
                     .chain()
@@ -2699,6 +2725,7 @@ mod tests {
                 output: Some(Slot {
                     item: item.into(),
                     n,
+                    stack_id: None,
                 }),
                 ..default()
             };
@@ -2718,6 +2745,7 @@ mod tests {
             output: Some(Slot {
                 item: "gear".into(),
                 n: i32::MAX,
+                stack_id: None,
             }),
             ..default()
         };
@@ -2913,6 +2941,7 @@ mod tests {
             output: Some(Slot {
                 item: "gear".into(),
                 n: 2,
+                stack_id: None,
             }),
             ..default()
         };
@@ -3076,6 +3105,7 @@ mod tests {
             slots: vec![Some(Slot {
                 item: "not-an-item".into(),
                 n: i32::MAX,
+                stack_id: None,
             })],
             ..default()
         };
@@ -3141,10 +3171,12 @@ mod tests {
         assert!(colony_output_room(&Some(Slot {
             item: "data".into(),
             n: 498,
+            stack_id: None
         })));
         assert!(!colony_output_room(&Some(Slot {
             item: "data".into(),
             n: 499,
+            stack_id: None
         })));
         assert!(turret_targetable("sentinel", 10.0, false, 0.0));
         assert!(!turret_targetable("crab", 10.0, false, 0.0));
@@ -3165,6 +3197,7 @@ mod tests {
             output: Some(Slot {
                 item: "iron".into(),
                 n: 10,
+                stack_id: None,
             }),
             habitat: i32::MAX,
             residents: i32::MAX,

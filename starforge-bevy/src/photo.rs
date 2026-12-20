@@ -144,11 +144,20 @@ pub fn photo_camera_system(
 /// is disabled because the cursor is unlocked with a panel open.
 pub fn photo_input_system(
     mut contexts: EguiContexts,
+    ui_state: Res<UiState>,
     mut photo: ResMut<PhotoState>,
     mut wheel: MessageReader<bevy::input::mouse::MouseWheel>,
     mouse: Res<ButtonInput<MouseButton>>,
 ) {
+    if ui_state.panel != Panel::Photo {
+        wheel.clear();
+        return;
+    }
     let Ok(ctx) = contexts.ctx_mut() else { return };
+    if ctx.is_pointer_over_egui() || ctx.egui_wants_pointer_input() {
+        wheel.clear();
+        return;
+    }
     let delta = ctx.input(|i| i.pointer.delta());
     if mouse.pressed(MouseButton::Left) {
         photo.yaw -= delta.x * 0.008;
@@ -314,7 +323,10 @@ impl Plugin for PhotoPlugin {
             )
             .add_systems(
                 Update,
-                photo_panel_system.run_if(in_state(GameState::Playing)),
+                photo_panel_system
+                    .after(crate::schedule::GameSet::UiBeginPass)
+                    .before(crate::schedule::GameSet::UiEndPass)
+                    .run_if(in_state(GameState::Playing)),
             );
     }
 }

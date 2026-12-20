@@ -1,392 +1,625 @@
-//! Factory life: smoke stacks, glowing reactors, mining drill beams, solar
-//! glints, healing mist and item cubes riding conveyor belts.
-//!
-//! The module only *reads* machine state, so it cannot desynchronise the
-//! simulation. A small pool of point lights tracks the nearest active
-//! machines, and belt cargo is mirrored with pooled billboard entities keyed
-//! by machine entity.
+//! Factory presentation. The terrain owns the mounting plates and the lifetime
+//! of their models. Machine logic (including the moving lumberbot Transform)
+//! is read-only here. Only the closest workstations get moving parts.
+
+mod models;
+mod signals;
 
 use bevy::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::f32::consts::FRAC_PI_2;
 
-use crate::factory::{Machine, MachineKind, MachineState};
-use crate::particles::{EmitOptions, ParticleStyle, ParticleSystem};
+use crate::data::{self, CHUNK};
+use crate::factory::{self, Machine, MachineKind, MachineState};
 use crate::player::Player;
+use crate::schedule::{GameSet, GameState};
+use crate::space::{FlightMode, ShipState};
+use crate::ui::IconMaterials;
+use crate::world::{ChunkMesh, World as GameWorld};
+use models::Model;
+use signals::{Signal, activity};
 
-const FX_RANGE: f32 = 56.0;
+const DETAIL_RADIUS: f32 = 30.;
+const DETAIL_LIMIT: usize = 96;
+const NEW_BODIES_PER_FRAME: usize = 128;
 const MACHINE_LIGHT_POOL: usize = 4;
+const CARGO_SLOTS: usize = 4;
+
+#[derive(Resource)]
+struct Kit {
+    models: HashMap<MachineKind, Model>,
+    casing: Handle<StandardMaterial>,
+    lenses: HashMap<Signal, Handle<StandardMaterial>>,
+}
+
+#[derive(Component)]
+struct MachineLight(usize);
+
+fn setup(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let casing = materials.add(StandardMaterial {
+        metallic: 0.24,
+        perceptual_roughness: 0.54,
+        ..default()
+    });
+    let mut models = HashMap::new();
+    for id in factory::MACHINE_BLOCK_IDS {
+        let block = data::block_by_id(id);
+        let kind = MachineKind::from_block_key(block.key);
+        models.insert(
+            kind,
+            models::bake(kind, block.lowbox.unwrap_or(1.), &mut meshes),
+        );
+    }
+    let lenses = Signal::ALL
+        .into_iter()
+        .map(|signal| {
+            let tint = signal.tint();
+            let material = materials.add(StandardMaterial {
+                base_color: tint,
+                emissive: tint.to_linear() * if signal == Signal::Off { 0. } else { 1.12 },
+                perceptual_roughness: 0.38,
+                ..default()
+            });
+            (signal, material)
+        })
+        .collect();
+    commands.insert_resource(Kit {
+        models,
+        casing,
+        lenses,
+    });
+    for slot in 0..MACHINE_LIGHT_POOL {
+        commands.spawn((
+            PointLight {
+                intensity: 0.,
+                range: 5.5,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::default(),
+            MachineLight(slot),
+        ));
+    }
+}
+
+type Cell = (i32, i32);
+
+fn chunk(m: &Machine) -> Cell {
+    (m.pos[0].div_euclid(CHUNK), m.pos[2].div_euclid(CHUNK))
+}
+
+fn origin(m: &Machine) -> Vec3 {
+    IVec3::from_array(m.pos).as_vec3() + Vec3::new(0.5, 0., 0.5)
+}
+
+fn facing(dir: u8) -> Quat {
+    Quat::from_rotation_y(-FRAC_PI_2 * (dir % 4) as f32)
+}
+
+fn root_pose(m: &Machine, height: f32) -> Transform {
+    Transform::from_translation(origin(m))
+        .with_rotation(facing(m.dir))
+        .with_scale(Vec3::new(1., height, 1.))
+}
+
+#[derive(Component)]
+struct Body {
+    owner: Entity,
+    cell: Cell,
+}
+
+#[derive(Component)]
+struct Detail;
+
+#[derive(Default)]
+struct Parts {
+    drive: Option<Entity>,
+    lens: Option<Entity>,
+    cargo: [Option<Entity>; CARGO_SLOTS],
+    phase: f32,
+    status: signals::Status,
+}
+
+struct Rig {
+    root: Entity,
+    dir: u8,
+    // Distant rigs need just a root; don't reserve an entire cargo pool for
+    // every single block in a large factory.
+    parts: Option<Box<Parts>>,
+}
 
 #[derive(Resource, Default)]
-pub struct MachineFx {
-    /// Belt cargo visuals: belt entity -> pooled item entities.
-    belt_visuals: HashMap<Entity, Vec<Entity>>,
-    /// Pool of point lights assigned to the nearest glowing machines.
-    light_pool: Vec<Entity>,
+struct MachineFx {
+    /// Logical machines outlive their chunks. Index once on placement/load,
+    /// rather than walking every machine in the save every render frame.
+    cells: HashMap<Cell, HashSet<Entity>>,
+    dirty: HashSet<Cell>,
+    rigs: HashMap<Entity, Rig>,
+    near: Vec<Entity>,
+    refresh: f32,
+    animate: f32,
+    sample: bool,
+    visible: bool,
 }
 
-#[derive(Component)]
-pub struct MachineLight {
-    pub slot: usize,
-}
-
-/// Billboarded item cube riding a conveyor belt.
-#[derive(Component)]
-pub struct BeltItemVisual {
-    pub belt: Entity,
-    pub slot: usize,
-}
-
-pub fn setup_machine_fx(mut commands: Commands, mut fx: ResMut<MachineFx>) {
-    for slot in 0..MACHINE_LIGHT_POOL {
-        let entity = commands
-            .spawn((
-                PointLight {
-                    color: Color::srgb(1.0, 0.8, 0.55),
-                    intensity: 0.0,
-                    range: 14.0,
-                    shadow_maps_enabled: false,
-                    ..default()
-                },
-                Transform::default(),
-                MachineLight { slot },
-                crate::InGame,
-            ))
-            .id();
-        fx.light_pool.push(entity);
+impl MachineFx {
+    fn remove_rig(&mut self, owner: Entity) -> Option<Rig> {
+        let rig = self.rigs.remove(&owner)?;
+        if rig.parts.is_some() {
+            self.near.retain(|&e| e != owner);
+        }
+        Some(rig)
     }
 }
 
-/// Light colour for an active machine, or `None` when it should stay dark.
-fn machine_glow(kind: MachineKind, state: &MachineState) -> Option<(Color, f32)> {
-    match state {
-        MachineState::Reactor(reactor) if reactor.fuel > 0.0 => {
-            Some((Color::srgb(0.45, 1.0, 0.6), 1.0))
-        }
-        MachineState::Furnace(furnace) if furnace.on || furnace.prog > 0.0 => {
-            Some((Color::srgb(1.0, 0.55, 0.25), 0.8))
-        }
-        MachineState::Burner(burner) if burner.burn > 0.0 => {
-            Some((Color::srgb(1.0, 0.65, 0.3), 0.7))
-        }
-        MachineState::Colony(colony) if colony.prog > 0.0 || colony.residents > 0 => {
-            Some((Color::srgb(0.5, 0.85, 1.0), 0.9))
-        }
-        MachineState::Battery(battery) if battery.charge > 1.0 => {
-            let level = (battery.charge / crate::factory::BATTERY_CAPACITY).clamp(0.0, 1.0);
-            Some((Color::srgb(0.4, 0.9, 0.5), 0.3 + level * 0.7))
-        }
-        MachineState::Medbay(_) => Some((Color::srgb(0.5, 1.0, 0.7), 0.5)),
-        _ => {
-            // Solar panels glint in daylight; detected by the caller.
-            if kind == MachineKind::Solar {
-                Some((Color::srgb(0.75, 0.85, 1.0), 0.4))
-            } else {
-                None
-            }
-        }
-    }
+fn track(add: On<Add, Machine>, machines: Query<&Machine>, mut fx: ResMut<MachineFx>) {
+    let Ok(m) = machines.get(add.entity) else {
+        return;
+    };
+    let cell = chunk(m);
+    fx.cells.entry(cell).or_default().insert(add.entity);
+    fx.dirty.insert(cell);
 }
 
-/// Machines emit particles with a deterministic per-entity phase so smoke
-/// puffs never synchronise across a factory row.
-#[allow(clippy::too_many_arguments)]
-pub fn machine_particle_system(
-    time: Res<Time>,
-    day: Option<Res<crate::daynight::DayTime>>,
-    machines: Query<(Entity, &Machine, &MachineState, &Transform)>,
-    player: Query<&Player>,
-    mut particles: ParticleSystem,
-) {
-    let Ok(player) = player.single() else { return };
-    let elapsed = time.elapsed_secs();
-    let daylight = day
-        .as_deref()
-        .map(|day| crate::daynight::day_factor(day.0))
-        .unwrap_or(1.0);
-    for (entity, machine, state, transform) in &machines {
-        let distance = transform.translation.distance(player.pos);
-        if distance > FX_RANGE {
-            continue;
-        }
-        // Distance falloff: machines beyond 28 m emit at a reduced rate.
-        let rate_scale = if distance > 28.0 { 0.35 } else { 1.0 };
-        // Deterministic per-machine phase so they do not all puff together.
-        let phase = (entity.index().index() % 97) as f32 * 0.137;
-        let tick = |period: f32| -> bool {
-            let t = (elapsed + phase) / period;
-            t.fract() < 0.05 * rate_scale + 0.001
-        };
-        let base = transform.translation;
-        match (machine.kind, state) {
-            (MachineKind::Furnace, MachineState::Furnace(furnace))
-                if furnace.on || furnace.prog > 0.0 =>
-            {
-                if tick(0.5) {
-                    particles.machine_smoke(base + Vec3::Y * 1.1, 0.6);
-                }
-                if tick(0.28) {
-                    particles.emit(
-                        ParticleStyle::Ember,
-                        base + Vec3::Y * 0.95,
-                        EmitOptions::default()
-                            .count(1)
-                            .speed(0.4, 1.2)
-                            .spread(1.0)
-                            .size_scale(0.7),
-                    );
-                }
-            }
-            (MachineKind::Burner, MachineState::Burner(burner)) if burner.burn > 0.0 => {
-                if tick(0.4) {
-                    particles.machine_smoke(base + Vec3::Y * 1.0, 0.7);
-                }
-                if tick(0.2) {
-                    particles.emit(
-                        ParticleStyle::Flame,
-                        base + Vec3::Y * 0.8,
-                        EmitOptions::default()
-                            .count(1)
-                            .speed(0.4, 1.4)
-                            .spread(0.9)
-                            .size_scale(0.7),
-                    );
-                }
-            }
-            (MachineKind::Reactor, MachineState::Reactor(reactor)) if reactor.fuel > 0.0 => {
-                if tick(0.9) {
-                    particles.steam(base + Vec3::Y * 1.15, 0.7);
-                }
-            }
-            (MachineKind::Miner, MachineState::Miner(miner))
-                if machine.active && (miner.prog > 0.0 || miner.output.is_some()) =>
-            {
-                // Drill beam down to the deposit plus contact sparks.
-                if tick(0.16) {
-                    particles.emit(
-                        ParticleStyle::Spark,
-                        base - Vec3::Y * 0.45,
-                        EmitOptions::default()
-                            .count(1)
-                            .dir(Vec3::Y)
-                            .speed(1.0, 3.0)
-                            .spread(1.2)
-                            .size_scale(0.8),
-                    );
-                }
-            }
-            (MachineKind::Assembler | MachineKind::Refinery, MachineState::Crafter(crafter))
-                if crafter.prog > 0.0 =>
-            {
-                if tick(0.55) {
-                    particles.machine_smoke(base + Vec3::Y * 1.05, 0.4);
-                }
-                if tick(0.7) {
-                    particles.emit(
-                        ParticleStyle::Spark,
-                        base + Vec3::Y * 0.8,
-                        EmitOptions::default()
-                            .count(1)
-                            .speed(0.8, 2.0)
-                            .spread(1.6)
-                            .size_scale(0.55),
-                    );
-                }
-            }
-            (MachineKind::Solar, _) if daylight > 0.4 && tick(2.4) => {
-                particles.emit(
-                    ParticleStyle::Glow,
-                    base + Vec3::Y * 0.75,
-                    EmitOptions::default()
-                        .count(1)
-                        .speed(0.2, 0.6)
-                        .spread(2.0)
-                        .size_scale(0.8),
-                );
-            }
-            (MachineKind::Medbay, MachineState::Medbay(medbay)) if medbay.heal_acc > 0.0 => {
-                if tick(0.5) {
-                    particles.emit(
-                        ParticleStyle::Heal,
-                        base + Vec3::Y * 0.9,
-                        EmitOptions::default()
-                            .count(1)
-                            .speed(0.4, 1.2)
-                            .spread(1.6)
-                            .size_scale(0.7),
-                    );
-                }
-            }
-            (MachineKind::Geothermal, _) if tick(1.2) => {
-                particles.steam(base + Vec3::Y * 0.8, 0.8);
-            }
-            (MachineKind::Pump, MachineState::Belt(belt)) if !belt.items.is_empty() => {
-                if tick(0.6) {
-                    particles.emit(
-                        ParticleStyle::Bubble,
-                        base + Vec3::Y * 0.5,
-                        EmitOptions::default()
-                            .count(1)
-                            .speed(0.3, 0.9)
-                            .spread(1.4)
-                            .size_scale(0.6),
-                    );
-                }
-            }
-            (MachineKind::ColonyCore, MachineState::Colony(colony))
-                if (colony.prog > 0.0 || colony.residents > 0) && tick(1.6) =>
-            {
-                particles.emit(
-                    ParticleStyle::Shield,
-                    base + Vec3::Y * 1.2,
-                    EmitOptions::default()
-                        .count(1)
-                        .speed(0.4, 1.2)
-                        .spread(2.0)
-                        .size_scale(0.8),
-                );
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Assigns the shared point-light pool to the nearest active machines.
-pub fn machine_light_system(
-    day: Option<Res<crate::daynight::DayTime>>,
-    player: Query<&Player>,
-    machines: Query<
-        (Entity, &Machine, &MachineState, &Transform),
-        (With<Machine>, Without<MachineLight>),
-    >,
-    mut lights: Query<(&MachineLight, &mut Transform, &mut PointLight)>,
-) {
-    let Ok(player) = player.single() else { return };
-    let daylight = day
-        .as_deref()
-        .map(|day| crate::daynight::day_factor(day.0))
-        .unwrap_or(1.0);
-    let mut candidates: Vec<(f32, Entity, Vec3, Color, f32)> = Vec::new();
-    for (entity, machine, state, transform) in &machines {
-        let distance = transform.translation.distance(player.pos);
-        if distance > FX_RANGE {
-            continue;
-        }
-        if let Some((color, strength)) = machine_glow(machine.kind, state) {
-            // Solar glints only during the day and are dimmer than active
-            // producers, so they never dominate the light pool at night.
-            let adjusted = if machine.kind == MachineKind::Solar {
-                strength * daylight
-            } else {
-                strength
-            };
-            if adjusted > 0.05 {
-                candidates.push((distance, entity, transform.translation, color, adjusted));
-            }
-        }
-    }
-    candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    let mut assigned: Vec<(Vec3, Color, f32)> = candidates
-        .into_iter()
-        .take(MACHINE_LIGHT_POOL)
-        .map(|(_, _, position, color, strength)| (position, color, strength))
-        .collect();
-    for (_light, mut transform, mut point) in &mut lights {
-        if let Some((position, color, strength)) = assigned.first().copied() {
-            transform.translation = position + Vec3::Y * 0.95;
-            point.color = color;
-            point.intensity = 2_600.0 * strength * (1.0 - daylight * 0.55).max(0.25);
-            assigned.remove(0);
-        } else {
-            point.intensity = 0.0;
-        }
-    }
-}
-
-/// Mirrors belt cargo with small textured quads that ride the belt.
-#[allow(clippy::too_many_arguments)]
-pub fn belt_visual_system(
-    mut commands: Commands,
-    player: Query<&Player>,
-    icons: Res<crate::ui::IconMaterials>,
-    machines: Query<
-        (Entity, &Machine, &MachineState, &Transform),
-        (With<Machine>, Without<BeltItemVisual>),
-    >,
+fn untrack(
+    remove: On<Remove, Machine>,
+    machines: Query<&Machine>,
     mut fx: ResMut<MachineFx>,
-    mut visuals: Query<(&BeltItemVisual, &mut Transform, &mut Visibility)>,
+    mut commands: Commands,
 ) {
-    let Ok(player) = player.single() else { return };
-    let mut live_belts: Vec<Entity> = Vec::new();
-    for (entity, machine, state, transform) in &machines {
-        let items: &[crate::factory::BeltItem] = match state {
-            MachineState::Belt(belt) => &belt.items,
-            _ => continue,
+    if let Ok(m) = machines.get(remove.entity) {
+        let cell = chunk(m);
+        if let Some(index) = fx.cells.get_mut(&cell) {
+            index.remove(&remove.entity);
+            if index.is_empty() {
+                fx.cells.remove(&cell);
+            }
+        }
+    }
+    if let Some(rig) = fx.remove_rig(remove.entity) {
+        commands.entity(rig.root).try_despawn();
+    }
+}
+
+fn chunk_ready(add: On<Add, ChunkMesh>, chunks: Query<&ChunkMesh>, mut fx: ResMut<MachineFx>) {
+    if let Ok(c) = chunks.get(add.entity) {
+        let cell = (c.cx, c.cz);
+        if fx.cells.contains_key(&cell) {
+            fx.dirty.insert(cell);
+        }
+    }
+}
+
+fn forget_body(remove: On<Remove, Body>, bodies: Query<&Body>, mut fx: ResMut<MachineFx>) {
+    let Ok(body) = bodies.get(remove.entity) else {
+        return;
+    };
+    if fx
+        .rigs
+        .get(&body.owner)
+        .is_some_and(|rig| rig.root == remove.entity)
+    {
+        fx.remove_rig(body.owner);
+        // A remesh can drop just the parent bucket, without evicting the cell.
+        if fx.cells.contains_key(&body.cell) {
+            fx.dirty.insert(body.cell);
+        }
+    }
+}
+
+/// Chunk meshes have identity transforms and own their descendants. This
+/// handles evictions, warp, planet switches (including same-seed worlds) and
+/// shared ground-scene visibility without tagging children as InGame twice.
+fn parent(world: &GameWorld, (x, z): Cell) -> Option<Entity> {
+    let c = world.get_chunk(x, z)?;
+    c.mesh
+        .or(c.special_mesh)
+        .or(c.emissive_mesh)
+        .or(c.cutout_mesh)
+        .or(c.transparent_mesh)
+        .or(c.water_mesh)
+}
+
+fn mount(
+    commands: &mut Commands,
+    world: &GameWorld,
+    machines: &Query<&Machine>,
+    kit: &Kit,
+    fx: &mut MachineFx,
+    eye: Vec3,
+    pending: &mut Vec<Cell>,
+) -> bool {
+    pending.clear();
+    pending.extend(fx.dirty.drain());
+    pending.sort_unstable_by_key(|&(x, z)| {
+        let dx = x - crate::world::cf(eye.x);
+        let dz = z - crate::world::cf(eye.z);
+        dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz))
+    });
+    let mut spawned = 0;
+    for &cell in pending.iter() {
+        let Some(parent) = parent(world, cell) else {
+            continue;
         };
-        if machine.kind != MachineKind::Belt && machine.kind != MachineKind::Pump {
+        let Some(index) = fx.cells.get(&cell) else {
             continue;
-        }
-        let distance = transform.translation.distance(player.pos);
-        if distance > FX_RANGE {
-            continue;
-        }
-        live_belts.push(entity);
-        // Direction of travel comes from the machine orientation.
-        let direction = crate::factory::DIRS[machine.dir as usize % 4];
-        let forward = Vec3::new(direction.0 as f32, 0.0, direction.1 as f32);
-        let pool = fx.belt_visuals.entry(entity).or_default();
-        // Grow the pool.
-        while pool.len() < items.len().min(4) {
-            let icon = icons
-                .map
-                .get(&items[pool.len().min(items.len().saturating_sub(1))].item)
-                .cloned()
-                .unwrap_or_else(|| icons.fallback.clone());
-            let child = commands
-                .spawn((
-                    Mesh3d(icons.quad.clone()),
-                    MeshMaterial3d(icon),
-                    Transform::from_translation(transform.translation + Vec3::Y * 0.85)
-                        .with_scale(Vec3::splat(0.5)),
-                    BeltItemVisual {
-                        belt: entity,
-                        slot: pool.len(),
-                    },
-                    crate::InGame,
-                ))
-                .id();
-            pool.push(child);
-        }
-        // Position existing slots and hide extras.
-        for (slot, visual_entity) in pool.iter().enumerate() {
-            let Ok((visual, mut visual_transform, mut visibility)) =
-                visuals.get_mut(*visual_entity)
-            else {
+        };
+        for &owner in index {
+            if fx.rigs.contains_key(&owner) {
+                continue;
+            }
+            if spawned >= NEW_BODIES_PER_FRAME {
+                fx.dirty.insert(cell);
+                break;
+            }
+            let Ok(m) = machines.get(owner) else { continue };
+            let Some(model) = kit.models.get(&m.kind) else {
                 continue;
             };
-            let _ = visual;
-            if let Some(item) = items.get(slot) {
-                let t = item.t.clamp(0.0, 1.0);
-                visual_transform.translation =
-                    transform.translation + forward * (t - 0.5) * 0.92 + Vec3::Y * 0.82;
-                *visibility = Visibility::Visible;
-            } else {
-                *visibility = Visibility::Hidden;
+            if data::block_by_id(world.get(m.pos[0], m.pos[1], m.pos[2])).machine
+                != Some(m.kind.block_key())
+            {
+                continue;
+            }
+            let root = commands
+                .spawn((
+                    Mesh3d(model.distant.clone()),
+                    MeshMaterial3d(kit.casing.clone()),
+                    root_pose(m, model.height),
+                    Visibility::Inherited,
+                    Body { owner, cell },
+                    ChildOf(parent),
+                ))
+                .id();
+            fx.rigs.insert(
+                owner,
+                Rig {
+                    root,
+                    dir: m.dir,
+                    parts: None,
+                },
+            );
+            spawned += 1;
+        }
+    }
+    spawned > 0
+}
+
+fn trim_nearest(candidates: &mut Vec<(f32, Entity)>) {
+    let order = |a: &(f32, Entity), b: &(f32, Entity)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    if candidates.len() > DETAIL_LIMIT {
+        candidates.select_nth_unstable_by(DETAIL_LIMIT, order);
+        candidates.truncate(DETAIL_LIMIT);
+    }
+    candidates.sort_unstable_by(order);
+}
+
+fn select(
+    commands: &mut Commands,
+    machines: &Query<&Machine>,
+    kit: &Kit,
+    fx: &mut MachineFx,
+    eye: Vec3,
+    candidates: &mut Vec<(f32, Entity)>,
+) {
+    candidates.clear();
+    let radius = (DETAIL_RADIUS / CHUNK as f32).ceil() as i32;
+    let (cx, cz) = (crate::world::cf(eye.x), crate::world::cf(eye.z));
+    for x in cx - radius..=cx + radius {
+        for z in cz - radius..=cz + radius {
+            let Some(index) = fx.cells.get(&(x, z)) else {
+                continue;
+            };
+            for &entity in index {
+                let Ok(m) = machines.get(entity) else {
+                    continue;
+                };
+                let d = origin(m).distance_squared(eye);
+                if d <= DETAIL_RADIUS * DETAIL_RADIUS && fx.rigs.contains_key(&entity) {
+                    candidates.push((d, entity));
+                }
             }
         }
     }
-    // Recycle pools for belts that went away or are out of range.
-    let stale: Vec<Entity> = fx
-        .belt_visuals
-        .keys()
-        .copied()
-        .filter(|entity| !live_belts.contains(entity))
-        .collect();
-    for entity in stale {
-        if let Some(pool) = fx.belt_visuals.remove(&entity) {
-            for child in pool {
-                commands.entity(child).despawn();
+    trim_nearest(candidates);
+    for &owner in &fx.near {
+        if candidates.iter().any(|&(_, e)| e == owner) {
+            continue;
+        }
+        let Some(rig) = fx.rigs.get_mut(&owner) else {
+            continue;
+        };
+        let Ok(m) = machines.get(owner) else { continue };
+        let model = &kit.models[&m.kind];
+        commands
+            .entity(rig.root)
+            .insert(Mesh3d(model.distant.clone()));
+        if let Some(parts) = rig.parts.take() {
+            for part in [parts.drive, parts.lens]
+                .into_iter()
+                .chain(parts.cargo)
+                .flatten()
+            {
+                commands.entity(part).try_despawn();
             }
         }
+    }
+    fx.near.clear();
+    for &(_, owner) in candidates.iter() {
+        let Some(rig) = fx.rigs.get_mut(&owner) else {
+            continue;
+        };
+        let Ok(m) = machines.get(owner) else { continue };
+        let model = &kit.models[&m.kind];
+        if rig.dir != m.dir {
+            commands.entity(rig.root).insert(root_pose(m, model.height));
+            rig.dir = m.dir;
+        }
+        if rig.parts.is_none() {
+            commands
+                .entity(rig.root)
+                .insert(Mesh3d(model.shell.clone()));
+            let phase = (owner.index().index() % 97) as f32 * 0.137;
+            let mut part = |mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, transform| {
+                commands
+                    .spawn((
+                        Mesh3d(mesh.clone()),
+                        MeshMaterial3d(mat.clone()),
+                        transform,
+                        Visibility::Inherited,
+                        Detail,
+                        ChildOf(rig.root),
+                    ))
+                    .id()
+            };
+            let drive = model
+                .drive
+                .as_ref()
+                .map(|mesh| part(mesh, &kit.casing, models::drive_pose(m.kind, phase, 0.)));
+            let lens = model
+                .lens
+                .as_ref()
+                .map(|mesh| part(mesh, &kit.lenses[&Signal::Off], Transform::default()));
+            rig.parts = Some(Box::new(Parts {
+                drive,
+                lens,
+                phase,
+                ..default()
+            }));
+        }
+        fx.near.push(owner);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_models(
+    time: Res<Time>,
+    mut commands: Commands,
+    mode: Res<FlightMode>,
+    ship: Res<ShipState>,
+    player: Query<&Player>,
+    world: Res<GameWorld>,
+    machines: Query<&Machine>,
+    kit: Res<Kit>,
+    mut fx: ResMut<MachineFx>,
+    mut pending: Local<Vec<Cell>>,
+    mut candidates: Local<Vec<(f32, Entity)>>,
+) {
+    let was_visible = fx.visible;
+    fx.visible = mode.ground_scene();
+    fx.sample = false;
+    if !fx.visible {
+        return;
+    }
+    let eye = if mode.ship_cam() {
+        ship.pos
+    } else if let Ok(p) = player.single() {
+        p.pos
+    } else {
+        return;
+    };
+    let installed = !fx.dirty.is_empty()
+        && mount(
+            &mut commands,
+            &world,
+            &machines,
+            &kit,
+            &mut fx,
+            eye,
+            &mut pending,
+        );
+    fx.animate += time.delta_secs();
+    fx.refresh -= time.delta_secs();
+    if !was_visible || fx.refresh <= 0. || installed {
+        fx.sample = !was_visible || fx.refresh <= 0.;
+        if fx.sample {
+            fx.refresh = factory::TICK;
+        }
+        select(
+            &mut commands,
+            &machines,
+            &kit,
+            &mut fx,
+            eye,
+            &mut candidates,
+        );
+    }
+}
+
+type Details<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Transform,
+        &'static mut MeshMaterial3d<StandardMaterial>,
+        &'static mut Visibility,
+    ),
+    With<Detail>,
+>;
+
+/// The filter diverts nonmatching freight to its right. Splitters try three
+/// exits in sequence; show their current first choice, not a guessed transfer.
+fn cargo_pose(
+    kind: MachineKind,
+    state: &MachineState,
+    item: &factory::BeltItem,
+    height: f32,
+) -> Transform {
+    let t = item.t.clamp(0., 1.);
+    let exit = match state {
+        MachineState::Router(r) if kind == MachineKind::Filter => {
+            if r.filter.as_deref() == Some(item.item.as_str()) {
+                Vec3::X
+            } else {
+                Vec3::Z
+            }
+        }
+        MachineState::Router(r) => [-Vec3::Z, Vec3::X, Vec3::Z][r.route as usize % 3],
+        _ => Vec3::X,
+    };
+    let dir = if t < 0.5 { Vec3::X } else { exit };
+    Transform::from_translation(dir * ((t - 0.5) * 0.78) + Vec3::Y * (1. + 0.006 / height))
+        .with_scale(Vec3::splat(0.43))
+}
+
+fn cargo(
+    commands: &mut Commands,
+    details: &mut Details,
+    icons: &IconMaterials,
+    rig: &mut Rig,
+    m: &Machine,
+    state: &MachineState,
+    height: f32,
+) {
+    let items = match state {
+        MachineState::Belt(b) if matches!(m.kind, MachineKind::Belt | MachineKind::Pump) => {
+            &b.items
+        }
+        MachineState::Router(r) => &r.items,
+        _ => return,
+    };
+    let Some(parts) = &mut rig.parts else { return };
+    for (slot, entity) in parts.cargo.iter_mut().enumerate() {
+        let Some(item) = items.get(slot) else {
+            if let Some(e) = *entity
+                && let Ok((_, _, mut visible)) = details.get_mut(e)
+                && *visible != Visibility::Hidden
+            {
+                *visible = Visibility::Hidden;
+            }
+            continue;
+        };
+        let icon = icons.map.get(&item.item).unwrap_or(&icons.fallback);
+        let pose = cargo_pose(m.kind, state, item, height);
+        if let Some(e) = *entity {
+            if let Ok((mut transform, mut material, mut visible)) = details.get_mut(e) {
+                if *transform != pose {
+                    *transform = pose;
+                }
+                // Queue order can change while slot count stays constant.
+                if &material.0 != icon {
+                    material.0 = icon.clone();
+                }
+                if *visible != Visibility::Inherited {
+                    *visible = Visibility::Inherited;
+                }
+            }
+        } else {
+            *entity = Some(
+                commands
+                    .spawn((
+                        Mesh3d(icons.quad.clone()),
+                        MeshMaterial3d(icon.clone()),
+                        pose,
+                        Visibility::Inherited,
+                        Detail,
+                        ChildOf(rig.root),
+                    ))
+                    .id(),
+            );
+        }
+    }
+}
+
+fn animate(
+    mut commands: Commands,
+    mut fx: ResMut<MachineFx>,
+    kit: Res<Kit>,
+    icons: Res<IconMaterials>,
+    machines: Query<(&Machine, &MachineState)>,
+    mut details: Details,
+) {
+    let fx = &mut *fx;
+    if !fx.visible || (!fx.sample && fx.animate < 1. / 30.) {
+        return;
+    }
+    let dt = fx.animate.min(0.1);
+    fx.animate = 0.;
+    for &owner in &fx.near {
+        let Some(rig) = fx.rigs.get_mut(&owner) else {
+            continue;
+        };
+        let Ok((m, state)) = machines.get(owner) else {
+            continue;
+        };
+        let Some(parts) = &mut rig.parts else {
+            continue;
+        };
+        // Tank fill, routing, fuel and cooling change at simulation cadence;
+        // share the sample with particle and lighting assignment as well.
+        if fx.sample {
+            parts.status = activity(m, state);
+        }
+        let status = &parts.status;
+        if let Some(drive) = parts.drive
+            && let Ok((mut pose, _, _)) = details.get_mut(drive)
+        {
+            if status.working {
+                parts.phase += dt;
+            }
+            let next = models::drive_pose(m.kind, parts.phase, status.recoil);
+            if *pose != next {
+                *pose = next;
+            }
+        }
+        if !fx.sample {
+            continue;
+        }
+        if let Some(lens) = parts.lens
+            && let Ok((mut pose, mut material, _)) = details.get_mut(lens)
+        {
+            let next = &kit.lenses[&status.signal];
+            if &material.0 != next {
+                material.0 = next.clone();
+            }
+            if matches!(m.kind, MachineKind::Tank | MachineKind::Battery) {
+                let level = status.level.max(0.02);
+                if pose.scale.y != level || pose.translation.y != 0.23 {
+                    pose.scale.y = level;
+                    pose.translation.y = 0.23;
+                }
+            }
+        }
+        cargo(
+            &mut commands,
+            &mut details,
+            &icons,
+            rig,
+            m,
+            state,
+            kit.models[&m.kind].height,
+        );
+    }
+}
+
+fn reset(mut fx: ResMut<MachineFx>, mut lights: Query<&mut PointLight, With<MachineLight>>) {
+    *fx = MachineFx::default();
+    for mut light in &mut lights {
+        light.intensity = 0.;
     }
 }
 
@@ -395,76 +628,21 @@ pub struct MachineFxPlugin;
 impl Plugin for MachineFxPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MachineFx>()
-            .add_systems(Startup, setup_machine_fx)
+            .add_observer(track)
+            .add_observer(untrack)
+            .add_observer(chunk_ready)
+            .add_observer(forget_body)
+            .add_systems(Startup, setup)
             .add_systems(
                 Update,
-                (
-                    machine_particle_system,
-                    machine_light_system,
-                    belt_visual_system,
-                )
+                (sync_models, animate, signals::effects)
                     .chain()
-                    .in_set(crate::schedule::GameSet::LateFactory)
-                    .run_if(in_state(crate::schedule::GameState::Playing))
-                    .run_if(crate::schedule::ground_mode),
-            );
+                    .in_set(GameSet::LateSwitchSky)
+                    .run_if(in_state(GameState::Playing)),
+            )
+            .add_systems(OnExit(GameState::Playing), reset);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn glow_tracks_activity() {
-        let idle = MachineState::for_kind(MachineKind::Furnace);
-        assert!(machine_glow(MachineKind::Furnace, &idle).is_none());
-        let mut furnace = match MachineState::for_kind(MachineKind::Furnace) {
-            MachineState::Furnace(state) => state,
-            _ => unreachable!(),
-        };
-        furnace.on = true;
-        assert!(machine_glow(MachineKind::Furnace, &MachineState::Furnace(furnace)).is_some());
-    }
-
-    #[test]
-    fn solar_glints_and_reactor_glows() {
-        assert!(machine_glow(MachineKind::Solar, &MachineState::Plain).is_some());
-        let mut reactor = match MachineState::for_kind(MachineKind::Reactor) {
-            MachineState::Reactor(state) => state,
-            _ => unreachable!(),
-        };
-        reactor.fuel = 30.0;
-        assert!(machine_glow(MachineKind::Reactor, &MachineState::Reactor(reactor)).is_some());
-    }
-
-    #[test]
-    fn battery_brightness_scales_with_charge() {
-        let mut battery = match MachineState::for_kind(MachineKind::Battery) {
-            MachineState::Battery(state) => state,
-            _ => unreachable!(),
-        };
-        battery.charge = 10.0;
-        let low = machine_glow(MachineKind::Battery, &MachineState::Battery(battery))
-            .unwrap()
-            .1;
-        let mut battery = match MachineState::for_kind(MachineKind::Battery) {
-            MachineState::Battery(state) => state,
-            _ => unreachable!(),
-        };
-        battery.charge = crate::factory::BATTERY_CAPACITY;
-        let high = machine_glow(MachineKind::Battery, &MachineState::Battery(battery))
-            .unwrap()
-            .1;
-        assert!(high > low);
-    }
-
-    #[test]
-    fn belt_state_is_readable() {
-        let entries = match MachineState::for_kind(MachineKind::Belt) {
-            MachineState::Belt(belt) => belt,
-            _ => unreachable!(),
-        };
-        assert!(entries.items.is_empty());
-    }
-}
+mod tests;

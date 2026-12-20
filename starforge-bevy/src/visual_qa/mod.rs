@@ -14,6 +14,7 @@
 mod baseline;
 mod report;
 mod scene;
+pub(crate) mod tour;
 
 use std::path::{Path, PathBuf};
 
@@ -1343,7 +1344,7 @@ fn visual_qa_driver(
     mut camera: QaCameraQuery,
     mut player: Query<&mut Player>,
     mut day: ResMut<DayTime>,
-    meshes: Res<Assets<Mesh>>,
+    mut meshes: ResMut<Assets<Mesh>>,
     images: Res<Assets<Image>>,
     chunks: Query<Entity, With<ChunkMesh>>,
     adapter: Option<Res<RenderAdapterInfo>>,
@@ -1363,7 +1364,6 @@ fn visual_qa_driver(
         clouds,
         mut cloud_debug,
         npc_art,
-        mut npc_materials,
     ): (
         Res<VisualLifecycleDiagnostics>,
         Res<VisualDiagnostics>,
@@ -1378,7 +1378,6 @@ fn visual_qa_driver(
         Res<CloudDiagnostics>,
         ResMut<CloudDebug>,
         Res<crate::char::NpcArt>,
-        ResMut<Assets<StandardMaterial>>,
     ),
 ) {
     // B04 poses can override the day clock; other scenes keep the run-level
@@ -1421,7 +1420,7 @@ fn visual_qa_driver(
                         crate::char::spawn_humanoid(
                             &mut commands,
                             &npc_art,
-                            &mut npc_materials,
+                            &mut meshes,
                             &appearance,
                             Vec3::from_array(*pos),
                             *yaw,

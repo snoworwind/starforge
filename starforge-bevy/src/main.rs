@@ -20,10 +20,17 @@ mod factory;
 mod feedback;
 mod frontier;
 mod frontier_ui;
+mod horizon_bridge;
+mod horizon_gameplay;
+mod horizon_hud;
+mod horizon_ops;
+mod horizon_rpg;
+mod horizon_security;
 mod inventory;
 mod lod;
 mod machine_fx;
 mod materials;
+mod menu;
 mod minimap;
 mod music;
 mod network;
@@ -55,8 +62,7 @@ mod world;
 
 use bevy::light::atmosphere::ScatteringMedium;
 use bevy::prelude::*;
-use bevy::window::CursorOptions;
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::EguiContexts;
 use materials::TerrainMaterials;
 use player::{Beam, Player};
 pub use schedule::{
@@ -111,8 +117,7 @@ struct LoadingState {
     techs: Vec<String>,
     spawn: Vec3,
     mats: Option<TerrainMaterials>,
-    done: bool,
-    start_t: f32,
+    appearance: save::Appearance,
 }
 
 #[derive(Resource)]
@@ -142,12 +147,12 @@ fn smoke_exit(
         f.frames += 1;
         // Exercise every guild page inside the real egui/render schedule.
         // Optional captures are useful for visual review without UI automation.
-        if [20, 40, 60, 80].contains(&f.frames) {
+        if [20, 40, 60, 80, 100].contains(&f.frames) {
             ui_state.panel = ui::Panel::Frontier;
             ui_state.frontier_tab = ((f.frames - 20) / 20) as usize;
             println!("SMOKE_FRONTIER tab={}", ui_state.frontier_tab);
         }
-        if [30, 50, 70, 90].contains(&f.frames)
+        if [30, 50, 70, 90, 110].contains(&f.frames)
             && let Ok(dir) = std::env::var("STARFORGE_SMOKE_CAPTURE")
         {
             use bevy::render::view::screenshot::{Screenshot, save_to_disk};
@@ -157,7 +162,7 @@ fn smoke_exit(
                 .spawn(Screenshot::primary_window())
                 .observe(save_to_disk(path));
         }
-        if f.frames == 100 {
+        if f.frames == 118 {
             ui_state.close_panel();
         }
         // 自测第二阶段：120 帧后切换到太空，验证太空场景/飞行/相机管线。
@@ -225,575 +230,37 @@ fn main() {
     app::run();
 }
 
-// ---------- Menu ----------
-
-#[derive(Default, PartialEq)]
-enum MenuScreen {
-    #[default]
-    Title,
-    NewWorld,
-    CharCreate,
-    LoadWorld,
-}
-
-#[derive(Resource, Default)]
-struct MenuState {
-    screen: MenuScreen,
-    world_name: String,
-    char_name: String,
-    seed_text: String,
-    biome_idx: usize,
-    difficulty: u8,
-    creative: bool,
-    error: Option<String>,
-    appearance: Option<save::Appearance>,
-}
-
-fn menu_system(
-    mut contexts: EguiContexts,
-    mut menu: Local<MenuState>,
-    mut commands: Commands,
-    mut next: ResMut<NextState<GameState>>,
-    settings: Res<save::Settings>,
-) {
-    let Ok(ctx) = contexts.ctx_mut() else { return };
-    if !ui::egui_fonts_ready(ctx) {
-        return;
-    }
-    let mut root = egui::Ui::new(
-        ctx.clone(),
-        "root_panel".into(),
-        egui::UiBuilder::new()
-            .layer_id(egui::LayerId::background())
-            .max_rect(ctx.viewport_rect()),
-    );
-    let panel =
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT));
-    panel.show(&mut root, |ui| {
-        paint_menu_backdrop(ui, menu.screen != MenuScreen::Title);
-        match menu.screen {
-            MenuScreen::Title => {
-                let left_margin = (ui.available_width() * 0.10).clamp(32.0, 150.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(left_margin);
-                    ui.vertical(|ui| {
-                        ui.set_width(380.0);
-                        ui.add_space((ui.available_height() * 0.16).clamp(55.0, 130.0));
-                        ui.label(
-                            egui::RichText::new("探索  /  建造  /  远航")
-                                .size(14.0)
-                                .color(egui::Color32::from_rgb(0x8b, 0xc4, 0xd0)),
-                        );
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new("STARFORGE")
-                                .size(62.0)
-                                .strong()
-                                .color(egui::Color32::from_rgb(0xd8, 0xfa, 0xff)),
-                        );
-                        ui.label(
-                            egui::RichText::new("星穹熔炉 · 体素星际工厂")
-                                .size(21.0)
-                                .color(egui::Color32::from_rgb(0x9e, 0xd0, 0xd8)),
-                        );
-                        ui.add_space(12.0);
-                        ui.label(
-                            egui::RichText::new("在陌生星球点亮第一座工厂")
-                                .size(15.0)
-                                .color(egui::Color32::from_rgb(0x9a, 0xa9, 0xb9)),
-                        );
-                        ui.add_space(48.0);
-                        let r_new = ui.add_sized(
-                            [300.0, 48.0],
-                            egui::Button::new(egui::RichText::new("开始新世界  →").size(18.0))
-                                .fill(egui::Color32::from_rgb(0x13, 0x8e, 0xa3))
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    egui::Color32::from_rgb(0x5a, 0xdf, 0xea),
-                                )),
-                        );
-                        if r_new.clicked() {
-                            menu.screen = MenuScreen::NewWorld;
-                            menu.world_name = random_planet_name();
-                            menu.char_name = "探险家".into();
-                            menu.seed_text = format!("{}", rand_seed());
-                            menu.biome_idx = 0;
-                            menu.difficulty = 1;
-                            menu.creative = false;
-                            menu.error = None;
-                        }
-                        ui.add_space(7.0);
-                        if ui
-                            .add_sized(
-                                [300.0, 45.0],
-                                egui::Button::new(
-                                    egui::RichText::new("继续旅程  /  读取世界").size(16.0),
-                                )
-                                .fill(egui::Color32::from_rgb(0x18, 0x2b, 0x3b))
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    egui::Color32::from_rgb(0x38, 0x65, 0x75),
-                                )),
-                            )
-                            .clicked()
-                        {
-                            menu.screen = MenuScreen::LoadWorld;
-                        }
-                        ui.add_space(22.0);
-                        if ui
-                            .add_sized([300.0, 36.0], egui::Button::new("退出游戏"))
-                            .clicked()
-                        {
-                            std::process::exit(0);
-                        }
-                        ui.add_space(16.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "视距 {} 区块   ·   {}渲染",
-                                settings.view_dist,
-                                if settings.pixelated {
-                                    "像素"
-                                } else {
-                                    "现代"
-                                }
-                            ))
-                            .size(12.0)
-                            .color(egui::Color32::from_rgb(0x72, 0x8a, 0x99)),
-                        );
-                    });
-                });
-            }
-            MenuScreen::NewWorld => {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(40.0);
-                    ui.label(egui::RichText::new("创建新世界").size(28.0).strong());
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        ui.label("世界名");
-                        ui.text_edit_singleline(&mut menu.world_name);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("角色名");
-                        ui.text_edit_singleline(&mut menu.char_name);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("种子");
-                        ui.text_edit_singleline(&mut menu.seed_text);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("星球生态");
-                        egui::ComboBox::from_id_salt("biome")
-                            .selected_text(data::BIOMES[menu.biome_idx].name)
-                            .show_ui(ui, |ui| {
-                                for (i, b) in data::BIOMES.iter().enumerate() {
-                                    let label = format!(
-                                        "{}  {}",
-                                        b.name,
-                                        if b.haz.is_some() { b.haz_name } else { "·" }
-                                    );
-                                    ui.selectable_value(&mut menu.biome_idx, i, label);
-                                }
-                            });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("难度");
-                        for (i, d) in [
-                            data::Difficulty::Easy,
-                            data::Difficulty::Normal,
-                            data::Difficulty::Hard,
-                        ]
-                        .iter()
-                        .enumerate()
-                        {
-                            if ui
-                                .selectable_label(
-                                    menu.difficulty == i as u8 && !menu.creative,
-                                    d.label(),
-                                )
-                                .clicked()
-                            {
-                                menu.difficulty = i as u8;
-                                menu.creative = false;
-                            }
-                        }
-                        if ui
-                            .selectable_label(menu.creative, data::Difficulty::Creative.label())
-                            .clicked()
-                        {
-                            menu.creative = true;
-                        }
-                    });
-                    if let Some(e) = &menu.error {
-                        ui.label(egui::RichText::new(e.clone()).color(egui::Color32::RED));
-                    }
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("◀ 返回").clicked() {
-                            menu.screen = MenuScreen::Title;
-                        }
-                        if ui.button("▶ 下一步").clicked() {
-                            if menu.world_name.trim().is_empty() {
-                                menu.error = Some("世界名不能为空".into());
-                            } else {
-                                let seed: u32 = menu
-                                    .seed_text
-                                    .trim()
-                                    .parse()
-                                    .unwrap_or_else(|_| rand_seed());
-                                let _ = seed;
-                                menu.error = None;
-                                menu.screen = MenuScreen::CharCreate;
-                                if menu.appearance.is_none() {
-                                    menu.appearance = Some(save::Appearance::random(rand_seed()));
-                                }
-                            }
-                        }
-                    });
-                });
-            }
-            MenuScreen::CharCreate => {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(24.0);
-                    ui.label(egui::RichText::new("创建角色").size(26.0).strong());
-                    ui.add_space(10.0);
-                    let mut app = menu
-                        .appearance
-                        .clone()
-                        .unwrap_or_else(|| save::Appearance::random(rand_seed()));
-                    let mut name = menu.char_name.clone();
-                    ui.horizontal(|ui| {
-                        ui.label("角色名");
-                        ui.text_edit_singleline(&mut name);
-                    });
-                    ui.add_space(8.0);
-                    // 外观编辑
-                    let opts_skin = [
-                        "#e8c49a", "#d8b48a", "#c89878", "#8d5a3c", "#6b4630", "#f0d8b8",
-                        "#b98e6a", "#e8d0b0",
-                    ];
-                    let opts_hair = [
-                        "#4a3018", "#2e2620", "#5a4632", "#7a5a8a", "#a86a3a", "#d8c8a8",
-                        "#c23a3a", "#1e2e4a",
-                    ];
-                    let opts_suit = [
-                        "#4a5a6e", "#3fa8c9", "#5a3e3e", "#6e6a2a", "#3e5a6e", "#4a4258",
-                        "#5a6a3a", "#7a3a2a",
-                    ];
-                    let opts_trim = [
-                        "#35e0e8", "#ffb347", "#ff6a5e", "#b58aff", "#7dff8a", "#ffd94d",
-                        "#f0f0f0", "#35b0ff",
-                    ];
-                    let opts_pants = [
-                        "#33404c", "#4a3c2e", "#2e3a44", "#3a3248", "#3e3a2e", "#443430",
-                    ];
-                    let opts_boots = [
-                        "#1e262e", "#2e2620", "#26221a", "#241e2e", "#2a221e", "#33261a",
-                    ];
-                    let opts_visor = [
-                        "#ffb347", "#35e0e8", "#ff6a5e", "#b58aff", "#7dff8a", "#f0f0f0",
-                    ];
-                    let styles = ["none", "short", "long", "pony", "mohawk", "bun"];
-                    egui::Grid::new("char_edit")
-                        .num_columns(2)
-                        .spacing([8.0, 4.0])
-                        .show(ui, |ui| {
-                            swatch_row(ui, "肤色", &opts_skin, &mut app.skin);
-                            ui.end_row();
-                            ui.label("发型");
-                            egui::ComboBox::from_id_salt("hair_style")
-                                .selected_text(save::Appearance::style_label(&app.hair_style))
-                                .show_ui(ui, |ui| {
-                                    for s in styles {
-                                        ui.selectable_value(
-                                            &mut app.hair_style,
-                                            s.to_string(),
-                                            save::Appearance::style_label(s),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-                            swatch_row(ui, "发色", &opts_hair, &mut app.hair);
-                            ui.end_row();
-                            swatch_row(ui, "制服", &opts_suit, &mut app.suit);
-                            ui.end_row();
-                            swatch_row(ui, "饰条", &opts_trim, &mut app.trim);
-                            ui.end_row();
-                            swatch_row(ui, "裤装", &opts_pants, &mut app.pants);
-                            ui.end_row();
-                            swatch_row(ui, "靴子", &opts_boots, &mut app.boots);
-                            ui.end_row();
-                            swatch_row(ui, "目镜", &opts_visor, &mut app.visor);
-                            ui.end_row();
-                            ui.label("头盔");
-                            ui.checkbox(&mut app.helmet, "开启");
-                            ui.end_row();
-                        });
-                    ui.add_space(8.0);
-                    let mut go = false;
-                    let mut back = false;
-                    ui.horizontal(|ui| {
-                        if ui.button("🎲 随机外观").clicked() {
-                            app = save::Appearance::random(rand_seed());
-                        }
-                        if ui.button("◀ 返回").clicked() {
-                            back = true;
-                        }
-                        if ui.button("▶ 出发！").clicked() {
-                            go = true;
-                        }
-                    });
-                    menu.char_name = name;
-                    menu.appearance = Some(app.clone());
-                    if back {
-                        menu.screen = MenuScreen::NewWorld;
-                    }
-                    if go {
-                        let seed: u32 = menu
-                            .seed_text
-                            .trim()
-                            .parse()
-                            .unwrap_or_else(|_| rand_seed());
-                        let difficulty = if menu.creative {
-                            data::Difficulty::Creative
-                        } else {
-                            [
-                                data::Difficulty::Easy,
-                                data::Difficulty::Normal,
-                                data::Difficulty::Hard,
-                            ][menu.difficulty as usize]
-                        };
-                        commands.insert_resource(WorldRequest {
-                            world_name: menu.world_name.trim().to_string(),
-                            char_name: if menu.char_name.trim().is_empty() {
-                                "旅行者".to_string()
-                            } else {
-                                menu.char_name.trim().to_string()
-                            },
-                            seed,
-                            biome: data::BIOMES[menu.biome_idx].key.to_string(),
-                            difficulty,
-                            load: false,
-                            appearance: app.clone(),
-                        });
-                        next.set(GameState::Loading);
-                    }
-                });
-            }
-            MenuScreen::LoadWorld => {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(40.0);
-                    ui.label(egui::RichText::new("读取世界").size(28.0).strong());
-                    ui.add_space(16.0);
-                    let worlds = save::world_summaries();
-                    if worlds.is_empty() {
-                        ui.label("（暂无存档）");
-                    }
-                    for (name, seed, biome) in worlds {
-                        let biome_name = data::biome_by_key(&biome).name;
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{name}  ·  种子 {seed}  ·  {biome_name}"));
-                            if ui.button("进入").clicked() {
-                                commands.insert_resource(WorldRequest {
-                                    world_name: name.clone(),
-                                    char_name: "探险家".into(),
-                                    seed,
-                                    biome: biome.clone(),
-                                    difficulty: data::Difficulty::Normal,
-                                    load: true,
-                                    appearance: save::Appearance::random(rand_seed()),
-                                });
-                                next.set(GameState::Loading);
-                            }
-                        });
-                    }
-                    ui.add_space(16.0);
-                    if ui.button("◀ 返回").clicked() {
-                        menu.screen = MenuScreen::Title;
-                    }
-                });
-            }
-        }
-    });
-}
-
-fn paint_menu_backdrop(ui: &egui::Ui, show_form_panel: bool) {
-    let rect = ui.max_rect();
-    let painter = ui.painter();
-    let bands = 32;
-    for i in 0..bands {
-        let t = i as f32 / bands as f32;
-        let y0 = rect.top() + rect.height() * t;
-        let y1 = rect.top() + rect.height() * (i + 1) as f32 / bands as f32 + 1.0;
-        painter.rect_filled(
-            egui::Rect::from_min_max(egui::pos2(rect.left(), y0), egui::pos2(rect.right(), y1)),
-            0.0,
-            egui::Color32::from_rgb(
-                (9.0 + t * 5.0) as u8,
-                (22.0 + t * 13.0) as u8,
-                (38.0 + t * 18.0) as u8,
-            ),
-        );
-    }
-
-    // A sparse, fixed star field keeps the menu still and readable.
-    let mut seed = 0x73ad_5e21u32;
-    for _ in 0..110 {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let x = rect.left() + (seed as f32 / u32::MAX as f32) * rect.width();
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let y = rect.top() + (seed as f32 / u32::MAX as f32) * rect.height();
-        painter.circle_filled(
-            egui::pos2(x, y),
-            if seed & 7 == 0 { 1.3 } else { 0.7 },
-            egui::Color32::from_rgba_unmultiplied(167, 219, 235, 80),
-        );
-    }
-
-    let planet_radius = (rect.width() * 0.19).clamp(120.0, 260.0);
-    let planet = egui::pos2(rect.right() - planet_radius * 1.04, rect.center().y + 35.0);
-    for i in (0..5).rev() {
-        painter.circle_filled(
-            planet,
-            planet_radius + 18.0 + i as f32 * 16.0,
-            egui::Color32::from_rgba_unmultiplied(39, 147, 177, 7),
-        );
-    }
-    let ring: Vec<egui::Pos2> = (0..=96)
-        .map(|i| {
-            let a = i as f32 / 96.0 * std::f32::consts::TAU;
-            let x = a.cos() * planet_radius * 1.48;
-            let y = a.sin() * planet_radius * 0.47;
-            egui::pos2(planet.x + x + y * 0.28, planet.y + y - x * 0.16)
-        })
-        .collect();
-    painter.add(egui::Shape::line(
-        ring.clone(),
-        egui::Stroke::new(
-            1.4,
-            egui::Color32::from_rgba_unmultiplied(143, 213, 222, 118),
-        ),
-    ));
-    painter.circle_filled(planet, planet_radius, egui::Color32::from_rgb(19, 61, 76));
-    painter.circle_stroke(
-        planet,
-        planet_radius,
-        egui::Stroke::new(2.0, egui::Color32::from_rgb(83, 184, 196)),
-    );
-    for (offset, alpha) in [(-0.42, 22), (-0.12, 30), (0.24, 18), (0.55, 24)] {
-        let y = planet.y + planet_radius * offset;
-        let half = (planet_radius * planet_radius - (y - planet.y).powi(2)).sqrt();
-        painter.line_segment(
-            [
-                egui::pos2(planet.x - half, y),
-                egui::pos2(planet.x + half, y),
-            ],
-            egui::Stroke::new(
-                12.0,
-                egui::Color32::from_rgba_unmultiplied(84, 177, 177, alpha),
-            ),
-        );
-    }
-    painter.add(egui::Shape::line(
-        ring[..=48].to_vec(),
-        egui::Stroke::new(
-            1.4,
-            egui::Color32::from_rgba_unmultiplied(173, 238, 244, 190),
-        ),
-    ));
-
-    if show_form_panel {
-        let size = egui::vec2(
-            700.0_f32.min(rect.width() - 32.0),
-            660.0_f32.min(rect.height() - 24.0),
-        );
-        painter.rect_filled(
-            egui::Rect::from_center_size(rect.center(), size),
-            egui::CornerRadius::same(12),
-            egui::Color32::from_rgba_unmultiplied(8, 17, 27, 225),
-        );
-    }
-}
-
-fn swatch_row(ui: &mut egui::Ui, label: &str, opts: &[&str], current: &mut String) {
-    ui.label(label);
-    ui.horizontal(|ui| {
-        for c in opts {
-            let selected = current == c;
-            let col = hex_to_egui(c);
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(3), col);
-            if selected {
-                ui.painter().rect_stroke(
-                    rect,
-                    egui::CornerRadius::same(3),
-                    egui::Stroke::new(2.0, egui::Color32::WHITE),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            if resp.clicked() {
-                *current = (*c).to_string();
-            }
-        }
-    });
-}
-
-fn hex_to_egui(hex: &str) -> egui::Color32 {
-    let h = hex.trim_start_matches('#');
-    let v = u32::from_str_radix(h, 16).unwrap_or(0x888888);
-    egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
-}
-
-fn rand_seed() -> u32 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u32)
-        .unwrap_or(7777)
-}
-
-fn random_planet_name() -> String {
-    let mut rng = rng::Rng::new(rand_seed());
-    let name = data::PLANET_NAME_POOL[rng.range(data::PLANET_NAME_POOL.len())];
-    let suffix = data::GALAXY_SUFFIX[rng.range(data::GALAXY_SUFFIX.len())];
-    format!("{name}{suffix}")
-}
-
 // ---------- Loading ----------
 
 fn on_enter_loading(
     mut commands: Commands,
     request: Option<Res<WorldRequest>>,
     settings: Res<save::Settings>,
+    mut next: ResMut<NextState<GameState>>,
 ) {
-    let Some(req) = request else { return };
-    let mut world = World::new(req.seed, &req.biome, settings.view_dist);
-    let mut world_data: Option<save::WorldData> = None;
-    let char_data = if req.load {
-        if let Some(wd) = save::load_world(&req.world_name) {
-            world.saved_mods = wd.mods.clone();
-            world_data = Some(wd.clone());
-            let direct = save::load_char(&req.char_name);
-            if direct.is_some() {
-                direct
-            } else {
-                let mut found = None;
-                for c in save::list_chars() {
-                    if let Some(cd) = save::load_char(&c)
-                        && cd.world.as_deref() == Some(req.world_name.as_str())
-                    {
-                        found = Some(cd);
-                        break;
-                    }
-                }
-                found
-            }
-        } else {
-            None
-        }
-    } else {
-        None
+    let Some(req) = request else {
+        next.set(GameState::Menu);
+        return;
     };
+    let (mut world_data, char_name, char_data) = if req.load {
+        let Some(saved) = save::load_world(&req.world_name) else {
+            // Never turn a failed read into a fresh, overwritable world.
+            commands.insert_resource(menu::LoadError(req.world_name.clone()));
+            next.set(GameState::Menu);
+            return;
+        };
+        let (name, character) = save::character_for_world(&req.world_name);
+        (Some(saved), name, character)
+    } else {
+        (None, req.char_name.clone(), None)
+    };
+    let mut world = match &world_data {
+        Some(wd) => World::new(wd.seed, &wd.biome, settings.view_dist),
+        None => World::new(req.seed, &req.biome, settings.view_dist),
+    };
+    if let Some(wd) = &mut world_data {
+        world.saved_mods = std::mem::take(&mut wd.mods);
+    }
     let techs = char_data
         .as_ref()
         .map(|c| c.techs.clone())
@@ -808,7 +275,7 @@ fn on_enter_loading(
         .filter(|_| !in_space)
         .and_then(|c| safe_player_position(c.pos));
     let anchor = saved_position
-        .map(|pos| (pos.x as i32, pos.z as i32))
+        .map(|pos| (pos.x.floor() as i32, pos.z.floor() as i32))
         .unwrap_or((96, 96));
     let anchor_cx = world::cf(anchor.0 as f32);
     let anchor_cz = world::cf(anchor.1 as f32);
@@ -821,19 +288,20 @@ fn on_enter_loading(
     commands.insert_resource(LoadingState {
         world,
         world_name: req.world_name.clone(),
-        char_name: req.char_name.clone(),
+        char_name,
         difficulty: req.difficulty,
         char_data,
         world_data,
         techs,
         spawn,
         mats: None,
-        done: false,
-        start_t: 0.0,
+        appearance: req.appearance.clone(),
     });
 }
 
-fn on_exit_loading(mut commands: Commands) {
+fn on_exit_loading(mut commands: Commands, mut artwork: ResMut<menu::Artwork>) {
+    // Drop the full-screen texture once the landing screen goes away.
+    *artwork = default();
     commands.remove_resource::<LoadingState>();
     commands.remove_resource::<WorldRequest>();
 }
@@ -848,71 +316,63 @@ fn loading_system(
     mut images: ResMut<Assets<Image>>,
     mut scattering_mediums: ResMut<Assets<ScatteringMedium>>,
     atlas: Res<AtlasRes>,
-    asset_server: Res<AssetServer>,
+    mut ship_library: ResMut<space::ShipLibrary>,
     mut contexts: EguiContexts,
     mut next: ResMut<NextState<GameState>>,
-    time: Res<Time>,
+    mut artwork: ResMut<menu::Artwork>,
+    qa: Option<Res<visual_qa::VisualQaConfig>>,
 ) {
     let Some(mut ls) = loading else { return };
-    ls.start_t += time.delta_secs();
     // build terrain materials once
     if ls.mats.is_none() {
-        let mats = TerrainMaterials::build(
-            &mut stdmats,
-            &mut curved_mats,
-            &mut images,
-            &atlas.atlas,
-            ls.world.biome().water_tint,
-        );
+        let mats =
+            TerrainMaterials::build(&mut stdmats, &mut curved_mats, &mut images, &atlas.atlas);
         commands.insert_resource(mats.clone());
         ls.mats = Some(mats);
     }
     let Some(mats) = ls.mats.clone() else { return };
-    let mut done = false;
-    for _ in 0..8 {
-        let pcx = world::cf(ls.spawn.x);
-        let pcz = world::cf(ls.spawn.z);
-        done = world::stream_world_step(
-            &mut ls.world,
-            pcx,
-            pcz,
-            &mut commands,
-            &mut meshes,
-            &atlas.atlas,
-            &mats,
-            64,
-            32,
-        );
-        if done {
-            break;
-        }
-    }
-    let Ok(ctx) = contexts.ctx_mut() else { return };
-    if !ui::egui_fonts_ready(ctx) {
-        return;
-    }
-    let mut root = egui::Ui::new(
-        ctx.clone(),
-        "root_panel".into(),
-        egui::UiBuilder::new()
-            .layer_id(egui::LayerId::background())
-            .max_rect(ctx.viewport_rect()),
+    // Prepare terrain underfoot first, leaving the outer rings to the regular
+    // async streamer. QA still primes its full comparison area deterministically.
+    let radius = if qa.is_some() {
+        ls.world.view_dist
+    } else {
+        ls.world.view_dist.min(5)
+    };
+    let total = (radius * 2 + 1).pow(2) as usize;
+    let pcx = world::cf(ls.spawn.x);
+    let pcz = world::cf(ls.spawn.z);
+    let ready = world::stream_world_step(
+        &mut ls.world,
+        pcx,
+        pcz,
+        &mut commands,
+        &mut meshes,
+        &atlas.atlas,
+        &mats,
+        radius,
+        12,
+        6,
     );
-    egui::CentralPanel::default().show(&mut root, |ui| {
-        ui.vertical_centered(|ui| {
-            ui.add_space(300.0);
-            ui.label(egui::RichText::new("正在生成星球地形…").size(22.0));
-            ui.add(egui::ProgressBar::new((ls.start_t / 1.5).clamp(0.0, 1.0)).desired_width(300.0));
-        });
-    });
-    if done || ls.start_t > 8.0 {
+    if let Ok(ctx) = contexts.ctx_mut()
+        && ui::egui_fonts_ready(ctx)
+    {
+        menu::loading_screen(
+            ctx,
+            &mut artwork,
+            &ls.world_name,
+            ls.world.biome().name,
+            ready,
+            total,
+        );
+    }
+    if ready == total {
         let spawn = ls.spawn;
         let difficulty = ls.difficulty;
         let char_data = ls.char_data.take();
         let world_data = ls.world_data.take();
-        let techs = ls.techs.clone();
-        let world_name = ls.world_name.clone();
-        let char_name = ls.char_name.clone();
+        let techs = std::mem::take(&mut ls.techs);
+        let world_name = std::mem::take(&mut ls.world_name);
+        let char_name = std::mem::take(&mut ls.char_name);
         let seed = ls.world.seed;
         let biome = ls.world.biome().key;
         let view_dist = ls.world.view_dist;
@@ -922,10 +382,11 @@ fn loading_system(
             &mut meshes,
             &mut stdmats,
             &mut scattering_mediums,
-            &asset_server,
+            &mut ship_library,
             world,
             spawn,
             difficulty,
+            ls.appearance.clone(),
             char_data,
             world_data,
             techs,
@@ -942,12 +403,13 @@ fn spawn_scene(
     meshes: &mut Assets<Mesh>,
     stdmats: &mut Assets<StandardMaterial>,
     scattering_mediums: &mut Assets<ScatteringMedium>,
-    asset_server: &AssetServer,
-    world: World,
+    ship_library: &mut space::ShipLibrary,
+    mut world: World,
     spawn: Vec3,
     difficulty: data::Difficulty,
+    appearance: save::Appearance,
     char_data: Option<save::CharData>,
-    world_data: Option<save::WorldData>,
+    mut world_data: Option<save::WorldData>,
     techs: Vec<String>,
     world_name: String,
     char_name: String,
@@ -997,33 +459,13 @@ fn spawn_scene(
 
     // Spawn default logical state for machine blocks not represented in old
     // or partially recovered saves.
-    let machine_cells: Vec<([i32; 3], u8)> = world
-        .chunks
-        .values()
-        .flat_map(|c| {
-            c.data
-                .iter()
-                .enumerate()
-                .filter(|(_, id)| factory::MACHINE_BLOCK_IDS.contains(*id))
-                .map(|(i, &id)| {
-                    (
-                        [
-                            c.cx * 16 + (i % 16) as i32,
-                            (i / 256) as i32,
-                            c.cz * 16 + ((i / 16) % 16) as i32,
-                        ],
-                        id,
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    for (cell, id) in machine_cells {
-        if restored_machine_positions.contains(&cell) {
-            continue;
+    for chunk in world.chunks.values_mut() {
+        for (pos, key) in chunk.machines() {
+            if !restored_machine_positions.contains(&pos) {
+                factory::spawn_machine(commands, pos, key, 0);
+            }
         }
-        let key = data::block_by_id(id).key;
-        factory::spawn_machine(commands, cell, key, 0);
+        chunk.machine_scan = false;
     }
     let day_t = world_data.as_ref().map(|saved| saved.day_t).unwrap_or(0.30);
     commands.insert_resource(daynight::DayTime(day_t));
@@ -1048,11 +490,10 @@ fn spawn_scene(
     });
     let mut p = Player::new(saved_difficulty.unwrap_or(difficulty));
     p.pos = spawn;
-    let appearance = char_data
+    p.appearance = char_data
         .as_ref()
         .map(|c| c.appearance.clone())
-        .unwrap_or_default();
-    p.appearance = appearance.clone();
+        .unwrap_or(appearance);
     let mut quests = quests::Quests::default();
     let mut game: SpaceGame;
     let mut start_mode = FlightMode::Planet;
@@ -1133,8 +574,6 @@ fn spawn_scene(
         // 地图标记 / 跃迁锁定 / 跨星系档案 / 放置计数（JS mapMarks/warpLock/galaxyArchives/placedCount）
         game.marks = wd.marks.clone();
         game.warp_lock = wd.warp_lock.clone();
-        game.visited = wd.visited.clone();
-        game.archives = wd.archives.clone();
         quests.placed = wd.placed.clone();
         quests.side = wd.side_quest.clone();
         quests.frontier = wd.frontier.clone();
@@ -1221,6 +660,11 @@ fn spawn_scene(
         game.current_planet as i32
     };
 
+    // The legacy owner check above must inspect the archives before moving them.
+    if let Some(wd) = &mut world_data {
+        game.visited = std::mem::take(&mut wd.visited);
+        game.archives = std::mem::take(&mut wd.archives);
+    }
     // 初始飞船
     let active_flight = matches!(
         start_mode,
@@ -1252,11 +696,11 @@ fn spawn_scene(
     } else {
         p.pos
     };
-    let (ship_ent, flames, ship_spawn_pos) = space::spawn_initial_ship(
+    let (ship_ent, ship_spawn_pos) = space::spawn_initial_ship(
         commands,
         meshes,
         stdmats,
-        asset_server,
+        ship_library,
         &world,
         ship_anchor,
         &ship_data,
@@ -1278,7 +722,6 @@ fn spawn_scene(
     commands.insert_resource(world);
     commands.insert_resource(ShipAsset {
         entity: Some(ship_ent),
-        flames,
         data: ship_data.clone(),
     });
     p.toast("欢迎来到星穹熔炉 · W A S D 移动 · Tab 背包");
@@ -1374,88 +817,9 @@ fn load_galaxy(wd: &Option<save::WorldData>) -> data::Galaxy {
     }
 }
 
-// ---------- Playing lifecycle ----------
-
-fn on_enter_playing(mut windows: Query<&mut CursorOptions, With<bevy::window::PrimaryWindow>>) {
-    for mut opts in &mut windows {
-        opts.grab_mode = bevy::window::CursorGrabMode::Locked;
-        opts.visible = false;
-    }
-}
-
-/// 返回主菜单时释放鼠标（否则菜单里光标不可见/被锁）。
-fn on_exit_playing(mut windows: Query<&mut CursorOptions, With<bevy::window::PrimaryWindow>>) {
-    for mut opts in &mut windows {
-        opts.grab_mode = bevy::window::CursorGrabMode::None;
-        opts.visible = true;
-    }
-}
-
-fn beam_system(
-    mut q: Query<(&mut Transform, &mut Visibility), With<Beam>>,
-    player: Query<&Player>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    world: Res<World>,
-    ui: Res<UiState>,
-) {
-    for (mut tf, mut vis) in &mut q {
-        let Ok(p) = player.single() else {
-            *vis = Visibility::Hidden;
-            continue;
-        };
-        let firing = p.hot_idx == -1 && mouse.pressed(MouseButton::Left) && !ui.locked() && !p.dead;
-        if !firing {
-            *vis = Visibility::Hidden;
-            continue;
-        }
-        let origin = p.eye();
-        let dir = p.look_dir();
-        let dist = world
-            .raycast(origin, dir, 22.0)
-            .map(|(_, _, d)| d)
-            .unwrap_or(22.0)
-            .max(0.3);
-        let mid = origin + dir * (dist * 0.5);
-        tf.translation = mid;
-        tf.rotation = Quat::from_rotation_arc(Vec3::Z, dir);
-        tf.scale = Vec3::new(1.0, 1.0, dist);
-        *vis = Visibility::Visible;
-    }
-}
-
-fn prompt_system(
-    mut ui_state: ResMut<UiState>,
-    player: Query<&Player>,
-    world: Res<World>,
-    machines: Query<&factory::Machine>,
-    game: Res<SpaceGame>,
-) {
-    if ui_state.locked() {
-        ui_state.prompt = None;
-        return;
-    }
-    let Ok(p) = player.single() else {
-        ui_state.prompt = None;
-        return;
-    };
-    // 飞船优先（与登船判定半径一致：JS 4.5）
-    if p.pos.distance(game.ship_pos) < 4.5 {
-        ui_state.prompt = Some("[E] 检查飞船 / 登船".into());
-        return;
-    }
-    let mut prompt = None;
-    if let Some((cell, _n, dist)) = world.raycast(p.eye(), p.look_dir(), 5.0)
-        && dist <= 5.0
-        && let Some(m) = machines.iter().find(|m| m.pos == cell)
-    {
-        prompt = Some(format!("[E] 打开{}", m.kind.label()));
-    }
-    ui_state.prompt = prompt;
-}
-
 // ---------- 星球切换（无缝再入） ----------
 
-/// 响应 LandPlanetEvent：归档当前星球 → 重建新星球世界/材质/机器。
+/// 响应 LandPlanetEvent：归档当前星球 → 重建新星球世界和机器。
 #[allow(clippy::too_many_arguments)]
 fn planet_switch_system(
     mut ev: MessageReader<space::LandPlanetEvent>,
@@ -1468,14 +832,19 @@ fn planet_switch_system(
     mut spawner: ResMut<creatures::CreatureSpawner>,
     mut sent_spawner: ResMut<creatures::SentinelSpawner>,
     mut scan_state: ResMut<ui::ScanState>,
-    scan_markers: Query<Entity, With<ui::ScanMarker>>,
-    mut terrain_materials: ResMut<Assets<StandardMaterial>>,
-    mut curved_materials: ResMut<Assets<materials::CurvedTerrainMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-    atlas: Res<AtlasRes>,
+    ground_effects: Query<
+        Entity,
+        Or<(
+            With<ui::ScanMarker>,
+            With<creatures::DropItem>,
+            With<particles::Particle>,
+        )>,
+    >,
     mut visual_lifecycle: visual::VisualLifecycleMut,
 ) {
-    for e in ev.read() {
+    // Only the last requested destination can be presented this frame. Never
+    // archive the same entities twice while waiting for deferred commands.
+    if let Some(e) = ev.read().last() {
         visual_lifecycle.advance(visual::WorldTransition::PlanetSwitch);
         let pid = e.pid;
         if e.archive_current {
@@ -1483,7 +852,7 @@ fn planet_switch_system(
             // warp_system 完成前归档，不能写进目标星系的 visited。
             let cur = game.current_planet;
             let machines_save = factory::serialize_machines(&machines);
-            let mut archive = game.visited.get(&cur).cloned().unwrap_or_default();
+            let mut archive = game.visited.remove(&cur).unwrap_or_default();
             archive.machines = machines_save;
             archive.ship_pos = [game.ship_pos.x, game.ship_pos.y, game.ship_pos.z];
             archive.mods = world.serialize_mods();
@@ -1509,8 +878,8 @@ fn planet_switch_system(
             c.hp = 1.0;
             commands.entity(ent).despawn();
         }
-        for ent in &scan_markers {
-            commands.entity(ent).despawn();
+        for ent in &ground_effects {
+            commands.entity(ent).try_despawn();
         }
         *spawner = creatures::CreatureSpawner::default();
         *sent_spawner = creatures::SentinelSpawner::default();
@@ -1523,7 +892,7 @@ fn planet_switch_system(
             .find(|p| p.id == pid)
             .cloned()
             .unwrap_or_else(|| game.planet().clone());
-        let archive_new = game.visited.get(&pid).cloned();
+        let archive_new = game.visited.get(&pid);
         let seed = archive_new
             .as_ref()
             .map(|a| a.seed)
@@ -1534,24 +903,19 @@ fn planet_switch_system(
             .unwrap_or_else(|| pd.biome.to_string());
         let view_dist = world.view_dist;
         let mut new_world = World::new(seed, &biome, view_dist);
-        if let Some(a) = &archive_new {
+        if let Some(a) = archive_new {
             new_world.saved_mods = a.mods.clone();
         }
-        // 材质重建（水面染色随生态）
-        let mats = TerrainMaterials::build(
-            &mut terrain_materials,
-            &mut curved_materials,
-            &mut images,
-            &atlas.atlas,
-            data::biome_by_key(&biome).water_tint,
-        );
-        commands.insert_resource(mats);
+        // Water tint lives in vertex colours. Keep the current albedo, ORM,
+        // normal and lighting atlases resident across planetary transitions.
         // 机器恢复 + 兽群恢复（新星球无档案则空）
-        if let Some(a) = &archive_new {
+        if let Some(a) = archive_new {
             factory::deserialize_machines(&mut commands, &a.machines);
-            game.ship_pos = Vec3::new(a.ship_pos[0], a.ship_pos[1], a.ship_pos[2]);
-            game.marks = a.marks.clone();
             spawner.restore(seed, &a.creatures, &a.creature_cells);
+            let pos = Vec3::from_array(a.ship_pos);
+            let marks = a.marks.clone();
+            game.ship_pos = pos;
+            game.marks = marks;
         } else {
             // 新星球：占位停泊点（落地动画会写入真实位置）
             game.ship_pos = Vec3::new(96.0, 40.0, 96.0);
@@ -1590,7 +954,7 @@ fn ground_scene_visibility_system(
         // Keep the old, already-rendered terrain visible while the next
         // streaming ring is generated.  Hiding it immediately at a chunk
         // boundary exposed the far mesh for a few frames, making the terrain
-        // appear to turn into a different biome.  stream_world_step still
+        // appear to turn into a different biome.  evict_far_chunks still
         // removes meshes outside the unload radius; the seed check only
         // suppresses stale meshes from a previous planet during the handoff.
         let chunk_show = show && chunk.map(|c| c.world_seed == world.seed).unwrap_or(true);
@@ -1766,53 +1130,48 @@ fn save_system(
 
 fn quit_to_menu_system(
     mut ev: MessageReader<ui::QuitToMenuEvent>,
-    mut commands: Commands,
-    in_game: Query<Entity, With<InGame>>,
-    mut network: ResMut<network::NetworkState>,
     mut next: ResMut<NextState<GameState>>,
 ) {
-    for _ in ev.read() {
-        for e in &in_game {
-            commands.entity(e).despawn();
-        }
-        network.reset();
-        commands.remove_resource::<World>();
-        commands.remove_resource::<TerrainMaterials>();
-        commands.remove_resource::<daynight::DayTime>();
-        commands.remove_resource::<daynight::SpaceFactor>();
-        commands.remove_resource::<materials::LampPool>();
-        commands.remove_resource::<player::BreakQueue>();
-        commands.remove_resource::<creatures::CreatureSpawner>();
-        commands.remove_resource::<ui::GhostMat>();
-        commands.remove_resource::<SaveNames>();
-        commands.remove_resource::<Research>();
-        commands.remove_resource::<SpaceGame>();
-        commands.remove_resource::<ShipState>();
-        commands.remove_resource::<ShipAsset>();
-        commands.remove_resource::<SpaceInput>();
-        commands.remove_resource::<FlightCamera>();
-        commands.remove_resource::<station::StationState>();
-        commands.remove_resource::<quests::Quests>();
-        commands.remove_resource::<factory::Power>();
-        commands.remove_resource::<space::AtmoLand>();
-        commands.remove_resource::<space::SpaceScene>();
-        commands.remove_resource::<space::VisitorRespawn>();
-        commands.remove_resource::<space::VisitorTraffic>();
-        commands.remove_resource::<station::StationDefense>();
-        commands.remove_resource::<factory::TickAcc>();
-        commands.remove_resource::<creatures::SentinelSpawner>();
-        commands.remove_resource::<ui::ScanState>();
-        commands.insert_resource(creatures::SentinelSpawner::default());
-        commands.insert_resource(space::VisitorRespawn::default());
-        commands.insert_resource(space::VisitorTraffic::default());
-        commands.insert_resource(station::StationDefense::default());
-        commands.insert_resource(factory::TickAcc::default());
-        commands.insert_resource(space::WarpAnim::default());
-        commands.insert_resource(space::WarpVisuals::default());
-        commands.insert_resource(Research::default());
-        commands.insert_resource(UiState::default());
-        commands.insert_resource(FlightMode::default());
-        commands.insert_resource(quests::Quests::default());
+    if ev.read().count() != 0 {
         next.set(GameState::Menu);
     }
+}
+
+/// SaveQuit is not the last system: the smoke probe, LOD and the render
+/// fallback still read world resources that frame. Tear them down on exit.
+fn cleanup_playing(mut commands: Commands, in_game: Query<Entity, With<InGame>>) {
+    for e in &in_game {
+        commands.entity(e).try_despawn();
+    }
+    commands.remove_resource::<World>();
+    commands.remove_resource::<TerrainMaterials>();
+    commands.remove_resource::<daynight::DayTime>();
+    commands.remove_resource::<daynight::SpaceFactor>();
+    commands.remove_resource::<materials::LampPool>();
+    commands.remove_resource::<player::BreakQueue>();
+    commands.remove_resource::<creatures::CreatureSpawner>();
+    commands.remove_resource::<ui::GhostMat>();
+    commands.remove_resource::<SaveNames>();
+    commands.remove_resource::<SpaceGame>();
+    commands.remove_resource::<ShipState>();
+    commands.remove_resource::<ShipAsset>();
+    commands.remove_resource::<SpaceInput>();
+    commands.remove_resource::<FlightCamera>();
+    commands.remove_resource::<station::StationState>();
+    commands.remove_resource::<factory::Power>();
+    commands.remove_resource::<space::AtmoLand>();
+    commands.remove_resource::<space::SpaceScene>();
+    commands.remove_resource::<ui::ScanState>();
+    commands.insert_resource(creatures::SentinelSpawner::default());
+    commands.insert_resource(space::VisitorRespawn::default());
+    commands.insert_resource(space::VisitorTraffic::default());
+    commands.insert_resource(station::StationDefense::default());
+    commands.insert_resource(factory::TickAcc::default());
+    commands.insert_resource(space::WarpAnim::default());
+    commands.insert_resource(space::WarpVisuals::default());
+    commands.insert_resource(Research::default());
+    commands.insert_resource(UiState::default());
+    commands.insert_resource(FlightMode::default());
+    commands.insert_resource(quests::Quests::default());
+    commands.insert_resource(particles::ParticleCache::default());
 }

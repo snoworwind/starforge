@@ -55,6 +55,8 @@ pub struct StormState {
     pub aurora_phase: f32,
     pub intensity: f32,
     pub announced: bool,
+    pub meteor_mesh: Option<Handle<Mesh>>,
+    pub meteor_mat: Option<Handle<StandardMaterial>>,
 }
 
 impl Default for StormState {
@@ -71,6 +73,8 @@ impl Default for StormState {
             aurora_phase: 0.0,
             intensity: 0.0,
             announced: false,
+            meteor_mesh: None,
+            meteor_mat: None,
         }
     }
 }
@@ -153,9 +157,14 @@ pub fn storm_director_system(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut big_ev: MessageWriter<crate::quests::BigMessageEvent>,
+    rules: Option<Res<crate::horizon_gameplay::StarforgeGameRules>>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
-    if !quality.weather.effective || mode.space_scene() {
+    let advance_weather = rules
+        .as_deref()
+        .map(|r| r.bool_rule("advance_weather"))
+        .unwrap_or(true);
+    if !quality.weather.effective || mode.space_scene() || !advance_weather {
         if state.kind != StormKind::None {
             end_event(&mut state, &mut commands);
         }
@@ -429,7 +438,11 @@ pub fn sandstorm_system(
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
     let active = state.kind == StormKind::Sandstorm;
-    state.intensity = exp_approach(state.intensity, if active { 1.0 } else { 0.0 }, 0.6, dt);
+    if active {
+        state.intensity = exp_approach(state.intensity, 1.0, 0.6, dt);
+    } else if state.kind == StormKind::None {
+        state.intensity = exp_approach(state.intensity, 0.0, 0.6, dt);
+    }
     if !active || state.intensity < 0.01 {
         return;
     }
@@ -439,12 +452,17 @@ pub fn sandstorm_system(
     };
     // Fog pressure.
     for mut fog in &mut fog_q {
+        let pressure = state.intensity;
         if let FogFalloff::Linear { start, end } = &mut fog.falloff {
-            let pressure = state.intensity;
             *start = *start * (1.0 - pressure) + 18.0 * pressure;
             *end = *end * (1.0 - pressure) + 260.0 * pressure;
         }
-        fog.color = Color::srgb(0.72, 0.6, 0.4);
+        let base = fog.color.to_srgba();
+        fog.color = Color::srgb(
+            base.red * (1.0 - pressure) + 0.72 * pressure,
+            base.green * (1.0 - pressure) + 0.6 * pressure,
+            base.blue * (1.0 - pressure) + 0.4 * pressure,
+        );
     }
     state.sand_cd -= dt;
     if state.sand_cd > 0.0 {
@@ -493,7 +511,11 @@ pub fn meteor_system(
         return;
     };
     let active = state.kind == StormKind::MeteorShower;
-    state.intensity = exp_approach(state.intensity, if active { 1.0 } else { 0.0 }, 0.7, dt);
+    if active {
+        state.intensity = exp_approach(state.intensity, 1.0, 0.7, dt);
+    } else if state.kind == StormKind::None {
+        state.intensity = exp_approach(state.intensity, 0.0, 0.7, dt);
+    }
     let Ok(player) = player.single() else { return };
 
     if active {
@@ -515,13 +537,28 @@ pub fn meteor_system(
                 -(28.0 + rng.next() * 14.0),
                 -angle.sin() * (6.0 + rng.next() * 8.0),
             );
-            let mesh = fx.add_mesh(Sphere::new(0.55).mesh().ico(2).expect("meteor sphere"));
-            let material = fx.add_material(StandardMaterial {
-                base_color: Color::srgb(1.0, 0.6, 0.25),
-                emissive: LinearRgba::new(1.0, 0.45, 0.12, 1.0) * 3.0,
-                unlit: true,
-                ..default()
-            });
+            let mesh = state
+                .meteor_mesh
+                .get_or_insert_with(|| {
+                    fx.add_mesh(
+                        Sphere::new(0.55)
+                            .mesh()
+                            .ico(2)
+                            .unwrap_or_else(|_| Mesh::from(Sphere::new(0.55))),
+                    )
+                })
+                .clone();
+            let material = state
+                .meteor_mat
+                .get_or_insert_with(|| {
+                    fx.add_material(StandardMaterial {
+                        base_color: Color::srgb(1.0, 0.6, 0.25),
+                        emissive: LinearRgba::new(1.0, 0.45, 0.12, 1.0) * 3.0,
+                        unlit: true,
+                        ..default()
+                    })
+                })
+                .clone();
             commands.spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(material),

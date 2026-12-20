@@ -1,0 +1,8 @@
+[package]
+name = "starforge-cull"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "Camera-relative 6-plane frustum and AABB culling adapted from horizon-client-render"
+
+[dependencies]

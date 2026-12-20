@@ -1,13 +1,9 @@
 //! E01 cloud-shell diagnostics: the ray/sphere boundary model, the settings
 //! truth check and the runtime debug-view switch.
 //!
-//! The shipping volume shader (`assets/shaders/cloud_shell.wgsl`) marches a
-//! single interval per pixel. This module ports that interval math to Rust so
-//! below/inside/above/outside cameras, tangent rays and the *far* shell
-//! segment after crossing the cloud-bottom sphere can be asserted on the CPU
-//! instead of being inferred from screenshots. The far segment is reported but
-//! not yet marched by the shipping path; that decision is E04 scope and is
-//! recorded in the run notes so the limitation cannot be forgotten.
+//! The shipping volume shader (`assets/shaders/cloud_shell.wgsl`) divides one
+//! step budget across both visible banks. Separate analytic shell intervals
+//! from planet/depth clipping so both can be asserted independently on CPU.
 //!
 //! See `docs/art-overhaul/02-RENDERING-LIGHTING-CLOUDS.md` (2.7) and
 //! `docs/art-overhaul/05-EXECUTION-BACKLOG.md` (E01).
@@ -165,14 +161,12 @@ pub struct ShellSegment {
 pub struct ShellIntervals {
     pub camera_region: ShellRegion,
     pub camera_radius: f32,
-    /// Segment the shipping shader marches (single interval).
+    /// First non-empty length through the cloud deck.
     pub first: Option<ShellSegment>,
-    /// Far segment after crossing the cloud-bottom sphere. Reported by E01,
-    /// currently dropped by the single-interval march (E04 decides whether to
-    /// march it or prove it is always depth-occluded).
+    /// Far bank after crossing the clear band below the deck.
     pub far: Option<ShellSegment>,
-    /// Camera is inside the outer cull shell; the kept surface is the inner
-    /// (back) face, otherwise the outer (front) face.
+    /// Hardware-depth fallback uses this to choose back versus front faces.
+    /// Sampled depth always uses the exit (back) face of the proxy.
     pub camera_inside_outer: bool,
 }
 
@@ -208,8 +202,7 @@ pub fn ray_sphere(origin_local: Vec3, direction: Vec3, radius: f32) -> Option<(f
     }
 }
 
-/// Full shell interval model. `first` matches the current shader logic; `far`
-/// records the segment the single-interval march drops.
+/// Analytic intersections before planet or opaque scene occlusion.
 pub fn shell_intervals(
     origin: Vec3,
     direction: Vec3,
@@ -240,71 +233,60 @@ pub fn shell_intervals(
     if outer_far <= 0.0 {
         return result;
     }
-    let inner_hit = ray_sphere(local, direction, inner);
-
-    match camera_region {
-        ShellRegion::Below => {
-            // Start where the ray leaves the clear band below the deck.
-            let start = match inner_hit {
-                Some((_, inner_far)) => outer_near.max(inner_far),
-                None => outer_near,
-            };
-            if outer_far > start {
-                result.first = Some(ShellSegment {
-                    enter: start,
-                    exit: outer_far,
-                });
-            }
-        }
-        ShellRegion::Inside => {
-            let mut end = outer_far;
-            if let Some((inner_near, _)) = inner_hit
-                && inner_near > 0.0
-            {
-                end = end.min(inner_near);
-            }
-            if end > 0.0 {
-                result.first = Some(ShellSegment {
-                    enter: 0.0,
-                    exit: end,
-                });
-            }
-            // After crossing the cloud bottom the ray may rise into the shell
-            // again on the far side; the shipping march stops at the first hit.
-            if let Some((inner_near, inner_far)) = inner_hit
-                && inner_near > 0.0
-                && inner_far > inner_near
-                && outer_far > inner_far
-            {
+    let mut enter = outer_near.max(0.0);
+    let mut exit = outer_far;
+    if let Some((near, far)) = ray_sphere(local, direction, inner)
+        && far > enter
+        && near < exit
+        && far > near
+    {
+        if near <= enter {
+            enter = far;
+        } else {
+            exit = near;
+            if outer_far > far {
                 result.far = Some(ShellSegment {
-                    enter: inner_far,
+                    enter: far,
                     exit: outer_far,
-                });
-            }
-        }
-        ShellRegion::Above => {
-            let mut end = outer_far;
-            if let Some((inner_near, inner_far)) = inner_hit
-                && inner_near > outer_near
-                && inner_near < end
-            {
-                end = inner_near;
-                if outer_far > inner_far && inner_far > inner_near {
-                    result.far = Some(ShellSegment {
-                        enter: inner_far,
-                        exit: outer_far,
-                    });
-                }
-            }
-            let start = outer_near.max(0.0);
-            if end > start {
-                result.first = Some(ShellSegment {
-                    enter: start,
-                    exit: end,
                 });
             }
         }
     }
+    result.first = (exit > enter).then_some(ShellSegment { enter, exit });
+    result
+}
+
+/// GPU-equivalent clipping. A zero scene depth is sky, but a zero planet
+/// intersection while looking into the ground must reject the ray.
+pub(super) fn visible_intervals(
+    origin: Vec3,
+    direction: Vec3,
+    center: Vec3,
+    ground: f32,
+    inner: f32,
+    outer: f32,
+    scene: Option<f32>,
+) -> ShellIntervals {
+    let mut result = shell_intervals(origin, direction, center, inner, outer);
+    let local = origin - center;
+    let mut limit = scene
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(f32::INFINITY);
+    if local.dot(direction) < 0.0
+        && let Some((near, far)) = ray_sphere(local, direction, ground)
+        && far > 0.0
+    {
+        limit = limit.min(near.max(0.0));
+    }
+    let clip = |segment: ShellSegment| {
+        if limit <= 0.0 {
+            None
+        } else {
+            truncate_to_scene(segment, Some(limit))
+        }
+    };
+    result.first = result.first.and_then(clip);
+    result.far = result.far.and_then(clip);
     result
 }
 
@@ -450,10 +432,9 @@ mod tests {
     }
 
     #[test]
-    fn inside_camera_marching_inward_reports_the_dropped_far_segment() {
+    fn inside_camera_marching_inward_reports_the_geometric_far_segment() {
         // Camera inside the shell, ray angled down: first segment ends at the
-        // cloud bottom, far segment is the deck across the planet. The shipping
-        // shader marches only `first`.
+        // cloud bottom, far segment is the deck across the planet before occlusion.
         let result = intervals(1_150.0, Vec3::new(0.55, -1.0, 0.0));
         assert_eq!(result.camera_region, ShellRegion::Inside);
         let first = result.first.expect("near segment");
@@ -461,6 +442,61 @@ mod tests {
         let far = result.far.expect("far segment is reported by E01");
         assert!(far.enter >= first.exit - 0.01);
         assert!(far.exit > far.enter);
+    }
+
+    #[test]
+    fn only_unobstructed_limb_rays_keep_the_far_bank() {
+        let ray = |offset: f32, scene: Option<f32>| {
+            visible_intervals(
+                Vec3::new(offset, 2_000.0, 0.0),
+                Vec3::NEG_Y,
+                CENTER,
+                800.0,
+                INNER,
+                OUTER,
+                scene,
+            )
+        };
+        let direct = ray(0.0, None);
+        assert!(direct.first.is_some() && direct.far.is_none());
+        let limb = ray(900.0, Some(0.0));
+        let first = limb.first.unwrap();
+        let far = limb.far.unwrap();
+        assert!(first.exit < far.enter);
+        assert_eq!(ray(900.0, Some(2_000.0)).first, Some(first));
+        assert!(ray(900.0, Some(2_000.0)).far.is_none());
+        assert_eq!(
+            ray(900.0, Some(far.enter + 1.0)).far.unwrap().exit,
+            far.enter + 1.0
+        );
+        assert!(ray(900.0, Some(first.enter - 1.0)).first.is_none());
+    }
+
+    #[test]
+    fn inner_boundary_and_ground_do_not_march_through_clear_air() {
+        let down = intervals(INNER, Vec3::NEG_Y);
+        assert_eq!(down.first.unwrap().enter, 2.0 * INNER);
+        let up = intervals(INNER, Vec3::Y);
+        assert_eq!(up.first.unwrap().enter, 0.0);
+        let blocked = visible_intervals(
+            Vec3::Y * 800.0,
+            Vec3::NEG_Y,
+            CENTER,
+            800.0,
+            INNER,
+            OUTER,
+            None,
+        );
+        assert!(blocked.first.is_none() && blocked.far.is_none());
+        let tangent = shell_intervals(
+            Vec3::new(INNER, 2_000.0, 0.0),
+            Vec3::NEG_Y,
+            CENTER,
+            INNER,
+            OUTER,
+        );
+        assert!(tangent.first.unwrap().exit > 2_000.0);
+        assert!(tangent.far.is_none());
     }
 
     #[test]

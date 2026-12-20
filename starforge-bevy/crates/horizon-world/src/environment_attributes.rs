@@ -540,9 +540,11 @@ pub enum Entry {
     Dynamic(Dynamic),
 }
 
+type DynamicLookup = dyn Fn(&Value) -> Option<Entry> + Send + Sync;
+
 /// The function behind [`Entry::Dynamic`]; two are equal when they are the same function.
 #[derive(Clone)]
-pub struct Dynamic(pub std::sync::Arc<dyn Fn(&Value) -> Option<Entry> + Send + Sync>);
+pub struct Dynamic(pub std::sync::Arc<DynamicLookup>);
 
 impl std::fmt::Debug for Dynamic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

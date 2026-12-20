@@ -99,17 +99,21 @@ fn model_cost(name_len: usize, model: &CuboidModel) -> usize {
 pub trait AssetReader: Send + Sync {
     fn read_text(&self, location: &str) -> Option<String>;
 }
+
+type ObjCache = BTreeMap<(String, Option<String>), Option<Arc<ObjModel>>>;
+type LoaderQuadCache = BTreeMap<(String, usize), Arc<[LoaderQuad]>>;
+
 /// Decoded models are immutable and their inherited geometry is shared.
 pub struct ModelLibrary {
     models: BTreeMap<String, Arc<CuboidModel>>,
     missing: Arc<CuboidModel>,
     assets: Option<Arc<dyn AssetReader>>,
     /// Keyed by obj and mtl override; `None` is a file that failed, already warned about.
-    objs: Mutex<BTreeMap<(String, Option<String>), Option<Arc<ObjModel>>>>,
+    objs: Mutex<ObjCache>,
     /// What registered loaders add ([`crate::model_loaders`]).
     loaders: Option<Arc<dyn LoaderGeometry>>,
     /// A registered loader's quads, keyed by the loader data they were asked for.
-    loader_quads: Mutex<BTreeMap<(String, usize), Arc<[LoaderQuad]>>>,
+    loader_quads: Mutex<LoaderQuadCache>,
     /// Models whose unknown loader was already logged.
     unknown_loaders: Mutex<BTreeSet<String>>,
 }
@@ -322,24 +326,15 @@ impl ModelLibrary {
     ) -> Result<ResolvedCuboidModel> {
         let next = Some(identifier(name)?);
         let mut work = 0;
-        self.resolve_chain(
-            Vec::new(),
-            Vec::new(),
-            next,
-            &BTreeMap::new(),
-            child,
-            0,
-            &mut work,
-        )
+        self.resolve_chain(None, next, &BTreeMap::new(), child, 0, &mut work)
     }
-    /// `chain` and `names` start with models that are not in the library (a
-    /// composite child); `next` is the parent to follow. `fallback` slots lose
+    /// `inline` is the composite child outside the library, if present.
+    /// `next` is the parent to follow. `fallback` slots lose
     /// to any slot the chain defines. `work` is what this top-level resolve has copied so far
     /// ([`MAX_RESOLVE_WORK`]).
     fn resolve_chain(
         &self,
-        mut chain: Vec<Arc<CuboidModel>>,
-        mut names: Vec<String>,
+        inline: Option<(String, Arc<CuboidModel>)>,
         mut next: Option<String>,
         fallback: &BTreeMap<String, TextureSlot>,
         child: Option<&BTreeMap<String, TextureSlot>>,
@@ -352,6 +347,10 @@ impl ModelLibrary {
         // The inherited and child slots are copied below too. A composite child handed in was
         // charged by its parent before its label and parent name were built.
         charge(work, slots_cost(fallback) + child.map_or(0, slots_cost))?;
+        let (mut names, mut chain) = match inline {
+            Some((name, model)) => (vec![name], vec![model]),
+            None => (Vec::new(), Vec::new()),
+        };
         // `names` holds every model already in this chain, so it is the cycle check;
         // past `CYCLE_SET_THRESHOLD` steps a set takes over (see there).
         let mut visited: Option<BTreeSet<String>> = None;
@@ -444,8 +443,10 @@ impl ModelLibrary {
                     let label_len = names[0].len() + 1 + child_name.len();
                     charge(work, model_cost(label_len, child_model))?;
                     resolved.push(self.resolve_chain(
-                        vec![Arc::clone(child_model)],
-                        vec![format!("{}#{child_name}", names[0])],
+                        Some((
+                            format!("{}#{child_name}", names[0]),
+                            Arc::clone(child_model),
+                        )),
                         child_model.parent.clone(),
                         &inherited,
                         None,

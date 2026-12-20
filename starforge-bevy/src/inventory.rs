@@ -94,7 +94,9 @@ fn emit_inventory_mint(slot_idx: usize, item: &str, count: i32, stack_id: u64) {
             id: StackId::from_raw(stack_id),
             item: Arc::from(item),
             count: count.max(0) as u32,
-            max: data::item_by_key(item).map(|i| i.stack.max(1) as u32).unwrap_or(250),
+            max: data::item_by_key(item)
+                .map(|i| i.stack.max(1) as u32)
+                .unwrap_or(250),
             origin: Origin::Fresh,
         }];
         let tx = Transaction::new(
@@ -126,7 +128,9 @@ fn emit_inventory_destroy(slot_idx: usize, item: &str, count: i32, stack_id: Opt
             id,
             item: Arc::from(item),
             count: count.max(0) as u32,
-            max: data::item_by_key(item).map(|i| i.stack.max(1) as u32).unwrap_or(250),
+            max: data::item_by_key(item)
+                .map(|i| i.stack.max(1) as u32)
+                .unwrap_or(250),
             origin: Origin::Kept,
         }];
         let tx = Transaction::new(
@@ -160,7 +164,9 @@ pub fn record_factory_transfer(pos: [i32; 3], item: &str, count: i32) {
             id: sid,
             item: Arc::from(item),
             count: count.max(1) as u32,
-            max: data::item_by_key(item).map(|i| i.stack.max(1) as u32).unwrap_or(250),
+            max: data::item_by_key(item)
+                .map(|i| i.stack.max(1) as u32)
+                .unwrap_or(250),
             origin: Origin::Fresh,
         }];
         let tx = Transaction::new(tick, Actor::Server, Cause::Tick)
@@ -192,7 +198,9 @@ pub fn record_factory_refund(items: &[(String, i32)]) {
                 id: sid,
                 item: Arc::from(item.as_str()),
                 count: (*count).max(1) as u32,
-                max: data::item_by_key(item).map(|i| i.stack.max(1) as u32).unwrap_or(250),
+                max: data::item_by_key(item)
+                    .map(|i| i.stack.max(1) as u32)
+                    .unwrap_or(250),
                 origin: Origin::Fresh,
             }];
             let tx = Transaction::new(
@@ -266,7 +274,11 @@ impl Inventory {
                 let count = slot.n.min(1_000_000);
                 slot.n = count.min(item.stack);
                 if count > slot.n {
-                    overflow.push(Slot { item: slot.item.clone(), n: count - slot.n, stack_id: None });
+                    overflow.push(Slot {
+                        item: slot.item.clone(),
+                        n: count - slot.n,
+                        stack_id: None,
+                    });
                 }
                 inventory.slots[index] = Some(slot);
             }
@@ -374,7 +386,11 @@ impl Inventory {
             *slot = None;
         }
         emit_inventory_destroy(index, &item, take, sid);
-        Some(Slot { item, n: take, stack_id: sid })
+        Some(Slot {
+            item,
+            n: take,
+            stack_id: sid,
+        })
     }
 
     pub fn has_items(&self, costs: &[(&str, i32)]) -> bool {
@@ -411,25 +427,39 @@ impl Inventory {
         }
         let mut totals: Vec<(String, i32, Option<u64>)> = Vec::new();
         let storage_end = self.slots.len().min(INV_SLOTS);
-        for i in HOTBAR..storage_end {
-            if let Some(s) = &self.slots[i] {
-                if let Some(t) = totals.iter_mut().find(|(item, _, _)| *item == s.item) {
-                    t.1 = t.1.saturating_add(s.n);
-                    if t.2.is_none() {
-                        t.2 = s.stack_id;
-                    }
-                } else {
-                    totals.push((s.item.clone(), s.n, s.stack_id));
+        for s in self.slots[HOTBAR..storage_end].iter().flatten() {
+            if let Some(t) = totals.iter_mut().find(|(item, _, _)| *item == s.item) {
+                t.1 = t.1.saturating_add(s.n);
+                if t.2.is_none() {
+                    t.2 = s.stack_id;
                 }
+            } else {
+                totals.push((s.item.clone(), s.n, s.stack_id));
             }
+        }
+        // A malformed legacy or modded oversized stack can require more
+        // slots than storage has. Keep the original stacks intact in that case.
+        let slots_needed: usize = totals
+            .iter()
+            .map(|(item, count, _)| {
+                let cap = data::item_by_key(item).map_or(250, |i| i.stack).max(1);
+                ((*count).max(0) as usize).div_ceil(cap as usize)
+            })
+            .sum();
+        if slots_needed > storage_end - HOTBAR {
+            return;
         }
         let mut idx = HOTBAR;
         for (item, mut n, mut first_sid) in totals {
-            let max_stack = data::item_by_key(&item).map(|i| i.stack).unwrap_or(250);
+            let max_stack = data::item_by_key(&item).map_or(250, |i| i.stack).max(1);
             while n > 0 {
                 let take = n.min(max_stack);
                 let sid = first_sid.take().unwrap_or_else(next_stack_id);
-                self.slots[idx] = Some(Slot { item: item.clone(), n: take, stack_id: Some(sid) });
+                self.slots[idx] = Some(Slot {
+                    item: item.clone(),
+                    n: take,
+                    stack_id: Some(sid),
+                });
                 n -= take;
                 idx += 1;
                 if idx >= storage_end {
@@ -437,9 +467,7 @@ impl Inventory {
                 }
             }
         }
-        for i in idx..storage_end {
-            self.slots[i] = None;
-        }
+        self.slots[idx..storage_end].fill(None);
     }
 
     /// Capacity remaining for an item.
@@ -448,7 +476,9 @@ impl Inventory {
         let mut room: i32 = 0;
         for s in &self.slots {
             match s {
-                Some(s) if s.item == item => room = room.saturating_add((max_stack - s.n.max(0)).max(0)),
+                Some(s) if s.item == item => {
+                    room = room.saturating_add((max_stack - s.n.max(0)).max(0))
+                }
                 None => room = room.saturating_add(max_stack),
                 _ => {}
             }
@@ -470,6 +500,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn storage_sort_preserves_oversized_legacy_stacks_if_the_split_would_overflow() {
+        let mut inventory = Inventory::default();
+        inventory.slots[HOTBAR] = Some(Slot {
+            item: "iron".into(),
+            n: i32::MAX,
+            stack_id: Some(17),
+        });
+        inventory.slots[HOTBAR + 1] = Some(Slot {
+            item: "copper".into(),
+            n: 1,
+            stack_id: Some(18),
+        });
+        let before = inventory.slots.clone();
+        inventory.sort_storage();
+        assert_eq!(inventory.slots, before);
+    }
+
+    #[test]
     fn payment_aggregates_duplicate_costs_and_is_atomic() {
         let mut inventory = Inventory::default();
         inventory.add_item("iron", 5);
@@ -485,9 +533,21 @@ mod tests {
     #[test]
     fn loaded_inventory_preserves_hotbar_and_storage_layout() {
         let mut slots = vec![None; INV_SLOTS];
-        slots[2] = Some(Slot { item: "iron".into(), n: 3, stack_id: None });
-        slots[8] = Some(Slot { item: "copper".into(), n: 5, stack_id: None });
-        slots[INV_SLOTS - 1] = Some(Slot { item: "iron".into(), n: 7, stack_id: None });
+        slots[2] = Some(Slot {
+            item: "iron".into(),
+            n: 3,
+            stack_id: None,
+        });
+        slots[8] = Some(Slot {
+            item: "copper".into(),
+            n: 5,
+            stack_id: None,
+        });
+        slots[INV_SLOTS - 1] = Some(Slot {
+            item: "iron".into(),
+            n: 7,
+            stack_id: None,
+        });
 
         let inventory = Inventory::from_slots(slots.clone());
         assert_eq!(inventory.slots, slots);
@@ -498,8 +558,16 @@ mod tests {
     #[test]
     fn loaded_cargo_preserves_slot_layout() {
         let mut slots = vec![None; 48];
-        slots[10] = Some(Slot { item: "iron".into(), n: 3, stack_id: None });
-        slots[47] = Some(Slot { item: "iron".into(), n: 7, stack_id: None });
+        slots[10] = Some(Slot {
+            item: "iron".into(),
+            n: 3,
+            stack_id: None,
+        });
+        slots[47] = Some(Slot {
+            item: "iron".into(),
+            n: 7,
+            stack_id: None,
+        });
 
         let inventory = Inventory::from_slots_with_capacity(slots.clone(), 48);
         assert_eq!(inventory.slots, slots);
@@ -508,14 +576,34 @@ mod tests {
     #[test]
     fn loaded_slots_sanitize_without_displacing_valid_stacks() {
         let max_stack = data::item_by_key("iron").unwrap().stack;
-        let copper = Some(Slot { item: "copper".into(), n: 5, stack_id: None });
+        let copper = Some(Slot {
+            item: "copper".into(),
+            n: 5,
+            stack_id: None,
+        });
         let inventory = Inventory::from_slots_with_capacity(
             vec![
-                Some(Slot { item: "iron".into(), n: max_stack + 3, stack_id: None }),
+                Some(Slot {
+                    item: "iron".into(),
+                    n: max_stack + 3,
+                    stack_id: None,
+                }),
                 copper.clone(),
-                Some(Slot { item: "iron".into(), n: 0, stack_id: None }),
-                Some(Slot { item: "carbon".into(), n: -1, stack_id: None }),
-                Some(Slot { item: "unknown_item".into(), n: 10, stack_id: None }),
+                Some(Slot {
+                    item: "iron".into(),
+                    n: 0,
+                    stack_id: None,
+                }),
+                Some(Slot {
+                    item: "carbon".into(),
+                    n: -1,
+                    stack_id: None,
+                }),
+                Some(Slot {
+                    item: "unknown_item".into(),
+                    n: 10,
+                    stack_id: None,
+                }),
             ],
             6,
         );
@@ -534,7 +622,11 @@ mod tests {
     #[test]
     fn variable_container_preserves_requested_capacity() {
         let inventory = Inventory::from_slots_with_capacity(
-            vec![Some(Slot { item: "iron".into(), n: 3, stack_id: None })],
+            vec![Some(Slot {
+                item: "iron".into(),
+                n: 3,
+                stack_id: None,
+            })],
             48,
         );
         assert_eq!(inventory.slots.len(), 48);
@@ -545,8 +637,16 @@ mod tests {
     fn exact_slot_take_does_not_consume_other_stacks() {
         let mut inventory = Inventory {
             slots: vec![
-                Some(Slot { item: "iron".into(), n: 2, stack_id: None }),
-                Some(Slot { item: "iron".into(), n: 5, stack_id: None }),
+                Some(Slot {
+                    item: "iron".into(),
+                    n: 2,
+                    stack_id: None,
+                }),
+                Some(Slot {
+                    item: "iron".into(),
+                    n: 5,
+                    stack_id: None,
+                }),
             ],
         };
         let taken = inventory.take_from_slot(0, 1).unwrap();

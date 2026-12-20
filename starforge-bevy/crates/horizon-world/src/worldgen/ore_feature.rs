@@ -446,13 +446,12 @@ impl SphereSquares {
         let Some((x_low, x_high)) = pass_run(xs, lowest[0], 0.0) else {
             return Ok(());
         };
-        for i in x_low..=x_high {
-            let xd2 = xs[i];
+        for (i, &xd2) in xs.iter().enumerate().take(x_high + 1).skip(x_low) {
             let Some((y_low, y_high)) = pass_run(ys, lowest[1], xd2) else {
                 continue;
             };
-            for j in y_low..=y_high {
-                let xy = xd2 + ys[j];
+            for (j, &yd2) in ys.iter().enumerate().take(y_high + 1).skip(y_low) {
+                let xy = xd2 + yd2;
                 let Some((z_low, z_high)) = pass_run(zs, lowest[2], xy) else {
                     continue;
                 };

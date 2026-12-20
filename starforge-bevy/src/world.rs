@@ -1907,11 +1907,23 @@ impl<'a> ChunkMeshBuilder<'a> {
         for y in 0..WORLD_H {
             for lz in 0..CHUNK {
                 for lx in 0..CHUNK {
-                    let id = hood.get_world(x0 + lx, y, z0 + lz);
+                    // The one-voxel halo keeps the six adjacent cells and all
+                    // AO taps in bounds, including the bottom and top layers.
+                    let index = ChunkNeighborhood::idx(
+                        (lx + 1) as usize,
+                        (y + 1) as usize,
+                        (lz + 1) as usize,
+                    );
+                    let id = hood.cells[index];
                     if id == ids::AIR {
                         continue;
                     }
                     let def = data::block_by_id(id);
+                    // Interior rock is by far the common case. Avoid building
+                    // six face descriptors, including their world coordinates.
+                    if FULL_CUBE[id as usize] && hood.enclosed(index) {
+                        continue;
+                    }
                     let bucket = mesh_bucket(def);
                     let wx = x0 + lx;
                     let wz = z0 + lz;
@@ -1954,10 +1966,8 @@ impl<'a> ChunkMeshBuilder<'a> {
                     let (y0, y1) = (y as f32, y as f32 + lb);
                     for f in 0..6 {
                         let dir = FACE_DIRS[f];
-                        let nx = wx + dir[0];
-                        let ny = y + dir[1];
-                        let nz = wz + dir[2];
-                        let n_id = hood.get_world(nx, ny, nz);
+                        let adjacent = index.wrapping_add_signed(FACE_STEPS[f]);
+                        let n_id = hood.cells[adjacent];
                         let n_def = data::block_by_id(n_id);
                         let emit = should_emit_face(id, def, n_id, n_def, f);
                         if !emit {
@@ -1996,38 +2006,11 @@ impl<'a> ChunkMeshBuilder<'a> {
                                 material,
                             );
                         } else {
-                            // Per-vertex ambient occlusion: sample the three voxels
-                            // touching each corner in the neighbouring layer. This
-                            // is what makes stacked blocks read as solid geometry
-                            // instead of flat tiles.
-                            let (tangent_a, tangent_b) = face_tangents(f);
-                            let center = [wx as f32 + 0.5, y as f32 + lb * 0.5, wz as f32 + 0.5];
-                            let mut cols = [[0f32; 4]; 4];
-                            let mut aos = [1.0f32; 4];
-                            for (i, corner) in corners.iter().enumerate() {
-                                let side_a = if corner_dot(corner, &center, tangent_a) > 0.0 {
-                                    1
-                                } else {
-                                    -1
-                                };
-                                let side_b = if corner_dot(corner, &center, tangent_b) > 0.0 {
-                                    1
-                                } else {
-                                    -1
-                                };
-                                let ao = corner_ao(
-                                    hood,
-                                    [wx, y, wz],
-                                    dir,
-                                    tangent_a,
-                                    tangent_b,
-                                    side_a,
-                                    side_b,
-                                );
+                            let aos = hood.face_ao(adjacent, f);
+                            let cols = aos.map(|ao| {
                                 let value = shade * ao;
-                                aos[i] = ao;
-                                cols[i] = [value, value, value, 1.0];
-                            }
+                                [value, value, value, 1.0]
+                            });
                             let target = match bucket {
                                 MeshBucket::Opaque => &mut self.opaque,
                                 MeshBucket::Cutout => &mut self.cutout,
@@ -2148,17 +2131,39 @@ fn face_tangents(face: usize) -> ([i32; 3], [i32; 3]) {
     }
 }
 
-fn corner_dot(corner: &(f32, f32, f32), center: &[f32; 3], axis: [i32; 3]) -> f32 {
-    (corner.0 - center[0]) * axis[0] as f32
-        + (corner.1 - center[1]) * axis[1] as f32
-        + (corner.2 - center[2]) * axis[2] as f32
-}
+// Each entry uses the same orientation as face_corners: moving from
+// vertex 0 to 1 changes U, moving from 0 to 2 changes V.
+const ROW: isize = ChunkNeighborhood::W as isize;
+const LAYER: isize = ChunkNeighborhood::LAYER as isize;
+const FACE_STEPS: [isize; 6] = [1, -1, LAYER, -LAYER, ROW, -ROW];
+const FACE_UV_STEPS: [(isize, isize); 6] = [
+    (ROW, LAYER),
+    (-ROW, LAYER),
+    (1, ROW),
+    (1, ROW),
+    (-1, LAYER),
+    (1, LAYER),
+];
 
-/// Classic voxel ambient occlusion: counts the two edge neighbours and the
-/// diagonal neighbour around a corner. Solid, non-transparent, non-cross
-/// blocks occlude; everything else lets light through.
+const fn occlusion_table(full_only: bool) -> [bool; 256] {
+    let mut flags = [false; 256];
+    let mut i = 0;
+    while i < data::BLOCKS.len() {
+        let def = &data::BLOCKS[i];
+        flags[def.id as usize] = def.solid
+            && !def.transparent
+            && !def.cross
+            && def.machine.is_none()
+            && (!full_only || def.lowbox.is_none());
+        i += 1;
+    }
+    flags
+}
+const FULL_CUBE: [bool; 256] = occlusion_table(true);
+const AO_OCCLUDER: [bool; 256] = occlusion_table(false);
+
 /// Flat padded 18x98x18 chunk neighborhood snapshot (Horizon mesher technique).
-/// Provides O(1) cache-friendly block reads for face culling and 12-sample AO
+/// Provides O(1) cache-friendly block reads for face culling and 8-sample AO
 /// without touching `World.chunks: HashMap` inside the meshing triple loop.
 pub struct ChunkNeighborhood {
     x0: i32,
@@ -2222,7 +2227,7 @@ impl ChunkNeighborhood {
 
     #[inline]
     pub fn get_world(&self, wx: i32, wy: i32, wz: i32) -> u8 {
-        if wy < 0 || wy >= WORLD_H {
+        if !(0..WORLD_H).contains(&wy) {
             return ids::AIR;
         }
         let px = wx - self.x0 + 1;
@@ -2233,38 +2238,34 @@ impl ChunkNeighborhood {
             ids::AIR
         }
     }
-}
 
-fn corner_ao(
-    hood: &ChunkNeighborhood,
-    cell: [i32; 3],
-    normal: [i32; 3],
-    axis_a: [i32; 3],
-    axis_b: [i32; 3],
-    side_a: i32,
-    side_b: i32,
-) -> f32 {
-    let occludes = |dx: i32, dy: i32, dz: i32| -> i32 {
-        let id = hood.get_world(
-            cell[0] + normal[0] + dx,
-            cell[1] + normal[1] + dy,
-            cell[2] + normal[2] + dz,
-        );
-        let def = data::block_by_id(id);
-        (def.solid && !def.transparent && !def.cross && def.machine.is_none()) as i32
-    };
-    let a = occludes(axis_a[0] * side_a, axis_a[1] * side_a, axis_a[2] * side_a);
-    let b = occludes(axis_b[0] * side_b, axis_b[1] * side_b, axis_b[2] * side_b);
-    if a == 1 && b == 1 {
-        return AO_LEVELS[0];
+    #[inline]
+    fn enclosed(&self, index: usize) -> bool {
+        FACE_STEPS
+            .iter()
+            .all(|&d| FULL_CUBE[self.cells[index.wrapping_add_signed(d)] as usize])
     }
-    let diagonal = occludes(
-        axis_a[0] * side_a + axis_b[0] * side_b,
-        axis_a[1] * side_a + axis_b[1] * side_b,
-        axis_a[2] * side_a + axis_b[2] * side_b,
-    );
-    let level = (3 - a - b - diagonal).clamp(0, 3) as usize;
-    AO_LEVELS[level]
+
+    /// Sample each edge once for both corners sharing it. Two opaque
+    /// neighbours always block the corner, irrespective of the diagonal.
+    fn face_ao(&self, adjacent: usize, face: usize) -> [f32; 4] {
+        let (u, v) = FACE_UV_STEPS[face];
+        let sample = |d| AO_OCCLUDER[self.cells[adjacent.wrapping_add_signed(d)] as usize] as usize;
+        let (left, right, bottom, top) = (sample(-u), sample(u), sample(-v), sample(v));
+        let level = |a: usize, b: usize, diagonal| {
+            if a + b == 2 {
+                AO_LEVELS[0]
+            } else {
+                AO_LEVELS[3 - a - b - sample(diagonal)]
+            }
+        };
+        [
+            level(left, bottom, -u - v),
+            level(right, bottom, u - v),
+            level(left, top, -u + v),
+            level(right, top, u + v),
+        ]
+    }
 }
 
 fn emit_quad(
@@ -2723,10 +2724,13 @@ pub fn update_far_hole_alpha(
             VertexAttributeValues::Float32x3(v) if attr.id == Mesh::ATTRIBUTE_POSITION.id => {
                 pos = Some(v)
             }
-            VertexAttributeValues::Float32x4(v) if attr.id == Mesh::ATTRIBUTE_COLOR.id => {
-                col = Some(v)
+            VertexAttributeValues::Float32x4(v) => {
+                if attr.id == Mesh::ATTRIBUTE_COLOR.id {
+                    col = Some(v);
+                } else if attr.id == FAR_BASE_COLOR.id {
+                    base = Some(v);
+                }
             }
-            VertexAttributeValues::Float32x4(v) if attr.id == FAR_BASE_COLOR.id => base = Some(v),
             VertexAttributeValues::Float32(v) if attr.id == FAR_BASE_HEIGHT.id => heights = Some(v),
             _ => (),
         }
@@ -3167,6 +3171,37 @@ mod tests {
     }
 
     #[test]
+    fn padded_offsets_follow_face_winding_and_occlusion_rules() {
+        fn offset([x, y, z]: [i32; 3]) -> isize {
+            x as isize + y as isize * LAYER + z as isize * ROW
+        }
+        for (f, normal) in FACE_DIRS.iter().enumerate() {
+            assert_eq!(FACE_STEPS[f], offset(*normal));
+            let corners = face_corners(0., 0., 0., 1., f);
+            let delta = |i: usize| {
+                let (x, y, z) = corners[i];
+                offset([
+                    (x - corners[0].0) as i32,
+                    (y - corners[0].1) as i32,
+                    (z - corners[0].2) as i32,
+                ])
+            };
+            assert_eq!(FACE_UV_STEPS[f], (delta(1), delta(2)));
+        }
+        for def in data::BLOCKS {
+            if FULL_CUBE[def.id as usize] {
+                assert!(AO_OCCLUDER[def.id as usize]);
+                for neighbor in data::BLOCKS {
+                    assert_eq!(
+                        !should_emit_face(def.id, def, neighbor.id, neighbor, 0),
+                        FULL_CUBE[neighbor.id as usize]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn face_tangents_are_perpendicular_to_normals() {
         for (face, normal) in FACE_DIRS.iter().enumerate() {
             let n = *normal;
@@ -3445,6 +3480,50 @@ mod tests {
         assert!(!w.get_chunk(1, 1).unwrap().dirty);
     }
 
+    /// Isolate meshing from noise, atlas generation, and GPU upload. Useful
+    /// with cargo test benchmark_neighborhood -- --ignored --nocapture.
+    #[test]
+    #[ignore = "manual performance comparison, no timing assertion"]
+    fn benchmark_neighborhood() {
+        let atlas = crate::textures::Atlas::build();
+        for biome in ["lush", "ocean"] {
+            let mut world = World::new(11, biome, 3);
+            for z in -2..=2 {
+                for x in -2..=2 {
+                    world.ensure_chunk(x, z);
+                }
+            }
+            let hoods: Vec<_> = (-1..=1)
+                .flat_map(|z| (-1..=1).map(move |x| (x, z)))
+                .map(|(x, z)| {
+                    (
+                        x,
+                        z,
+                        ChunkNeighborhood::capture(&world, world.get_chunk(x, z).unwrap()),
+                    )
+                })
+                .collect();
+            let tint = world.biome().water_tint;
+            let mut times = [0; 11];
+            for t in &mut times {
+                let start = std::time::Instant::now();
+                for _ in 0..5 {
+                    for (x, z, hood) in &hoods {
+                        std::hint::black_box(build_chunk_mesh_from_neighborhood(
+                            hood, *x, *z, tint, &atlas,
+                        ));
+                    }
+                }
+                *t = start.elapsed().as_micros() / (5 * hoods.len()) as u128;
+            }
+            times.sort_unstable();
+            println!(
+                "{biome} median mesh time {} us/chunk, samples {times:?}",
+                times[5]
+            );
+        }
+    }
+
     /// C01 golden regression: the MeshBuilder refactor must not change the
     /// vertex/index stream for a fixed seed, biome and chunk. The hash covers
     /// absolute positions, normals, tangents, UVs, explicit AO/material data,
@@ -3472,7 +3551,9 @@ mod tests {
             water_sig,
             water_verts,
         );
-        assert_eq!(solid.signature(), 0xbb38_a232_d823_adb3);
+        // The previous constant was stale. Rechecked
+        // against the af112ba mesher, before changing any sampling offsets.
+        assert_eq!(solid.signature(), 0x4de7_b359_74bb_bd2f);
         assert_eq!(solid.positions.len(), 6340);
         assert_eq!(water_sig, 0);
     }

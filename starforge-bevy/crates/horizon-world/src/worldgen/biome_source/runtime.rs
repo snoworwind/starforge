@@ -198,6 +198,10 @@ impl ResolvedBiomeSource {
     }
 }
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Resolvers are public per-worker scratch state. Boxing a variant changes its constructor and adds allocation to sampling setup."
+)]
 pub enum BiomeSourceResolver<'a> {
     Fixed(&'a FixedBiomeSource<String>),
     Checkerboard(&'a CheckerboardBiomeSource<String>),

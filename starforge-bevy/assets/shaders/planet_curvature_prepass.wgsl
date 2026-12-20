@@ -36,6 +36,17 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
     let curved = curve_position(flat);
     out.world_position = vec4<f32>(curved, 1.0);
     out.position = position_world_to_clip(curved);
+#ifdef MOTION_VECTOR_PREPASS
+    // Motion vectors project both positions as homogeneous world points.
+    // Leaving the previous position at vec4(0) makes the perspective divide
+    // undefined and corrupts TAA history across the distant terrain ring.
+    let previous_model = mesh_functions::get_previous_world_from_local(vertex_in.instance_index);
+    let previous_flat = mesh_functions::mesh_position_local_to_world(
+        previous_model,
+        vec4<f32>(vertex_in.position, 1.0)
+    ).xyz;
+    out.previous_world_position = vec4<f32>(curve_position(previous_flat), 1.0);
+#endif
 #ifdef NORMAL_PREPASS_OR_DEFERRED_PREPASS
 #ifdef VERTEX_NORMALS
     let flat_normal = mesh_functions::mesh_normal_local_to_world(

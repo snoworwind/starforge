@@ -299,7 +299,7 @@ impl GeneratorData {
         let mut states = Vec::with_capacity(registry.len());
         let mut cached_name: Option<&str> = None;
         let (mut cached_air, mut cached_motion, mut cached_no_leaves) = (false, false, false);
-        for i in 0..registry.len() {
+        for (i, &(air, fluid)) in flags.iter().enumerate() {
             let state = registry.state(BlockStateId(i as u32)).unwrap();
             let name = state.name.as_str();
             if cached_name != Some(name) {
@@ -309,9 +309,9 @@ impl GeneratorData {
                 cached_no_leaves = no_leaves.contains(name);
             }
             states.push(GenBlockState {
-                air: flags[i].0,
+                air,
                 air_block: cached_air,
-                fluid: flags[i].1,
+                fluid,
                 motion: cached_motion,
                 no_leaves: cached_no_leaves,
             });

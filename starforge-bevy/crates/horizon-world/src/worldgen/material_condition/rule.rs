@@ -683,6 +683,9 @@ fn trim_words(words: &[u64]) -> &[u64] {
     &words[..len]
 }
 
+type NoiseBinding = ((Arc<str>, bool), Arc<dyn Noise>);
+type SurfaceCacheKey = Option<Box<[u64]>>;
+
 /// A world's surface rule compiled once for every chunk of a generator
 /// worker: the rule before any chunk's possible biomes fold it, the noises it
 /// bound, and the densities (ore veins) it binds to each chunk's volume, in
@@ -690,7 +693,7 @@ fn trim_words(words: &[u64]) -> &[u64] {
 pub struct CompiledSurfaceRule<R: RandomSource> {
     generation: super::WorldGenerationContext,
     rule: CompiledRule<R>,
-    noises: Vec<((Arc<str>, bool), Arc<dyn Noise>)>,
+    noises: Vec<NoiseBinding>,
     densities: Vec<DensityBinding>,
     /// Monotonic revision watermark across chunks reusing cached variant trees,
     /// ensuring cached `Compiled` condition nodes never match a prior chunk's revision.
@@ -899,7 +902,7 @@ where
         &mut self,
         rule: &MaterialRule,
         shared: &mut Option<CompiledSurfaceRule<R>>,
-    ) -> Result<(SurfaceVariants, Option<Box<[u64]>>), DecodeError> {
+    ) -> Result<(SurfaceVariants, SurfaceCacheKey), DecodeError> {
         let fresh = self.rules.is_empty() && self.context.noises.is_empty();
         if !fresh || self.rules.len() >= 8192 {
             let id = self.add_rule(rule.clone())?;
@@ -984,7 +987,7 @@ where
         &mut self,
         shared: &mut Option<CompiledSurfaceRule<R>>,
         variants: SurfaceVariants,
-        cached_slot: Option<Box<[u64]>>,
+        cached_slot: SurfaceCacheKey,
     ) {
         let Some(cached) = shared.as_mut() else {
             return;

@@ -53,10 +53,8 @@ impl Default for StarforgeServerProps {
             path,
             loaded_from_disk,
         };
-        if missing_on_disk {
-            if let Err(err) = this.save_durable() {
-                warn!("could not create initial {}: {err}", this.path.display());
-            }
+        if missing_on_disk && let Err(err) = this.save_durable() {
+            warn!("could not create initial {}: {err}", this.path.display());
         }
         this
     }
@@ -123,33 +121,40 @@ impl StarforgeServerProps {
         }
         match k {
             "server-port" => {
-                let port: u16 = v.parse().map_err(|_| "server-port must be 1024..=65535".to_string())?;
+                let port: u16 = v
+                    .parse()
+                    .map_err(|_| "server-port must be 1024..=65535".to_string())?;
                 if port < 1024 {
                     return Err("server-port must be >= 1024".to_string());
                 }
             }
             "max-players" => {
-                let mp: usize = v.parse().map_err(|_| "max-players must be 1..=64".to_string())?;
+                let mp: usize = v
+                    .parse()
+                    .map_err(|_| "max-players must be 1..=64".to_string())?;
                 if !(1..=64).contains(&mp) {
                     return Err("max-players must be within 1..=64".to_string());
                 }
             }
             "chat-rate-limit-ms" => {
-                let ms: u64 = v.parse().map_err(|_| "chat-rate-limit-ms must be 0..=30000".to_string())?;
+                let ms: u64 = v
+                    .parse()
+                    .map_err(|_| "chat-rate-limit-ms must be 0..=30000".to_string())?;
                 if ms > 30_000 {
                     return Err("chat-rate-limit-ms must be <= 30000".to_string());
                 }
             }
-            "motd" => {
-                if v.chars().count() > 128 {
-                    return Err("motd must be <= 128 characters".to_string());
-                }
+            "motd" if v.chars().count() > 128 => {
+                return Err("motd must be <= 128 characters".to_string());
             }
             _ => {}
         }
         self.props.put(k, v.to_string());
         self.save_durable()?;
-        Ok(format!("{k}={v} (saved durably to {})", self.path.display()))
+        Ok(format!(
+            "{k}={v} (saved durably to {})",
+            self.path.display()
+        ))
     }
 
     pub fn summary_line(&self) -> String {
@@ -180,12 +185,20 @@ fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0x8000); // O_NOFOLLOW (arm/aarch64 Linux)
     }
-    #[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0x20000); // O_NOFOLLOW (x86/x86_64 Linux)
     }
-    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0x0100); // O_NOFOLLOW
@@ -204,12 +217,13 @@ pub fn inspect_hzperf_capture(path_arg: &str) -> Result<String, String> {
     } else {
         let raw = Path::new(path_arg.trim());
         // Reject traversal or paths escaping saves/perf/
-        if raw.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        if raw
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
             return Err("path traversal ('..') is not permitted".to_string());
         }
-        if raw.is_absolute() {
-            raw.to_path_buf()
-        } else if raw.starts_with(base_dir) {
+        if raw.is_absolute() || raw.starts_with(base_dir) {
             raw.to_path_buf()
         } else {
             base_dir.join(raw)
@@ -237,7 +251,10 @@ pub fn inspect_hzperf_capture(path_arg: &str) -> Result<String, String> {
         return Err("target path is not a regular file".to_string());
     }
     if meta.len() > MAX_HZPERF_BYTES {
-        return Err(format!("capture exceeds {} MiB limit", MAX_HZPERF_BYTES / (1024 * 1024)));
+        return Err(format!(
+            "capture exceeds {} MiB limit",
+            MAX_HZPERF_BYTES / (1024 * 1024)
+        ));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_HZPERF_BYTES + 1)
@@ -269,30 +286,32 @@ fn find_latest_hzperf(dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     entries
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file() && !ft.is_symlink()))
+        .filter(|e| {
+            e.file_type()
+                .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+        })
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("hzperf"))
-        .max_by_key(|p| {
-            std::fs::symlink_metadata(p)
-                .and_then(|m| m.modified())
-                .ok()
-        })
+        .max_by_key(|p| std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok())
 }
-
 
 /// Safely inspect a resource pack `.zip` inside `resourcepacks/` using `horizon-assets::zip::Zip`
 /// (zip-bomb budgeted reader, rejects symlinks and path traversal).
 pub fn inspect_resource_pack_zip(name_arg: &str) -> Result<String, String> {
     let dir = Path::new("resourcepacks");
     if !dir.is_dir() {
-        return Ok("resourcepacks/: directory not present (place .zip packs there to inspect)".to_string());
+        return Ok(
+            "resourcepacks/: directory not present (place .zip packs there to inspect)".to_string(),
+        );
     }
     let trimmed = name_arg.trim();
     if trimmed.is_empty() {
         let mut packs = Vec::new();
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten().take(64) {
-                if e.file_type().is_ok_and(|ft| ft.is_file() && !ft.is_symlink()) {
+                if e.file_type()
+                    .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+                {
                     let fname = e.file_name().to_string_lossy().into_owned();
                     if fname.len() >= 4 && fname[fname.len() - 4..].eq_ignore_ascii_case(".zip") {
                         packs.push(fname);
@@ -345,12 +364,20 @@ pub fn inspect_resource_pack_zip(name_arg: &str) -> Result<String, String> {
     }
     let has_mcmeta = zip.contains("pack.mcmeta");
     let mcmeta_bytes = if has_mcmeta {
-        zip.read_limited("pack.mcmeta", 64 * 1024).map(|b| b.len()).unwrap_or(0)
+        zip.read_limited("pack.mcmeta", 64 * 1024)
+            .map(|b| b.len())
+            .unwrap_or(0)
     } else {
         0
     };
     Ok(format!(
         "pack '{}' (horizon-assets::zip): entries={}{} png={} json={} pack.mcmeta={}({}B)",
-        trimmed, total, if capped { "+" } else { "" }, pngs, jsons, has_mcmeta, mcmeta_bytes
+        trimmed,
+        total,
+        if capped { "+" } else { "" },
+        pngs,
+        jsons,
+        has_mcmeta,
+        mcmeta_bytes
     ))
 }

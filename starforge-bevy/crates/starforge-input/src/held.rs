@@ -19,7 +19,9 @@ pub struct HeldActions<A: Eq + Hash + Copy> {
 
 impl<A: Eq + Hash + Copy> HeldActions<A> {
     pub fn new() -> Self {
-        Self { active: HashMap::new() }
+        Self {
+            active: HashMap::new(),
+        }
     }
 
     fn mask(source: InputSource) -> u8 {
@@ -69,7 +71,10 @@ mod tests {
     use super::*;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    enum Act { Jump, Sprint }
+    enum Act {
+        Jump,
+        Sprint,
+    }
 
     #[test]
     fn multi_source_reference_counting() {

@@ -71,6 +71,9 @@ fn from_u8(v: u8) -> State {
     }
 }
 
+/// Optional primary packet body followed by any extra bodies in send order.
+type ClientboundBodies = (Option<Vec<u8>>, Vec<Vec<u8>>);
+
 /// Shared by a connection's reader and writer.
 pub struct ClientSession {
     pub version: ServerVersion,
@@ -547,7 +550,7 @@ impl ClientSession {
         Ok(first.into_iter().chain(rest).collect())
     }
 
-    fn translate(&self, body: &[u8]) -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
+    fn translate(&self, body: &[u8]) -> Result<ClientboundBodies> {
         let state = self.writing();
         self.clientbound_with_extras(state, body).map_err(|e| {
             let id = Reader::new(body).varint().unwrap_or(-1);
@@ -560,11 +563,7 @@ impl ClientSession {
 
     /// [`Self::clientbound_in`], for the packets that become several or wait for another: a wooden boat (1.21.1
     /// and older) and an experience orb (1.21.4 and older). The second part is what goes after the first.
-    fn clientbound_with_extras(
-        &self,
-        state: State,
-        body: &[u8],
-    ) -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
+    fn clientbound_with_extras(&self, state: State, body: &[u8]) -> Result<ClientboundBodies> {
         use packet_ids::play::clientbound as cb;
         if state != State::Play {
             return Ok((self.clientbound_in(state, body)?, Vec::new()));

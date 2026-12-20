@@ -628,7 +628,7 @@ fn design(kind: MachineKind, height: f32) -> (Paint, Paint, Paint) {
         Turret => {
             p.lathe(
                 [0., 0.281, 0.],
-                0.318,
+                318.0 / 1000.0,
                 [0.436, 0.285],
                 Quat::IDENTITY,
                 SLATE,

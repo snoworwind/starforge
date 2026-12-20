@@ -39,6 +39,7 @@ use crate::visual_qa::{VisualQaConfig, VisualQaPlugin};
 #[derive(Clone, Debug, Default)]
 pub struct LaunchOptions {
     pub smoke: bool,
+    pub capture_tour: Option<PathBuf>,
     pub play: bool,
     pub clouds_off: bool,
     pub climate_on: bool,
@@ -69,6 +70,7 @@ impl LaunchOptions {
         };
         Self {
             smoke: has("--smoke"),
+            capture_tour: value_of("--capture-tour").map(PathBuf::from),
             play: has("--play"),
             clouds_off: has("--clouds-off"),
             climate_on: has("--climate-on"),
@@ -87,40 +89,6 @@ impl LaunchOptions {
 }
 
 // ---------- Asset bootstrap ----------
-
-/// Files that must exist for the shipped (minimal) package to run. They are all
-/// versioned in git; nothing here belongs to the downloadable packs. Audio and
-/// fonts are compiled into the executable with `include_bytes!`, so only the
-/// AssetServer-loaded models/shaders are listed.
-pub const REQUIRED_ASSET_FILES: &[&str] = &[
-    "models/creatures/quaternius_alpaca.gltf",
-    "models/creatures/quaternius_deer.gltf",
-    "models/creatures/quaternius_fox.gltf",
-    "models/creatures/quaternius_wolf.gltf",
-    "models/creatures/sentinel.glb",
-    "models/asteroids/meteor.glb",
-    "models/asteroids/meteor_detailed.glb",
-    "shaders/planet_curvature.wgsl",
-    "shaders/planet_curvature_prepass.wgsl",
-    "shaders/cloud_shell.wgsl",
-    "shaders/visual/exposure_probe.wgsl",
-];
-
-/// Large models the README asks the player to download. Missing files must not
-/// abort the run: the game degrades to the minimal asset path and the loader
-/// falls back per call site.
-pub const OPTIONAL_ASSET_FILES: &[&str] = &[
-    "models/external/ships/space_ship_b/scene.gltf",
-    "models/external/ships/space_ship_c/scene.gltf",
-    "models/external/ships/space_ship_torb/scene.gltf",
-    "models/external/ships/supermatic_sky_cruiser/scene.gltf",
-    "models/external/ships/unsa_destroyer/scene.gltf",
-    "models/external/stations/space_station/scene.gltf",
-    "models/external/stations/space_station_3/scene.gltf",
-    "models/external/stations/space_station_4/scene.gltf",
-    "models/external/stations/helveta/scene.gltf",
-    "models/earth/scene.gltf",
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssetRootSource {
@@ -157,107 +125,43 @@ pub fn resolve_asset_root(exe_dir: Option<&Path>, override_value: Option<&str>) 
     }
 }
 
-/// Optional models must be checked against the same root used by AssetPlugin.
-/// Missing downloads use procedural visuals in the minimal release package.
-pub fn asset_file_exists(relative: &str) -> bool {
-    let override_value = std::env::var("STARFORGE_ASSET_DIR").ok();
-    resolve_asset_root(executable_dir().as_deref(), override_value.as_deref())
-        .path
-        .join(relative)
-        .is_file()
-}
-
-/// Result of one bootstrap pass over an asset root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetBootstrapReport {
     pub asset_root: PathBuf,
     pub copied_from_source: bool,
     pub missing_required: Vec<String>,
-    pub missing_optional: Vec<String>,
-    pub present_optional: usize,
-    pub optional_total: usize,
 }
 
 impl AssetBootstrapReport {
-    /// True when every downloadable pack file was found; the run may still be
-    /// minimal when only required files were checked.
-    pub fn is_full(&self) -> bool {
-        self.optional_total > 0 && self.missing_optional.is_empty()
-    }
-
-    pub fn mode(&self) -> &'static str {
-        if self.is_full() { "full" } else { "minimal" }
-    }
-
     pub fn has_required(&self) -> bool {
         self.missing_required.is_empty()
     }
 }
 
-fn missing_files(root: &Path, files: &[&str]) -> Vec<String> {
-    files
-        .iter()
-        .filter(|file| !root.join(file).is_file())
-        .map(|file| (*file).to_string())
-        .collect()
-}
-
-/// Classify an asset root against the shipped/optional manifest.
-pub fn classify_assets(root: &Path) -> AssetBootstrapReport {
-    let missing_required = missing_files(root, REQUIRED_ASSET_FILES);
-    let missing_optional = missing_files(root, OPTIONAL_ASSET_FILES);
-    AssetBootstrapReport {
-        asset_root: root.to_path_buf(),
-        copied_from_source: false,
-        present_optional: OPTIONAL_ASSET_FILES.len() - missing_optional.len(),
-        optional_total: OPTIONAL_ASSET_FILES.len(),
-        missing_required,
-        missing_optional,
-    }
-}
-
-/// Ensure the shipped assets are usable in a development build by copying
-/// `models/` and `shaders/` from the source tree next to the executable when a
-/// required file is absent. Packaged or minimal trees already containing the
-/// required files are left untouched, except that changed shaders are refreshed
-/// (they are tiny, and a stale `target/.../assets` copy otherwise hides shader
-/// edits from every QA run).
+/// Synchronize only live files for Cargo builds. Copying entire directories
+/// also picked up obsolete asset packs, but silently skipped every WAV.
 pub fn bootstrap_assets(asset_root: &Path, source_root: Option<&Path>) -> AssetBootstrapReport {
-    let mut report = classify_assets(asset_root);
-    let mut copied = false;
-    if let Some(source) = source_root.filter(|path| path.is_dir()) {
-        // Copy only the top-level group that actually needs it, so a missing
-        // shader does not re-copy the multi-hundred-megabyte models.
-        let missing = |prefix: &str| {
-            report
-                .missing_required
-                .iter()
-                .any(|file| file.starts_with(prefix))
-        };
-        let shader_differs = REQUIRED_ASSET_FILES
-            .iter()
-            .filter(|file| file.starts_with("shaders/"))
-            .any(|file| {
-                match (
-                    std::fs::read(source.join(file)),
-                    std::fs::read(asset_root.join(file)),
-                ) {
-                    (Ok(source_bytes), Ok(target_bytes)) => source_bytes != target_bytes,
-                    _ => false,
-                }
-            });
-        if missing("models/") {
-            let _ = copy_dir_all(&source.join("models"), &asset_root.join("models"));
-            copied = true;
+    let mut report = AssetBootstrapReport {
+        asset_root: asset_root.to_owned(),
+        copied_from_source: false,
+        missing_required: Vec::new(),
+    };
+    for item in crate::art::builtin_manifest() {
+        let dst = asset_root.join(&item.path);
+        if let Some(src) = source_root
+            && let Ok(bytes) = std::fs::read(src.join(&item.path))
+            && std::fs::read(&dst).as_ref().ok() != Some(&bytes)
+        {
+            let result = std::fs::create_dir_all(dst.parent().unwrap())
+                .and_then(|_| std::fs::write(&dst, bytes));
+            match result {
+                Ok(()) => report.copied_from_source = true,
+                Err(err) => eprintln!("asset bootstrap: {}: {err}", dst.display()),
+            }
         }
-        if missing("shaders/") || shader_differs {
-            let _ = copy_dir_all(&source.join("shaders"), &asset_root.join("shaders"));
-            copied = true;
+        if !dst.is_file() {
+            report.missing_required.push(item.path);
         }
-    }
-    if copied {
-        report = classify_assets(asset_root);
-        report.copied_from_source = true;
     }
     report
 }
@@ -270,27 +174,10 @@ fn log_asset_bootstrap(report: &AssetBootstrapReport) {
             report.asset_root.display(),
             report.missing_required
         );
-    }
-    if report.copied_from_source {
+    } else if report.copied_from_source {
         info!(
-            "asset bootstrap: copied shipped models/shaders into {}",
+            "asset bootstrap: synchronized models, shaders and audio in {}",
             report.asset_root.display()
-        );
-    }
-    if report.is_full() {
-        info!(
-            "asset bootstrap: full asset mode root={} optional={}/{}",
-            report.asset_root.display(),
-            report.present_optional,
-            report.optional_total
-        );
-    } else {
-        warn!(
-            "asset bootstrap: minimal asset mode root={} optional={}/{} missing={:?} (see README 外部模型下载)",
-            report.asset_root.display(),
-            report.present_optional,
-            report.optional_total,
-            report.missing_optional
         );
     }
 }
@@ -426,6 +313,7 @@ impl Plugin for GameFlowPlugin {
                 (
                     (crate::save_settings_system, crate::save_system)
                         .chain()
+                        .run_if(not(resource_exists::<crate::visual_qa::tour::Tour>))
                         .in_set(GameSet::SaveWrite),
                     (crate::quit_to_menu_system, crate::smoke_exit)
                         .chain()
@@ -466,9 +354,15 @@ pub fn run() {
     if options.mcp_stdio {
         std::process::exit(crate::horizon_bridge::run_mcp_stdio());
     }
+    // Never overwrite a packaged install or an explicit test/mod asset root.
     let source_assets = exe_dir
         .as_deref()
-        .map(|dir| dir.join("..").join("..").join("assets"));
+        .filter(|_| asset_root.source == AssetRootSource::Executable)
+        .and_then(|dir| dir.parent())
+        .filter(|dir| dir.ends_with("target"))
+        .and_then(|target| target.parent())
+        .map(|project| project.join("assets"))
+        .filter(|path| path.is_dir());
     let bootstrap = bootstrap_assets(&asset_root.path, source_assets.as_deref());
 
     let (mut settings, settings_load_report) = crate::save::load_settings_reported();
@@ -500,6 +394,11 @@ pub fn run() {
         .insert_resource(DirectionalLightShadowMap { size: 4096 })
         .add_plugins(
             DefaultPlugins
+                .set(bevy::render::RenderPlugin {
+                    // Never photograph a placeholder while compiling the first terrain pipeline.
+                    synchronous_pipeline_compilation: options.capture_tour.is_some(),
+                    ..default()
+                })
                 // The game world spans hundreds of units, while Bevy's
                 // spatial mixer attenuates by inverse squared distance.
                 // Compress world coordinates before they reach the mixer so
@@ -583,7 +482,17 @@ pub fn run() {
         app.insert_resource(config);
     }
     add_plugin_once(&mut app, VisualQaPlugin);
-    if options.smoke || options.play {
+    if let Some(dir) = options.capture_tour.clone() {
+        if options.smoke || options.visual_qa.is_some() {
+            eprintln!("Run --capture-tour separately from --smoke or --visual-qa");
+            std::process::exit(2);
+        }
+        if let Err(err) = crate::visual_qa::tour::Tour::install(&mut app, dir) {
+            eprintln!("capture-tour: {err}");
+            std::process::exit(2);
+        }
+    }
+    if options.smoke || options.play || options.capture_tour.is_some() {
         // 自动建世界进入游戏（--play 不退出，供交互验证；--smoke 额外自测退出）
         app.insert_resource(crate::WorldRequest {
             world_name: "smoke".into(),
@@ -598,7 +507,11 @@ pub fn run() {
     if options.smoke {
         app.insert_resource(crate::SmokeFlag { frames: 0 });
     }
-    if options.play || options.smoke || options.visual_qa.is_some() {
+    if options.play
+        || options.smoke
+        || options.visual_qa.is_some()
+        || options.capture_tour.is_some()
+    {
         app.insert_resource(crate::player::CursorCaptureDisabled);
     }
     app.run();
@@ -768,26 +681,10 @@ fn startup(
 
 /// 像素风渲染目标（设置开启时在 startup 创建）。
 #[derive(Resource)]
-struct PixelTarget(pub Handle<Image>);
+pub(crate) struct PixelTarget(pub Handle<Image>);
 
 #[derive(Component)]
 struct PixelUpscale;
-
-/// 递归复制目录（自解压素材用）。
-fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let target = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_all(&entry.path(), &target)?;
-        } else {
-            let _ = std::fs::copy(entry.path(), &target);
-        }
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -838,6 +735,14 @@ mod tests {
     }
 
     #[test]
+    fn capture_tour_uses_a_separate_disposable_world() {
+        let options = LaunchOptions::parse(&args(&["--capture-tour", "release shots"]));
+        assert_eq!(options.capture_tour, Some(PathBuf::from("release shots")));
+        assert!(!options.smoke);
+        assert!(options.visual_qa.is_none());
+    }
+
+    #[test]
     fn launch_options_delegate_visual_qa_parsing() {
         let options = LaunchOptions::parse(&args(&[
             "--visual-qa",
@@ -875,109 +780,32 @@ mod tests {
     }
 
     #[test]
-    fn asset_inventory_separates_required_and_optional() {
-        let root = std::env::temp_dir().join(format!("starforge-a06-inv-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        for file in REQUIRED_ASSET_FILES {
-            let path = root.join(file);
-            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-            std::fs::write(&path, b"x").expect("write");
-        }
-        let first_optional = OPTIONAL_ASSET_FILES[0];
-        let optional_path = root.join(first_optional);
-        std::fs::create_dir_all(optional_path.parent().expect("parent")).expect("mkdir");
-        std::fs::write(&optional_path, b"x").expect("write");
-
-        let report = classify_assets(&root);
-        assert!(report.has_required());
-        assert!(!report.is_full(), "only one optional pack file is present");
-        assert_eq!(report.present_optional, 1);
-        assert_eq!(
-            report.missing_optional.len(),
-            OPTIONAL_ASSET_FILES.len() - 1
-        );
-        assert!(
-            !report
-                .missing_optional
-                .contains(&first_optional.to_string())
-        );
-        assert_eq!(report.mode(), "minimal");
-
-        for file in OPTIONAL_ASSET_FILES {
-            let path = root.join(file);
-            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-            std::fs::write(&path, b"x").expect("write");
-        }
-        let full = classify_assets(&root);
-        assert!(full.is_full());
-        assert_eq!(full.mode(), "full");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn bootstrap_requires_source_only_when_files_are_missing() {
+    fn bootstrap_refreshes_only_live_files_including_audio() {
         let root = std::env::temp_dir().join(format!("starforge-a06-boot-{}", std::process::id()));
-        let source = root.join("source");
-        let asset_root = root.join("assets");
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&asset_root).expect("mkdir");
-        for file in REQUIRED_ASSET_FILES {
-            let path = asset_root.join(file);
-            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-            std::fs::write(&path, b"x").expect("write");
+        let src = root.join("src");
+        let dst = root.join("assets");
+        for item in crate::art::builtin_manifest() {
+            let path = src.join(item.path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"original").unwrap();
         }
-
-        let untouched = bootstrap_assets(&asset_root, Some(&source));
-        assert!(!untouched.copied_from_source);
-        assert!(untouched.has_required());
-
-        let source_file = source.join(REQUIRED_ASSET_FILES[0]);
-        std::fs::create_dir_all(source_file.parent().expect("parent")).expect("mkdir");
-        std::fs::write(&source_file, b"x").expect("write");
-        std::fs::remove_file(asset_root.join(REQUIRED_ASSET_FILES[0])).expect("remove");
-        let copied = bootstrap_assets(&asset_root, Some(&source));
-        assert!(copied.copied_from_source);
-        assert!(copied.has_required());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn bootstrap_refreshes_changed_shaders_without_recopying_models() {
-        let root = std::env::temp_dir().join(format!("starforge-e01-boot-{}", std::process::id()));
-        let source = root.join("source");
-        let asset_root = root.join("assets");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&asset_root).expect("mkdir");
-        for file in REQUIRED_ASSET_FILES {
-            let path = asset_root.join(file);
-            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-            std::fs::write(&path, b"stale").expect("write");
-            let source_path = source.join(file);
-            std::fs::create_dir_all(source_path.parent().expect("parent")).expect("mkdir");
-            // Models keep the same bytes; shaders change.
-            let bytes = if file.starts_with("shaders/") {
-                b"fresh".as_slice()
-            } else {
-                b"stale".as_slice()
-            };
-            std::fs::write(&source_path, bytes).expect("write");
-        }
-
-        let report = bootstrap_assets(&asset_root, Some(&source));
-        assert!(report.copied_from_source);
-        let first_shader = REQUIRED_ASSET_FILES
-            .iter()
-            .find(|file| file.starts_with("shaders/"))
-            .expect("shader in required list");
+        std::fs::write(src.join("audio/obsolete.ogg"), b"unused").unwrap();
+        let cold = bootstrap_assets(&dst, Some(&src));
+        assert!(cold.has_required() && cold.copied_from_source);
+        assert!(!dst.join("audio/obsolete.ogg").exists());
+        assert!(!bootstrap_assets(&dst, Some(&src)).copied_from_source);
+        let clip = crate::audio::SFX_PATHS[0];
+        std::fs::write(src.join(clip), b"new wave").unwrap();
+        std::fs::remove_file(dst.join("shaders/cloud_shell.wgsl")).unwrap();
         assert_eq!(
-            std::fs::read(asset_root.join(first_shader)).expect("read"),
-            b"fresh"
+            bootstrap_assets(&dst, None).missing_required,
+            ["shaders/cloud_shell.wgsl"]
         );
-        assert_eq!(
-            std::fs::read(asset_root.join(REQUIRED_ASSET_FILES[0])).expect("read"),
-            b"stale",
-            "models must not be recopied just because shaders changed"
-        );
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(std::fs::read(dst.join(clip)).unwrap(), b"original");
+        let update = bootstrap_assets(&dst, Some(&src));
+        assert!(update.copied_from_source && update.has_required());
+        assert_eq!(std::fs::read(dst.join(clip)).unwrap(), b"new wave");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

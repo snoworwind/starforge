@@ -273,9 +273,13 @@ unsafe extern "C" {
 fn own_thread_id() -> usize {
     // SAFETY: pure identity read, no arguments and no allocation.
     #[cfg(unix)]
-    { unsafe { libc::pthread_self() as usize } }
+    {
+        unsafe { libc::pthread_self() as usize }
+    }
     #[cfg(not(unix))]
-    { 0usize }
+    {
+        0usize
+    }
 }
 
 thread_local! {

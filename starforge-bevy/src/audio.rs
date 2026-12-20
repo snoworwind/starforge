@@ -1,6 +1,5 @@
-//! 音效库 — Sonniss GDC 2026 素材（assets/audio/Sonniss.com-*.wav，运行时按需异步加载）。
-//! 许可证存于 assets/licenses/sonniss_gdc2026_LICENSE.pdf。
-//! 音量主控见 set_master_volume。
+//! Original short cues and continuous beds, rendered by tools/synthesize_audio.py.
+//! Bevy loads the bank asynchronously. Material accents are synthesized once at startup.
 
 mod foley;
 mod mix;
@@ -8,9 +7,7 @@ mod mix;
 use bevy::audio::{AddAudioSource, AudioSource, PlaybackMode, PlaybackSettings};
 use bevy::prelude::*;
 use std::sync::Arc;
-use std::time::Duration;
 
-use crate::schedule::GameSet;
 use mix::Gain;
 pub use mix::limit_one_shots;
 
@@ -39,134 +36,69 @@ pub fn master_volume() -> f32 {
     f32::from_bits(MASTER_VOL.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-#[derive(Resource)]
-pub struct Sfx {
-    // 原有 12 音（保持调用点兼容）
-    pub dig: Handle<AudioSource>,
-    pub place: Handle<AudioSource>,
-    pub break_block: Handle<AudioSource>,
-    pub jump: Handle<AudioSource>,
-    pub hurt: Handle<AudioSource>,
-    pub pickup: Handle<AudioSource>,
-    pub click: Handle<AudioSource>,
-    pub craft: Handle<AudioSource>,
-    pub jet: Handle<AudioSource>,
-    pub laser_hit: Handle<AudioSource>,
-    pub error: Handle<AudioSource>,
-    pub alarm: Handle<AudioSource>,
-    pub rain: Handle<AudioSource>,
-    // 新增（JS audio.js 触发点补全）
-    pub hover: Handle<AudioSource>,
-    pub ui_open: Handle<AudioSource>,
-    pub ui_close: Handle<AudioSource>,
-    pub explosion: Handle<AudioSource>,
-    pub engine_loop: Handle<AudioSource>,
-    pub shoot: Handle<AudioSource>,
-    pub scan: Handle<AudioSource>,
-    pub research: Handle<AudioSource>,
-    pub coin: Handle<AudioSource>,
-    pub takeoff: Handle<AudioSource>,
-    pub land_ship: Handle<AudioSource>,
-    pub dock: Handle<AudioSource>,
-    pub step: Handle<AudioSource>,
-    pub land: Handle<AudioSource>,
-    pub creature_die: Handle<AudioSource>,
-    pub creature_hit: Handle<AudioSource>,
-    pub open_chest: Handle<AudioSource>,
-    pub insert: Handle<AudioSource>,
-    pub pulse: Handle<AudioSource>,
-    pub warp: Handle<AudioSource>,
+// Use a single registry for the asset audit, playback handles and headless tests.
+macro_rules! sound_bank {
+    ($($cue:ident => $path:literal,)+) => {
+        pub(crate) const SFX_PATHS: &[&str] = &[$($path,)+];
+
+        #[derive(Resource)]
+        pub struct Sfx {
+            $(pub $cue: Handle<AudioSource>,)+
+        }
+
+        impl Sfx {
+            fn from_bank(mut load: impl FnMut(&'static str) -> Handle<AudioSource>) -> Self {
+                Self { $($cue: load($path),)+ }
+            }
+
+            pub fn load(asset_server: &AssetServer, volume: f32) -> Self {
+                set_master_volume(volume);
+                Self::from_bank(|path| asset_server.load(path))
+            }
+
+            /// Give each test clip a distinct ID for routing and voice limits.
+            pub fn build(assets: &mut Assets<AudioSource>, volume: f32) -> Self {
+                set_master_volume(volume);
+                Self::from_bank(|_| assets.add(AudioSource { bytes: Arc::from(&[][..]) }))
+            }
+        }
+    };
 }
 
-impl Sfx {
-    /// Load all SFX lazily at runtime via Bevy's `AssetServer` (avoids embedding ~47 MB of WAVs in the binary).
-    pub fn load(asset_server: &AssetServer, volume: f32) -> Self {
-        set_master_volume(volume);
-        Self {
-            dig: asset_server.load("audio/Sonniss.com-dig.wav"),
-            place: asset_server.load("audio/Sonniss.com-place.wav"),
-            break_block: asset_server.load("audio/Sonniss.com-break-block.wav"),
-            jump: asset_server.load("audio/Sonniss.com-jump.wav"),
-            hurt: asset_server.load("audio/Sonniss.com-hurt.wav"),
-            pickup: asset_server.load("audio/Sonniss.com-pickup.wav"),
-            click: asset_server.load("audio/Sonniss.com-click.wav"),
-            craft: asset_server.load("audio/Sonniss.com-craft.wav"),
-            // Jetpack uses the short hover texture; the ship keeps the
-            // separate long engine loop below.
-            jet: asset_server.load("audio/Sonniss.com-jet.wav"),
-            laser_hit: asset_server.load("audio/Sonniss.com-laser-hit.wav"),
-            error: asset_server.load("audio/Sonniss.com-error.wav"),
-            alarm: asset_server.load("audio/Sonniss.com-alarm.wav"),
-            rain: asset_server.load("audio/Sonniss.com-rain.wav"),
-            hover: asset_server.load("audio/Sonniss.com-hover.wav"),
-            ui_open: asset_server.load("audio/Sonniss.com-ui-open.wav"),
-            ui_close: asset_server.load("audio/Sonniss.com-ui-close.wav"),
-            explosion: asset_server.load("audio/Sonniss.com-explosion.wav"),
-            engine_loop: asset_server.load("audio/Sonniss.com-engine-loop.wav"),
-            shoot: asset_server.load("audio/Sonniss.com-shoot.wav"),
-            scan: asset_server.load("audio/Sonniss.com-scan.wav"),
-            research: asset_server.load("audio/Sonniss.com-research.wav"),
-            coin: asset_server.load("audio/Sonniss.com-coin.wav"),
-            takeoff: asset_server.load("audio/Sonniss.com-takeoff.wav"),
-            land_ship: asset_server.load("audio/Sonniss.com-land-ship.wav"),
-            dock: asset_server.load("audio/Sonniss.com-dock.wav"),
-            // Keep the pre-Sonniss footstep asset for the player's ground steps.
-            step: asset_server.load("audio/step.ogg"),
-            land: asset_server.load("audio/Sonniss.com-land.wav"),
-            creature_die: asset_server.load("audio/Sonniss.com-creature-die.wav"),
-            creature_hit: asset_server.load("audio/Sonniss.com-creature-hit.wav"),
-            open_chest: asset_server.load("audio/Sonniss.com-open-chest.wav"),
-            insert: asset_server.load("audio/Sonniss.com-insert.wav"),
-            pulse: asset_server.load("audio/Sonniss.com-pulse.wav"),
-            warp: asset_server.load("audio/Sonniss.com-warp.wav"),
-        }
-    }
-
-    /// Lightweight in-memory stub builder for headless unit tests.
-    pub fn build(assets: &mut Assets<AudioSource>, volume: f32) -> Self {
-        set_master_volume(volume);
-        // Keep distinct asset IDs: the mixer routes and throttles by clip.
-        let mut silent = || {
-            assets.add(AudioSource {
-                bytes: Arc::from(&[][..]),
-            })
-        };
-        Self {
-            dig: silent(),
-            place: silent(),
-            break_block: silent(),
-            jump: silent(),
-            hurt: silent(),
-            pickup: silent(),
-            click: silent(),
-            craft: silent(),
-            jet: silent(),
-            laser_hit: silent(),
-            error: silent(),
-            alarm: silent(),
-            rain: silent(),
-            hover: silent(),
-            ui_open: silent(),
-            ui_close: silent(),
-            explosion: silent(),
-            engine_loop: silent(),
-            shoot: silent(),
-            scan: silent(),
-            research: silent(),
-            coin: silent(),
-            takeoff: silent(),
-            land_ship: silent(),
-            dock: silent(),
-            step: silent(),
-            land: silent(),
-            creature_die: silent(),
-            creature_hit: silent(),
-            open_chest: silent(),
-            insert: silent(),
-            pulse: silent(),
-            warp: silent(),
-        }
-    }
+sound_bank! {
+    alarm => "audio/alarm.wav",
+    break_block => "audio/break-block.wav",
+    click => "audio/click.wav",
+    coin => "audio/coin.wav",
+    craft => "audio/craft.wav",
+    creature_die => "audio/creature-die.wav",
+    creature_hit => "audio/creature-hit.wav",
+    dig => "audio/dig.wav",
+    dock => "audio/dock.wav",
+    engine_loop => "audio/engine-loop.wav",
+    error => "audio/error.wav",
+    explosion => "audio/explosion.wav",
+    hover => "audio/hover.wav",
+    hurt => "audio/hurt.wav",
+    insert => "audio/insert.wav",
+    jet => "audio/jet.wav",
+    jump => "audio/jump.wav",
+    land => "audio/land.wav",
+    land_ship => "audio/land-ship.wav",
+    laser_hit => "audio/laser-hit.wav",
+    open_chest => "audio/open-chest.wav",
+    pickup => "audio/pickup.wav",
+    place => "audio/place.wav",
+    pulse => "audio/pulse.wav",
+    rain => "audio/rain.wav",
+    research => "audio/research.wav",
+    scan => "audio/scan.wav",
+    shoot => "audio/shoot.wav",
+    step => "audio/step.wav",
+    takeoff => "audio/takeoff.wav",
+    ui_close => "audio/ui-close.wav",
+    ui_open => "audio/ui-open.wav",
+    warp => "audio/warp.wav",
 }
 
 /// Retain the original component path for callers.
@@ -194,64 +126,37 @@ pub fn play_spatial(
 
 /// 循环音实体（despawn 即停）。
 #[derive(Component)]
-pub struct LoopSound;
+pub struct LoopSound {
+    level: f32,
+}
 
 /// 启动一个循环音。
 pub fn play_loop(commands: &mut Commands, handle: Handle<AudioSource>, volume: f32) -> Entity {
     commands
         .spawn((
             AudioPlayer(handle),
-            Gain(unit_gain(volume)),
+            Gain(0.0),
             PlaybackSettings {
                 mode: PlaybackMode::Loop,
-                volume: bevy::audio::Volume::Linear(unit_gain(volume) * master_volume()),
+                volume: bevy::audio::Volume::Linear(0.0),
                 ..default()
             },
-            LoopSound,
+            LoopSound {
+                level: unit_gain(volume),
+            },
             crate::InGame,
         ))
         .id()
 }
 
-/// Jetpack playback state: start at the beginning, then loop from 7 seconds.
+/// Jet, rain and engine loops start directly on a seamless PCM boundary.
 #[derive(Component)]
-pub struct JetSound {
-    looped: bool,
-}
+pub struct JetSound;
 
 pub fn play_jet(commands: &mut Commands, handle: Handle<AudioSource>, volume: f32) -> Entity {
-    let volume = unit_gain(volume);
-    commands
-        .spawn((
-            AudioPlayer(handle),
-            Gain(volume),
-            PlaybackSettings {
-                mode: PlaybackMode::Once,
-                volume: bevy::audio::Volume::Linear(volume * master_volume()),
-                ..default()
-            },
-            JetSound { looped: false },
-            crate::InGame,
-        ))
-        .id()
-}
-
-/// Switch a held jetpack from its intro into a loop beginning at 7 seconds.
-pub fn advance_jet_sounds(
-    mut commands: Commands,
-    mut jets: Query<(Entity, &mut JetSound, &AudioSink, &mut PlaybackSettings)>,
-) {
-    for (entity, mut jet, sink, mut playback) in &mut jets {
-        // Wait for actual playback, not the asset load or game clock. Bevy
-        // only starts a new decoder on players *without* an existing sink.
-        if jet.looped || (!sink.empty() && sink.position() < Duration::from_secs(7)) {
-            continue;
-        }
-        jet.looped = true;
-        playback.mode = PlaybackMode::Loop;
-        playback.start_position = Some(Duration::from_secs(7));
-        commands.entity(entity).remove::<AudioSink>();
-    }
+    let entity = play_loop(commands, handle, volume);
+    commands.entity(entity).insert(JetSound);
+    entity
 }
 
 /// Start a looping sound at a world-space position.
@@ -264,15 +169,17 @@ pub fn play_loop_spatial(
     commands
         .spawn((
             AudioPlayer(handle),
-            Gain(unit_gain(volume)),
+            Gain(0.0),
             Transform::from_translation(position),
             PlaybackSettings {
                 mode: PlaybackMode::Loop,
                 spatial: true,
-                volume: bevy::audio::Volume::Linear(unit_gain(volume) * master_volume()),
+                volume: bevy::audio::Volume::Linear(0.0),
                 ..default()
             },
-            LoopSound,
+            LoopSound {
+                level: unit_gain(volume),
+            },
             crate::InGame,
         ))
         .id()
@@ -287,7 +194,7 @@ fn build_sfx(
     commands.insert_resource(Sfx::load(&asset_server, settings.volume));
 }
 
-/// Audio plugin: SFX library + one-shot/loop cleanup + jetpack intro→loop.
+/// SFX library, contact layers and voice management.
 pub struct GameAudioPlugin;
 
 impl Plugin for GameAudioPlugin {
@@ -296,7 +203,7 @@ impl Plugin for GameAudioPlugin {
             .init_resource::<mix::PendingSounds>()
             .init_resource::<foley::BrokenSurface>()
             .add_systems(Startup, (build_sfx, foley::build_contacts))
-            .add_systems(Update, advance_jet_sounds.before(GameSet::GroundPlayer))
+            .add_systems(First, mix::snapshot_listener)
             .add_systems(
                 Update,
                 foley::capture_break
@@ -307,9 +214,51 @@ impl Plugin for GameAudioPlugin {
             // created sinks or propagated new spatial emitter transforms.
             .add_systems(
                 PostUpdate,
-                (limit_one_shots, mix::balance_mix)
+                (
+                    mix::panel_cues,
+                    limit_one_shots,
+                    mix::animate_loops,
+                    mix::balance_mix,
+                )
                     .chain()
                     .before(bevy::transform::TransformSystems::Propagate),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rodio::Source;
+
+    #[test]
+    fn shipped_bank_decodes_with_the_game_decoder() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let mut names = std::collections::HashSet::new();
+        for &path in SFX_PATHS {
+            assert!(names.insert(path), "Duplicate sound: {path}");
+            let bytes = std::fs::read(assets.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let source = AudioSource {
+                bytes: bytes.into(),
+            };
+            let decoder = source.decoder();
+            let looping = matches!(
+                path,
+                "audio/rain.wav" | "audio/jet.wav" | "audio/engine-loop.wav"
+            );
+            assert_eq!(decoder.sample_rate().get(), 32_000, "{path}");
+            assert_eq!(
+                decoder.channels().get(),
+                if looping { 2 } else { 1 },
+                "{path}"
+            );
+            let mut peak = 0.0_f32;
+            for sample in decoder {
+                assert!(sample.is_finite(), "{path}");
+                peak = peak.max(sample.abs());
+            }
+            assert!((0.4..0.88).contains(&peak), "{path} peak {peak}");
+        }
+        assert_eq!(names.len(), 33);
     }
 }

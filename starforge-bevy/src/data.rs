@@ -1235,7 +1235,7 @@ pub fn item_by_key(key: &str) -> Option<&'static Item> {
     ITEMS.iter().find(|i| i.key == key)
 }
 
-/// 生态动物体型类型（JS BIOMES[].animal.type：strider/crab/blob）。
+/// 生态动物体型，六种轮廓分别对应一套骨架与动作。
 pub fn biome_animal_kind(biome_key: &str) -> &'static str {
     match biome_key {
         "lush" | "fungal" => "strider",

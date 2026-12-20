@@ -230,8 +230,10 @@ impl OverworldGenerator {
             &generator,
             &settings_json,
             structures,
-            Some((level_min_y, level_height)),
-            None,
+            PipelineOptions {
+                level: Some((level_min_y, level_height)),
+                ..Default::default()
+            },
         )?
         .with_dimension(Some(dimension))
         .with_structure_candidates(Some(dimension), &generator)?;

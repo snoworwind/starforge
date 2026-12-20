@@ -66,12 +66,14 @@ pub fn run_main<R>(body: impl FnOnce() -> R) -> R {
     body()
 }
 
+type StackCheck = ((usize, usize), Result<(), &'static str>);
+
 thread_local! {
     /// The stack `on_new_stack` switched this thread to, as (start, end), or (0, 0) on its own.
     /// It scopes `check_current`'s cache and tells `inspect_current` the switched stack's bounds.
     static ACTIVE_STACK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// `check_current`'s answer, and the stack it was given on.
-    static CHECK: std::cell::Cell<Option<((usize, usize), Result<(), &'static str>)>> =
+    static CHECK: std::cell::Cell<Option<StackCheck>> =
         const { std::cell::Cell::new(None) };
 }
 

@@ -16,6 +16,10 @@ use crate::wire::{
 /// A row of whichever op answered; each op's rows are all of one kind, except `net`'s first.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Public query consumers construct and match these owned payloads by value."
+)]
 pub enum Row {
     Span(SpanRow),
     Tick(TickRow),

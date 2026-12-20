@@ -153,6 +153,10 @@ impl Mont {
         }
     }
     /// a·b·R⁻¹ mod n (CIOS).
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "retain the reference implementation's explicit fixed-width loop indices"
+    )]
     fn mul(&self, a: &Big, b: &Big) -> Big {
         let k = self.n.0.len();
         let mut t = vec![0u32; k + 2];

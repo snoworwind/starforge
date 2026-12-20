@@ -3,7 +3,7 @@ name = "horizon-protocol"
 version = "0.1.0"
 edition = "2024"
 license = "LGPL-3.0-or-later"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Horizon's Minecraft Java Edition 26.3 network protocol (version 777)"
 
 [dependencies]

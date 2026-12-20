@@ -157,7 +157,8 @@ fn pass_rows(view: &View, gpu: &GpuPasses, series: &Series) -> Vec<GpuPassRow> {
     let frame_p50 = ms_stats(&series.totals).p50;
     let total: f64 = gpu.passes.iter().filter_map(|p| p.ms).map(f64::from).sum();
     let source: GpuSourceName = gpu.source().into();
-    let row = |name: String, ms: Option<f64>, parts: Vec<(String, Option<f64>)>| {
+    type PartTimes = Vec<(String, Option<f64>)>;
+    let row = |name: String, ms: Option<f64>, parts: PartTimes| {
         let stats = ms_stats(series.pass_times(&name));
         let share = match frame_p50 {
             Some(_) => share_of(stats.p50, frame_p50),
@@ -194,7 +195,7 @@ fn pass_rows(view: &View, gpu: &GpuPasses, series: &Series) -> Vec<GpuPassRow> {
             counters: None,
         }
     };
-    let mut listed: Vec<(String, Option<f64>, Vec<(String, Option<f64>)>)> = gpu
+    let mut listed: Vec<(String, Option<f64>, PartTimes)> = gpu
         .passes
         .iter()
         .map(|p| {

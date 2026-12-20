@@ -253,6 +253,9 @@ pub(super) fn tree(ctx: &Ctx) -> Result<Reply, QueryError> {
     Ok(finish(ctx, &run, &t, rows, folded))
 }
 
+/// Call tree node, inclusive milliseconds and sample count for each occurrence.
+type CallerGroup = Vec<(u32, f64, u64)>;
+
 /// Who calls a function, bottom-up and merged over its occurrences.
 pub(super) fn callers(ctx: &Ctx) -> Result<Reply, QueryError> {
     let run = prepare(ctx, 0, false)?;
@@ -265,7 +268,7 @@ pub(super) fn callers(ctx: &Ctx) -> Result<Reply, QueryError> {
     let begin = start(&run, Some(id))?;
     let depth = ctx.q.depth.unwrap_or(CALLERS_DEPTH);
     let build = Builder::new(&run, &t, ctx, ctx.q.min_pct.unwrap_or(0.0));
-    let items: Vec<(u32, f64, u64)> = begin
+    let items: CallerGroup = begin
         .nodes
         .iter()
         .filter(|&&n| t.total_n[n as usize] > 0)
@@ -277,11 +280,11 @@ pub(super) fn callers(ctx: &Ctx) -> Result<Reply, QueryError> {
 
 fn callers_level(
     build: &Builder,
-    items: Vec<(u32, f64, u64)>,
+    items: CallerGroup,
     depth: usize,
 ) -> (Vec<TreeRow>, Option<Folded>) {
     let s = build.s();
-    let mut by_function: BTreeMap<u32, Vec<(u32, f64, u64)>> = BTreeMap::new();
+    let mut by_function: BTreeMap<u32, CallerGroup> = BTreeMap::new();
     for (node, ms, n) in items {
         let up = s.parent[node as usize];
         if up != NO_NODE {
@@ -291,7 +294,7 @@ fn callers_level(
                 .push((up, ms, n));
         }
     }
-    let mut merged: Vec<(f64, Vec<(u32, f64, u64)>)> = by_function
+    let mut merged: Vec<(f64, CallerGroup)> = by_function
         .into_values()
         .map(|g| (g.iter().map(|i| i.1).sum(), g))
         .collect();

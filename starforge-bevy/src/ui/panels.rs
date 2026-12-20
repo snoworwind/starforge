@@ -1,4 +1,4 @@
-//! Shared local styles and layouts. Nothing here changes the menu's egui context.
+//! Shared game chrome. Individual panels retain their own spacing and typography.
 use super::{
     ALERT, AMBER, DIM, EguiIcons, INK, InvAction, MINT, Player, RULE, Research, Slot, WELL, data,
     item_name, slots::Tile,
@@ -21,6 +21,9 @@ pub(super) fn window<'a>(
     );
     let size = vec2(desired[0].min(max.x), desired[1].min(max.y));
     egui::Window::new(RichText::new(title).size(17.0).color(MINT).strong())
+        // Show recipes and objectives at full contrast on the first visible
+        // frame, even when the renderer is taking a long time between frames.
+        .fade_in(false)
         .frame(
             egui::Frame::window(&ctx.style_of(egui::Theme::Dark))
                 .fill(Color32::from_rgba_unmultiplied(8, 24, 39, 248))
@@ -37,7 +40,7 @@ pub(super) fn window<'a>(
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
 }
 
-pub(super) fn style(ui: &mut Ui) {
+pub(crate) fn style(ui: &mut Ui) {
     let style = ui.style_mut();
     style.spacing.item_spacing = vec2(7.0, 5.0);
     style.spacing.button_padding = vec2(8.0, 4.0);
@@ -47,8 +50,42 @@ pub(super) fn style(ui: &mut Ui) {
     style
         .text_styles
         .insert(egui::TextStyle::Small, FontId::proportional(12.0));
-    let v = &mut style.visuals;
-    v.override_text_color = Some(INK);
+    style.visuals.override_text_color = Some(INK);
+}
+
+/// Set the palette once, including popups and auxiliary windows drawn by
+/// other plugins. Leave each panel's dimensions, font choices and explicit
+/// semantic colours alone.
+pub(super) fn install_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let mut v = egui::Visuals::dark();
+    v.window_fill = Color32::from_rgb(9, 25, 40);
+    v.panel_fill = v.window_fill;
+    v.window_stroke = Stroke::new(1.0, RULE);
+    v.window_corner_radius = egui::CornerRadius::same(6);
+    v.menu_corner_radius = egui::CornerRadius::same(4);
+    v.weak_text_color = Some(DIM);
+    v.warn_fg_color = AMBER;
+    v.error_fg_color = ALERT;
+    v.hyperlink_color = MINT;
+    v.faint_bg_color = Color32::from_white_alpha(9);
+    v.extreme_bg_color = Color32::from_rgb(4, 14, 25);
+    v.text_edit_bg_color = Some(WELL);
+    v.code_bg_color = WELL;
+    v.interact_cursor = Some(egui::CursorIcon::PointingHand);
+    v.slider_trailing_fill = true;
+    v.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 50, 66);
+    v.widgets.noninteractive.fg_stroke.color = INK;
+    v.widgets.inactive.bg_fill = Color32::from_rgb(32, 67, 83);
+    v.widgets.inactive.fg_stroke.color = INK;
+    v.widgets.hovered.bg_fill = Color32::from_rgb(36, 91, 102);
+    v.widgets.hovered.fg_stroke.color = MINT;
+    v.widgets.active.bg_fill = Color32::from_rgb(89, 76, 49);
+    v.widgets.active.fg_stroke.color = Color32::WHITE;
+    v.widgets.open.weak_bg_fill = Color32::from_rgb(15, 45, 62);
+    v.widgets.open.bg_fill = Color32::from_rgb(18, 66, 81);
+    v.widgets.open.bg_stroke = Stroke::new(1.0, RULE);
+    v.widgets.open.fg_stroke.color = MINT;
     v.selection.bg_fill = Color32::from_rgb(24, 87, 95);
     v.selection.stroke = Stroke::new(1.0, MINT);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, RULE);
@@ -58,6 +95,7 @@ pub(super) fn style(ui: &mut Ui) {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, MINT);
     v.widgets.active.weak_bg_fill = Color32::from_rgb(73, 67, 48);
     v.widgets.active.bg_stroke = Stroke::new(1.0, AMBER);
+    ctx.set_visuals_of(egui::Theme::Dark, v);
 }
 
 pub(super) fn grid_size(width: f32, columns: usize, cap: f32) -> f32 {
@@ -206,16 +244,56 @@ fn totals(slots: &[Option<Slot>]) -> HashMap<&str, i32> {
     counts
 }
 
+#[derive(Default)]
+pub(crate) struct RecipesUi {
+    tab: usize,
+    search: String,
+}
+
+/// The preview and payment both treat repeated inputs as a single cost.
+fn batches(inputs: &[(&str, i32)], counts: &HashMap<&str, i32>) -> i32 {
+    let mut batches = 5;
+    for (i, &(key, _)) in inputs.iter().enumerate() {
+        if inputs[..i].iter().any(|&(k, _)| k == key) {
+            continue;
+        }
+        let cost = inputs[i..]
+            .iter()
+            .filter(|&&(k, _)| k == key)
+            .fold(0_i32, |sum, &(_, n)| sum.saturating_add(n));
+        if cost <= 0 {
+            return 0;
+        }
+        batches = batches.min(counts.get(key).copied().unwrap_or_default() / cost);
+    }
+    batches.max(0)
+}
+
 pub(super) fn crafting(
     ui: &mut Ui,
     cache: &EguiIcons,
     p: &Player,
     research: &Research,
-    tab: &mut usize,
+    state: &mut RecipesUi,
 ) -> Option<(usize, i32)> {
     let counts = totals(&p.inv.slots);
     let mut request = None;
-    ui.colored_label(MINT, "便携合成");
+    let RecipesUi { tab, search } = state;
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(MINT, "便携合成");
+        let width = (ui.available_width() - 58.0).clamp(90.0, 240.0);
+        ui.add(
+            egui::TextEdit::singleline(search)
+                .hint_text("查找产物或原料")
+                .desired_width(width)
+                .char_limit(40),
+        );
+        if !search.is_empty() && ui.small_button("清除").clicked() {
+            search.clear();
+        }
+    });
+    let query = search.trim();
+    let shift = ui.input(|input| input.modifiers.shift);
     ui.label(
         RichText::new("材料：持有 / 所需  ·  Shift + 点击最多合成 5 次")
             .size(12.0)
@@ -234,7 +312,7 @@ pub(super) fn crafting(
         }
     });
     let category = tabs.get(*tab).map_or("", |&(_, cat)| cat);
-    let height = (ui.ctx().content_rect().height() - 245.0).clamp(200.0, 510.0);
+    let height = (ui.ctx().content_rect().height() - 262.0).clamp(180.0, 486.0);
     egui::ScrollArea::vertical()
         .id_salt(("hand_recipes", *tab))
         .max_height(height)
@@ -250,10 +328,19 @@ pub(super) fn crafting(
                 if !matches!(category, "" | "ready") && out.cat != category {
                     continue;
                 }
-                let affordable = r
-                    .inputs
-                    .iter()
-                    .all(|&(key, n)| counts.get(key).copied().unwrap_or_default() >= n);
+                if !query.is_empty()
+                    && !out.name.contains(query)
+                    && !out.key.contains(query)
+                    && !r
+                        .inputs
+                        .iter()
+                        .any(|&(key, _)| key.contains(query) || item_name(key).contains(query))
+                {
+                    continue;
+                }
+                let available = batches(r.inputs, &counts);
+                let affordable = available > 0;
+                let amount = if shift && affordable { available } else { 1 };
                 if category == "ready" && !affordable {
                     continue;
                 }
@@ -262,22 +349,22 @@ pub(super) fn crafting(
                 let out_n = (r.output.1 as f32 * p.difficulty.drop_mult()).round() as i32;
                 ui.horizontal_wrapped(|ui| {
                     Tile::item(r.output.0).preview(ui, cache, 32.0);
-                    ui.label(format!("{} ×{out_n}", out.name));
-                    ui.small(format!("{:.1} s", r.time));
+                    ui.label(format!("{} ×{}", out.name, out_n * amount));
+                    let label = if amount > 1 {
+                        format!("合成 {amount} 次")
+                    } else {
+                        "合成".to_owned()
+                    };
                     if ui
-                        .add_enabled(affordable, egui::Button::new("合成"))
+                        .add_enabled(affordable, egui::Button::new(label))
                         .clicked()
                     {
-                        let n = if ui.input(|input| input.modifiers.shift) {
-                            5
-                        } else {
-                            1
-                        };
-                        request = Some((index, n));
+                        request = Some((index, amount));
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
                     for &(key, n) in r.inputs {
+                        let n = n * amount;
                         let have = counts.get(key).copied().unwrap_or_default();
                         ui.label(
                             RichText::new(format!("{} {have}/{n}", item_name(key)))
@@ -290,7 +377,9 @@ pub(super) fn crafting(
             if empty {
                 ui.colored_label(
                     DIM,
-                    if category == "ready" {
+                    if !query.is_empty() {
+                        "当前分类没有匹配的配方"
+                    } else if category == "ready" {
                         "当前材料不足，请查看全部配方"
                     } else {
                         "尚未解锁此类便携配方"
@@ -461,6 +550,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn small_labels_remain_readable_on_their_actual_chrome() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let style = ctx.global_style();
+        let v = &style.visuals;
+        let luminance = |c: Color32| {
+            let linear = |n: u8| {
+                let f = n as f32 / 255.0;
+                if f <= 0.04045 {
+                    f / 12.92
+                } else {
+                    ((f + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+        };
+        for (text, bg) in [
+            (DIM, v.window_fill),
+            (ALERT, v.window_fill),
+            (INK, v.selection.bg_fill),
+            (MINT, v.widgets.open.weak_bg_fill),
+            (INK, v.widgets.inactive.weak_bg_fill),
+            (MINT, v.widgets.hovered.weak_bg_fill),
+            (INK, v.widgets.active.weak_bg_fill),
+        ] {
+            assert!(
+                (luminance(text) + 0.05) / (luminance(bg) + 0.05) >= 4.5,
+                "{text:?} on {bg:?}"
+            );
+        }
+    }
+
+    #[test]
     fn every_tech_has_a_distinct_hitbox_inside_the_canvas() {
         for (idx, node) in data::TECHS.iter().enumerate() {
             let rect = tech_rect(node);
@@ -483,6 +605,15 @@ mod tests {
             assert!((24.0..=42.0).contains(&size));
             assert!(size * 9.0 + 4.0 * 8.0 <= width);
         }
+    }
+
+    #[test]
+    fn batch_preview_limits_by_scarcest_ingredient_and_modifier_cap() {
+        let counts = HashMap::from([("iron", 19), ("gear", 3)]);
+        assert_eq!(batches(&[("iron", 1)], &counts), 5);
+        assert_eq!(batches(&[("iron", 5), ("gear", 1)], &counts), 3);
+        assert_eq!(batches(&[("iron", 5), ("iron", 3)], &counts), 2);
+        assert_eq!(batches(&[("copper", 1)], &counts), 0);
     }
 
     #[test]

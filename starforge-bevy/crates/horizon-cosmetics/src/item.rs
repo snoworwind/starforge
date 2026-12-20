@@ -780,7 +780,8 @@ fn box_faces(cube: &CubeFile, [tw, th]: [f32; 2]) -> Vec<Face> {
     let (u1, u2, u22) = (u + d, u + d + w, u + d + w + w);
     let (u3, u4) = (u + d + w + d, u + d + w + d + w);
     let (v1, v2) = (v + d, v + d + h);
-    let faces: [([[f32; 3]; 4], [f32; 4], [f32; 3]); 6] = [
+    type FaceLayout = ([[f32; 3]; 4], [f32; 4], [f32; 3]);
+    let faces: [FaceLayout; 6] = [
         ([l1, l0, t0, t1], [u1, v, u2, v1], [0.0, -1.0, 0.0]),
         ([t2, t3, l3, l2], [u2, v1, u22, v], [0.0, 1.0, 0.0]),
         ([t0, l0, l3, t3], [u, v1, u1, v2], [-1.0, 0.0, 0.0]),

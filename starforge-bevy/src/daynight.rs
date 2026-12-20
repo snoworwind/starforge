@@ -37,24 +37,48 @@ pub const DIRECT_SUNLIGHT_BOOST: f32 = 1.0;
 /// The runtime F3 values remain multipliers, so saved settings need no
 /// migration.
 const GROUND_ATMOSPHERE_FILL_BASE: f32 = 0.90;
-const GROUND_AMBIENT_BASE: f32 = 0.90;
 const GROUND_DAY_EXPOSURE_EV100: f32 = 13.0;
 const GROUND_NIGHT_EXPOSURE_BIAS: f32 = 5.5;
 const GROUND_SHELTER_EXPOSURE_BIAS: f32 = 2.0;
 
-fn camera_has_opaque_roof(world: Option<&World>, position: Vec3) -> bool {
-    let Some(world) = world else { return false };
-    let x = position.x.floor() as i32;
-    let z = position.z.floor() as i32;
-    let first_y = position.y.floor() as i32 + 1;
-    let last_y = (first_y + 12).min(crate::data::WORLD_H - 1);
-    for y in first_y..=last_y {
-        let block = crate::data::block_by_id(world.get(x, y, z));
-        if block.solid && !block.transparent && !block.liquid {
-            return true;
+/// Sample skylight at the camera between voxel centers. Bilinear weights
+/// soften the transition at doorways and prevent brief two-stop flashes
+/// when the camera crosses a single ceiling block. Read each chunk once.
+fn shelter_coverage(world: Option<&World>, position: Vec3) -> f32 {
+    use crate::data::{CHUNK, WORLD_H, block_by_id};
+    let Some(world) = world else { return 0.0 };
+    let first_y = (position.y.floor() as i32 + 1).max(0);
+    if first_y >= WORLD_H {
+        return 0.0;
+    }
+    let last_y = (first_y + 12).min(WORLD_H - 1);
+    let p = position.xz() - Vec2::splat(0.5);
+    let cell = p.floor().as_ivec2();
+    let t = p - p.floor();
+    let mut coverage = 0.0;
+    for (x, wx) in [(cell.x, 1.0 - t.x), (cell.x + 1, t.x)] {
+        for (z, wz) in [(cell.y, 1.0 - t.y), (cell.y + 1, t.y)] {
+            let Some(chunk) = world.get_chunk(x.div_euclid(CHUNK), z.div_euclid(CHUNK)) else {
+                continue;
+            };
+            let (lx, lz) = (x.rem_euclid(CHUNK), z.rem_euclid(CHUNK));
+            for y in first_y..=last_y {
+                let block = block_by_id(chunk.data[crate::world::lidx(lx, y, lz)]);
+                if block.solid && !block.transparent && !block.liquid {
+                    coverage += wx * wz;
+                    break;
+                }
+            }
         }
     }
-    false
+    coverage.clamp(0.0, 1.0)
+}
+
+/// Eyes adapt more slowly to shade than to a sudden burst of sunlight.
+/// Exponential convergence keeps the result independent of the frame rate.
+fn adapt_exposure(current: f32, target: f32, dt: f32) -> f32 {
+    let speed = if target > current { 9.0 } else { 3.5 };
+    target + (current - target) * (-speed * dt.clamp(0.0, 0.25)).exp()
 }
 
 /// Runtime lighting controls exposed by the in-game F3 panel. These are
@@ -193,19 +217,26 @@ fn sky_palette(
     daylight: f32,
     space: f32,
     overcast: f32,
+    evening: bool,
 ) -> (Color, Color) {
     let sky = biome.map_or((0.48, 0.72, 0.95), |b| b.sky);
     let haze = biome.map_or((0.70, 0.85, 1.0), |b| b.fog);
     let day = smoothstep(0.28, 0.82, daylight);
     let dusk = (1.0 - smoothstep(0.0, 0.19, (daylight - 0.5).abs())) * (1.0 - 0.6 * overcast);
     let night = Color::srgb(0.022, 0.034, 0.087);
-    let sunset = Color::srgb(1.0, 0.51, 0.26);
+    // A cool rose sunrise and an amber horizon at day's end. Keeping the
+    // upper sky cooler also colors the shaded side of volumetric clouds.
+    let (zenith, horizon) = if evening {
+        (Color::srgb(0.49, 0.36, 0.67), Color::srgb(1.0, 0.49, 0.22))
+    } else {
+        (Color::srgb(0.38, 0.50, 0.80), Color::srgb(1.0, 0.61, 0.53))
+    };
     let black = Color::srgb(0.005, 0.008, 0.02);
     let mut sky = lerp_color(night, Color::srgb(sky.0, sky.1, sky.2), day);
     sky = lerp_color(sky, Color::srgb(0.38, 0.45, 0.55), day * overcast * 0.65);
-    sky = lerp_color(sky, sunset, dusk * 0.28);
+    sky = lerp_color(sky, zenith, dusk * 0.48);
     let haze = lerp_color(sky, Color::srgb(haze.0, haze.1, haze.2), day * 0.55);
-    let haze = lerp_color(haze, sunset, dusk * 0.28);
+    let haze = lerp_color(haze, horizon, dusk * 0.50);
     (
         lerp_color(sky, black, space),
         lerp_color(haze, black, space),
@@ -228,16 +259,27 @@ fn fog_range(altitude: f32, space_scene: bool, overcast: f32) -> (f32, f32) {
     )
 }
 
-fn target_ev100(daylight: f32, space: f32, sheltered: bool) -> f32 {
+fn target_ev100(daylight: f32, space: f32, coverage: f32) -> f32 {
     // Do not apply ground night vision to the always-sunlit orbital scene.
-    let shelter = if sheltered {
-        GROUND_SHELTER_EXPOSURE_BIAS
-    } else {
-        0.0
-    };
+    let shelter = coverage * GROUND_SHELTER_EXPOSURE_BIAS;
     let bias =
         ((1.0 - daylight) * GROUND_NIGHT_EXPOSURE_BIAS + shelter).min(GROUND_NIGHT_EXPOSURE_BIAS);
     GROUND_DAY_EXPOSURE_EV100 - (1.0 - space) * bias
+}
+
+/// GlobalAmbientLight is multiplied by *physical camera exposure* in the
+/// PBR shader. At EV13 the old 72 lux left less than 0.008 before albedo
+/// and BRDF, crushing all unlit faces to black without an environment map.
+/// Calibrate against the outdoor clock only, so walking behind a wall cannot
+/// dim the whole planet. The atmosphere contributes part of this budget.
+pub(crate) fn ambient_reference_lux(daylight: f32, space: f32, environment_map: bool) -> f32 {
+    let outdoor = Exposure {
+        ev100: target_ev100(daylight, space, 0.0),
+    };
+    let sky = if environment_map { 0.56 } else { 1.05 };
+    let terrestrial = 0.34 + (sky - 0.34) * smoothstep(0.18, 0.7, daylight);
+    let orbital = if environment_map { 0.18 } else { 0.40 };
+    (terrestrial + (orbital - terrestrial) * space) / outdoor.exposure()
 }
 
 /// D01 QA helper: per-channel scales for sun / ambient / environment fill.
@@ -382,7 +424,13 @@ pub fn daynight_system(
         light.color = Color::srgb(0.58, 0.70, 1.0);
     }
 
-    let (sky, fog_color) = sky_palette(world.as_deref().map(World::biome), f, sf, overcast);
+    let (sky, fog_color) = sky_palette(
+        world.as_deref().map(World::biome),
+        f,
+        sf,
+        overcast,
+        day.0 >= 0.5,
+    );
     clear.0 = sky;
     let (start, end) = fog_range(cam_y, mode.space_scene(), overcast);
 
@@ -396,10 +444,14 @@ pub fn daynight_system(
         GROUND_ATMOSPHERE_FILL_BASE * tuning.atmosphere_fill.max(0.0)
     } * environment_scale;
     let mut exposure_ev100 = GROUND_DAY_EXPOSURE_EV100;
-    let exposure_blend = (1.0 - (-time.delta_secs().clamp(0.0, 0.1) * 12.0).exp()).clamp(0.0, 1.0);
-    let sheltered = mode.ground_scene() && camera_has_opaque_roof(world.as_deref(), frame.eye);
+    let sheltered = if mode.ground_scene() {
+        shelter_coverage(world.as_deref(), frame.eye)
+    } else {
+        0.0
+    };
     let target_exposure = target_ev100(f, sf, sheltered);
     let mut effective_fill = 0.0;
+    let mut has_environment = false;
     for (fill, bloom, fog, exposure) in &mut cameras {
         if let Some(mut fog) = fog {
             fog.falloff = FogFalloff::Linear { start, end };
@@ -411,6 +463,7 @@ pub fn daynight_system(
             fog.directional_light_exponent = 8.0;
         }
         if let Some(mut fill) = fill {
+            has_environment = true;
             fill.intensity = atmosphere_fill;
             effective_fill = atmosphere_fill;
         }
@@ -421,19 +474,19 @@ pub fn daynight_system(
             bloom.prefilter.threshold_softness = tuning.bloom_threshold_softness.clamp(0.0, 1.0);
         }
         if let Some(mut exposure) = exposure {
-            exposure.ev100 += (target_exposure - exposure.ev100) * exposure_blend;
+            exposure.ev100 = adapt_exposure(exposure.ev100, target_exposure, time.delta_secs());
             exposure_ev100 = exposure.ev100;
         }
     }
 
-    let day_amb = Color::srgb(0.75, 0.8, 0.9);
-    let night_amb = Color::srgb(0.16, 0.17, 0.26);
+    let day_amb = Color::srgb(0.80, 0.86, 0.96);
+    let night_amb = Color::srgb(0.40, 0.48, 0.68);
     let fill_day = f + (1.0 - f) * sf;
-    ambient.color = lerp_color(night_amb, day_amb, fill_day);
+    let bounce = lerp_color(day_amb, sky, 0.28 * (1.0 - sf));
+    ambient.color = lerp_color(night_amb, bounce, fill_day);
     // 夜间保留暗部层次，并为阴影中的地形留出可辨识的亮度。
     // F3 ambient_multiplier 仍可整体缩放。
-    ambient.brightness = (30.0 + fill_day * 50.0)
-        * GROUND_AMBIENT_BASE
+    ambient.brightness = ambient_reference_lux(f, sf, has_environment)
         * tuning.ambient_multiplier.max(0.0)
         * ambient_scale;
 
@@ -447,30 +500,48 @@ pub fn daynight_system(
 /// the world origin. The angular distribution and colors are fixed in world
 /// space. A transparent, non-depth-writing background lets clouds cover stars.
 fn star_dome() -> Mesh {
-    const COUNT: usize = 640;
+    const FIELD: usize = 640;
+    const COUNT: usize = FIELD + 720;
     const RADIUS: f32 = 12_000.0;
     let mut rng = crate::rng::Rng::new(0x57A1);
     let mut positions = Vec::with_capacity(COUNT * 4);
     let mut normals = Vec::with_capacity(COUNT * 4);
     let mut colors = Vec::with_capacity(COUNT * 4);
     let mut indices = Vec::with_capacity(COUNT * 6);
-    for i in 0..COUNT as u32 {
-        let azimuth = rng.next() * std::f32::consts::TAU;
-        let y = 0.015 + rng.next() * 0.985;
-        let horizontal = (1.0 - y * y).sqrt();
-        let direction = Vec3::new(azimuth.cos() * horizontal, y, azimuth.sin() * horizontal);
-        let right = Vec3::new(-azimuth.sin(), 0.0, azimuth.cos());
+    // Fainter stars trace an inclined galactic plane. Offset the two arms
+    // on either side of a sinuous dust lane, using the same mesh and draw.
+    let tilt = Quat::from_rotation_y(0.85) * Quat::from_rotation_x(0.91);
+    for i in 0..COUNT {
+        let band = i >= FIELD;
+        let (direction, right) = if band {
+            let angle = rng.next() * std::f32::consts::PI;
+            let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let offset = side * (0.018 + rng.next().powi(2) * 0.17) + (angle * 7.0).sin() * 0.028;
+            let direction = (tilt * Vec3::new(angle.cos(), offset, -angle.sin())).normalize();
+            if direction.y < 0.015 {
+                continue;
+            }
+            (direction, tilt * Vec3::new(-angle.sin(), 0.0, -angle.cos()))
+        } else {
+            let azimuth = rng.next() * std::f32::consts::TAU;
+            let y = 0.015 + rng.next() * 0.985;
+            let horizontal = (1.0 - y * y).sqrt();
+            (
+                Vec3::new(azimuth.cos() * horizontal, y, azimuth.sin() * horizontal),
+                Vec3::new(-azimuth.sin(), 0.0, azimuth.cos()),
+            )
+        };
         let up = direction.cross(right);
-        let magnitude = rng.next().powi(3);
+        let magnitude = rng.next().powi(3) * if band { 0.46 } else { 1.0 };
         let radius = RADIUS * (0.0009 + 0.0013 * magnitude);
         let tint = Vec3::new(0.64, 0.8, 1.0).lerp(Vec3::new(1.0, 0.84, 0.64), rng.next());
-        let intensity = (0.28 + magnitude) * smoothstep(0.015, 0.20, y);
+        let intensity = (0.28 + magnitude) * smoothstep(0.015, 0.20, direction.y);
+        let a = positions.len() as u32;
         for corner in [right, -up, -right, up] {
             positions.push((direction * RADIUS + corner * radius).to_array());
             normals.push((-direction).to_array());
             colors.push((tint * intensity).extend(1.0).to_array());
         }
-        let a = i * 4;
         indices.extend_from_slice(&[a, a + 1, a + 2, a, a + 2, a + 3]);
     }
     let mut mesh = Mesh::new(
@@ -733,11 +804,54 @@ mod tests {
         assert_eq!(solar_power(0.25), 0.0);
         assert!(solar_power(0.5) > 0.0 && solar_power(0.5) < 0.5);
         assert_eq!(solar_power(1.0), 1.0);
-        assert_eq!(target_ev100(1.0, 0.0, false), 13.0);
-        assert_eq!(target_ev100(1.0, 0.0, true), 11.0);
-        assert_eq!(target_ev100(0.0, 0.0, true), 7.5);
-        assert_eq!(target_ev100(0.0, 1.0, true), 13.0);
-        assert!(target_ev100(0.0, 0.5, false) > target_ev100(0.0, 0.0, false));
+        assert_eq!(target_ev100(1.0, 0.0, 0.0), 13.0);
+        assert_eq!(target_ev100(1.0, 0.0, 1.0), 11.0);
+        assert_eq!(target_ev100(0.0, 0.0, 1.0), 7.5);
+        assert_eq!(target_ev100(0.0, 1.0, 1.0), 13.0);
+        assert!(target_ev100(0.0, 0.5, 0.0) > target_ev100(0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn fallback_preserves_sky_fill_at_physical_exposure() {
+        for t in [0.25, 0.30, 0.5, 0.65] {
+            let day = day_factor(t);
+            let exposure = Exposure {
+                ev100: target_ev100(day, 0.0, 0.0),
+            }
+            .exposure();
+            let low = ambient_reference_lux(day, 0.0, false) * exposure;
+            let high = ambient_reference_lux(day, 0.0, true) * exposure;
+            assert!((0.70..1.1).contains(&low));
+            assert!((0.41..low).contains(&high));
+        }
+    }
+
+    #[test]
+    fn exposure_changes_gradually_at_doors_and_respects_transparent_roofs() {
+        let mut world = World::new(4, "lush", 1);
+        let y = crate::data::WORLD_H - 1;
+        world.set(-1, y, 0, crate::data::ids::STONE);
+        world.set(0, y, 0, crate::data::ids::GLASS);
+        let at = |x| shelter_coverage(Some(&world), Vec3::new(x, y as f32 - 1.0, 0.5));
+        assert_eq!(at(-0.5), 1.0);
+        assert_eq!(at(0.0), 0.5);
+        assert_eq!(at(0.5), 0.0);
+        assert!((at(-0.001) - at(0.001)).abs() < 0.003);
+        let dim = adapt_exposure(13.0, 11.0, 0.1);
+        let bright = adapt_exposure(11.0, 13.0, 0.1);
+        assert!(bright - 11.0 > 13.0 - dim);
+        assert!((11.0..13.0).contains(&dim) && (11.0..13.0).contains(&bright));
+        assert!((adapt_exposure(dim, 11.0, 0.1) - adapt_exposure(13.0, 11.0, 0.2)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dawn_and_dusk_diverge_only_inside_the_atmosphere_at_twilight() {
+        let sky = |day, space, pm| sky_palette(None, day, space, 0.0, pm);
+        assert_ne!(sky(0.5, 0.0, false), sky(0.5, 0.0, true));
+        assert_eq!(sky(1.0, 0.0, false), sky(1.0, 0.0, true));
+        let (morning, _) = sky(0.5, 1.0, false);
+        let (evening, _) = sky(0.5, 1.0, true);
+        assert!((morning.to_linear().red - evening.to_linear().red).abs() < 1e-6);
     }
 
     #[test]

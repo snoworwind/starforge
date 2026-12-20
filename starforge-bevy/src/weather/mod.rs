@@ -1,6 +1,7 @@
 //! Planet climate visuals: a depth-aware spherical cloud-shell raymarch,
 //! biome weather particles, and procedural cloud shells visible from space.
 
+mod cellular;
 mod diag;
 
 #[allow(unused_imports)]
@@ -23,10 +24,14 @@ use bevy::render::render_resource::{
     SpecializedMeshPipelineError, TextureDimension, TextureFormat,
 };
 use bevy::shader::ShaderRef;
+use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
 
 use crate::save::Settings;
 use crate::space::{FlightMode, SpaceScene};
-use crate::visual::{CelestialLighting, ResolvedQuality, VisualFrame};
+use crate::visual::{
+    CelestialLighting, ResolvedQuality, VisualFrame, VisualLifecycle, VisualOwner, VisualRevision,
+    VisualTaskTicket, WorldEpoch,
+};
 use crate::world::World;
 
 const CLOUD_BOTTOM: f32 = crate::planet_scale::PLANET_SCALE.cloud_bottom;
@@ -191,8 +196,16 @@ pub struct SpaceCloud {
     speed: f32,
 }
 
+struct DensityJob {
+    ticket: VisualTaskTicket,
+    task: Task<(Image, DensityStats)>,
+}
+
 #[derive(Resource, Default)]
 pub struct ClimateRuntime {
+    job: Option<DensityJob>,
+    revision: u64,
+    fade: f32,
     fingerprint: Option<(u64, u32, &'static str, bool)>,
     elapsed: f32,
     wind: Vec2,
@@ -208,11 +221,49 @@ impl ClimateRuntime {
         usize::from(self.density.is_some()) + usize::from(self.material.is_some())
     }
 
+    pub(crate) fn pending_jobs(&self) -> usize {
+        usize::from(self.job.is_some())
+    }
+
+    /// Never hold up precipitation, physics or input for the million-voxel
+    /// bake. The worker owns only its seed and biome. Assets stay on the main
+    /// thread and are created only after validating the result.
+    fn poll_density(
+        &mut self,
+        lifecycle: &mut VisualLifecycle,
+        epoch: WorldEpoch,
+        seed: u32,
+        biome: &'static str,
+    ) -> Option<(Image, DensityStats)> {
+        let revision = VisualRevision(self.revision);
+        if self.job.is_none() {
+            let ticket = lifecycle
+                .tasks_mut()
+                .issue(VisualOwner::Planet, epoch, revision)?;
+            let task = AsyncComputeTaskPool::get()
+                .spawn(async move { make_cloud_density_texture(seed, biome) });
+            self.job = Some(DensityJob { ticket, task });
+        }
+        let result = check_ready(&mut self.job.as_mut()?.task)?;
+        let job = self.job.take()?;
+        lifecycle
+            .tasks_mut()
+            .submit_result(job.ticket, epoch, revision)
+            .ok()?;
+        Some(result)
+    }
+
     fn release_after_world(
         &mut self,
+        lifecycle: &mut VisualLifecycle,
         images: &mut Assets<Image>,
         materials: &mut Assets<CloudShellMaterial>,
     ) {
+        if let Some(job) = self.job.take() {
+            lifecycle.tasks_mut().cancel(job.ticket);
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.fade = 0.0;
         if let Some(handle) = self.density.take() {
             images.remove(&handle);
         }
@@ -230,19 +281,21 @@ impl ClimateRuntime {
 
 fn cleanup_climate_runtime(
     mut runtime: ResMut<ClimateRuntime>,
+    mut lifecycle: ResMut<VisualLifecycle>,
     mut rain: ResMut<RainAudio>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<CloudShellMaterial>>,
 ) {
     // Flow cleanup despawns every InGame entity first. Drop resource-side
     // handles here so the asset stores can reclaim planet data while in menu.
-    runtime.release_after_world(&mut images, &mut materials);
+    runtime.release_after_world(&mut lifecycle, &mut images, &mut materials);
     rain.entity = None;
 }
 
 fn invalidate_climate_after_epoch_change(
     epoch: Res<crate::visual::WorldEpoch>,
     mut runtime: ResMut<ClimateRuntime>,
+    mut lifecycle: ResMut<VisualLifecycle>,
     mut rain: ResMut<RainAudio>,
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
@@ -264,7 +317,7 @@ fn invalidate_climate_after_epoch_change(
     if let Some(entity) = rain.entity.take() {
         commands.entity(entity).despawn();
     }
-    runtime.release_after_world(&mut images, &mut materials);
+    runtime.release_after_world(&mut lifecycle, &mut images, &mut materials);
 }
 
 /// Background rain loop owned by the current in-game climate.
@@ -273,7 +326,7 @@ pub struct RainAudio {
     pub entity: Option<Entity>,
 }
 
-/// Play the exterior city-rain bed while weather is visible on the ground.
+/// Play the exterior rain bed while weather is visible on the ground.
 /// It is deliberately non-spatial so it follows the player as ambience.
 pub fn rain_audio_system(
     quality: Res<ResolvedQuality>,
@@ -389,6 +442,8 @@ fn particle_position(
 
 #[derive(SystemParam)]
 pub struct ClimateAssets<'w> {
+    lifecycle: ResMut<'w, VisualLifecycle>,
+    qa: Option<Res<'w, crate::visual_qa::VisualQaConfig>>,
     meshes: ResMut<'w, Assets<Mesh>>,
     images: ResMut<'w, Assets<Image>>,
     standard_materials: ResMut<'w, Assets<StandardMaterial>>,
@@ -413,7 +468,14 @@ fn cloud_uniform(
     // The shader integrates incident light in lux and applies view.exposure
     // once, as Bevy's atmosphere does. Sky tint is already in linear space.
     let sunlight = light.cloud_energy() * 120_000.0;
-    let fill = (light.ambient_brightness / 72.0).clamp(0.0, 2.0);
+    // Preserve the ambient artist multiplier independent of the physical
+    // brightness required by the terrain camera or the fallback renderer.
+    let reference = crate::daynight::ambient_reference_lux(
+        light.daylight,
+        crate::planet_scale::space_fade(frame.eye.y),
+        light.environment_fill > 0.0,
+    );
+    let fill = (light.ambient_brightness / reference).clamp(0.0, 2.0);
     let sky_light = Vec3::new(sky.red, sky.green, sky.blue) * (0.11 * sunlight + 850.0)
         + Vec3::new(0.45, 0.60, 1.0) * 5.0;
     CloudShellUniform {
@@ -493,7 +555,11 @@ pub fn climate_system(
         for entity in &volume_clouds {
             commands.entity(entity).despawn();
         }
-        runtime.release_after_world(&mut assets.images, &mut assets.cloud_materials);
+        runtime.release_after_world(
+            &mut assets.lifecycle,
+            &mut assets.images,
+            &mut assets.cloud_materials,
+        );
         runtime.fingerprint = Some(fingerprint);
     }
 
@@ -511,15 +577,27 @@ pub fn climate_system(
     );
     runtime.cloud_active = show_clouds;
     if show_clouds {
-        let params = cloud_uniform(
+        let mut params = cloud_uniform(
             &frame, &light, clear.0, &tuning, debug.mode, &runtime, overcast,
         );
+        // Fixed-frame diagnostic captures need deterministic first-frame
+        // density. Interactive world loads fade the finished field in.
+        let capture = assets.qa.is_some();
+        if runtime.material.is_some() {
+            runtime.fade = (runtime.fade + dt * 2.0).min(1.0);
+        }
+        if !capture && debug.mode == CloudDebugMode::Off {
+            params.quality.y *= smoothstep(0.0, 1.0, runtime.fade);
+        }
         if let Some(handle) = &runtime.material {
             if let Some(mut material) = assets.cloud_materials.get_mut(handle) {
                 material.params = params;
             }
+        } else if let Some((image, stats)) = if capture {
+            Some(make_cloud_density_texture(world.seed, world.biome().key))
         } else {
-            let (image, stats) = make_cloud_density_texture(world.seed, world.biome().key);
+            runtime.poll_density(&mut assets.lifecycle, *epoch, world.seed, world.biome().key)
+        } {
             let density = assets.images.add(image);
             let material = assets.cloud_materials.add(CloudShellMaterial {
                 params,
@@ -760,8 +838,11 @@ fn make_cloud_density_texture(seed: u32, biome: &str) -> (Image, DensityStats) {
         ^ biome.bytes().fold(0u32, |value, byte| {
             value.wrapping_mul(33).wrapping_add(byte as u32)
         });
-    let threshold = cloud_threshold(biome);
+    // 2D Worley peaks much higher than the orbital value noise. Using the
+    // same threshold for both made desert and volcanic skies fully overcast.
+    let threshold = deck_threshold(biome);
     let mut bytes = vec![0u8; (DENSITY_W * DENSITY_H * DENSITY_D) as usize];
+    let erosion = cellular::CloudErosion::new(biome_seed ^ 0xC011);
     let mut coverage = [0.0; DENSITY_W as usize];
     for z in 0..DENSITY_D {
         let pz = z as f32 / DENSITY_D as f32;
@@ -775,23 +856,23 @@ fn make_cloud_density_texture(seed: u32, biome: &str) -> (Image, DensityStats) {
         for y in 0..DENSITY_H {
             let py = y as f32 / (DENSITY_H - 1) as f32;
             // vertical profile: soft bottom/top, densest mid band
-            let profile = smoothstep(0.0, 0.28, py) * (1.0 - smoothstep(0.58, 0.92, py));
-            if profile == 0.0 {
+            let bottom = smoothstep(0.0, 0.24, py);
+            if bottom == 0.0 || py >= 0.95 {
                 continue;
             }
             for x in 0..DENSITY_W {
                 let px = x as f32 / DENSITY_W as f32;
                 let cover = coverage[x as usize];
-                if cover == 0.0 {
+                // Shallow banks taper off earlier at the edges of a cell.
+                // This gives cloud tops a silhouette during ascent.
+                let top = 0.47 + 0.48 * cover;
+                if cover == 0.0 || py >= top {
                     continue;
                 }
                 // A 360 m deck cannot resolve ninety cells vertically. Keep
                 // erosion coherent between layers rather than aliasing noise.
-                let detail = worley_fbm3_periodic(
-                    Vec3::new(px * 44.0, py * 2.0, pz * 44.0),
-                    44.0,
-                    biome_seed ^ 0xC011,
-                );
+                let profile = bottom * (1.0 - smoothstep(top - 0.32, top, py));
+                let detail = erosion.sample(Vec3::new(px, py, pz));
                 let detail = smoothstep(0.42, 0.78, detail);
                 let density = (cover * (0.30 + 0.70 * detail) * profile).clamp(0.0, 1.0);
                 let at = ((z * DENSITY_H + y) * DENSITY_W + x) as usize;
@@ -861,29 +942,6 @@ fn worley2_periodic(p: Vec2, period: f32, seed: u32) -> f32 {
     1.0 - (distance.sqrt() / std::f32::consts::SQRT_2).clamp(0.0, 1.0)
 }
 
-fn worley3_periodic(p: Vec3, period: f32, seed: u32) -> f32 {
-    let period_i = period as i32;
-    let cell = p.floor();
-    let mut distance = f32::MAX;
-    for dz in -1..=1i32 {
-        for dy in -1..=1i32 {
-            for dx in -1..=1i32 {
-                let cx = (cell.x as i32 + dx).rem_euclid(period_i);
-                let cy = (cell.y as i32 + dy).rem_euclid(period_i);
-                let cz = (cell.z as i32 + dz).rem_euclid(period_i);
-                let fx = cx as f32 + hash01(cx, cy, cz, seed, 0);
-                let fy = cy as f32 + hash01(cx, cy, cz, seed, 1);
-                let fz = cz as f32 + hash01(cx, cy, cz, seed, 2);
-                let ddx = circular_dist(fx, p.x, period);
-                let ddy = circular_dist(fy, p.y, period);
-                let ddz = circular_dist(fz, p.z, period);
-                distance = distance.min(ddx * ddx + ddy * ddy + ddz * ddz);
-            }
-        }
-    }
-    1.0 - (distance.sqrt() / 1.732_050_8).clamp(0.0, 1.0)
-}
-
 fn worley_fbm2_periodic(p: Vec2, base_period: f32, seed: u32) -> f32 {
     let mut frequency = 1.0;
     let mut amplitude = 0.58;
@@ -902,49 +960,31 @@ fn worley_fbm2_periodic(p: Vec2, base_period: f32, seed: u32) -> f32 {
     sum / norm
 }
 
-fn worley_fbm3_periodic(p: Vec3, base_period: f32, seed: u32) -> f32 {
-    let mut frequency = 1.0;
-    let mut amplitude = 0.58;
-    let mut sum = 0.0;
-    let mut norm = 0.0;
-    for octave in 0..2 {
-        sum += worley3_periodic(
-            p * frequency,
-            base_period * frequency,
-            seed ^ (octave * 1_301),
-        ) * amplitude;
-        norm += amplitude;
-        frequency *= 2.0;
-        amplitude *= 0.5;
-    }
-    sum / norm
-}
-
+/// A higher threshold means fewer clouds. Dry air keeps a broad sunlit
+/// sky, while swamps and cinder worlds have more connected cloud banks.
 fn cloud_threshold(key: &str) -> f32 {
     match key {
-        "lush" => 0.55,
-        "ocean" => 0.52,
-        "fungal" => 0.50,
-        "frozen" => 0.44,
-        "murk" => 0.42,
-        "alien" | "crystal" => 0.40,
-        "hive" => 0.38,
-        "redmoss" => 0.36,
-        "ferrous" => 0.34,
-        "salt" => 0.30,
-        "obsidian" => 0.28,
-        "amber" => 0.24,
-        "desert" => 0.20,
-        "volcanic" => 0.16,
-        "ashen" => 0.12,
-        _ => 0.40,
+        "desert" | "salt" => 0.62,
+        "amber" | "crystal" => 0.57,
+        "frozen" | "redmoss" => 0.51,
+        "hive" | "obsidian" => 0.48,
+        "alien" | "ferrous" => 0.45,
+        "lush" => 0.42,
+        "volcanic" | "fungal" => 0.39,
+        "ocean" => 0.36,
+        "ashen" | "murk" => 0.30,
+        _ => 0.42,
     }
+}
+
+fn deck_threshold(key: &str) -> f32 {
+    0.40 + 0.48 * cloud_threshold(key)
 }
 
 fn cloud_texture(images: &mut Assets<Image>, key: &str, seed: u32) -> Handle<Image> {
     let (width, height) = (256usize, 128usize);
     let noise = crate::rng::Noise2::new(seed);
-    let threshold = cloud_threshold(key);
+    let threshold = cloud_threshold(key) + 0.045;
     let stormy = matches!(key, "ferrous" | "murk");
     let mut bytes = vec![0u8; width * height * 4];
     for y in 0..height {
@@ -956,15 +996,22 @@ fn cloud_texture(images: &mut Assets<Image>, key: &str, seed: u32) -> Handle<Ima
                 noise.fbm2((x + warp_x) * 0.042, (y + warp_y) * 0.068, 5, 2.0, 0.5) * 0.5 + 0.5
             };
             let a = sample(x as f32, y as f32);
-            let b = sample(x as f32 - width as f32, y as f32);
-            let mut value = a * (1.0 - seam) + b * seam;
+            // Stitch only the final quarter, with zero blend slope at both
+            // ends. The other three quarters need a single warped FBM.
+            let mut value = if seam <= 0.75 {
+                a
+            } else {
+                let b = sample(x as f32 - width as f32, y as f32);
+                a + (b - a) * smoothstep(0.75, 1.0, seam)
+            };
             let v = y as f32 / height as f32;
             value *= 0.88 + (1.0 - (v * 2.0 - 1.0).abs()) * 0.12;
             if stormy {
                 value += (seam * std::f32::consts::TAU * 3.0).sin() * 0.16;
             }
-            let opacity = ((value - threshold) / 0.30).clamp(0.0, 1.0);
-            let opacity = opacity * opacity * (3.0 - 2.0 * opacity);
+            // All longitudes meet at the poles. Suppress pinwheel streaks.
+            let polar_fade = smoothstep(0.0, 0.09, v.min(1.0 - v));
+            let opacity = polar_fade * smoothstep(threshold, threshold + 0.26, value);
             let offset = (y * width + x) * 4;
             bytes[offset..offset + 3].fill(255);
             bytes[offset + 3] = (opacity * 220.0) as u8;
@@ -981,8 +1028,15 @@ fn cloud_texture(images: &mut Assets<Image>, key: &str, seed: u32) -> Handle<Ima
         bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
         bevy::asset::RenderAssetUsages::RENDER_WORLD,
     );
-    image.sampler = bevy::image::ImageSampler::linear();
+    image.sampler = repeat_sampler();
     images.add(image)
+}
+
+/// Clouds and the underlying map both need a duplicate vertex at U=0/1.
+/// A spherical projection of a regular icosphere interpolates across the
+/// entire texture on triangles that straddle the antimeridian.
+fn orbital_cloud_mesh(radius: f32) -> Mesh {
+    Sphere::new(radius).mesh().uv(96, 48)
 }
 
 /// Adds two translucent cloud shells to every space-scene planet and rotates
@@ -1008,10 +1062,6 @@ pub fn space_cloud_system(
     }
     let Some(scene) = scene else { return };
     for planet in &scene.planets {
-        // 起源星（家园星系 id 0）的地球模型自带云层壳，不再叠加程序化云壳
-        if scene.galaxy_seed == crate::data::HOME_GALAXY_SEED && planet.def.id == 0 {
-            continue;
-        }
         for layer in 0..2u8 {
             if existing
                 .iter()
@@ -1022,33 +1072,36 @@ pub fn space_cloud_system(
             // 双层云壳：内层较密、外层稀薄，不同转速形成视差
             let (radius_k, alpha, seed, speed) = if layer == 0 {
                 (
-                    1.045f32,
-                    0.42f32,
+                    1.013f32,
+                    0.34f32,
                     90_210 + planet.def.id as u32 * 777,
                     0.010,
                 )
             } else {
-                (1.09, 0.30, 371_015 + planet.def.id as u32 * 913, -0.007)
+                (1.024, 0.17, 371_015 + planet.def.id as u32 * 913, -0.007)
             };
             let texture = cloud_texture(
                 &mut images,
                 planet.def.biome,
-                seed + planet.def.biome.len() as u32 * 131,
+                (seed + planet.def.biome.len() as u32 * 131) ^ scene.galaxy_seed,
             );
             let material = materials.add(StandardMaterial {
                 base_color_texture: Some(texture),
-                base_color: Color::srgba(1.0, 1.0, 1.0, alpha),
+                // Single-sided, cool cloud tops. Back faces used to add
+                // a second warm halo against the black beyond the limb.
+                base_color: Color::srgba(0.48, 0.59, 0.72, alpha),
                 alpha_mode: AlphaMode::Blend,
+                reflectance: 0.08,
                 perceptual_roughness: 1.0,
-                cull_mode: None,
+                fog_enabled: false,
                 ..default()
             });
             let entity = commands
                 .spawn((
-                    Mesh3d(meshes.add(Sphere::new(planet.def.radius * radius_k))),
+                    Mesh3d(meshes.add(orbital_cloud_mesh(planet.def.radius * radius_k))),
                     MeshMaterial3d(material),
                     NotShadowCaster,
-                    Transform::from_rotation(Quat::from_rotation_y(
+                    Transform::from_rotation(Quat::from_rotation_z(
                         planet.def.id as f32 * 1.7 + layer as f32 * 2.4,
                     )),
                     SpaceCloud {
@@ -1063,7 +1116,8 @@ pub fn space_cloud_system(
         }
     }
     for (cloud, mut transform) in &mut clouds {
-        transform.rotate_y(cloud.speed * time.delta_secs());
+        // Parent planet maps local +Z onto world north.
+        transform.rotate_z(cloud.speed * time.delta_secs());
     }
 }
 
@@ -1118,6 +1172,24 @@ impl Plugin for WeatherPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_orbital_cloud_triangle_crosses_the_texture_seam() {
+        use bevy::mesh::VertexAttributeValues;
+        let mesh = orbital_cloud_mesh(150.);
+        let Some(VertexAttributeValues::Float32x2(uv)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+        else {
+            panic!("missing UVs")
+        };
+        let indices: Vec<_> = mesh.indices().unwrap().iter().collect();
+        for tri in indices.as_chunks::<3>().0 {
+            for i in 0..3 {
+                let a = uv[tri[i]][0];
+                let b = uv[tri[(i + 1) % 3]][0];
+                assert!((a - b).abs() < 0.011);
+            }
+        }
+    }
 
     #[test]
     fn cloud_visibility_respects_downgrade_altitude_and_debug_views() {
@@ -1263,6 +1335,47 @@ mod tests {
     }
 
     #[test]
+    fn arid_decks_leave_more_sky_than_wet_ones() {
+        let mut count = [0usize; 3];
+        for x in 0..32 {
+            for z in 0..32 {
+                let p = Vec2::new(x as f32, z as f32) * (22.0 / 32.0);
+                let cover = worley_fbm2_periodic(p, 22.0, 0x51a7);
+                for (i, key) in ["desert", "lush", "murk"].iter().enumerate() {
+                    count[i] += usize::from(cover > deck_threshold(key) + 0.11);
+                }
+            }
+        }
+        assert!(
+            count[0] > 0 && count[0] < count[1] && count[1] < count[2] && count[2] < 1024,
+            "{count:?}"
+        );
+    }
+
+    #[test]
+    fn disabling_clouds_releases_pending_ticket_and_assets_once() {
+        let mut lifecycle = VisualLifecycle::default();
+        let mut runtime = ClimateRuntime::default();
+        let pool = bevy::tasks::TaskPoolBuilder::new().num_threads(1).build();
+        let ticket = lifecycle
+            .tasks_mut()
+            .issue(VisualOwner::Planet, WorldEpoch(2), VisualRevision(0))
+            .unwrap();
+        let task = pool.spawn(async { (Image::default(), DensityStats::default()) });
+        runtime.job = Some(DensityJob { ticket, task });
+        let mut images = Assets::<Image>::default();
+        runtime.density = Some(images.add(Image::default()));
+        let mut materials = Assets::<CloudShellMaterial>::default();
+        for _ in 0..2 {
+            runtime.release_after_world(&mut lifecycle, &mut images, &mut materials);
+            assert_eq!(runtime.pending_jobs(), 0);
+            assert_eq!(lifecycle.task_stats().pending, 0);
+            assert_eq!(lifecycle.task_stats().cancelled, 1);
+            assert!(images.is_empty());
+        }
+    }
+
+    #[test]
     fn density_texture_is_toroidal() {
         // The field must be periodic at the wrap point: sampling exactly at
         // u=0 and u=1 (×period, the seam) must give identical neighborhoods
@@ -1276,8 +1389,10 @@ mod tests {
                 "2D seam at period {period}: {a} vs {b}"
             );
         }
-        let a = worley_fbm3_periodic(Vec3::new(0.0, 0.5, 0.3) * 6.0, 6.0, seed);
-        let b = worley_fbm3_periodic(Vec3::new(1.0, 0.5, 0.3) * 6.0, 6.0, seed);
-        assert!((a - b).abs() < 1e-4, "3D seam: {a} vs {b}");
+        let field = cellular::CloudErosion::new(seed);
+        let at = |x, z| field.sample(Vec3::new(x, 0.5, z));
+        assert_eq!(at(0.0, 0.3), at(1.0, 0.3));
+        assert_eq!(at(0.2, 1.0), at(0.2, 0.0));
+        assert!((at(0.00001, 0.3) - at(0.99999, 0.3)).abs() < 0.002);
     }
 }

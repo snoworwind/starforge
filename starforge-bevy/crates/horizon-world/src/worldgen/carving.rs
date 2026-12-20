@@ -84,6 +84,10 @@ where
 }
 /// `apply_carving_mask` with the rule compiled once for the chunks `shared`
 /// serves (`MaterialConditions::add_shared_rule`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "This public overload of apply_carving_mask takes the caller-owned compiled rule cache as an additional parameter."
+)]
 pub fn apply_carving_mask_shared<
     R: RandomSource,
     S: MaterialSurfaceQueries,
@@ -226,6 +230,8 @@ where
     Ok(())
 }
 
+type DeferredTopInputs<P, S> = (WorldGenerationContext, P, S, Arc<dyn DensitySampler>);
+
 /// Evaluate deferred dirt repairs for one column in descending-y order,
 /// creating the top-material worker on first use. A repair whose cell is no
 /// longer dirt (carved after it was recorded) is skipped.
@@ -237,12 +243,7 @@ fn evaluate_repairs<R, S, B>(
     z: i32,
     repairs: &mut Vec<(i32, bool)>,
     top_worker: &mut Option<(MaterialConditions<R, MaterialDensitySources<S>>, usize)>,
-    top_inputs: &mut Option<(
-        WorldGenerationContext,
-        R::Positional,
-        S,
-        Arc<dyn DensitySampler>,
-    )>,
+    top_inputs: &mut Option<DeferredTopInputs<R::Positional, S>>,
     rule: &MaterialRule,
     shared: &mut Option<CompiledSurfaceRule<R>>,
 ) -> Result<(), SurfaceError>

@@ -406,6 +406,10 @@ impl Behaviours {
     /// `DispensibleContainerItem.emptyContents(user, level, pos, hitResult)`:
     /// where the contents went. `beside` is the block beside the clicked
     /// face, tried when `pos` refuses (None without a hit result).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the public bucket action compatible with callers supplying the hit and player state separately."
+    )]
     pub fn bucket_empty<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,

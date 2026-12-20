@@ -83,8 +83,10 @@ fn generator(seed: i64) -> OverworldGenerator {
             &generator,
             &settings,
             false,
-            Some((-64, 384)),
-            None,
+            PipelineOptions {
+                level: Some((-64, 384)),
+                ..Default::default()
+            },
         )
         .unwrap(),
     );
@@ -265,8 +267,10 @@ fn biome_marker_generator(
             &generator,
             &settings,
             false,
-            Some((-64, 384)),
-            None,
+            PipelineOptions {
+                level: Some((-64, 384)),
+                ..Default::default()
+            },
         )
         .unwrap(),
     );

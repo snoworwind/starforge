@@ -1,6 +1,7 @@
 //! Flight deck: a single embedded illustration shared by the home screen and
 //! landing sequence. No menu scene or additional world camera is needed.
 mod outfit;
+mod panorama;
 
 use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
 use bevy::prelude::*;
@@ -39,6 +40,8 @@ pub(crate) struct Menu {
     page: Page,
     draft: Option<WorldRequest>,
     seed: String,
+    preview: panorama::Preview,
+    filter: String,
     // Read once on entering the list, not at frame rate. The actual world
     // and character are only opened on confirmation in on_enter_loading.
     archive: Vec<(String, u32, String)>,
@@ -112,12 +115,24 @@ fn backdrop(ctx: &egui::Context, art: &mut Artwork, dim: bool) -> egui::Ui {
     if let Some(texture) = &art.texture {
         painter.image(texture.id(), rect, cover_uv(rect.size()), Color32::WHITE);
     }
-    if dim || rect.width() < 760.0 {
-        painter.rect_filled(
-            rect,
-            0.0,
-            Color32::from_black_alpha(if dim { 117 } else { 85 }),
-        );
+    if dim {
+        painter.rect_filled(rect, 0.0, Color32::from_black_alpha(117));
+    } else {
+        // Preserve the bright rim of the planet, even on narrow windows.
+        let mut shade = egui::Mesh::default();
+        let extent = (rect.width() * 0.57).max(516.0).min(rect.width());
+        let far_alpha = if rect.width() < 560.0 { 76 } else { 0 };
+        for (fraction, alpha) in [(0.0, 178), (0.44, 134), (1.0, far_alpha)] {
+            let x = rect.left() + fraction * extent;
+            let ink = Color32::from_rgba_unmultiplied(3, 13, 32, alpha);
+            shade.colored_vertex(pos2(x, rect.top()), ink);
+            shade.colored_vertex(pos2(x, rect.bottom()), ink);
+        }
+        for i in [0, 2] {
+            shade.add_triangle(i, i + 1, i + 2);
+            shade.add_triangle(i + 1, i + 2, i + 3);
+        }
+        painter.add(egui::Shape::mesh(shade));
     }
     ui
 }
@@ -132,13 +147,34 @@ fn action(ui: &mut egui::Ui, label: &str, width: f32, primary: bool) -> bool {
             Color32::from_rgb(66, 105, 133),
         )
     };
+    let full = width >= 206.0;
     let response = ui.add_sized(
-        [width, 40.0],
+        [width, if full { 47.0 } else { 40.0 }],
         egui::Button::new(RichText::new(label).size(16.0).strong().color(fg))
             .fill(bg)
             .stroke(Stroke::new(1.0, edge))
             .corner_radius(5),
     );
+    if full {
+        let painter = ui.painter();
+        let icon = response.rect.left_center() + vec2(24.0, 0.0);
+        let line = Stroke::new(1.7, fg);
+        if primary {
+            painter.line_segment([icon - vec2(7.0, 0.0), icon + vec2(7.0, 0.0)], line);
+            painter.line_segment([icon - vec2(0.0, 7.0), icon + vec2(0.0, 7.0)], line);
+        } else {
+            let folder = Rect::from_center_size(icon + vec2(0.0, 1.0), vec2(17.0, 11.0));
+            painter.rect_stroke(folder, 1, line, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [folder.min - vec2(0.0, 3.0), folder.min + vec2(7.0, -3.0)],
+                line,
+            );
+        }
+        let end = response.rect.right_center() - vec2(20.0, 0.0);
+        for y in [-5.0, 5.0] {
+            painter.line_segment([end - vec2(5.0, y), end], line);
+        }
+    }
     if response.hovered() || response.has_focus() {
         ui.painter().rect_stroke(
             response.rect.expand(2.0),
@@ -151,8 +187,8 @@ fn action(ui: &mut egui::Ui, label: &str, width: f32, primary: bool) -> bool {
 }
 
 fn title(ui: &mut egui::Ui, menu: &mut Menu, exit: &mut MessageWriter<AppExit>) {
-    let width = ui.available_width().min(336.0);
-    let scale = (width / 336.0).min(1.0);
+    let width = (ui.available_width() - 7.0).clamp(1.0, 352.0);
+    let scale = (width / 352.0).min(1.0);
     let compact = ui.available_height() < 450.0;
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
@@ -167,11 +203,18 @@ fn title(ui: &mut egui::Ui, menu: &mut Menu, exit: &mut MessageWriter<AppExit>) 
             ));
         }
         ui.painter().circle_filled(c, 2.4, AMBER);
-        ui.label(RichText::new("星 穹 熔 炉").color(CYAN).size(20.0).strong());
+        ui.label(
+            RichText::new("星穹熔炉")
+                .extra_letter_spacing(6.0)
+                .color(CYAN)
+                .size(20.0)
+                .strong(),
+        );
     });
     ui.label(
         RichText::new("STARFORGE")
-            .size(50.0 * scale)
+            .size(53.0 * scale)
+            .extra_letter_spacing(1.9 * scale)
             .strong()
             .color(PALE),
     );
@@ -183,7 +226,7 @@ fn title(ui: &mut egui::Ui, menu: &mut Menu, exit: &mut MessageWriter<AppExit>) 
         );
     }
     ui.add_space(if compact { 8.0 } else { 30.0 });
-    let button_width = width.min(285.0);
+    let button_width = width.min(308.0);
     if action(ui, "创建新世界", button_width, true) {
         let draft = new_world(rand_seed());
         menu.seed = draft.seed.to_string();
@@ -192,6 +235,7 @@ fn title(ui: &mut egui::Ui, menu: &mut Menu, exit: &mut MessageWriter<AppExit>) 
     }
     if action(ui, "读取世界", button_width, false) {
         menu.archive = save::world_summaries();
+        menu.filter.clear();
         menu.page = Page::Archive;
     }
     if ui
@@ -206,14 +250,21 @@ fn title(ui: &mut egui::Ui, menu: &mut Menu, exit: &mut MessageWriter<AppExit>) 
 }
 
 fn heading(ui: &mut egui::Ui, step: &str, name: &str) {
-    ui.label(RichText::new(step).color(CYAN).size(13.0));
-    ui.label(RichText::new(name).color(PALE).strong().size(26.0));
-    ui.add_space(5.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(name).color(PALE).strong().size(25.0));
+        ui.label(RichText::new(step).color(CYAN).size(13.0));
+    });
+    ui.separator();
 }
 
-fn planet(ui: &mut egui::Ui, draft: &mut WorldRequest, seed: &mut String) {
+fn planet(
+    ui: &mut egui::Ui,
+    draft: &mut WorldRequest,
+    seed: &mut String,
+    preview: &mut panorama::Preview,
+) {
     heading(ui, "01   /   02", "选择着陆点");
-    let width = (ui.available_width() - 95.0).clamp(100.0, 265.0);
+    let width = (ui.available_width() - 92.0).clamp(96.0, 416.0);
     ui.horizontal(|ui| {
         ui.label("世界名称");
         ui.add(
@@ -233,30 +284,29 @@ fn planet(ui: &mut egui::Ui, draft: &mut WorldRequest, seed: &mut String) {
             *seed = rand_seed().to_string();
         }
     });
-    ui.add_space(4.0);
-    egui::ComboBox::from_id_salt("start_biome")
-        .selected_text(data::biome_by_key(&draft.biome).name)
-        .width(width)
-        .show_ui(ui, |ui| {
-            for biome in data::BIOMES {
-                if ui
-                    .selectable_label(draft.biome == biome.key, biome.name)
-                    .clicked()
-                {
-                    draft.biome = biome.key.into();
+    ui.horizontal(|ui| {
+        ui.label("着陆生态");
+        egui::ComboBox::from_id_salt("start_biome")
+            .selected_text(data::biome_by_key(&draft.biome).name)
+            .width(width)
+            .show_ui(ui, |ui| {
+                for biome in data::BIOMES {
+                    if ui
+                        .selectable_label(draft.biome == biome.key, biome.name)
+                        .clicked()
+                    {
+                        draft.biome = biome.key.into();
+                    }
                 }
-            }
-        });
+            });
+    });
     let biome = data::biome_by_key(&draft.biome);
+    if let Ok(value) = seed.trim().parse() {
+        preview.show(ui, biome, value);
+    } else {
+        ui.colored_label(AMBER, "输入 0 至 4294967295 的整数以预览地形");
+    }
     ui.horizontal_wrapped(|ui| {
-        for rgb in [biome.tint, biome.water_tint] {
-            let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
-            ui.painter().rect_filled(
-                r,
-                3.0,
-                Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8),
-            );
-        }
         let (hazard, color) = if biome.haz.is_some() {
             (biome.haz_name, AMBER)
         } else {
@@ -278,9 +328,9 @@ fn planet(ui: &mut egui::Ui, draft: &mut WorldRequest, seed: &mut String) {
             ),
         );
     });
-    ui.add_space(6.0);
-    ui.label("生存难度");
+    ui.separator();
     ui.horizontal_wrapped(|ui| {
+        ui.label("生存难度");
         for diff in [
             Difficulty::Easy,
             Difficulty::Normal,
@@ -315,7 +365,7 @@ fn pilot(ui: &mut egui::Ui, draft: &mut WorldRequest) {
     });
     if ui.available_width() >= 440.0 {
         ui.horizontal(|ui| {
-            outfit::preview(ui, &draft.appearance, 6.0);
+            outfit::preview(ui, &draft.appearance, 7.0);
             ui.vertical(|ui| outfit::swatches(ui, &mut draft.appearance));
         });
     } else {
@@ -334,7 +384,7 @@ fn wizard(ui: &mut egui::Ui, menu: &mut Menu) -> Option<WorldRequest> {
     let draft = menu.draft.as_mut()?;
     let editing_planet = menu.page == Page::Planet;
     if editing_planet {
-        planet(ui, draft, &mut menu.seed);
+        planet(ui, draft, &mut menu.seed, &mut menu.preview);
     } else {
         pilot(ui, draft);
     }
@@ -404,7 +454,27 @@ fn archive(ui: &mut egui::Ui, menu: &mut Menu) -> Option<WorldRequest> {
     if menu.archive.is_empty() {
         ui.colored_label(STEEL, "尚无可读取的世界。请先创建一个新世界。");
     }
+    if menu.archive.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut menu.filter)
+                    .hint_text("搜索世界名或生态")
+                    .char_limit(64),
+            );
+            if !menu.filter.is_empty() && ui.button("清除").clicked() {
+                menu.filter.clear();
+            }
+        });
+    } else {
+        menu.filter.clear();
+    }
+    let mut matches = 0;
     for (name, seed, key) in &menu.archive {
+        let filter = menu.filter.trim();
+        if !name.contains(filter) && !data::biome_by_key(key).name.contains(filter) {
+            continue;
+        }
+        matches += 1;
         ui.separator();
         ui.label(RichText::new(name).size(18.0).strong().color(PALE));
         let mut launch = false;
@@ -426,6 +496,9 @@ fn archive(ui: &mut egui::Ui, menu: &mut Menu) -> Option<WorldRequest> {
                 appearance: save::Appearance::random(*seed),
             });
         }
+    }
+    if matches == 0 && !menu.filter.trim().is_empty() {
+        ui.colored_label(STEEL, "没有匹配的世界。试试更短的名称。");
     }
     None
 }
@@ -453,6 +526,17 @@ pub(crate) fn menu_system(
         menu.archive = save::world_summaries();
         menu.error = Some(format!("无法读取「{}」，已保留原存档。", error.0));
         commands.remove_resource::<LoadError>();
+    }
+    if !egui::Popup::is_any_open(ctx)
+        && !ctx.egui_wants_keyboard_input()
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        menu.error = None;
+        menu.page = if menu.page == Page::Pilot {
+            Page::Planet
+        } else {
+            Page::Title
+        };
     }
     let home = menu.page == Page::Title;
     let mut root = backdrop(ctx, &mut artwork, !home);
@@ -484,7 +568,8 @@ pub(crate) fn menu_system(
         r.shrink((size.x.min(size.y) * 0.05).min(24.0))
     };
     let mut content = root.new_child(egui::UiBuilder::new().id_salt("menu_page").max_rect(panel));
-    content.spacing_mut().item_spacing = vec2(9.0, 9.0);
+    crate::ui::panel_style(&mut content);
+    content.spacing_mut().item_spacing = vec2(9.0, if home { 10.0 } else { 8.0 });
     content.visuals_mut().override_text_color = Some(PALE);
     let request = egui::ScrollArea::vertical()
         .id_salt(menu.page)
@@ -519,7 +604,10 @@ pub(crate) fn loading_screen(
     let mut root = backdrop(ctx, artwork, true);
     let screen = root.max_rect();
     let width = (screen.width() - 48.0).clamp(1.0, 490.0);
-    let bounds = Rect::from_center_size(screen.center(), vec2(width, 145.0));
+    let bounds = Rect::from_center_size(
+        screen.center(),
+        vec2(width, if width < 325.0 { 184.0 } else { 158.0 }),
+    );
     root.painter().rect_filled(
         bounds.expand(15.0),
         9.0,
@@ -533,12 +621,16 @@ pub(crate) fn loading_screen(
     );
     ui.add(egui::Label::new(RichText::new(name).size(24.0).strong().color(PALE)).truncate());
     ui.add_space(9.0);
+    let progress = (ready as f32 / total.max(1) as f32).clamp(0.0, 1.0);
     ui.add(
-        egui::ProgressBar::new(ready as f32 / total.max(1) as f32)
+        egui::ProgressBar::new(progress)
             .desired_width(width)
             .fill(CYAN),
     );
-    ui.colored_label(STEEL, format!("着陆区块   {ready} / {total}"));
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(STEEL, format!("着陆区块   {ready} / {total}"));
+        ui.colored_label(CYAN, format!("{:.0}%", (progress * 100.0).floor()));
+    });
     ui.add_space(6.0);
     ui.colored_label(PALE, "按 0 选择采矿激光，长按左键采集。按 C 扫描附近矿藏。");
 }

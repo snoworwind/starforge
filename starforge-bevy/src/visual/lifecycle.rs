@@ -249,6 +249,15 @@ impl VisualTaskRegistry {
         Ok(())
     }
 
+    /// Release one job when an effect is disabled without changing worlds.
+    /// An epoch transition may already have cancelled the same ticket.
+    pub(crate) fn cancel(&mut self, ticket: VisualTaskTicket) {
+        if self.pending.remove(&ticket.id).is_some() {
+            self.stats.cancelled = self.stats.cancelled.saturating_add(1);
+            self.refresh_pending();
+        }
+    }
+
     fn cancel_for(&mut self, transition: WorldTransition) -> usize {
         let before = self.pending.len();
         self.pending
@@ -571,7 +580,10 @@ pub(super) fn collect_lifecycle_diagnostics(
                 "weather.climate",
                 inputs.clouds.iter().count(),
                 climate_handles,
-                0,
+                inputs
+                    .climate
+                    .as_ref()
+                    .map_or(0, |runtime| runtime.pending_jobs()),
             ),
             metric(
                 "terrain.lod",

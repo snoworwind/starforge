@@ -47,7 +47,7 @@ fn card(
         .interactable(false)
         .fade_in(false)
         .show(ctx, |ui| {
-            egui::Frame::new()
+            let frame = egui::Frame::new()
                 .fill(glass())
                 .stroke(Stroke::new(1.0, RULE))
                 .corner_radius(4)
@@ -57,7 +57,26 @@ fn card(
                     ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
                     ui.visuals_mut().override_text_color = Some(INK);
                     content(ui);
-                });
+                })
+                .response
+                .rect;
+            // Short, paired inlays share a baseline with the section title.
+            let edge = if pivot == Align2::RIGHT_TOP {
+                frame.right_top()
+            } else {
+                frame.left_top()
+            };
+            let sign = if pivot == Align2::RIGHT_TOP {
+                -1.0
+            } else {
+                1.0
+            };
+            for (from, to, color) in [(10.0, 32.0, MINT), (35.0, 40.0, AMBER)] {
+                ui.painter().line_segment(
+                    [edge + vec2(sign * from, 1.0), edge + vec2(sign * to, 1.0)],
+                    Stroke::new(2.0, color),
+                );
+            }
         });
 }
 
@@ -74,11 +93,21 @@ fn meter(painter: &Painter, rect: Rect, ratio: f32, segments: usize, color: Colo
             painter.rect_filled(cell, 1, TRACK);
         }
         if level > 0.0 {
-            painter.rect_filled(
-                Rect::from_min_size(cell.min, vec2(cell.width() * level, cell.height())),
-                1,
-                color,
-            );
+            let fill = Rect::from_min_size(cell.min, vec2(cell.width() * level, cell.height()));
+            painter.rect_filled(fill, 1, color);
+            if fill.height() >= 8.0 && fill.width() >= 4.0 {
+                let inner = fill.shrink(0.65);
+                painter.hline(
+                    inner.x_range(),
+                    inner.top(),
+                    Stroke::new(1.1, Color32::from_white_alpha(112)),
+                );
+                painter.hline(
+                    inner.x_range(),
+                    inner.bottom(),
+                    Stroke::new(1.5, Color32::from_black_alpha(70)),
+                );
+            }
         }
     }
 }
@@ -99,8 +128,65 @@ fn vitals(ui: &mut egui::Ui, p: &Player, ground: bool, runtime: &HudRuntime) {
         );
         let paint = ui.painter();
         let accent = if critical { ALERT } else { color };
+        if critical {
+            paint.rect_filled(
+                row.expand2(vec2(4.0, 0.5)),
+                2,
+                Color32::from_rgb(66, 34, 40),
+            );
+            paint.rect_filled(
+                Rect::from_min_size(row.min - vec2(6.0, 0.0), vec2(2.5, row.height())),
+                1,
+                ALERT,
+            );
+        }
+        let indent = if row.width() >= 146.0 { 18.0 } else { 0.0 };
+        if indent > 0.0 {
+            let center = row.left_center() + vec2(6.0, 0.0);
+            match key {
+                "hp" => {
+                    for size in [vec2(4.0, 12.0), vec2(12.0, 4.0)] {
+                        paint.rect_filled(Rect::from_center_size(center, size), 1, accent);
+                    }
+                }
+                "shield" | "haz" => {
+                    let pts = [
+                        (-5.0, -4.0),
+                        (0.0, -6.0),
+                        (5.0, -4.0),
+                        (4.0, 2.5),
+                        (0.0, 6.0),
+                        (-4.0, 2.5),
+                    ];
+                    paint.add(egui::Shape::convex_polygon(
+                        pts.map(|(x, y)| center + vec2(x, y)).to_vec(),
+                        accent.lerp_to_gamma(WELL, 0.52),
+                        Stroke::new(1.5, accent),
+                    ));
+                    paint.line_segment(
+                        [center - vec2(0.0, 3.5), center + vec2(0.0, 3.0)],
+                        Stroke::new(1.0, accent),
+                    );
+                }
+                "o2" => {
+                    paint.circle_stroke(center - vec2(1.0, -1.0), 4.0, Stroke::new(1.7, accent));
+                    paint.circle_filled(center + vec2(4.0, -4.0), 1.5, accent);
+                }
+                _ => {
+                    paint.add(egui::Shape::line(
+                        vec![
+                            center + vec2(2.0, -5.0),
+                            center - vec2(3.0, 0.0),
+                            center + vec2(3.0, 0.0),
+                            center + vec2(-2.0, 5.0),
+                        ],
+                        Stroke::new(1.7, accent),
+                    ));
+                }
+            }
+        }
         paint.text(
-            row.left_center(),
+            row.left_center() + vec2(indent, 0.0),
             Align2::LEFT_CENTER,
             title,
             FontId::proportional(12.0),
@@ -108,8 +194,8 @@ fn vitals(ui: &mut egui::Ui, p: &Player, ground: bool, runtime: &HudRuntime) {
         );
         let height = if segmented { 9.0 } else { 5.0 };
         let track = Rect::from_min_size(
-            row.left_center() + vec2(34.0, -height * 0.5),
-            vec2(row.width() - 82.0, height),
+            row.left_center() + vec2(34.0 + indent, -height * 0.5),
+            vec2((row.width() - 82.0 - indent).max(0.0), height),
         );
         meter(
             paint,
@@ -154,19 +240,27 @@ fn vitals(ui: &mut egui::Ui, p: &Player, ground: bool, runtime: &HudRuntime) {
 }
 
 fn objectives(ui: &mut egui::Ui, p: &Player, qs: &Quests, research: &Research, compact: bool) {
+    if p.creative() {
+        ui.label(RichText::new("自由建造").size(14.0).color(MINT).strong());
+        ui.colored_label(INK, "P 物品库  ·  R 旋转机器");
+        return;
+    }
     if let Some(q) = qs.current_quest() {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 7.0;
             ui.label(
-                RichText::new(format!("主线 {:02}   {}", qs.idx + 1, q.title))
-                    .size(14.0)
-                    .color(MINT)
-                    .strong(),
+                RichText::new(format!("主线 {:02}", qs.idx + 1))
+                    .size(12.0)
+                    .color(DIM),
             );
+            ui.label(RichText::new(q.title).size(14.0).color(MINT).strong());
             if let Some(progress) = qs.progress(p) {
                 ui.colored_label(AMBER, progress);
             }
         });
-        ui.label(RichText::new(q.desc).size(13.0).color(INK));
+        if !compact || qs.frontier.tracked.is_none() {
+            ui.label(RichText::new(q.desc).size(13.0).color(INK));
+        }
     }
     if !compact {
         let rank = crate::frontier::RANKS[qs.frontier.rank()].0;
@@ -191,7 +285,21 @@ fn objectives(ui: &mut egui::Ui, p: &Player, qs: &Quests, research: &Research, c
         let (have, need) = qs
             .frontier
             .route_progress(route, p, &qs.placed, &research.techs);
-        ui.label(format!("{}   {have}/{need}", step.title));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(step.title);
+            ui.colored_label(AMBER, format!("{have}/{need}"));
+        });
+        if need > 0 && !compact {
+            let (track, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 3.0), egui::Sense::hover());
+            meter(
+                ui.painter(),
+                track,
+                fraction(have as f32, need as f32),
+                1,
+                SKY,
+            );
+        }
     }
     if let Some(sq) = &qs.side
         && !sq.done
@@ -228,6 +336,56 @@ pub(super) fn badge(
     paint.rect_filled(rect, 3, glass());
     paint.galley(rect.min + vec2(9.0, 3.0), label, color);
     rect
+}
+
+/// Label just the scan return closest to the reticle. Let the minimap show
+/// the other bearings and avoid stacks of 3D text over nearby veins.
+fn scan_focus(
+    paint: &Painter,
+    screen: Rect,
+    player: &Player,
+    runtime: &HudRuntime,
+    camera: (&Camera, &GlobalTransform),
+) {
+    let center = screen.center();
+    let radius = (screen.height() * 0.105).min(80.0);
+    let mut best = radius * radius;
+    let mut focus = None;
+    for echo in &runtime.markers {
+        let cell = Vec3::new(
+            echo.cell[0] as f32,
+            echo.cell[1] as f32,
+            echo.cell[2] as f32,
+        ) + Vec3::splat(0.5);
+        let Some(pos) = projected(camera.0, camera.1, screen, cell) else {
+            continue;
+        };
+        let d = pos.distance_sq(center);
+        if d < best {
+            focus = Some((echo, pos, cell));
+            best = d;
+        }
+    }
+    let Some((echo, pos, cell)) = focus else {
+        return;
+    };
+    let r = if best < 120.0 { 14.0 } else { 7.0 };
+    paint.circle_stroke(pos, r, Stroke::new(3.0, WELL));
+    paint.circle_stroke(pos, r, Stroke::new(1.5, MINT));
+    let delta = cell - player.eye();
+    let name = data::block_by_id(echo.block_id).name;
+    badge(
+        paint,
+        center - vec2(0.0, radius + 14.0),
+        screen.width().min(282.0),
+        format!(
+            "{name}   {:.0} m   ·   高差 {:+.0} m",
+            delta.length(),
+            delta.y
+        ),
+        13.0,
+        MINT,
+    );
 }
 
 fn reticle(
@@ -318,10 +476,15 @@ fn reticle(
     }
 }
 
-/// Leave the lower left to minimap.rs (16 + 176 + border). Keep the bar
-/// centered until it would collide, then slide it before reducing icon size.
+/// Keep the bar centered until it would collide with the map, then slide it
+/// before reducing icon size.
 fn hotbar_rect(screen: Rect, map: bool) -> (Rect, f32) {
-    let left = screen.left() + if map { 204.0 } else { MARGIN };
+    let left = screen.left()
+        + if map {
+            crate::minimap::map_size(screen) + 28.0
+        } else {
+            MARGIN
+        };
     let right = screen.right() - MARGIN;
     let available = (right - left).max(0.0);
     let gap = if available < 420.0 { 2.0 } else { 4.0 };
@@ -697,7 +860,8 @@ pub fn hud_system(
         .input
         .as_deref()
         .is_some_and(|input| input.radial.open);
-    let map = matches!(*mode, FlightMode::Planet | FlightMode::Seated)
+    let map = crate::minimap::map_size(screen) > 0.0
+        && matches!(*mode, FlightMode::Planet | FlightMode::Seated)
         && world.is_some()
         && runtime.minimap.as_deref().is_some_and(|m| m.visible);
     let compact = screen.width() < 820.0 || screen.height() < 520.0;
@@ -729,7 +893,31 @@ pub fn hud_system(
                     ui.colored_label(AMBER, b.haz_name);
                 }
                 if !compact && let Some(g) = game.as_deref() {
-                    ui.colored_label(DIM, format!("{} · 海拔 {:.0} m", g.galaxy.name, p.eye().y));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            DIM,
+                            format!("{} · 海拔 {:.0} m", g.galaxy.name, p.eye().y),
+                        );
+                        if let Some(day) = runtime.day.as_deref() {
+                            let minute = (day.0.rem_euclid(1.0) * 1440.0) as u32;
+                            let daylight = crate::daynight::day_factor(day.0);
+                            let tint = if daylight > 0.35 { AMBER } else { SKY };
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:02}:{:02}",
+                                            minute / 60,
+                                            minute % 60
+                                        ))
+                                        .monospace()
+                                        .color(tint),
+                                    );
+                                },
+                            );
+                        }
+                    });
                 }
             }
             if space.0 > 0.01 && ground {
@@ -840,7 +1028,10 @@ pub fn hud_system(
             HOTBAR_BOTTOM_INSET + HOTBAR_SLOT_SIZE + SUIT_CHIP_GAP + 42.0
         };
         let available = if map && screen.width() < 1024.0 && screen.width() >= 480.0 {
-            Rect::from_min_max(screen.min + vec2(192.0, 0.0), screen.max)
+            Rect::from_min_max(
+                screen.min + vec2(crate::minimap::map_size(screen) + 24.0, 0.0),
+                screen.max,
+            )
         } else {
             screen
         };
@@ -856,6 +1047,16 @@ pub fn hud_system(
                 .or(ui.prompt.as_deref())
             })
             .flatten();
+        if ground
+            && !p.dead
+            && p.mining.is_none()
+            && prompt.is_none()
+            && !compact
+            && ui.big.is_none()
+            && let Ok(camera) = cam_q.single()
+        {
+            scan_focus(&paint, screen, p, &runtime, camera);
+        }
         reticle(&paint, screen.center(), p, world.as_deref(), ground, prompt);
     } else if *mode == FlightMode::Station
         && let Some(prompt) = &ui.prompt
@@ -895,7 +1096,9 @@ mod tests {
                 assert!(bar.height() <= HOTBAR_SLOT_SIZE && bar.height() >= 24.0);
                 assert_eq!(bar.bottom(), screen.bottom() - HOTBAR_BOTTOM_INSET);
                 if map {
-                    assert!(bar.left() - 5.0 > screen.left() + 195.0);
+                    assert!(
+                        bar.left() - 5.0 > screen.left() + crate::minimap::map_size(screen) + 20.0
+                    );
                 }
                 if width >= 1024.0 || !map {
                     assert_eq!(bar.center().x, screen.center().x);

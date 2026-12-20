@@ -164,24 +164,26 @@ impl RadialMenu {
         if !self.open {
             return;
         }
-        self.offset[0] = (self.offset[0] + dx_px).clamp(-self.radius_px * 1.4, self.radius_px * 1.4);
-        self.offset[1] = (self.offset[1] + dy_px).clamp(-self.radius_px * 1.4, self.radius_px * 1.4);
+        self.offset[0] =
+            (self.offset[0] + dx_px).clamp(-self.radius_px * 1.4, self.radius_px * 1.4);
+        self.offset[1] =
+            (self.offset[1] + dy_px).clamp(-self.radius_px * 1.4, self.radius_px * 1.4);
         let nx = self.offset[0] / self.radius_px;
         let ny = self.offset[1] / self.radius_px;
 
-        if let Some(cur) = self.selected {
-            if keeps_slot(nx, ny, cur, self.tilt) {
-                self.last_selected_at = Some(now);
-                return;
-            }
+        if let Some(cur) = self.selected
+            && keeps_slot(nx, ny, cur, self.tilt)
+        {
+            self.last_selected_at = Some(now);
+            return;
         }
         if let Some(next) = slot_at(nx, ny, self.tilt.select) {
             self.selected = Some(next);
             self.last_selected_at = Some(now);
-        } else if let Some(last_t) = self.last_selected_at {
-            if now.saturating_duration_since(last_t) > NEUTRAL_RETENTION {
-                self.selected = None;
-            }
+        } else if let Some(last_t) = self.last_selected_at
+            && now.saturating_duration_since(last_t) > NEUTRAL_RETENTION
+        {
+            self.selected = None;
         }
     }
 
@@ -220,10 +222,10 @@ mod tests {
     #[test]
     fn slot_at_maps_cardinals_clockwise_from_top() {
         assert_eq!(slot_at(0.0, -1.0, 0.35), Some(0)); // 12 o'clock
-        assert_eq!(slot_at(1.0, 0.0, 0.35), Some(2));  // 3 o'clock
-        assert_eq!(slot_at(0.0, 1.0, 0.35), Some(4));  // 6 o'clock
+        assert_eq!(slot_at(1.0, 0.0, 0.35), Some(2)); // 3 o'clock
+        assert_eq!(slot_at(0.0, 1.0, 0.35), Some(4)); // 6 o'clock
         assert_eq!(slot_at(-1.0, 0.0, 0.35), Some(6)); // 9 o'clock
-        assert_eq!(slot_at(0.1, 0.1, 0.35), None);     // inside deadzone
+        assert_eq!(slot_at(0.1, 0.1, 0.35), None); // inside deadzone
     }
 
     #[test]

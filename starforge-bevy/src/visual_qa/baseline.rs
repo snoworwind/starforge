@@ -34,10 +34,6 @@ pub struct AssetsSnapshot {
     /// machines as long as the file set and sizes are unchanged.
     pub manifest_hash: Option<String>,
     pub groups: Vec<AssetGroup>,
-    /// Directories that are required for the full-quality path but are
-    /// gitignored (large local payloads). Recorded as present/missing so a
-    /// "minimal assets" run cannot be mistaken for the full-material result.
-    pub ignored_payloads: Vec<String>,
     /// Ignore files that decide which asset payloads are tracked.
     pub ignore_files: Vec<String>,
 }
@@ -229,24 +225,6 @@ fn collect_assets(root: &Path) -> AssetsSnapshot {
         })
         .collect();
 
-    let payloads = [
-        ("assets/models/external", "external ships/stations"),
-        ("assets/models/earth", "origin star Earth model"),
-    ];
-    for (relative, label) in payloads {
-        let present = root.join(relative).is_dir();
-        let state = if present { "present" } else { "missing" };
-        snapshot
-            .ignored_payloads
-            .push(format!("{relative} ({label}, gitignored): {state}"));
-    }
-    if let Some(repo_root) = root.parent() {
-        let present = repo_root.join("models").is_dir();
-        let state = if present { "present" } else { "missing" };
-        snapshot
-            .ignored_payloads
-            .push(format!("../models (local model pack, gitignored): {state}"));
-    }
     for relative in [".gitignore", "../.gitignore"] {
         if root.join(relative).is_file() {
             snapshot.ignore_files.push(relative.to_string());

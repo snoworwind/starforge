@@ -158,7 +158,12 @@ impl<'a> Server<'a> {
                             }
                         }
                     }
-                    let err_reply = error(Value::Null, -32700, "invalid UTF-8 in MCP request".into(), None);
+                    let err_reply = error(
+                        Value::Null,
+                        -32700,
+                        "invalid UTF-8 in MCP request".into(),
+                        None,
+                    );
                     writeln!(stdout, "{err_reply}")
                         .and_then(|_| stdout.flush())
                         .map_err(|ioe| ioe.to_string())?;
@@ -180,7 +185,12 @@ impl<'a> Server<'a> {
                         }
                     }
                 }
-                let err_reply = error(Value::Null, -32600, "MCP request line exceeds 1 MiB cap".into(), None);
+                let err_reply = error(
+                    Value::Null,
+                    -32600,
+                    "MCP request line exceeds 1 MiB cap".into(),
+                    None,
+                );
                 writeln!(stdout, "{err_reply}")
                     .and_then(|_| stdout.flush())
                     .map_err(|e| e.to_string())?;

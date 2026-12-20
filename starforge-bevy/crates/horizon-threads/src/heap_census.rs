@@ -171,8 +171,8 @@ pub fn tag(name: &'static str) -> Tag {
 /// Live bytes by tag, largest first.
 pub fn census() -> Vec<(&'static str, isize)> {
     let mut by_name: Vec<(&'static str, isize)> = Vec::new();
-    for i in 0..NEXT.load(Relaxed).min(TAGS) {
-        let bytes = LIVE[i].load(Relaxed);
+    for (i, live) in LIVE.iter().take(NEXT.load(Relaxed)).enumerate() {
+        let bytes = live.load(Relaxed);
         let name = slot_name(i as u32).unwrap_or("untagged");
         match by_name.iter_mut().find(|(n, _)| *n == name) {
             Some(entry) => entry.1 += bytes,

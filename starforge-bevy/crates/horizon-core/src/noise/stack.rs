@@ -328,9 +328,7 @@ impl Noise for NoiseStack {
                 } else {
                     for layer in layers {
                         layer.noise.add_points_with_isa(
-                            xs,
-                            ys,
-                            zs,
+                            [xs, ys, zs],
                             layer.frequency,
                             layer.amplitude,
                             out,

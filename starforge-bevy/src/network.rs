@@ -403,7 +403,15 @@ fn valid_block(update: &BlockUpdate) -> bool {
         && update.dir <= 3
 }
 
-fn start_server(address: SocketAddr, host_name: String, expected_world_id: u64, host_op_token: u64, max_players: usize, motd: String, chat_rate_limit_ms: u64) -> Result<Sender<()>, String> {
+fn start_server(
+    address: SocketAddr,
+    host_name: String,
+    expected_world_id: u64,
+    host_op_token: u64,
+    max_players: usize,
+    motd: String,
+    chat_rate_limit_ms: u64,
+) -> Result<Sender<()>, String> {
     let socket = UdpSocket::bind(address).map_err(|e| format!("无法监听 {address}：{e}"))?;
     socket
         .set_nonblocking(true)
@@ -656,8 +664,8 @@ fn start_server(address: SocketAddr, host_name: String, expected_world_id: u64, 
                                     std::sync::OnceLock::new();
                                 let chat_filter = CHAT_FILTER
                                     .get_or_init(horizon_chat_filter::Filter::default_list);
-                                if let Some(ref m) = active_mute {
-                                    if !is_operator {
+                                if let Some(ref m) = active_mute
+                                    && !is_operator {
                                         let msg = match m.until {
                                             Some(u) if u > now_ms => format!(
                                                 "你已被临时禁言，剩余 {}",
@@ -668,7 +676,6 @@ fn start_server(address: SocketAddr, host_name: String, expected_world_id: u64, 
                                         send_to(&socket, addr, &ServerPacket::Notice { text: msg });
                                         continue;
                                     }
-                                }
                                 if text.starts_with('/') {
                                     let mut parts = text.split_whitespace();
                                     let cmd = parts.next().unwrap_or("");
@@ -1036,8 +1043,7 @@ fn start_client(
                     match socket.recv(&mut buf) {
                         Ok(len) => {
                             last_receive = Instant::now();
-                            if let Some(packet) = decode::<ServerPacket>(&buf[..len])
-                            {
+                            if let Some(packet) = decode::<ServerPacket>(&buf[..len]) {
                                 if matches!(&packet, ServerPacket::Welcome { .. }) {
                                     welcomed = true;
                                     last_ping = Instant::now();
@@ -1095,7 +1101,9 @@ fn begin_connection(
         h.write_u64(nanos);
         let op_token = h.finish().max(1);
         host_token = Some(op_token);
-        let port = server_props.map(|p| p.server_port()).unwrap_or(address.port());
+        let port = server_props
+            .map(|p| p.server_port())
+            .unwrap_or(address.port());
         let addr = if address.port() == 17889 {
             SocketAddr::new(address.ip(), port)
         } else {
@@ -1104,7 +1112,15 @@ fn begin_connection(
         let max_players = server_props.map(|p| p.max_players()).unwrap_or(MAX_PLAYERS);
         let motd = server_props.map(|p| p.motd()).unwrap_or_default();
         let chat_limit = server_props.map(|p| p.chat_rate_limit_ms()).unwrap_or(650);
-        net.server_stop = Some(start_server(addr, clean_name(&net.name), world_id, op_token, max_players, motd, chat_limit)?);
+        net.server_stop = Some(start_server(
+            addr,
+            clean_name(&net.name),
+            world_id,
+            op_token,
+            max_players,
+            motd,
+            chat_limit,
+        )?);
         addr
     } else {
         address
@@ -1123,7 +1139,8 @@ fn begin_connection(
         }
         if let Ok(inv) = horizon_friends::invite::Invite::new(address.port(), endpoints, None) {
             net.invite_code = inv.encode();
-            net.chat.push(format!("Horizon 联机邀请码：{}", net.invite_code));
+            net.chat
+                .push(format!("Horizon 联机邀请码：{}", net.invite_code));
         }
     }
     let server = if role == ConnectionRole::Host {
@@ -1262,7 +1279,7 @@ pub fn network_system(
     mut net: ResMut<NetworkState>,
     mut commands: Commands,
     npc_art: Res<crate::char::NpcArt>,
-    mut npc_materials: ResMut<Assets<StandardMaterial>>,
+    mut npc_meshes: ResMut<Assets<Mesh>>,
     player: Query<&Player>,
     ship: Res<ShipState>,
     mode: Res<FlightMode>,
@@ -1392,7 +1409,7 @@ pub fn network_system(
                 let parts = crate::char::spawn_humanoid(
                     &mut commands,
                     &npc_art,
-                    &mut npc_materials,
+                    &mut npc_meshes,
                     &appearance,
                     Vec3::from(remote.pos),
                     remote.yaw,
@@ -1618,7 +1635,13 @@ pub fn network_ui_system(
         Action::None => {}
         Action::Host => match resolve_addr(&net.address) {
             Ok(addr) => {
-                if let Err(e) = begin_connection(&mut net, ConnectionRole::Host, addr, world_id, server_props.as_deref()) {
+                if let Err(e) = begin_connection(
+                    &mut net,
+                    ConnectionRole::Host,
+                    addr,
+                    world_id,
+                    server_props.as_deref(),
+                ) {
                     net.status = e;
                 }
             }
@@ -1636,7 +1659,13 @@ pub fn network_ui_system(
             };
             match target {
                 Ok(addr) => {
-                    if let Err(e) = begin_connection(&mut net, ConnectionRole::Client, addr, world_id, server_props.as_deref()) {
+                    if let Err(e) = begin_connection(
+                        &mut net,
+                        ConnectionRole::Client,
+                        addr,
+                        world_id,
+                        server_props.as_deref(),
+                    ) {
                         net.status = e;
                     }
                 }
@@ -1859,9 +1888,18 @@ mod tests {
         let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = probe.local_addr().unwrap();
         drop(probe);
-        let stop = start_server(addr, "测试主机".to_string(), 77, MAX_PLAYERS, String::new(), 650).unwrap();
-        let (c1, e1) = start_client(addr, "甲".to_string(), 77).unwrap();
-        let (c2, e2) = start_client(addr, "乙".to_string(), 77).unwrap();
+        let stop = start_server(
+            addr,
+            "测试主机".to_string(),
+            77,
+            12345,
+            MAX_PLAYERS,
+            String::new(),
+            650,
+        )
+        .unwrap();
+        let (c1, e1) = start_client(addr, "甲".to_string(), 77, Some(12345)).unwrap();
+        let (c2, e2) = start_client(addr, "乙".to_string(), 77, None).unwrap();
 
         let wait_for = |rx: &Receiver<ClientEvent>, pred: &dyn Fn(&ServerPacket) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(3);

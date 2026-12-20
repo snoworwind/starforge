@@ -51,7 +51,9 @@ pub struct ExosuitAttributes {
 impl Default for ExosuitAttributes {
     fn default() -> Self {
         let ranged = |def: f64, lo: f64, hi: f64| {
-            Instance::new(Definition::ranged(def, lo, hi).unwrap_or_else(|_| Definition::basic(def)))
+            Instance::new(
+                Definition::ranged(def, lo, hi).unwrap_or_else(|_| Definition::basic(def)),
+            )
         };
         Self {
             max_hp: ranged(8.0, 1.0, 1024.0),
@@ -150,7 +152,9 @@ impl ExosuitAttributes {
         let mut obs = NoopObserver;
         match id {
             "starforge:dash_boost" => {
-                let _ = self.move_speed.remove("starforge:effect/dash_boost", &mut obs);
+                let _ = self
+                    .move_speed
+                    .remove("starforge:effect/dash_boost", &mut obs);
             }
             "starforge:medkit_regen" => {}
             "starforge:overcharge" => {
@@ -244,7 +248,13 @@ impl ExosuitAttributes {
         let effs: Vec<String> = self
             .effects
             .values()
-            .map(|e| format!("{}({:.1}s)", e.label, e.details.duration.max(0) as f32 / 20.0))
+            .map(|e| {
+                format!(
+                    "{}({:.1}s)",
+                    e.label,
+                    e.details.duration.max(0) as f32 / 20.0
+                )
+            })
             .collect();
         format!(
             "hp_max={:.1} shield_max={:.1} o2_max={:.0} speed={:.2}x laser=+{:.0}% effects=[{}]",
@@ -324,15 +334,15 @@ pub fn exosuit_attributes_tick_system(
             attrs.effects.remove(&id);
             attrs.remove_effect_modifiers(&id);
         }
-        if let Ok(mut p) = players.single_mut() {
-            if !p.dead {
-                let cap = attrs.max_hp.value() as f32;
-                if let Some(amp) = regen_amp {
-                    let rate = 0.025 * (amp.max(0) + 1) as f32;
-                    p.stats.hp = (p.stats.hp + rate).min(cap);
-                } else if natural_regen && p.stats.o2 > 50.0 && p.stats.haz > 50.0 && p.stats.hp < cap {
-                    p.stats.hp = (p.stats.hp + 0.005).min(cap);
-                }
+        if let Ok(mut p) = players.single_mut()
+            && !p.dead
+        {
+            let cap = attrs.max_hp.value() as f32;
+            if let Some(amp) = regen_amp {
+                let rate = 0.025 * (amp.max(0) + 1) as f32;
+                p.stats.hp = (p.stats.hp + rate).min(cap);
+            } else if natural_regen && p.stats.o2 > 50.0 && p.stats.haz > 50.0 && p.stats.hp < cap {
+                p.stats.hp = (p.stats.hp + 0.005).min(cap);
             }
         }
     }

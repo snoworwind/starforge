@@ -236,6 +236,15 @@ fn bake_elements(
     )?;
     Ok(output)
 }
+
+/// Shared by all faces and loader geometry after composing a model's root.
+#[derive(Clone, Copy)]
+struct BakeContext {
+    transform: BlockModelTransform,
+    root: ModelTransform,
+    render_type: Option<RenderType>,
+}
+
 /// The elements, then what the model's loader adds. `root` is the accumulated
 /// root transform of any composite ancestors; this model's own root transform
 /// applies inside it, so a child's transform moves its quads before an
@@ -257,6 +266,11 @@ fn bake_into(
         .render_type
         .as_deref()
         .map(|name| RenderType::by_name(name).unwrap_or(RenderType::Unsupported));
+    let context = BakeContext {
+        transform,
+        root,
+        render_type,
+    };
     for element in model.elements() {
         let element = element
             .as_ref()
@@ -281,14 +295,7 @@ fn bake_into(
                     force_translucent: false,
                 });
             output.push(bake_face(
-                element,
-                face,
-                *direction,
-                matrix,
-                material,
-                transform,
-                root,
-                render_type,
+                element, face, *direction, matrix, material, context,
             )?);
         }
     }
@@ -303,11 +310,11 @@ fn bake_into(
             flip_v,
             shade,
             hidden,
-        }) => bake_obj(model, obj, *flip_v, *shade, hidden, transform, root, output)?,
+        }) => bake_obj(model, obj, *flip_v, *shade, hidden, context, output)?,
         Some(ResolvedLoader::Obj { model: None, .. }) | Some(ResolvedLoader::Empty) | None => {}
         Some(ResolvedLoader::Registered(quads)) => {
             for quad in quads.iter() {
-                if let Some(quad) = loader_quad(model, quad, transform, root, render_type)? {
+                if let Some(quad) = loader_quad(model, quad, context)? {
                     output.push(quad);
                 }
             }
@@ -320,9 +327,11 @@ fn bake_into(
 fn loader_quad(
     model: &ResolvedCuboidModel,
     quad: &crate::model_loaders::LoaderQuad,
-    transform: BlockModelTransform,
-    root: ModelTransform,
-    render_type: Option<RenderType>,
+    BakeContext {
+        transform,
+        root,
+        render_type,
+    }: BakeContext,
 ) -> Result<Option<ModelQuad>> {
     let Some(material) = model.material(&quad.texture)?.cloned() else {
         log::warn!(
@@ -355,14 +364,9 @@ fn bake_obj(
     flip_v: bool,
     shade: bool,
     hidden: &std::collections::BTreeSet<String>,
-    transform: BlockModelTransform,
-    root: ModelTransform,
+    context: BakeContext,
     output: &mut Vec<ModelQuad>,
 ) -> Result<()> {
-    let render_type = model
-        .render_type
-        .as_deref()
-        .map(|name| RenderType::by_name(name).unwrap_or(RenderType::Unsupported));
     for face in obj.faces.iter().filter(|f| !hidden.contains(&f.object)) {
         let slot = match obj.materials.get(&face.material) {
             Some(MtlTexture::Sprite(sprite)) => {
@@ -374,9 +378,7 @@ fn bake_obj(
                     },
                     flip_v,
                     shade,
-                    render_type,
-                    transform,
-                    root,
+                    context,
                 ));
                 continue;
             }
@@ -392,15 +394,7 @@ fn bake_obj(
             sprite: "minecraft:missingno".to_owned(),
             force_translucent: false,
         });
-        output.push(obj_quad(
-            face,
-            material,
-            flip_v,
-            shade,
-            render_type,
-            transform,
-            root,
-        ));
+        output.push(obj_quad(face, material, flip_v, shade, context));
     }
     Ok(())
 }
@@ -409,9 +403,11 @@ fn obj_quad(
     material: Material,
     flip_v: bool,
     shade: bool,
-    render_type: Option<RenderType>,
-    transform: BlockModelTransform,
-    root: ModelTransform,
+    BakeContext {
+        transform,
+        root,
+        render_type,
+    }: BakeContext,
 ) -> ModelQuad {
     let positions = face
         .vertices
@@ -468,9 +464,11 @@ pub fn bake_flat_face(
         direction,
         None,
         material,
-        BlockModelTransform::new([0; 3], false),
-        ModelTransform::IDENTITY,
-        None,
+        BakeContext {
+            transform: BlockModelTransform::new([0; 3], false),
+            root: ModelTransform::IDENTITY,
+            render_type: None,
+        },
     )
 }
 fn bake_face(
@@ -479,9 +477,11 @@ fn bake_face(
     direction: Direction,
     matrix: Option<ElementMatrix>,
     material: Material,
-    transform: BlockModelTransform,
-    root: ModelTransform,
-    render_type: Option<RenderType>,
+    BakeContext {
+        transform,
+        root,
+        render_type,
+    }: BakeContext,
 ) -> Result<ModelQuad> {
     let mut positions = corners(element.from, element.to, direction).map(|v| v.map(|c| c / 16.0));
     if let (Some(rotation), Some(matrix)) = (&element.rotation, matrix) {

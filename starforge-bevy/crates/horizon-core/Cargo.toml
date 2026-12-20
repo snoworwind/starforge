@@ -3,7 +3,7 @@ name = "horizon-core"
 version = "0.1.0"
 edition = "2024"
 license = "LGPL-3.0-or-later"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Horizon simulation foundations for the pinned vanilla Java Edition target"
 
 [features]

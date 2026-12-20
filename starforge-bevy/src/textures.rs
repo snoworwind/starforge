@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 mod supplies;
 mod surfaces;
+mod terrain_image;
 
 /// The atlas structure (block tiles) shared by meshing + icons.
 #[derive(Resource)]
@@ -167,6 +168,7 @@ struct MaterialCell {
 
 #[derive(Clone)]
 pub struct Atlas {
+    classic: bool,
     pub index: HashMap<&'static str, usize>,
     pub tiles: Vec<[Pixel; 256]>,
     /// Stable IDs resolve both UVs and pixels without a key lookup. Slot 0
@@ -1160,6 +1162,7 @@ impl Atlas {
             .map(|(i, &(key, _))| (key, i))
             .collect();
         let mut atlas = Self {
+            classic,
             index,
             tiles: vec![[Pixel::default(); TS * TS]; painters.len()],
             by_material: vec![None; crate::art::catalog::MATERIAL_COUNT + 1],
@@ -1259,7 +1262,7 @@ impl Atlas {
         for (ti, tile) in self.tiles.iter().enumerate() {
             let col = ti % 16;
             let row = ti / 16;
-            for (y, scanline) in tile.chunks_exact(TS).enumerate() {
+            for (y, scanline) in tile.as_chunks::<TS>().0.iter().enumerate() {
                 let d = ((row * TS + y) * 256 + col * TS) * 4;
                 out[d..d + TS * 4].copy_from_slice(scanline.as_flattened());
             }
@@ -1664,7 +1667,7 @@ mod tests {
     }
 
     #[test]
-    fn classic_pixels_and_all_alpha_survive_the_art_update() {
+    fn classic_pixels_and_uvs_survive_the_full_art_update() {
         let classic = Atlas::build_classic();
         let modern = Atlas::build();
         assert_eq!(classic.index, modern.index);
@@ -1673,21 +1676,70 @@ mod tests {
             paint(&mut reference, &mut Rng::new(cell as u32 * 7919 + 13));
             assert_eq!(classic.tile(key), &reference, "original {key} changed");
             assert_eq!(classic.uv_rect(key), modern.uv_rect(key));
-            assert!(
-                modern
-                    .tile(key)
-                    .iter()
-                    .zip(reference)
-                    .all(|(p, q)| p[3] == q[3]),
-                "{key} alpha"
+            assert_ne!(
+                modern.tile(key),
+                &reference,
+                "missing default art for {key}"
             );
+            if !matches!(
+                key,
+                "glass"
+                    | "leaves"
+                    | "sodium_plant"
+                    | "oxygen_plant"
+                    | "carbon_fern"
+                    | "glow_shroom"
+            ) {
+                assert!(
+                    modern.tile(key).iter().all(|p| p[3] == 255),
+                    "hole in {key}"
+                );
+            }
         }
-        for key in ["water", "glass", "leaves", "carbon_fern", "glow_shroom"] {
-            assert_eq!(classic.tile(key), modern.tile(key), "{key}");
+    }
+
+    #[test]
+    fn canopy_and_harvestables_have_distinct_grounded_silhouettes() {
+        let atlas = Atlas::build();
+        let mut shapes = std::collections::HashSet::new();
+        for key in [
+            "leaves",
+            "sodium_plant",
+            "oxygen_plant",
+            "carbon_fern",
+            "glow_shroom",
+        ] {
+            let tile = atlas.tile(key);
+            let alpha = tile.map(|p| p[3]);
+            assert!(alpha.iter().all(|&a| a == 0 || a == 255));
+            assert!(shapes.insert(alpha), "{key} only changed hue");
+            let covered = alpha.iter().filter(|&&a| a == 255).count();
+            if key == "leaves" {
+                assert!((145..195).contains(&covered));
+            } else {
+                assert!((70..128).contains(&covered));
+                assert_eq!(
+                    &alpha[15 * TS + 7..15 * TS + 9],
+                    &[255, 255],
+                    "roots of {key}"
+                );
+                assert!(
+                    alpha
+                        .as_chunks::<TS>()
+                        .0
+                        .iter()
+                        .skip(1)
+                        .all(|row| row.contains(&255)),
+                    "{key} detached crown"
+                );
+            }
         }
-        for key in ["grass_side", "stone", "log_top", "copper_ore", "vent"] {
-            assert_ne!(classic.tile(key), modern.tile(key), "missing art for {key}");
-        }
+        assert!(
+            atlas
+                .tile("water")
+                .iter()
+                .all(|&[r, g, b, _]| r.abs_diff(b) < 10 && g.abs_diff(b) < 10)
+        );
     }
 
     #[test]
@@ -1701,7 +1753,7 @@ mod tests {
             let tile = repacked.tile_material(mat.id).unwrap();
             assert_eq!(tile, atlas.tile(mat.key), "seed moved for {}", mat.key);
             let cell = repacked.index[mat.key];
-            for (y, row) in tile.chunks_exact(TS).enumerate() {
+            for (y, row) in tile.as_chunks::<TS>().0.iter().enumerate() {
                 let start = ((cell / 16 * TS + y) * 256 + cell % 16 * TS) * 4;
                 assert_eq!(&upload[start..start + TS * 4], row.as_flattened());
             }
@@ -1725,17 +1777,34 @@ mod tests {
         let original = build_catalog_chains(&classic).unwrap();
         assert_eq!(mips.len(), catalog::MATERIAL_COUNT);
         for (chain, old) in mips.iter().zip(&original) {
+            assert_eq!(chain.material, old.material);
             let tile = modern.tile_material(chain.material).unwrap();
             assert_eq!(chain.levels[0].pixels.as_slice(), tile.as_flattened());
-            for (level, previous) in chain.levels.iter().zip(&old.levels) {
-                assert!(
-                    level
-                        .pixels
-                        .chunks_exact(4)
-                        .zip(previous.pixels.chunks_exact(4))
-                        .all(|(a, b)| a[3] == b[3])
-                );
+            assert_eq!(
+                old.levels[0].pixels.as_slice(),
+                classic.tile_material(old.material).unwrap().as_flattened()
+            );
+            if catalog::material_key(chain.material) == "glass" {
+                let mean = |pixels: &[u8]| {
+                    pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|p| p[3] as f32)
+                        .sum::<f32>()
+                        / (pixels.len() / 4) as f32
+                };
+                let expected = mean(&chain.levels[0].pixels);
+                assert!((20.0..80.0).contains(&expected));
+                for level in &chain.levels {
+                    assert!((mean(&level.pixels) - expected).abs() < 2.0);
+                }
             }
+        }
+        let stats = crate::art::coverage_stats(&mips);
+        assert_eq!(stats.len(), 5);
+        for stat in stats {
+            assert!(stat.worst_step <= 0.15, "cutout coverage drift {stat:?}");
         }
     }
 
@@ -1773,7 +1842,7 @@ mod tests {
             let tile = atlas.tile_material(material.id).unwrap();
             let profile = pbr::surface_pbr(material);
             let mask = pbr::build_emission_map(tile, &profile);
-            let lit = mask.chunks_exact(4).filter(|p| p[0] != 0).count();
+            let lit = mask.as_chunks::<4>().0.iter().filter(|p| p[0] != 0).count();
             assert_eq!(
                 lit > 0,
                 material.emission.is_some(),
@@ -1793,14 +1862,19 @@ mod tests {
         for key in ["dirt", "grass_top", "stone", "planks", "vent", "metal"] {
             let profile = pbr::surface_pbr(catalog::material_by_key(key).unwrap());
             let normals = pbr::build_normal_map(atlas.tile(key), profile.normal_strength);
-            assert!(normals.chunks_exact(4).any(|n| n[2] < 255), "flat {key}");
+            assert!(
+                normals.as_chunks::<4>().0.iter().any(|n| n[2] < 255),
+                "flat {key}"
+            );
             let orm = pbr::build_orm_map(atlas.tile(key), &profile);
             assert!(
-                orm.chunks_exact(4).any(|p| p[1] != orm[1]),
+                orm.as_chunks::<4>().0.iter().any(|p| p[1] != orm[1]),
                 "flat roughness on {key}"
             );
             assert!(
-                orm.chunks_exact(4)
+                orm.as_chunks::<4>()
+                    .0
+                    .iter()
                     .all(|p| p[0] == 255 && (p[2] > 128) == (key == "metal"))
             );
         }

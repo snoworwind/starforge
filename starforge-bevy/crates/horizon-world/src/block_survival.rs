@@ -227,6 +227,10 @@ pub struct BlockSurvivalRegistry<'r> {
     bubble_down: BTreeSet<BlockStateId>,
 }
 impl<'r> BlockSurvivalRegistry<'r> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The public registry constructor accepts independently loaded tables and validates their registry identity."
+    )]
     pub fn new(
         registry: &'r BlockRegistry,
         properties: &BlockPropertiesRegistry<'r>,

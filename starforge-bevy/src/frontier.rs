@@ -390,6 +390,7 @@ macro_rules! step {
 }
 
 pub mod post;
+pub mod relay;
 
 pub const EXPEDITIONS: &[Expedition] = &[
     post::ROUTE,
@@ -611,6 +612,8 @@ pub struct Frontier {
     pub village_deliveries: u32,
     #[serde(skip_serializing_if = "post::Post::is_empty")]
     pub post: post::Post,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<relay::Run>,
 }
 
 pub fn item_name(id: &str) -> &str {
@@ -988,6 +991,7 @@ impl Frontier {
             }
         }
         self.post.sanitize(self.routes.get(post::ROUTE.id));
+        self.sanitize_relays();
         self.surveyed.retain(|id| survey_spec(id).is_some());
         self.milestones
             .retain(|id| MILESTONES.iter().any(|m| m.id == id));

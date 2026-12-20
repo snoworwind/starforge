@@ -458,11 +458,14 @@ pub struct CacheCensus {
     pub start_chunks: usize,
     pub start_lists: usize,
 }
+type WorkShard = Mutex<FxHashMap<(i32, i32), std::sync::Weak<Mutex<()>>>>;
+type ChunkCacheShards<T> = Box<[RwLock<FxHashMap<(i32, i32), T>>]>;
+
 /// Coordinates only equal missing neighbour keys. Weak entries retain no
 /// computed values across eviction or explicit invalidation. Only one work
 /// lock may be held at a time; finish shared prerequisites before acquiring it.
 /// Sharded by key: every worker asks for the locks of the same neighbourhoods.
-pub(super) struct ChunkWork(Box<[Mutex<FxHashMap<(i32, i32), std::sync::Weak<Mutex<()>>>>]>);
+pub(super) struct ChunkWork(Box<[WorkShard]>);
 const WORK_SHARDS: usize = 64;
 /// The shard of `key` among `shards` (a power of two).
 pub(super) fn shard_of(key: (i32, i32), shards: usize) -> usize {
@@ -554,7 +557,7 @@ impl BiomeCache {
     }
 }
 
-struct LatticeCache(Box<[RwLock<FxHashMap<(i32, i32), Arc<Vec<LatticeSamples>>>>]>);
+struct LatticeCache(ChunkCacheShards<Arc<Vec<LatticeSamples>>>);
 impl LatticeCache {
     fn new() -> Self {
         Self((0..CACHE_SHARDS).map(|_| RwLock::default()).collect())
@@ -583,7 +586,7 @@ impl LatticeCache {
     }
 }
 
-struct CarverCache(Box<[RwLock<FxHashMap<(i32, i32), BiomeId>>]>);
+struct CarverCache(ChunkCacheShards<BiomeId>);
 impl CarverCache {
     fn new() -> Self {
         Self((0..CACHE_SHARDS).map(|_| RwLock::default()).collect())
@@ -680,6 +683,23 @@ fn state(
         .map_err(|e| resource(format!("block state {raw}: {e}")))
 }
 
+/// Per-level overrides used while binding noise and biome samplers.
+#[derive(Default)]
+struct PipelineOptions<'a> {
+    level: Option<(i32, i32)>,
+    regions: Option<&'a RegionLayout>,
+    coordinate_map: Option<Arc<dyn horizon_core::density::CoordinateMap>>,
+}
+
+/// Optional mod inputs carried into a level's generation recipe.
+#[derive(Default)]
+struct StemOptions<'a> {
+    regions: Option<Arc<RegionLayout>>,
+    terrain: Option<mod_terrain::ModTerrain>,
+    coordinate_map: Option<Arc<dyn horizon_core::density::CoordinateMap>>,
+    dimension: Option<&'a str>,
+}
+
 impl<R: RandomSource + 'static> Pipeline<R>
 where
     R::Positional: Clone + Send + Sync,
@@ -687,38 +707,17 @@ where
     fn new(
         data: Arc<GeneratorData>,
         seed: i64,
-        random: R,
-        generator: &Value,
-        settings_json: &Value,
-        with_structures: bool,
-        level: Option<(i32, i32)>,
-        regions: Option<&RegionLayout>,
-    ) -> Result<Self, GeneratorError> {
-        Self::new_mapped(
-            data,
-            seed,
-            random,
-            generator,
-            settings_json,
-            with_structures,
-            level,
-            regions,
-            None,
-        )
-    }
-    /// [`Self::new`] for a level whose noises read at `coordinate_map`'s columns.
-    #[allow(clippy::too_many_arguments)]
-    fn new_mapped(
-        data: Arc<GeneratorData>,
-        seed: i64,
         mut random: R,
         generator: &Value,
         settings_json: &Value,
         with_structures: bool,
-        level: Option<(i32, i32)>,
-        regions: Option<&RegionLayout>,
-        coordinate_map: Option<std::sync::Arc<dyn horizon_core::density::CoordinateMap>>,
+        options: PipelineOptions<'_>,
     ) -> Result<Self, GeneratorError> {
+        let PipelineOptions {
+            level,
+            regions,
+            coordinate_map,
+        } = options;
         let registry = data.registry;
         let root = random.fork_positional();
         let DecodedNoiseSettings {
@@ -2488,10 +2487,12 @@ where
             seed,
             &recipe.stem,
             recipe.with_structures,
-            recipe.regions.clone(),
-            None,
-            recipe.coordinate_map.clone(),
-            recipe.dimension.as_deref(),
+            StemOptions {
+                regions: recipe.regions.clone(),
+                coordinate_map: recipe.coordinate_map.clone(),
+                dimension: recipe.dimension.as_deref(),
+                ..Default::default()
+            },
         );
         let salt = self
             .feature_seed_salt
@@ -3513,10 +3514,12 @@ impl OverworldGenerator {
             seed,
             &stem,
             with_structures,
-            regions,
-            None,
-            coordinate_map,
-            Some(dimension),
+            StemOptions {
+                regions,
+                coordinate_map,
+                dimension: Some(dimension),
+                ..Default::default()
+            },
         )?
         .with_chunk_shaper(dimension, seed))
     }
@@ -3536,11 +3539,14 @@ impl OverworldGenerator {
         seed: i64,
         stem: &Value,
         with_structures: bool,
-        regions: Option<Arc<RegionLayout>>,
-        terrain: Option<mod_terrain::ModTerrain>,
-        coordinate_map: Option<Arc<dyn horizon_core::density::CoordinateMap>>,
-        dimension: Option<&str>,
+        options: StemOptions<'_>,
     ) -> Result<Self, GeneratorError> {
+        let StemOptions {
+            regions,
+            terrain,
+            coordinate_map,
+            dimension,
+        } = options;
         let generator = &stem["generator"];
         // The level's build range: its dimension type's, a data pack's
         // over the vanilla one.
@@ -3586,16 +3592,18 @@ impl OverworldGenerator {
             .unwrap_or(false)
         {
             Arc::new(
-                Pipeline::new_mapped(
+                Pipeline::new(
                     data,
                     seed,
                     LegacyRandom::new(seed),
                     generator,
                     &settings_json,
                     with_structures,
-                    level,
-                    regions.as_deref(),
-                    coordinate_map,
+                    PipelineOptions {
+                        level,
+                        regions: regions.as_deref(),
+                        coordinate_map,
+                    },
                 )?
                 .with_structure_candidates(dimension, generator)?
                 .with_mod_terrain(terrain)?
@@ -3604,16 +3612,18 @@ impl OverworldGenerator {
             )
         } else {
             Arc::new(
-                Pipeline::new_mapped(
+                Pipeline::new(
                     data,
                     seed,
                     XoroshiroRandom::new(seed),
                     generator,
                     &settings_json,
                     with_structures,
-                    level,
-                    regions.as_deref(),
-                    coordinate_map,
+                    PipelineOptions {
+                        level,
+                        regions: regions.as_deref(),
+                        coordinate_map,
+                    },
                 )?
                 .with_structure_candidates(dimension, generator)?
                 .with_mod_terrain(terrain)?
@@ -4400,8 +4410,10 @@ mod tests {
                 &preset["dimensions"]["minecraft:overworld"]["generator"],
                 &settings,
                 false,
-                Some((-64, 384)),
-                None,
+                PipelineOptions {
+                    level: Some((-64, 384)),
+                    ..Default::default()
+                },
             )
             .unwrap(),
         );
@@ -4430,8 +4442,7 @@ mod tests {
             &preset["dimensions"]["minecraft:the_end"]["generator"],
             &settings,
             false,
-            None,
-            None,
+            PipelineOptions::default(),
         )
         .unwrap();
         let mut worker = OverworldGenerator::for_world(
@@ -4906,17 +4917,17 @@ mod tests {
             serde_json::from_str(data.world_presets.get("minecraft:normal").unwrap()).unwrap();
         let stem = preset["dimensions"]["minecraft:overworld"].clone();
         let flat =
-            OverworldGenerator::from_stem(data.clone(), 7, &stem, false, None, None, None, None)
+            OverworldGenerator::from_stem(data.clone(), 7, &stem, false, StemOptions::default())
                 .expect("flat generator");
         let shifted = OverworldGenerator::from_stem(
             data,
             7,
             &stem,
             false,
-            None,
-            None,
-            Some(Arc::new(Shift)),
-            None,
+            StemOptions {
+                coordinate_map: Some(Arc::new(Shift)),
+                ..Default::default()
+            },
         )
         .expect("mapped generator");
         let (mut flat, mut shifted) = (flat.worker(), shifted.worker());
@@ -5463,8 +5474,10 @@ mod tests {
                     generator_json,
                     &settings,
                     true,
-                    Some((-64, 384)),
-                    None,
+                    PipelineOptions {
+                        level: Some((-64, 384)),
+                        ..Default::default()
+                    },
                 )
                 .expect("pipeline"),
             ),
@@ -5536,8 +5549,10 @@ mod tests {
                     &generator_json,
                     &settings,
                     true,
-                    Some((-64, 384)),
-                    None,
+                    PipelineOptions {
+                        level: Some((-64, 384)),
+                        ..Default::default()
+                    },
                 )
                 .expect("pipeline"),
             )
@@ -5760,8 +5775,10 @@ mod tests {
                 generator_json,
                 &settings,
                 true,
-                Some((-64, 384)),
-                None,
+                PipelineOptions {
+                    level: Some((-64, 384)),
+                    ..Default::default()
+                },
             )
             .expect("pipeline"),
         );

@@ -821,6 +821,8 @@ impl PlacementContext for OriginWorld<'_> {
     }
 }
 
+type CachedTag = (Box<str>, Option<Arc<BTreeSet<BlockStateId>>>);
+
 /// WorldGenRegion-style view: reads anywhere in the 3×3 region, writes within
 /// the FEATURES step's write radius, biome lookups through the biome zoom.
 struct World<'a> {
@@ -849,7 +851,7 @@ struct World<'a> {
     /// The tick capture `shape_update` passes to `updateShape`.
     shape_ticks: std::cell::RefCell<crate::level::Ticks>,
     /// `block_matches_tag`'s last tag and its states.
-    last_tag: Option<(Box<str>, Option<Arc<BTreeSet<BlockStateId>>>)>,
+    last_tag: Option<CachedTag>,
     /// Per region chunk (X-major in Z rows, as `uniform_biomes`): a bound no
     /// OCEAN_FLOOR_WG first-available height in it exceeds, once asked.
     /// Heightmaps change only through this world's writes, which raise it.

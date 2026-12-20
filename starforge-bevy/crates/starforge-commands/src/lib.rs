@@ -63,7 +63,10 @@ impl<'a> Reader<'a> {
             self.cursor += ch.len_utf8();
         }
         if self.cursor == start {
-            return Err(CommandError { message: "expected argument".into(), cursor: start });
+            return Err(CommandError {
+                message: "expected argument".into(),
+                cursor: start,
+            });
         }
         Ok(&self.input[start..self.cursor])
     }
@@ -71,15 +74,19 @@ impl<'a> Reader<'a> {
     pub fn read_i64(&mut self) -> CmdResult<i64> {
         let start = self.cursor;
         let w = self.read_word()?;
-        w.parse::<i64>()
-            .map_err(|_| CommandError { message: format!("expected integer, got '{w}'"), cursor: start })
+        w.parse::<i64>().map_err(|_| CommandError {
+            message: format!("expected integer, got '{w}'"),
+            cursor: start,
+        })
     }
 
     pub fn read_f32(&mut self) -> CmdResult<f32> {
         let start = self.cursor;
         let w = self.read_word()?;
-        w.parse::<f32>()
-            .map_err(|_| CommandError { message: format!("expected number, got '{w}'"), cursor: start })
+        w.parse::<f32>().map_err(|_| CommandError {
+            message: format!("expected number, got '{w}'"),
+            cursor: start,
+        })
     }
 
     pub fn read_rest(&mut self) -> &'a str {
@@ -90,7 +97,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub type CommandHandler<S> = Box<dyn Fn(&mut S, &mut Reader<'_>) -> CmdResult<String> + Send + Sync>;
+pub type CommandHandler<S> =
+    Box<dyn Fn(&mut S, &mut Reader<'_>) -> CmdResult<String> + Send + Sync>;
 
 pub struct CommandSpec<S> {
     pub name: String,
@@ -113,11 +121,19 @@ impl<S> Default for Dispatcher<S> {
 
 impl<S> Dispatcher<S> {
     pub fn new() -> Self {
-        Self { commands: BTreeMap::new() }
+        Self {
+            commands: BTreeMap::new(),
+        }
     }
 
-    pub fn register<F>(&mut self, name: &str, usage: &str, help: &str, requires_host: bool, handler: F)
-    where
+    pub fn register<F>(
+        &mut self,
+        name: &str,
+        usage: &str,
+        help: &str,
+        requires_host: bool,
+        handler: F,
+    ) where
         F: Fn(&mut S, &mut Reader<'_>) -> CmdResult<String> + Send + Sync + 'static,
     {
         self.commands.insert(
@@ -160,7 +176,11 @@ impl<S> Dispatcher<S> {
 
     /// Return sorted tab-completion suggestions for a partial slash-command prefix.
     pub fn suggest(&self, prefix: &str, is_host: bool) -> Vec<String> {
-        let p = prefix.trim().strip_prefix('/').unwrap_or(prefix.trim()).to_ascii_lowercase();
+        let p = prefix
+            .trim()
+            .strip_prefix('/')
+            .unwrap_or(prefix.trim())
+            .to_ascii_lowercase();
         let mut out: Vec<String> = self
             .commands
             .values()
@@ -192,9 +212,15 @@ mod tests {
             Ok(format!("kicked {p}"))
         });
         let mut state = 10;
-        assert_eq!(d.dispatch(&mut state, "/add 5", false).unwrap(), "counter=15");
+        assert_eq!(
+            d.dispatch(&mut state, "/add 5", false).unwrap(),
+            "counter=15"
+        );
         assert!(d.dispatch(&mut state, "/kick bob", false).is_err());
-        assert_eq!(d.dispatch(&mut state, "/kick bob", true).unwrap(), "kicked bob");
+        assert_eq!(
+            d.dispatch(&mut state, "/kick bob", true).unwrap(),
+            "kicked bob"
+        );
         assert_eq!(d.suggest("/k", true), vec!["/kick"]);
         assert!(d.suggest("/k", false).is_empty());
     }

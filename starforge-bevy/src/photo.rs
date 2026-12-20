@@ -154,7 +154,7 @@ pub fn photo_input_system(
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else { return };
-    if ctx.is_pointer_over_area() || ctx.wants_pointer_input() {
+    if ctx.is_pointer_over_egui() || ctx.egui_wants_pointer_input() {
         wheel.clear();
         return;
     }

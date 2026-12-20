@@ -4,6 +4,7 @@
 
 use super::{Painter, Pixel, Rng, TS};
 
+mod botany;
 mod geology;
 mod workshop;
 
@@ -72,7 +73,50 @@ pub(super) fn paint(key: &str, tile: &mut Tile, rng: &mut Rng, classic: Painter)
         | "furnace_on" | "lamp_on" | "barrier" | "launchpad_top" | "belt" | "belt_turn" => {
             workshop::paint(key, tile, rng)
         }
-        // Preserve exact plant silhouettes, glass alpha ramps and water tint.
+        "glow_shroom" | "sodium_plant" | "oxygen_plant" | "carbon_fern" | "leaves" | "mush_cap"
+        | "mush_stem" | "hive" => botany::paint(key, tile, rng),
+        "glass" => {
+            // A very light pane, narrow beveled frame and broken glints.
+            tile.fill([162, 218, 223, 12]);
+            for i in 0..TS {
+                tile[i] = [207, 238, 245, 182];
+                tile[i * TS] = [162, 208, 220, 168];
+                tile[15 * TS + i] = [86, 135, 158, 160];
+                tile[i * TS + 15] = [80, 123, 143, 143];
+            }
+            for (x, y) in [(1, 1), (1, 14), (14, 1), (14, 14)] {
+                dot(tile, x, y, 0x7195a2);
+            }
+            for (x, y, alpha) in [
+                (2, 5, 45),
+                (3, 4, 87),
+                (4, 3, 114),
+                (5, 2, 47),
+                (6, 4, 48),
+                (5, 5, 30),
+                (10, 13, 40),
+                (11, 12, 54),
+                (12, 11, 69),
+            ] {
+                tile[y * TS + x] = [242, 255, 255, alpha];
+            }
+        }
+        "water" => {
+            // One neutral ripple map serves oceans, brine and lava. The
+            // biome's water_tint is carried by the mesh in all three cases.
+            let ripple = [0x969699, 0x9ea0a3, 0xa6a9ac, 0xb0b3b6, 0xbfc2c5];
+            for y in 0..TS {
+                for (x, drift) in DRIFT.iter().enumerate() {
+                    let row = (y + drift) % TS;
+                    let depth = [2, 1, 1, 2, 3, 3, 2, 2, 1, 1, 2, 2, 3, 3, 2, 2][row];
+                    dot(tile, x, y, ripple[depth]);
+                }
+            }
+            for (x, y) in [(1, 3), (4, 2), (8, 12), (11, 11), (14, 4)] {
+                dot(tile, x, y, ripple[4]);
+                dot(tile, x + 1, y, ripple[3]);
+            }
+        }
         _ => classic(tile, rng),
     }
 }
@@ -108,7 +152,7 @@ fn sediment(key: &str, tile: &mut Tile, rng: &mut Rng) {
         }
         "sand" | "ash" => {
             for (x, bend) in DRIFT.into_iter().enumerate() {
-                if x < 7 || x > 11 {
+                if !(7..=11).contains(&x) {
                     dot(tile, x, 2 + bend, ramp[3]);
                     dot(tile, x, 3 + bend, ramp[1]);
                 }

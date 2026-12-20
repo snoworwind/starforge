@@ -1,17 +1,15 @@
 //! 太空 · 大气层飞行 · 曲速跃迁 — port of js/space.js + js/main.js flight code.
 //! 空间站停靠/站内行走在 station.rs。
 
-use bevy::gltf::GltfAssetLabel;
-use bevy::input::mouse::{AccumulatedMouseMotion, MouseWheel};
+use bevy::input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::light::{Atmosphere, SunDisk, atmosphere::ScatteringMedium, light_consts::lux};
 use bevy::prelude::*;
-use bevy::world_serialization::WorldInstanceReady;
-use bevy_world_serialization::prelude::WorldAssetRoot;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::time::Duration;
 
 use crate::creatures::Creature;
-use crate::data::{self, Galaxy, PlanetDef, ShipClass};
+use crate::data::{self, Galaxy, PlanetDef};
 use crate::daynight::DIRECT_SUNLIGHT_BOOST;
 use crate::factory::{self, MachineSave};
 use crate::player::Player;
@@ -20,7 +18,12 @@ use crate::save;
 use crate::ui::{Panel, UiState};
 use crate::world::World as VoxelWorld;
 
+mod geometry;
+mod planet;
+mod rocks;
 mod ship_mesh;
+pub(crate) mod station_mesh;
+pub use ship_mesh::ShipLibrary;
 mod starfield;
 
 // ---------- 常量（js/main.js + js/space.js） ----------
@@ -36,7 +39,6 @@ pub const HANDOFF_Y: f32 = crate::planet_scale::PLANET_SCALE.reentry_altitude;
 /// 地面召回飞船的最大玩家—飞船距离。
 pub const SHIP_RECALL_MAX_DISTANCE: f32 = 128.0;
 const SHIP_RECALL_DURATION: f32 = 2.4;
-const ORIGIN_MODEL_SCALE: f32 = 1.12;
 /// 相机远平面：需覆盖远景地形（±1536 格）与太空天体（行星 1500~2600u、星光 16000u）
 pub const CAM_FAR: f32 = 32_000.0;
 // Conservative envelope for the largest ship's wings and for yaw/pitch
@@ -266,7 +268,6 @@ pub type ShipData = save::ShipSave;
 #[derive(Resource)]
 pub struct ShipAsset {
     pub entity: Option<Entity>,
-    pub flames: Vec<Entity>,
     pub data: ShipData,
 }
 
@@ -278,79 +279,6 @@ pub struct ShipRecall {
     pub apex_y: f32,
     pub t: f32,
     pub active: bool,
-}
-
-/// A downloaded glTF scene's animation is attached after Bevy has materialized
-/// its child `AnimationPlayer` entity.
-#[derive(Clone, Component)]
-struct ExternalAnimationSetup {
-    model: &'static str,
-}
-
-#[derive(Resource, Default)]
-pub struct ExternalAnimationLibrary {
-    clips: HashMap<&'static str, (Handle<AnimationGraph>, AnimationNodeIndex)>,
-}
-
-/// Connect the embedded animation clip carried by a known animated external
-/// model to an AnimationGraph and loop it. This is shared by ships and stations.
-fn external_model_animation_ready(
-    ready: On<WorldInstanceReady>,
-    mut commands: Commands,
-    children: Query<&Children>,
-    setups: Query<&ExternalAnimationSetup>,
-    mut players: Query<&mut AnimationPlayer>,
-    asset_server: Res<AssetServer>,
-    mut graphs: ResMut<Assets<AnimationGraph>>,
-    mut library: ResMut<ExternalAnimationLibrary>,
-) {
-    let Ok(setup) = setups.get(ready.entity) else {
-        return;
-    };
-    let (graph, clip) = if let Some(cached) = library.clips.get(setup.model) {
-        (cached.0.clone(), cached.1)
-    } else {
-        let (graph, nodes) = AnimationGraph::from_clips([
-            asset_server.load(GltfAssetLabel::Animation(0).from_asset(setup.model))
-        ]);
-        let graph = graphs.add(graph);
-        let clip = nodes[0];
-        library.clips.insert(setup.model, (graph.clone(), clip));
-        (graph, clip)
-    };
-    for child in children.iter_descendants(ready.entity) {
-        let Ok(mut player) = players.get_mut(child) else {
-            continue;
-        };
-        let mut transitions = AnimationTransitions::new();
-        transitions.play(&mut player, clip, Duration::ZERO).repeat();
-        commands
-            .entity(child)
-            .insert((AnimationGraphHandle(graph.clone()), transitions));
-    }
-}
-
-pub(crate) fn attach_external_animation(
-    commands: &mut Commands,
-    entity: Entity,
-    model: &'static str,
-) {
-    // Most of the freely usable external models are static scenes and do not
-    // contain Animation0. Do not ask the glTF loader for a clip that cannot
-    // exist, otherwise Bevy logs an asset-load error at runtime.
-    if !matches!(
-        model,
-        "models/external/ships/supermatic_sky_cruiser/scene.gltf"
-            | "models/external/stations/space_station_3/scene.gltf"
-            | "models/external/stations/space_station_4/scene.gltf"
-    ) {
-        return;
-    }
-
-    commands
-        .entity(entity)
-        .insert(ExternalAnimationSetup { model })
-        .observe(external_model_animation_ready);
 }
 
 // ---------- 飞行相机 ----------
@@ -415,13 +343,19 @@ pub fn ship_cam_input_system(
     mut wheel: MessageReader<MouseWheel>,
     motion: Res<AccumulatedMouseMotion>,
     mut cam: ResMut<ShipCam>,
+    ui: Res<UiState>,
     mode: Res<FlightMode>,
     mut player: Query<&mut Player>,
 ) {
-    if !matches!(
-        *mode,
-        FlightMode::Atmo | FlightMode::Space | FlightMode::Warping
-    ) {
+    if ui.locked()
+        || !matches!(
+            *mode,
+            FlightMode::Atmo | FlightMode::Space | FlightMode::Warping
+        )
+    {
+        wheel.clear();
+        cam.free_yaw = 0.;
+        cam.free_pitch = 0.;
         return;
     }
     if keys.just_pressed(KeyCode::KeyF) {
@@ -438,7 +372,13 @@ pub fn ship_cam_input_system(
     }
     if cam.third {
         for ev in wheel.read() {
-            cam.dist = (cam.dist - ev.y * 2.5).clamp(6.0, 60.0);
+            let lines = match ev.unit {
+                MouseScrollUnit::Line => ev.y,
+                MouseScrollUnit::Pixel => ev.y / MouseScrollUnit::SCROLL_UNIT_CONVERSION_FACTOR,
+            };
+            if lines.is_finite() {
+                cam.dist = (cam.dist - lines * 2.5).clamp(6.0, 60.0);
+            }
         }
         if mouse.pressed(MouseButton::Right) {
             cam.free_yaw -= motion.delta.x * 0.0035;
@@ -572,7 +512,7 @@ pub struct SpaceScene {
     pub station_pos: Vec3,
     pub station: Entity,
     // ECS 中存活的 Asteroid 是唯一计数来源；这里只保留本星系的补员资源。
-    asteroid_model: WorldAssetRoot,
+    asteroid_model: rocks::RockLibrary,
     asteroid_rng: crate::rng::Rng,
     pub dir_light: Entity,
     pub galaxy_seed: u32,
@@ -621,6 +561,11 @@ pub fn sphere_fade_system(
         let a = k * k * (3.0 - 2.0 * k); // ease in-out
         if let Some(mut m) = mats.get_mut(f.mat.id()) {
             m.base_color.set_alpha(a);
+            // Write depth as soon as the arrival fade is done, including for
+            // the starfield and the far side of other orbital objects.
+            if f.t >= 1.2 {
+                m.alpha_mode = AlphaMode::Opaque;
+            }
         }
     }
 }
@@ -730,6 +675,7 @@ fn segment_hits_sphere(start: Vec3, end: Vec3, center: Vec3, radius: f32) -> boo
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub struct BoltAux<'w, 's> {
+    ui: Res<'w, UiState>,
     scene: Option<Res<'w, SpaceScene>>,
     defense: ResMut<'w, crate::station::StationDefense>,
     traffic: ResMut<'w, VisitorTraffic>,
@@ -815,7 +761,7 @@ pub fn bolt_system(
         return;
     };
     // 开火（JS shoot：双发 ±0.9 偏移，聚向准星）
-    if mouse.pressed(MouseButton::Left) && ship.fire_cd <= 0.0 {
+    if !aux.ui.locked() && mouse.pressed(MouseButton::Left) && ship.fire_cd <= 0.0 {
         let (cooldown, offsets): (f32, &[f32]) = match ship_asset.data.cls.as_str() {
             "B" => (0.12, &[-0.55, 0.55]),      // rapid twin cannons
             "A" => (0.20, &[-0.95, 0.0, 0.95]), // tri-beam burst
@@ -853,16 +799,12 @@ pub fn bolt_system(
                 crate::InGame,
             ));
         }
-        crate::audio::play(&mut commands, aux.sfx.laser_hit.clone(), 0.35, None);
+        crate::audio::play(&mut commands, aux.sfx.shoot.clone(), 0.35, None);
     }
-    // 弹道更新 + 命中（快照迭代避免嵌套可变借用）
-    let snap: Vec<(Entity, LaserBolt, Vec3)> = bolts
-        .iter()
-        .map(|(e, b, tf)| (e, b.clone(), tf.translation))
-        .collect();
-    // Commands 延迟执行；同帧的双发/三发不能对同一颗小行星重复结算。
+    // Commands defer despawns, so pellets from the same burst share a mined list.
     let mut mined = Vec::new();
-    for (e, b, pos) in snap {
+    for (e, mut b, mut bolt_tf) in &mut bolts {
+        let pos = bolt_tf.translation;
         // 场景交接时清掉另一套场景的弹体，避免大气弹残留到太空或地面。
         if b.space_only != (*mode == FlightMode::Space) {
             commands.entity(e).despawn();
@@ -1026,10 +968,10 @@ pub fn bolt_system(
             commands.entity(e).despawn();
             continue;
         }
-        // 小行星命中（JS：r10 击碎 → 氚 4-8 + 25% 金 1-2）
+        // Test the swept bolt against each spinning rock in its own unit frame.
         let mut hit_ast: Option<(Entity, Vec3)> = None;
         for (ae, at) in &asteroids {
-            if segment_hits_sphere(pos, np, at.translation, 10.0) && !mined.contains(&ae) {
+            if rocks::hit(pos, np, at) && !mined.contains(&ae) {
                 hit_ast = Some((ae, at.translation));
                 break;
             }
@@ -1122,10 +1064,8 @@ pub fn bolt_system(
             }
         }
         if alive {
-            if let Ok((_, mut bq, mut bt)) = bolts.get_mut(e) {
-                bq.life = b.life - dt;
-                bt.translation = np;
-            }
+            b.life -= dt;
+            bolt_tf.translation = np;
         } else {
             commands.entity(e).despawn();
         }
@@ -1201,94 +1141,6 @@ pub fn space_drop_system(
     }
 }
 
-/// 访客舰队：巡航（行星轨道点之间）+ 补员（35-65s）。
-#[allow(clippy::too_many_arguments)]
-#[cfg(any())]
-fn visitor_system_legacy(
-    time: Res<Time>,
-    mode: Res<FlightMode>,
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut mats: ResMut<Assets<StandardMaterial>>,
-    asset_server: Res<AssetServer>,
-    game: Res<SpaceGame>,
-    mut respawn: ResMut<VisitorRespawn>,
-    mut visitors: Query<(Entity, &mut VisitorShip, &mut Transform)>,
-) {
-    if *mode != FlightMode::Space {
-        return;
-    }
-    let dt = time.delta_secs();
-    let count = visitors.iter().count();
-    if count < 5 {
-        respawn.t -= dt;
-        if respawn.t <= 0.0 {
-            let mut rng =
-                crate::rng::Rng::new((time.elapsed_secs() as u32).wrapping_mul(7919) ^ 0x5EED);
-            respawn.t = 35.0 + rng.next() * 30.0;
-            // 出生点：当前星球轨道附近
-            let pd = &game.galaxy.planets[game.current_planet.min(game.galaxy.planets.len() - 1)];
-            let a = rng.next() * std::f32::consts::TAU;
-            let el = (rng.next() - 0.5) * 0.8;
-            let r = pd.radius + 220.0 + rng.next() * 300.0;
-            let pos = Vec3::from(pd.pos)
-                + Vec3::new(a.cos() * el.cos(), el.sin(), a.sin() * el.cos()) * r;
-            let cls = crate::data::roll_ship_class(rng.next());
-            let (ent, flames) = spawn_external_ship(
-                &mut commands,
-                &mut meshes,
-                &mut mats,
-                &asset_server,
-                pos,
-                a,
-                cls,
-                None,
-            );
-            for f in flames {
-                commands.entity(f).despawn();
-            }
-            let mut target = Vec3::ZERO;
-            let p2 =
-                &game.galaxy.planets[(game.current_planet + 1).min(game.galaxy.planets.len() - 1)];
-            target = Vec3::from(p2.pos)
-                + Vec3::new(rng.next() - 0.5, (rng.next() - 0.5) * 0.5, rng.next() - 0.5)
-                    .normalize()
-                    * (p2.radius + 220.0 + rng.next() * 300.0);
-            commands.entity(ent).insert(VisitorShip {
-                cls: cls.key,
-                hp: vis_hp(cls.key),
-                hp_max: vis_hp(cls.key),
-                target,
-                speed: 30.0 + rng.next() * 20.0,
-            });
-        }
-    }
-    // 巡航
-    for (_e, mut v, mut tf) in &mut visitors {
-        let to = v.target - tf.translation;
-        let d = to.length();
-        if d < 25.0 {
-            // 换目标：随机行星轨道点
-            let mut rng = crate::rng::Rng::new(
-                (tf.translation.x as u32).wrapping_mul(31)
-                    ^ (time.elapsed_secs() as u32).wrapping_mul(97),
-            );
-            let pd = &game.galaxy.planets[((rng.next() * game.galaxy.planets.len() as f32)
-                as usize)
-                .min(game.galaxy.planets.len() - 1)];
-            let a = rng.next() * std::f32::consts::TAU;
-            let el = (rng.next() - 0.5) * 0.6;
-            let r = pd.radius + 220.0 + rng.next() * 300.0;
-            v.target = Vec3::from(pd.pos)
-                + Vec3::new(a.cos() * el.cos(), el.sin(), a.sin() * el.cos()) * r;
-        } else {
-            let step = v.speed * dt / d;
-            tf.translation += to * step;
-            tf.look_to(to, Vec3::Y);
-        }
-    }
-}
-
 fn random_cruise_target(game: &SpaceGame, rng: &mut crate::rng::Rng) -> Vec3 {
     let planet = &game.galaxy.planets[((rng.next() * game.galaxy.planets.len() as f32) as usize)
         .min(game.galaxy.planets.len() - 1)];
@@ -1333,7 +1185,7 @@ pub fn visitor_system(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
-    asset_server: Res<AssetServer>,
+    mut ship_library: ResMut<ShipLibrary>,
     game: Res<SpaceGame>,
     defense: Res<crate::station::StationDefense>,
     ship: Res<ShipState>,
@@ -1375,15 +1227,15 @@ pub fn visitor_system(
                     angle.sin() * elevation.cos(),
                 ) * radius;
             let cls = crate::data::roll_ship_class(rng.next());
-            let (entity, _flames) = spawn_external_ship(
+            let model = data::SHIP_MODEL_NAMES[count % data::SHIP_MODEL_NAMES.len()].0;
+            let entity = ship_library.spawn(
                 &mut commands,
                 &mut meshes,
                 &mut mats,
-                &asset_server,
                 position,
                 angle,
                 cls,
-                None,
+                model,
             );
             let target = random_cruise_target(&game, &mut rng);
             let hostile = game.galaxy.seed != data::HOME_GALAXY_SEED && rng.next() < 0.32;
@@ -1637,347 +1489,13 @@ pub fn parse_hex(hex: &str) -> Option<Color> {
 
 // ---------- 场景构建 ----------
 
-/// CC0 GLB 飞船模型（Kenney Space Kit，等级差异化映射）。
-pub fn ship_model_for(cls_key: &str) -> &'static str {
-    match cls_key {
-        "B" => "models/ships/ship_b.glb",
-        "A" => "models/ships/ship_a.glb",
-        "S" => "models/ships/ship_s.glb",
-        _ => "models/ships/ship_c.glb",
-    }
-}
-
-/// 访客船模型（随机轮换）。
-pub fn visitor_model_for(i: usize) -> &'static str {
-    const V: [&str; 4] = [
-        "models/ships/visitor1.glb",
-        "models/ships/visitor2.glb",
-        "models/ships/visitor3.glb",
-        "models/ships/visitor4.glb",
-    ];
-    V[i % V.len()]
-}
-
-/// 统一风格的低多边形飞船。返回 (根实体, 动态尾焰实体)。
-///
-/// 这里使用程序化模块而不是继续混用多个免费 GLB：飞行、碰撞、存档仍使用
-/// 原有 ShipState，视觉只依赖等级轮廓和少量材质，后续也方便替换成 Blender GLB。
-pub const SHIP_SCALE: f32 = 1.0;
-
-fn ship_profile(key: &str) -> (Vec3, f32, f32, f32, usize, Color) {
-    match key {
-        // 宽体探索船：更厚的机身、更大的翼面和额外货舱。
-        "S" => (
-            Vec3::new(3.4, 1.35, 4.6),
-            2.9,
-            5.8,
-            2.3,
-            3,
-            Color::srgb(1.0, 0.72, 0.2),
-        ),
-        // 长航程船：长机身、紫色识别条。
-        "A" => (
-            Vec3::new(2.7, 1.05, 4.2),
-            2.7,
-            4.8,
-            1.9,
-            2,
-            Color::srgb(0.72, 0.48, 1.0),
-        ),
-        // 拦截船：低矮、宽翼、双引擎。
-        "B" => (
-            Vec3::new(2.4, 0.82, 3.6),
-            2.35,
-            5.2,
-            1.7,
-            2,
-            Color::srgb(0.12, 0.86, 0.9),
-        ),
-        // 初始小型调度船：方正、单体、易辨认。
-        _ => (
-            Vec3::new(2.25, 0.95, 3.2),
-            2.2,
-            3.9,
-            1.55,
-            1,
-            Color::srgb(0.62, 0.7, 0.78),
-        ),
-    }
-}
-
-pub fn spawn_ship(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    mats: &mut Assets<StandardMaterial>,
-    _asset_server: &AssetServer,
-    pos: Vec3,
-    yaw: f32,
-    cls: &ShipClass,
-) -> (Entity, Vec<Entity>) {
-    let ([body, glass, lamps], nozzles) = ship_mesh::build(cls.key);
-    let hull = mats.add(StandardMaterial {
-        perceptual_roughness: 0.49,
-        metallic: 0.46,
-        ..default()
-    });
-    let canopy = mats.add(StandardMaterial {
-        base_color: Color::srgb(0.08, 0.28, 0.34),
-        emissive: LinearRgba::new(0.02, 0.16, 0.2, 1.0) * 1.2,
-        perceptual_roughness: 0.22,
-        metallic: 0.3,
-        ..default()
-    });
-    let lighting = mats.add(StandardMaterial {
-        unlit: true,
-        ..default()
-    });
-    let root = commands
-        .spawn((
-            Mesh3d(meshes.add(body)),
-            MeshMaterial3d(hull),
-            nozzles,
-            Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(yaw)),
-            crate::InGame,
-        ))
-        .with_children(|children| {
-            children.spawn((Mesh3d(meshes.add(glass)), MeshMaterial3d(canopy)));
-            children.spawn((
-                Mesh3d(meshes.add(lamps)),
-                MeshMaterial3d(lighting),
-                bevy::light::NotShadowCaster,
-            ));
-        })
-        .id();
-    // 动态尾焰由 ship_fx_system 统一生成。
-    (root, Vec::new())
-}
-
-/// Spawn a licensed glTF ship from `assets/models/external`.
-///
-/// Missing optional downloads use the procedural builder above, keeping ships
-/// visible and interactive in the minimal release. Save-game model names stay
-/// unchanged so installing external models later requires no migration.
-pub fn spawn_external_ship(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    mats: &mut Assets<StandardMaterial>,
-    asset_server: &AssetServer,
-    pos: Vec3,
-    yaw: f32,
-    cls: &ShipClass,
-    model: Option<&str>,
-) -> (Entity, Vec<Entity>) {
-    // 外部模型朝向修正（运行时 Transform，不改模型文件）。
-    // 游戏约定 yaw=0 时机头朝 -Z（ship_forward = Quat::YXZ(yaw,pitch,0) * NEG_Z）。
-    // 已实机确认：
-    //   space_ship_c：场景空间原始姿态 = 机头朝 +Z、机腹朝 -Y（水平）。
-    //     实测（仅 Rx+90° 时）船尾在上、船腹在前 → 只需绕 Y 转 180°：
-    //     Quat::from_rotation_y(PI)，机头即朝 -Z，机腹仍朝下。
-    // 待实机确认：
-    //   space_ship_b / space_ship_torb / unsa_destroyer 长轴在 X → 绕 Y ±90°（当前填 +90°）；
-    //   supermatic_sky_cruiser 长轴在 Z → 只需检查是否倒着飞（需要时改 from_rotation_y(PI)）。
-    // 朝向不对时：把 90° 改成 -90°（FRAC_PI_2 → -FRAC_PI_2），或补/换 180°（from_rotation_y(PI)）。
-    let (path, scale, model_rotation) = match model {
-        Some("ship_striker") => (
-            "models/external/ships/space_ship_torb/scene.gltf",
-            0.18,
-            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
-        ),
-        Some("ship_dispatcher") => (
-            "models/external/ships/space_ship_b/scene.gltf",
-            1.0,
-            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
-        ),
-        Some("ship_insurgent") => (
-            "models/external/ships/supermatic_sky_cruiser/scene.gltf",
-            1.1,
-            Quat::IDENTITY, // 长轴已在 Z；若倒着飞改为 from_rotation_y(PI)
-        ),
-        Some("ship") => (
-            "models/external/ships/space_ship_c/scene.gltf",
-            0.45,
-            // 已实机确认：机头朝 +Z、机腹朝下 → 绕 Y 转 180° 使机头朝 -Z。
-            Quat::from_rotation_y(std::f32::consts::PI),
-        ),
-        _ => match cls.key {
-            "S" => (
-                "models/external/ships/unsa_destroyer/scene.gltf",
-                0.00028,
-                Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
-            ),
-            "A" => (
-                "models/external/ships/supermatic_sky_cruiser/scene.gltf",
-                1.1,
-                Quat::IDENTITY, // 同 ship_insurgent
-            ),
-            "B" => (
-                "models/external/ships/space_ship_b/scene.gltf",
-                1.0,
-                Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
-            ),
-            _ => (
-                "models/external/ships/space_ship_c/scene.gltf",
-                0.45,
-                // 已实机确认：绕 Y 转 180°（与 ship 相同）。
-                Quat::from_rotation_y(std::f32::consts::PI),
-            ),
-        },
-    };
-    if !crate::app::asset_file_exists(path) {
-        return spawn_ship(commands, meshes, mats, asset_server, pos, yaw, cls);
-    }
-    let root = commands
-        .spawn((
-            Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(yaw)),
-            Visibility::default(),
-            crate::InGame,
-        ))
-        .id();
-    let scene = commands
-        .spawn((
-            WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(path))),
-            Transform::from_rotation(model_rotation).with_scale(Vec3::splat(scale)),
-            crate::InGame,
-        ))
-        .id();
-    attach_external_animation(commands, scene, path);
-    commands.entity(root).add_child(scene);
-    // 外部 glTF 已经包含材质/纹理/动画，不再生成旧版方块尾焰。
-    (root, Vec::new())
-}
-
-/// 程序化星球贴图（128×256，噪声着色 + 极冠）。
-pub fn planet_texture(
-    images: &mut Assets<Image>,
-    biome_key: &str,
-    seed: u32,
-    world: Option<&VoxelWorld>,
-) -> Handle<Image> {
-    let b = data::biome_by_key(biome_key);
-    let noise = crate::rng::Noise2::new(seed);
-    let w = 512usize;
-    let h = 1024usize;
-    let mut buf = vec![0u8; w * h * 4];
-    let tint = (
-        ((b.tint >> 16) & 0xFF) as f32 / 255.0,
-        ((b.tint >> 8) & 0xFF) as f32 / 255.0,
-        (b.tint & 0xFF) as f32 / 255.0,
-    );
-    let wt = b.water_tint;
-    let water_rgb = [
-        ((wt >> 16) & 0xFF) as f32 / 255.0,
-        ((wt >> 8) & 0xFF) as f32 / 255.0,
-        (wt & 0xFF) as f32 / 255.0,
-    ];
-    let seab = world.map(|wd| wd.g.sea() as f32).unwrap_or(32.0);
-    // 球面 UV ↔ 体素坐标，与 exit_to_space 的共享行星半径映射一致。
-    // 有当前星球体素世界时采样真实地形（高度/地表覆盖/海平面），
-    // 飞出大气后星球贴图与刚离开的地表一致（JS "整球回绘" 的近似）；否则程序化噪声回退。
-    for y in 0..h {
-        let v = (y as f32 + 0.5) / h as f32;
-        let lat = (0.5 - v) * std::f32::consts::PI;
-        for x in 0..w {
-            let u = (x as f32 + 0.5) / w as f32;
-            let lon = (u - 0.5) * std::f32::consts::TAU;
-            let wx = (lon * crate::planet_scale::PLANET_SCALE.local_planet_radius).floor();
-            let wz = (lat * crate::planet_scale::PLANET_SCALE.local_planet_radius).floor();
-            let (mut r, mut g, mut bl) = if let Some(wd) = world {
-                let hgt = wd.g.height_at(wx, wz) as f32;
-                let mut grd = wd.g.biome.grass;
-                if let Some((k, _, _)) = wd.g.sub_at(wx, wz)
-                    && !k.is_empty()
-                {
-                    grd = k;
-                }
-                let grass = match grd {
-                    "sand" => (0.80, 0.74, 0.55),
-                    "snow" => (0.92, 0.94, 0.96),
-                    "basalt" | "ash" | "rust" => (0.45, 0.44, 0.42),
-                    "salt" => (0.85, 0.85, 0.88),
-                    "obsidian" => (0.18, 0.18, 0.22),
-                    "hive" | "amber" => (0.55, 0.42, 0.25),
-                    "alien" => (0.45, 0.30, 0.55),
-                    "murk" => (0.35, 0.42, 0.30),
-                    "redmoss" => (0.55, 0.25, 0.25),
-                    _ => tint,
-                };
-                if hgt < seab && !b.dry {
-                    let depth = (seab - hgt).clamp(0.0, 12.0);
-                    let sh = (0.78 - depth * 0.02).clamp(0.15, 1.0);
-                    (water_rgb[0] * sh, water_rgb[1] * sh, water_rgb[2] * sh)
-                } else {
-                    let (cr, cg, cb) = if hgt < seab + 1.0
-                        && !matches!(
-                            b.grass,
-                            "sand"
-                                | "basalt"
-                                | "ash"
-                                | "salt"
-                                | "obsidian"
-                                | "rust"
-                                | "hive"
-                                | "amber"
-                        ) {
-                        (0.80, 0.74, 0.55)
-                    } else {
-                        grass
-                    };
-                    let sh = (0.72 + (hgt - 14.0) * 0.012).clamp(0.35, 1.35);
-                    (cr * sh, cg * sh, cb * sh)
-                }
-            } else {
-                // 程序化回退：大陆/海洋分形 + 生态色调 + 高度阴影 + 极冠
-                let n = noise.fbm2(lon.cos() * 3.0, lat.sin() * 3.0, 4, 2.0, 0.5);
-                let n2 = noise.fbm2(lon.sin() * 5.0 + 17.0, lat.cos() * 5.0 + 3.0, 3, 2.0, 0.5);
-                let land = n * 0.65 + n2 * 0.35;
-                let shade = (0.82 + n * 0.22 + n2 * 0.10).clamp(0.5, 1.2);
-                if land < 0.42 {
-                    let d = (0.42 - land) * 4.0;
-                    (
-                        water_rgb[0] * (0.55 - d * 0.3),
-                        water_rgb[1] * (0.55 - d * 0.3),
-                        water_rgb[2] * (0.55 - d * 0.3),
-                    )
-                } else {
-                    (tint.0 * shade, tint.1 * shade, tint.2 * shade)
-                }
-            };
-            let ice = ((lat.abs() - 1.15).max(0.0) * 8.0).min(1.0);
-            r = r * (1.0 - ice) + 0.95 * ice;
-            g = g * (1.0 - ice) + 0.96 * ice;
-            bl = bl * (1.0 - ice) + 0.98 * ice;
-            let i = (y * w + x) * 4;
-            buf[i] = (r * 255.0).min(255.0) as u8;
-            buf[i + 1] = (g * 255.0).min(255.0) as u8;
-            buf[i + 2] = (bl * 255.0).min(255.0) as u8;
-            buf[i + 3] = 255;
-        }
-    }
-    let mut img = Image::new(
-        bevy::render::render_resource::Extent3d {
-            width: w as u32,
-            height: h as u32,
-            depth_or_array_layers: 1,
-        },
-        bevy::render::render_resource::TextureDimension::D2,
-        buf,
-        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
-        bevy::asset::RenderAssetUsages::RENDER_WORLD,
-    );
-    // 线性过滤：修复旧版 128×256 + 最近邻的“像素大色块”简陋贴图
-    img.sampler = bevy::image::ImageSampler::linear();
-    images.add(img)
-}
-
 /// 构建太空场景（恒星/星球/星空/小行星/空间站）。
 /// `world` 为当前星球的体素世界（星球贴图采样真实地形用），`current_planet` 为其星球 id。
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_space_scene(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
-    images: &mut Assets<Image>,
     mats: &mut Assets<StandardMaterial>,
-    asset_server: &AssetServer,
     galaxy: &Galaxy,
     world: Option<&VoxelWorld>,
     current_planet: usize,
@@ -2009,71 +1527,20 @@ pub fn spawn_space_scene(
     // 星球群
     let mut planets = Vec::new();
     for pd in &galaxy.planets {
-        // 起源星（家园星系 id 0「始源星」）：太空侧使用地球模型 assets/models/earth，
-        // 其余行星保持程序化贴图球。模型实测半径约 6.47，缩放到行星半径。
-        let is_origin = galaxy.seed == data::HOME_GALAXY_SEED
-            && pd.id == 0
-            && crate::app::asset_file_exists("models/earth/scene.gltf");
-        let root = if is_origin {
-            commands
-                .spawn((
-                    WorldAssetRoot(
-                        asset_server
-                            .load(GltfAssetLabel::Scene(0).from_asset("models/earth/scene.gltf")),
-                    ),
-                    Transform::from_translation(Vec3::from(pd.pos))
-                        .with_scale(Vec3::splat(pd.radius / 6.4726 * ORIGIN_MODEL_SCALE)),
-                    crate::InGame,
-                ))
-                .id()
-        } else {
-            // 当前星球：采样真实体素地形；其他星球：程序化回退
-            let sample_world = if pd.id == current_planet { world } else { None };
-            let tex = planet_texture(images, pd.biome, 1000 + pd.id as u32 * 137, sample_world);
-            // 星球淡入（出大气/跃迁抵达时球面 0→1 平滑出现，避免贴图瞬间突变）
-            let mat = mats.add(StandardMaterial {
-                base_color_texture: Some(tex),
-                base_color: Color::srgba(1.0, 1.0, 1.0, 0.0),
-                perceptual_roughness: 1.0,
-                metallic: 0.0,
-                alpha_mode: AlphaMode::Blend,
-                ..default()
-            });
-            commands
-                .spawn((
-                    Mesh3d(meshes.add(Sphere::new(pd.radius))),
-                    MeshMaterial3d(mat.clone()),
-                    Transform::from_translation(Vec3::from(pd.pos)),
-                    SphereFade {
-                        mat: mat.clone(),
-                        t: 0.0,
-                    },
-                    crate::InGame,
-                ))
-                .id()
-        };
-        // Use the same Raymarched atmosphere for orbital views. The Earth
-        // GLTF root is scaled from a 6.4726-unit model, so its atmosphere is
-        // authored in that local space and inherits the root scale correctly.
-        let atmosphere_inner_radius = if is_origin { 6.4726 } else { pd.radius };
-        // The origin model is enlarged independently. Counter-scale the
-        // atmosphere child so its world-space shell stays put while the
-        // visible surface grows toward the shell's inner radius.
-        let atmosphere_thickness = if is_origin { 1.02 } else { 1.37 };
-        let atmosphere_scale = if is_origin {
-            Vec3::splat(1.0 / ORIGIN_MODEL_SCALE)
-        } else {
-            Vec3::ONE
-        };
+        let sample = if pd.id == current_planet { world } else { None };
+        let root = planet::spawn(commands, meshes, pd, galaxy.seed, sample);
         let atmo = commands
             .spawn((
                 Atmosphere {
-                    inner_radius: atmosphere_inner_radius,
-                    outer_radius: atmosphere_inner_radius * atmosphere_thickness,
+                    inner_radius: pd.radius,
+                    outer_radius: pd.radius
+                        * (1.0
+                            + crate::planet_scale::PLANET_SCALE.atmosphere_top
+                                / crate::planet_scale::PLANET_SCALE.local_planet_radius),
                     ground_albedo: Vec3::splat(0.3),
                     medium: earth_medium.clone(),
                 },
-                Transform::from_scale(atmosphere_scale),
+                Transform::IDENTITY,
                 crate::InGame,
             ))
             .id();
@@ -2089,27 +1556,15 @@ pub fn spawn_space_scene(
         commands,
         meshes,
         mats,
-        asset_server,
         Vec3::from(galaxy.station),
         galaxy.seed,
     );
     // 保留家园原有分布，其他星系按种子变化。补员继续同一随机序列，
     // 不按整秒重新播种，避免同一秒内补出的陨石重叠。
     let mut asteroid_rng = crate::rng::Rng::new(0xA57E ^ galaxy.seed ^ data::HOME_GALAXY_SEED);
-    let asteroid_model = WorldAssetRoot(
-        asset_server.load(GltfAssetLabel::Scene(0).from_asset("models/asteroids/meteor.glb")),
-    );
-    let detailed = WorldAssetRoot(
-        asset_server
-            .load(GltfAssetLabel::Scene(0).from_asset("models/asteroids/meteor_detailed.glb")),
-    );
-    for i in 0..INITIAL_ASTEROIDS {
-        let model = if i % 3 == 0 {
-            &detailed
-        } else {
-            &asteroid_model
-        };
-        spawn_asteroid(commands, model, &mut asteroid_rng, None);
+    let asteroid_model = rocks::RockLibrary::new(meshes, mats, galaxy.seed);
+    for _ in 0..INITIAL_ASTEROIDS {
+        spawn_asteroid(commands, &asteroid_model, &mut asteroid_rng, None);
     }
     SpaceScene {
         planets,
@@ -2127,7 +1582,7 @@ const MIN_ASTEROIDS: usize = 8;
 
 fn spawn_asteroid(
     commands: &mut Commands,
-    model: &WorldAssetRoot,
+    model: &rocks::RockLibrary,
     rng: &mut crate::rng::Rng,
     replenish_around: Option<Vec3>,
 ) {
@@ -2142,10 +1597,9 @@ fn spawn_asteroid(
         rng.range_f(-800.0, 800.0),
         angle.sin() * distance,
     );
-    // 模型实测半径约 0.435，按原版球体半径 3~17 换算缩放。
-    let scale = rng.range_f(3.0, 17.0) / 0.435;
+    let scale = rng.range_f(3.0, 17.0);
     commands.spawn((
-        model.clone(),
+        model.parts(angle),
         Transform::from_translation(replenish_around.unwrap_or_default() + offset)
             .with_scale(Vec3::new(scale, scale * 0.7, scale * 0.9)),
         Asteroid {
@@ -2725,6 +2179,23 @@ fn segment_intersects_sphere(from: Vec3, to: Vec3, center: Vec3, radius: f32) ->
     (0.0..=1.0).contains(&near) || (0.0..=1.0).contains(&far)
 }
 
+/// The fastest pulse step can cross a whole habitat. Bound substeps to
+/// the ship radius, and only pay for them in the vicinity of the station.
+fn sweep_station(from: Vec3, to: &mut Vec3, station: Vec3, shield: bool, seed: u32) -> bool {
+    if !segment_hits_sphere(from, *to, station, 250.) {
+        return false;
+    }
+    let steps = (from.distance(*to) / SHIP_R).ceil().clamp(1., 128.) as u32;
+    for step in 1..=steps {
+        let mut point = from.lerp(*to, step as f32 / steps as f32);
+        if crate::station::resolve_station_collision(&mut point, station, shield, seed) {
+            *to = point;
+            return true;
+        }
+    }
+    false
+}
+
 fn bolt_rotation(dir: Vec3) -> Quat {
     Quat::from_rotation_arc(Vec3::NEG_Z, dir.normalize_or_zero())
 }
@@ -2853,7 +2324,7 @@ pub fn atmo_system(
             ship.pitch_floor = None;
         }
     }
-    // 鼠标侧倾（视觉银行）存入真实 roll —— 模型反向携带（JS：Euler z = -atmo.roll）
+    // 大气层转向侧倾存入 roll，船体与相机共享 A/D 微调。
     let bank_in = if input.mouse_dx.abs() < 0.6 {
         0.0
     } else {
@@ -3078,7 +2549,8 @@ pub fn space_system(mut p: SpaceSysParams) {
     let spd = p.ship.speed;
     p.ship.pos += fwd * spd * dt;
     if let Some(sc) = p.scene.as_ref() {
-        let station_hit = crate::station::resolve_station_collision(
+        let station_hit = sweep_station(
+            previous_pos,
             &mut p.ship.pos,
             sc.station_pos,
             p.station_defense.active(),
@@ -3732,16 +3204,6 @@ pub fn ship_fx_system(
             for &offset in &nozzles.0 {
                 fx.thruster(pose.transform_point(offset), -fwd, power, warm);
             }
-        } else {
-            let nozzles: &[f32] = match ship_asset.data.cls.as_str() {
-                "A" => &[-0.8, 0.8],
-                "S" => &[0.0],
-                _ => &[-0.5, 0.5],
-            };
-            for offset in nozzles {
-                let base = ship.pos - fwd * 1.7 + q * Vec3::X * *offset;
-                fx.thruster(base, -fwd, power, warm);
-            }
         }
         // A light rumble keeps the cockpit feeling alive; pulse drive is
         // noticeably stronger.
@@ -3900,9 +3362,7 @@ pub fn space_scene_sync_system(
     scene: Option<Res<SpaceScene>>,
     atmosphere: Res<crate::daynight::AtmosphereAssets>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut images: ResMut<Assets<Image>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
-    asset_server: Res<AssetServer>,
     game: Res<SpaceGame>,
     world: Option<Res<VoxelWorld>>,
     mut commands: Commands,
@@ -3915,9 +3375,7 @@ pub fn space_scene_sync_system(
         let sc = spawn_space_scene(
             &mut commands,
             &mut meshes,
-            &mut images,
             &mut mats,
-            &asset_server,
             &game.galaxy,
             local_world,
             game.current_planet,
@@ -4017,11 +3475,11 @@ pub fn spawn_initial_ship(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     mats: &mut Assets<StandardMaterial>,
-    asset_server: &AssetServer,
+    ship_library: &mut ShipLibrary,
     world: &VoxelWorld,
     anchor: Vec3,
     ship_data: &ShipData,
-) -> (Entity, Vec<Entity>, Vec3) {
+) -> (Entity, Vec3) {
     // 船放在玩家出生点旁边，避免独立 find_spawn 与玩家存档位置脱节
     let pos = Vec3::new(
         anchor.x + 4.0,
@@ -4029,17 +3487,8 @@ pub fn spawn_initial_ship(
         anchor.z + 4.0,
     );
     let cls = data::ship_class_by_key(&ship_data.cls);
-    let (e, flames) = spawn_external_ship(
-        commands,
-        meshes,
-        mats,
-        asset_server,
-        pos,
-        0.0,
-        cls,
-        Some(&ship_data.model),
-    );
-    (e, flames, pos)
+    let e = ship_library.spawn(commands, meshes, mats, pos, 0.0, cls, &ship_data.model);
+    (e, pos)
 }
 
 // ---------- 飞船引擎循环音 ----------
@@ -4100,7 +3549,7 @@ impl Plugin for SpacePlugin {
             .insert_resource(WarpVisuals::default())
             .insert_resource(VisitorRespawn::default())
             .insert_resource(VisitorTraffic::default())
-            .init_resource::<ExternalAnimationLibrary>()
+            .init_resource::<ShipLibrary>()
             .add_systems(
                 Update,
                 (
@@ -4153,9 +3602,11 @@ impl Plugin for SpacePlugin {
                 (
                     ship_parked_system,
                     warp_visual_system,
+                    planet::finish_maps,
                     sphere_fade_system,
                     engine_loop_system,
                     ship_sync_system,
+                    ship_mesh::undercarriage,
                     ship_fx_system,
                     flight_camera_system,
                     space_stars_follow_system,
@@ -4172,7 +3623,7 @@ mod tests {
     use super::*;
 
     // Exercise the actual teardown, refill and camera systems without loading
-    // glTF assets, generating planet textures or starting a renderer.
+    // production assets, generating planet textures or starting a renderer.
     fn orbital_app() -> App {
         let mut app = App::new();
         app.insert_resource(FlightMode::Space)
@@ -4201,7 +3652,7 @@ mod tests {
             station: world.spawn_empty().id(),
             dir_light: world.spawn_empty().id(),
             galaxy_seed: seed,
-            asteroid_model: WorldAssetRoot::default(),
+            asteroid_model: rocks::RockLibrary::default(),
             asteroid_rng: crate::rng::Rng::new(seed),
         };
         let mut commands = world.commands();
@@ -4570,6 +4021,29 @@ mod tests {
         let z2 = local.y;
         assert!((x2 - vx).abs() < 0.01, "x {x2} vs {vx}");
         assert!((z2 - vz).abs() < 0.01, "z {z2} vs {vz}");
+    }
+
+    #[test]
+    fn pulse_step_stops_on_station_wall_or_shield() {
+        let from = Vec3::new(0., 0., 180.);
+        let mut to = Vec3::new(0., 0., -40.);
+        assert!(sweep_station(
+            from,
+            &mut to,
+            Vec3::ZERO,
+            false,
+            data::HOME_GALAXY_SEED
+        ));
+        assert!(to.z > 86.);
+        let mut to = Vec3::new(0., 0., 80.);
+        assert!(sweep_station(
+            Vec3::Z * 280.,
+            &mut to,
+            Vec3::ZERO,
+            true,
+            data::HOME_GALAXY_SEED
+        ));
+        assert!(to.z > 180.);
     }
 
     #[test]

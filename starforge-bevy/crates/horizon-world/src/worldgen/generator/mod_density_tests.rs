@@ -278,8 +278,10 @@ fn pipeline(
         &generator,
         &settings,
         false,
-        Some((-64, 384)),
-        None,
+        PipelineOptions {
+            level: Some((-64, 384)),
+            ..Default::default()
+        },
     )?))
 }
 

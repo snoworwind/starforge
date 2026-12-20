@@ -433,6 +433,10 @@ pub(crate) fn walk_refs<'a>(
 impl Surface {
     /// The document: each list sorted by id, a trait's members by id, a type's fields and
     /// variants in declaration order, and its hash.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserve the public constructor used by generators with one collection per schema section."
+    )]
     pub fn new(
         mut hooks: Vec<Hook>,
         mut traits: Vec<Trait>,

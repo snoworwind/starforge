@@ -46,16 +46,15 @@ fn releases(version: ServerVersion) -> &'static [&'static str] {
     }
 }
 
+type RegistryNames = &'static [&'static str];
+/// Absent registries and the entries missing from each remaining registry.
+type RegistryDifferences = (RegistryNames, &'static [(&'static str, RegistryNames)]);
+
 /// The tables of one release on `version`'s protocol. The releases sharing a protocol have the same
 /// synchronised registries with the same entries (every `data/minecraft/<registry>/` of their server jars
 /// compared: 1.20.5/1.20.6, 1.21/1.21.1, 1.21.2/1.21.3, 1.21.7/1.21.8, 1.21.9/1.21.10, 26.1/26.1.1/26.1.2),
 /// so any one of them stands for all.
-fn table(
-    version: ServerVersion,
-) -> Option<(
-    &'static [&'static str],
-    &'static [(&'static str, &'static [&'static str])],
-)> {
+fn table(version: ServerVersion) -> Option<RegistryDifferences> {
     Some(match version {
         ServerVersion::V26_2 => (tables::v26_2::ABSENT, tables::v26_2::LACKING),
         ServerVersion::V26_1 => (tables::v26_1_2::ABSENT, tables::v26_1_2::LACKING),

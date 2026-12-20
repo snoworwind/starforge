@@ -59,10 +59,37 @@ impl<'a> Tile<'a> {
         } else {
             (Color32::from_rgba_unmultiplied(11, 30, 46, 232), RULE, 1.0)
         };
-        painter.rect(rect, 3, fill, Stroke::new(width, edge), StrokeKind::Inside);
+        painter.rect(rect, 4, fill, Stroke::new(width, edge), StrokeKind::Inside);
+        if size >= 28.0 {
+            let inset = rect.shrink(3.0);
+            painter.hline(
+                inset.x_range(),
+                inset.top(),
+                Stroke::new(1.0, Color32::from_white_alpha(26)),
+            );
+            painter.hline(
+                inset.x_range(),
+                inset.bottom(),
+                Stroke::new(1.0, Color32::from_black_alpha(94)),
+            );
+            if self.key.is_empty() {
+                let c = rect.center();
+                let stroke = Stroke::new(1.0, Color32::from_white_alpha(36));
+                painter.line_segment([c - vec2(2.5, 0.0), c + vec2(2.5, 0.0)], stroke);
+                painter.line_segment([c - vec2(0.0, 2.5), c + vec2(0.0, 2.5)], stroke);
+            }
+        }
         if let Some(tex) = cache.0.get(self.key) {
             let icon = Rect::from_center_size(rect.center(), Vec2::splat((size * 0.81).round()));
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            if size >= 37.0 {
+                painter.image(
+                    *tex,
+                    icon.translate(vec2(0.0, 2.0)),
+                    uv,
+                    Color32::from_black_alpha(140),
+                );
+            }
             painter.image(*tex, icon, uv, Color32::WHITE);
         } else if !self.key.is_empty() && size >= 24.0 {
             // Don't render egui's font atlas as an icon before setup_egui runs.
@@ -140,7 +167,7 @@ impl<'a> Tile<'a> {
         if !ui.is_rect_visible(rect) {
             return response;
         }
-        self.hovered = response.hovered();
+        self.hovered = response.hovered() || response.has_focus();
         self.paint(ui.painter(), cache, rect);
         if self.hovered
             && let Some(item) = data::item_by_key(self.key)

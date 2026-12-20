@@ -231,11 +231,8 @@ fn build(
         let mut best_cost = i64::MAX;
         // The best axis' sorted children and its buckets as (space, run)
         // over them: one copy per level, not one per axis.
-        let mut best: Option<(
-            usize,
-            Vec<usize>,
-            Vec<([Parameter; 7], std::ops::Range<usize>)>,
-        )> = None;
+        type Bucket = ([Parameter; 7], std::ops::Range<usize>);
+        let mut best: Option<(usize, Vec<usize>, Vec<Bucket>)> = None;
         let mut buckets = Vec::new();
         for axis in 0..7 {
             children.sort_by(|a, b| nodes[*a].compare(&nodes[*b], axis));

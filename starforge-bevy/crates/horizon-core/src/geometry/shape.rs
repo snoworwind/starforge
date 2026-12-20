@@ -865,10 +865,10 @@ impl VoxelShape {
         let mut position = self.column_position(axis, first, second);
         let sizes = self.sizes();
         let axis_coords = self.coordinates(axis);
-        for i in 0..sizes[axis as usize] {
+        for (i, &lower_face) in axis_coords[..sizes[axis as usize]].iter().enumerate() {
             position[axis as usize] = i as i32;
             if self.is_full(position[0], position[1], position[2]) {
-                return axis_coords[i];
+                return lower_face;
             }
         }
         f64::INFINITY

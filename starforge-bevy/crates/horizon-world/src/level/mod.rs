@@ -1294,6 +1294,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// `face_solid` whether the block's face toward it is sturdy. Asked before
     /// [`Self::adjust_connects_to`], which starts from this answer and has the
     /// last word. The default keeps it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "LevelAccess implementors receive both block states, the face and the previous connection decision."
+    )]
     fn adjust_can_be_connected_to(
         &self,
         _kind: ConnectionKind,
@@ -1311,6 +1315,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// `state` at `pos` and the `neighbour` state beside it, `direction`
     /// pointing from the block toward it and `face_solid` its face's
     /// sturdiness: whether the block connects that side. The default keeps it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "LevelAccess implementors receive both block states, the face and the previous connection decision."
+    )]
     fn adjust_connects_to(
         &self,
         _kind: ConnectionKind,

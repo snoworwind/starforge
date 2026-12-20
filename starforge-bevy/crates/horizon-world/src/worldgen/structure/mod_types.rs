@@ -16,6 +16,8 @@ use horizon_core::{
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
+type GenerationPoint = ([i32; 3], Vec<Box<dyn LegacyPiece>>);
+
 /// A structure type's engine side: vanilla's `StructureType` bound to the
 /// pieces' `StructurePieceType` loader, as the executable's adapter sees it.
 /// `Send + Sync` because neighbouring chunks build at once on worker threads;
@@ -36,7 +38,7 @@ pub trait ModStructureType: Send + Sync {
         config: &Arc<Tag>,
         // Seeded as vanilla seeds it for the chunk (`setLargeFeatureSeed`).
         random: &mut WorldgenRandom<LegacyRandom>,
-    ) -> Option<([i32; 3], Vec<Box<dyn LegacyPiece>>)>;
+    ) -> Option<GenerationPoint>;
     /// The `StructurePieceType` loader (`StructurePieceType.load`): a saved
     /// piece back exactly as it was saved. There is no rebuild-from-seed
     /// fallback: every piece type has its loader.
@@ -116,7 +118,7 @@ mod tests {
             chunk: ChunkPos,
             _config: &Arc<Tag>,
             _random: &mut WorldgenRandom<LegacyRandom>,
-        ) -> Option<([i32; 3], Vec<Box<dyn LegacyPiece>>)> {
+        ) -> Option<GenerationPoint> {
             let origin = [chunk.x * 16, 64, chunk.z * 16];
             let pieces = self
                 .0

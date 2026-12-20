@@ -205,10 +205,13 @@ pub fn ground_feel_system(
         Vec2::new(p.vel.x, p.vel.z)
     };
     let speed = horizontal.length();
-    let sprint = horizon_input
-        .as_deref()
-        .map(|hi| hi.is_sprinting())
-        .unwrap_or_else(|| keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight));
+    let sprint = !p.precision_walk
+        && horizon_input
+            .as_deref()
+            .map(|hi| hi.is_sprinting())
+            .unwrap_or_else(|| {
+                keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight)
+            });
 
     // Distance-driven head bob: the phase advances with actual travel so the
     // bob never runs while standing still, even on a laggy frame.
@@ -224,7 +227,14 @@ pub fn ground_feel_system(
     }
     let speed_factor = (speed / 7.2).clamp(0.0, 1.2);
     let target_amp = if p.on_ground && !p.dead && speed > 0.35 {
-        (0.028 + speed_factor * 0.035) * (if p.in_liquid { 0.35 } else { 1.0 })
+        (0.028 + speed_factor * 0.035)
+            * (if p.precision_walk {
+                0.15
+            } else if p.in_liquid {
+                0.35
+            } else {
+                1.0
+            })
     } else {
         0.0
     };

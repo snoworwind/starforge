@@ -975,8 +975,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let vanilla = (!b.is_exception_for_connection(state) && face_solid) || same_fence || gate;
         self.connects_to(
             ConnectionKind::Fence,
-            pos,
-            fence,
+            (pos, fence),
             state,
             direction.opposite(),
             face_solid,
@@ -1000,8 +999,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             || b.in_set(state, &b.tags.walls);
         self.connects_to(
             ConnectionKind::Bars,
-            pos,
-            bars,
+            (pos, bars),
             state,
             direction,
             face_solid,
@@ -1027,8 +1025,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             || gate;
         self.connects_to(
             ConnectionKind::Wall,
-            pos,
-            wall,
+            (pos, wall),
             state,
             direction.opposite(),
             face_solid,
@@ -1043,8 +1040,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     fn connects_to(
         &self,
         kind: ConnectionKind,
-        pos: BlockPos,
-        state: BlockStateId,
+        (pos, state): (BlockPos, BlockStateId),
         neighbour: BlockStateId,
         direction: Direction,
         face_solid: bool,

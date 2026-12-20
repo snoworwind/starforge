@@ -72,6 +72,10 @@ pub struct JigsawDef {
     piece_limited: Option<super::piece_limited::Config>,
 }
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Loaded structure definitions are shared. Keep the public Jigsaw payload by value for existing pattern matches."
+)]
 pub enum StructureKind {
     Jigsaw(JigsawDef),
     BuriedTreasure,

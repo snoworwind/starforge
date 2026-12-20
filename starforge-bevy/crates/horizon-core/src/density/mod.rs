@@ -830,15 +830,14 @@ impl DensitySampler for GradientSampler {
         let [sx, sy, sz] = volume.sizes();
         if self.axis == Axis::Y {
             // Columns are contiguous along y: compute the first, copy it.
-            let columns = sx * sz;
-            for y in 0..sy {
-                let value = self.compute(volume.block(Axis::Y, y).unwrap())?;
-                if columns != 0 {
-                    buffer[y] = value;
-                }
+            // DensityVolume guarantees positive dimensions. Restrict the
+            // copy to this volume even if the caller passed a longer buffer.
+            let (first, rest) = buffer[..volume.size()].split_at_mut(sy);
+            for (y, sample) in first.iter_mut().enumerate() {
+                *sample = self.compute(volume.coordinate(Axis::Y as usize, y))?;
             }
-            for column in 1..columns {
-                buffer.copy_within(0..sy, column * sy);
+            for column in rest.chunks_exact_mut(sy) {
+                column.copy_from_slice(first);
             }
             return Ok(());
         }

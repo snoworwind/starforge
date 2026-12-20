@@ -432,9 +432,9 @@ fn build_face_table() -> FaceTable {
             .or(block.tiles.all)
             .unwrap_or(FALLBACK_TILE);
         table.cross[block.id as usize] = material_id(cross_key).unwrap_or(fallback_id()).raw();
-        for face in 0..FACE_COUNT {
+        for (face, id) in table.faces[block.id as usize].iter_mut().enumerate() {
             let key = block.tiles.for_face(face);
-            table.faces[block.id as usize][face] = material_id(key).unwrap_or(fallback_id()).raw();
+            *id = material_id(key).unwrap_or(fallback_id()).raw();
         }
     }
     table

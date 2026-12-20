@@ -1052,7 +1052,11 @@ fn machine_insert_inner(m: &Machine, state: &mut MachineState, item: &str) -> bo
                 match &mut f.fuel {
                     Some(s) if s.item == item => s.n += 1,
                     None => {
-                        f.fuel = Some(Slot { item: item.to_string(), n: 1, stack_id: None })
+                        f.fuel = Some(Slot {
+                            item: item.to_string(),
+                            n: 1,
+                            stack_id: None,
+                        })
                     }
                     _ => return false,
                 }
@@ -1062,7 +1066,11 @@ fn machine_insert_inner(m: &Machine, state: &mut MachineState, item: &str) -> bo
                 match &mut f.input {
                     Some(s) if s.item == item => s.n += 1,
                     None => {
-                        f.input = Some(Slot { item: item.to_string(), n: 1, stack_id: None })
+                        f.input = Some(Slot {
+                            item: item.to_string(),
+                            n: 1,
+                            stack_id: None,
+                        })
                     }
                     _ => return false,
                 }
@@ -1071,7 +1079,11 @@ fn machine_insert_inner(m: &Machine, state: &mut MachineState, item: &str) -> bo
             match &mut f.fuel {
                 Some(s) if s.item == item => s.n += 1,
                 None => {
-                    f.fuel = Some(Slot { item: item.to_string(), n: 1, stack_id: None })
+                    f.fuel = Some(Slot {
+                        item: item.to_string(),
+                        n: 1,
+                        stack_id: None,
+                    })
                 }
                 _ => return false,
             }
@@ -1104,7 +1116,11 @@ fn machine_insert_inner(m: &Machine, state: &mut MachineState, item: &str) -> bo
             match &mut b.fuel {
                 Some(s) if s.item == item => s.n += 1,
                 None => {
-                    b.fuel = Some(Slot { item: item.to_string(), n: 1, stack_id: None })
+                    b.fuel = Some(Slot {
+                        item: item.to_string(),
+                        n: 1,
+                        stack_id: None,
+                    })
                 }
                 _ => return false,
             }
@@ -1127,7 +1143,11 @@ fn insert_into_slots(slots: &mut [Option<Slot>], item: &str) -> bool {
     }
     for s in slots.iter_mut() {
         if s.is_none() {
-            *s = Some(Slot { item: item.to_string(), n: 1, stack_id: None });
+            *s = Some(Slot {
+                item: item.to_string(),
+                n: 1,
+                stack_id: None,
+            });
             return true;
         }
     }
@@ -1289,7 +1309,11 @@ fn furnace_tick(
                     f.output = None;
                 }
                 if f.output.is_none() {
-                    f.output = Some(Slot { item: out_item.to_string(), n: 0, stack_id: None });
+                    f.output = Some(Slot {
+                        item: out_item.to_string(),
+                        n: 0,
+                        stack_id: None,
+                    });
                 }
                 if let Some(o) = f.output.as_mut() {
                     o.n += r.output.1;
@@ -1350,7 +1374,11 @@ fn miner_tick(
         s.prog = 0.0;
         let drop = below.drops.first().map(|d| d.item).unwrap_or("stone");
         if s.output.is_none() {
-            s.output = Some(Slot { item: drop.to_string(), n: 0, stack_id: None });
+            s.output = Some(Slot {
+                item: drop.to_string(),
+                n: 0,
+                stack_id: None,
+            });
         }
         if let Some(o) = s.output.as_mut() {
             if o.item != drop {
@@ -1412,7 +1440,11 @@ fn crafter_tick(
                 c.output = None;
             }
             if c.output.is_none() {
-                c.output = Some(Slot { item: out_item.to_string(), n: 0, stack_id: None });
+                c.output = Some(Slot {
+                    item: out_item.to_string(),
+                    n: 0,
+                    stack_id: None,
+                });
             }
             if let Some(o) = c.output.as_mut() {
                 o.n += r.output.1;
@@ -1636,7 +1668,11 @@ fn colony_tick(
     match &mut colony.output {
         Some(slot) if slot.item == "data" => slot.n += 2,
         None => {
-            colony.output = Some(Slot { item: "data".into(), n: 2, stack_id: None });
+            colony.output = Some(Slot {
+                item: "data".into(),
+                n: 2,
+                stack_id: None,
+            });
         }
         _ => {}
     }
@@ -2065,7 +2101,10 @@ pub fn factory_system(
     // permanently slower than the rest of the game.
     acc.0 = (acc.0 - TICK).min(TICK * 4.0);
     if q.is_empty() {
-        *power = Power { sat: 1.0, ..Power::default() };
+        *power = Power {
+            sat: 1.0,
+            ..Power::default()
+        };
         return;
     }
 
@@ -2686,6 +2725,7 @@ mod tests {
                 output: Some(Slot {
                     item: item.into(),
                     n,
+                    stack_id: None,
                 }),
                 ..default()
             };
@@ -2702,7 +2742,11 @@ mod tests {
         let mut crafter = CrafterState {
             recipe: Some("gear"),
             input: HashMap::from([("iron".into(), 100)]),
-            output: Some(Slot { item: "gear".into(), n: i32::MAX, stack_id: None }),
+            output: Some(Slot {
+                item: "gear".into(),
+                n: i32::MAX,
+                stack_id: None,
+            }),
             ..default()
         };
         let before = crafter.input.clone();
@@ -2894,7 +2938,11 @@ mod tests {
         ));
         let mut crafter = CrafterState {
             recipe: Some("gear"),
-            output: Some(Slot { item: "gear".into(), n: 2, stack_id: None }),
+            output: Some(Slot {
+                item: "gear".into(),
+                n: 2,
+                stack_id: None,
+            }),
             ..default()
         };
         let mut drops = Vec::new();
@@ -3054,7 +3102,11 @@ mod tests {
             prog: f32::NAN,
             burn: f32::INFINITY,
             items: vec![("not-an-item".into(), f32::NAN), ("iron_ore".into(), 4.0)],
-            slots: vec![Some(Slot { item: "not-an-item".into(), n: i32::MAX, stack_id: None })],
+            slots: vec![Some(Slot {
+                item: "not-an-item".into(),
+                n: i32::MAX,
+                stack_id: None,
+            })],
             ..default()
         };
         match MachineState::from_save(MachineKind::Belt, &data) {
@@ -3116,8 +3168,16 @@ mod tests {
         assert_eq!(colony_resident_capacity(12), 3);
         assert_eq!(colony_resident_capacity(200), 8);
         assert!(colony_output_room(&None));
-        assert!(colony_output_room(&Some(Slot { item: "data".into(), n: 498, stack_id: None })));
-        assert!(!colony_output_room(&Some(Slot { item: "data".into(), n: 499, stack_id: None })));
+        assert!(colony_output_room(&Some(Slot {
+            item: "data".into(),
+            n: 498,
+            stack_id: None
+        })));
+        assert!(!colony_output_room(&Some(Slot {
+            item: "data".into(),
+            n: 499,
+            stack_id: None
+        })));
         assert!(turret_targetable("sentinel", 10.0, false, 0.0));
         assert!(!turret_targetable("crab", 10.0, false, 0.0));
         assert!(turret_targetable("crab", 10.0, false, 1.0));
@@ -3134,7 +3194,11 @@ mod tests {
                 ("iron".into(), 999),
                 ("biofiber".into(), -3),
             ]),
-            output: Some(Slot { item: "iron".into(), n: 10, stack_id: None }),
+            output: Some(Slot {
+                item: "iron".into(),
+                n: 10,
+                stack_id: None,
+            }),
             habitat: i32::MAX,
             residents: i32::MAX,
             cycles: i32::MAX,

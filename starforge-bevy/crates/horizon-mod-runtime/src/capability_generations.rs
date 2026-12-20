@@ -10,6 +10,8 @@
 //! level's other uninvalidated positions one changed read, so their caches look again once.
 use std::collections::HashMap;
 
+type ChunkGenerations = HashMap<(i32, i32, i32), u64>;
+
 /// The capability generations of one level, dropped with it.
 #[derive(Debug, Default)]
 pub struct CapabilityGenerations {
@@ -18,7 +20,7 @@ pub struct CapabilityGenerations {
     /// What a position without an entry reads.
     floor: u64,
     /// The positions invalidated since their chunk loaded, by chunk.
-    chunks: HashMap<(i32, i32), HashMap<(i32, i32, i32), u64>>,
+    chunks: HashMap<(i32, i32), ChunkGenerations>,
 }
 
 fn chunk_of((x, _, z): (i32, i32, i32)) -> (i32, i32) {

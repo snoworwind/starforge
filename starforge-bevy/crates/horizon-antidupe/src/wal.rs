@@ -850,13 +850,15 @@ impl WriterHealth {
 /// The writer's queue, in pieces of work: an append is one tick's batches, or more.
 pub(crate) const QUEUE: usize = 256;
 
+type CheckpointReply = Receiver<io::Result<(Vec<u64>, u64)>>;
+
 pub(crate) struct Writer {
     dir: PathBuf,
     tx: Option<SyncSender<Work>>,
     join: Option<JoinHandle<()>>,
     health: Arc<Mutex<WriterHealth>>,
     history: History,
-    checkpoint: Option<Receiver<io::Result<(Vec<u64>, u64)>>>,
+    checkpoint: Option<CheckpointReply>,
 }
 
 impl Writer {
@@ -1166,7 +1168,7 @@ impl Writer {
         state: &State,
         shutdown: bool,
         doubt: Option<Doubt>,
-    ) -> io::Result<Receiver<io::Result<(Vec<u64>, u64)>>> {
+    ) -> io::Result<CheckpointReply> {
         let (ack, reply) = mpsc::channel();
         let (seq, needed) = {
             let mut health = self.health.lock().unwrap();

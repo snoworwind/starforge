@@ -1,8 +1,12 @@
-# Third-Party Notices & Absorbed Horizon Rust Components (Wave 2)
+# Third-party notices
 
-This refactored Cargo workspace (`starforge-bevy` v0.3.0-horizon.2) absorbs **50 full upstream Horizon Rust crates** plus **6 Starforge-adapted crates** from <https://github.com/horizon-rust/horizon> (`LGPL-3.0-or-later`).
+The original Starforge code uses MIT. The Bevy executable statically links components from [Horizon](https://github.com/horizon-rust/horizon) under LGPL-3.0-or-later. See the individual manifests under `crates/` for their terms. The [LGPL v3](https://www.gnu.org/licenses/lgpl-3.0.html) supplements [GPL v3](https://www.gnu.org/licenses/gpl-3.0.html). Source and build instructions are in this repository, under the release's matching Git tag.
 
-Every absorbed Horizon crate is isolated in its own Cargo workspace member under `starforge-bevy/crates/` with `license = "LGPL-3.0-or-later"` preserved in its `Cargo.toml`.
+The UI font uses SIL OFL 1.1. See [CREDITS.md](CREDITS.md) and [the bundled notice](assets/licenses/NotoSansSC_OFL.txt).
+
+## Horizon components
+
+The import inventory below records line counts at migration. Some crates are included for reference. Consult `Cargo.toml` and `cargo tree --locked -p starforge-bevy` for the live dependency graph.
 
 | Crate | Rust LOC | License |
 |---|---:|---|

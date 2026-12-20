@@ -62,7 +62,8 @@ fn out_circ(x: f32) -> f32 {
     radicand.sqrt() as f32
 }
 
-const EASINGS: [(&str, fn(f32) -> f32); 32] = [
+type EasingFn = fn(f32) -> f32;
+const EASINGS: [(&str, EasingFn); 32] = [
     ("constant", |_| 0.0),
     ("linear", |x| x),
     ("in_back", |x| square(x) * (2.701_58 * x - 1.701_58)),
@@ -235,7 +236,7 @@ impl Curve {
 /// `EasingType`: a named easing or a cubic Bézier.
 #[derive(Clone, Copy, Debug)]
 pub enum Easing {
-    Named(fn(f32) -> f32),
+    Named(EasingFn),
     CubicBezier { x: Curve, y: Curve },
 }
 

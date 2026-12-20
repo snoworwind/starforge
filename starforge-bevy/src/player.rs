@@ -161,6 +161,10 @@ pub struct Player {
     pub equipment: Equipment,
     pub hot_idx: i32, // -1 = mining laser
     pub mining: Option<Mining>,
+    /// Shared by the damage pass, the beam and the shoulder camera.
+    laser_reach: Option<f32>,
+    /// Precision walk protects supported feet at construction edges.
+    pub precision_walk: bool,
     pub dmg_acc: f32,
     pub dead: bool,
     pub respawn_timer: f32,
@@ -204,6 +208,8 @@ impl Player {
             equipment: Equipment::default(),
             hot_idx: -1,
             mining: None,
+            laser_reach: None,
+            precision_walk: false,
             dmg_acc: 0.0,
             dead: false,
             respawn_timer: 0.0,
@@ -298,6 +304,8 @@ impl Player {
     }
 
     fn reset_controls(&mut self) {
+        self.laser_reach = None;
+        self.precision_walk = false;
         self.coyote_t = 0.0;
         self.jump_buffer_t = 0.0;
         self.last_fall_speed = 0.0;
@@ -567,7 +575,16 @@ pub fn movement_system(
             .as_deref()
             .map(|a| (a.move_speed.value() as f32).clamp(0.25, 3.0))
             .unwrap_or(1.0);
-        let speed = (if sprint { 7.2 } else { 4.5 }) * attr_speed_mult;
+        let sneak = held(
+            PlayerAction::Sneak,
+            keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]),
+        );
+        p.precision_walk = sneak && p.on_ground && !p.in_liquid;
+        let speed = if p.precision_walk {
+            1.65
+        } else {
+            (if sprint { 7.2 } else { 4.5 }) * attr_speed_mult
+        };
         let f = p.forward();
         let r = Vec3::new(-f.z, 0.0, f.x);
         // Use the pad's analog magnitude instead of combining its digital
@@ -583,7 +600,13 @@ pub fn movement_system(
             .unwrap_or_default();
         let input = (keyboard + stick).clamp_length_max(1.0);
         let wish = (f * input.y + r * input.x) * speed;
-        let accel = if p.on_ground { 12.0 } else { 5.0 };
+        let accel = if p.precision_walk {
+            24.0
+        } else if p.on_ground {
+            12.0
+        } else {
+            5.0
+        };
         let k = 1.0 - (-accel * dt).exp();
         p.vel.x += (wish.x - p.vel.x) * k;
         p.vel.z += (wish.z - p.vel.z) * k;
@@ -620,13 +643,10 @@ pub fn movement_system(
             p.vel.z *= (-5.0 * dt).exp();
             p.vel.y *= (-3.2 * dt).exp();
             let jump_held = held(PlayerAction::Jump, keys.pressed(KeyCode::Space));
-            let sneak_held = held(
-                PlayerAction::Sneak,
-                keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight),
-            );
+            p.precision_walk = false;
             if jump_held {
                 p.vel.y = (p.vel.y + 18.0 * dt).min(5.5);
-            } else if sneak_held {
+            } else if sneak {
                 p.vel.y = (p.vel.y - 18.0 * dt).max(-5.5);
             }
             p.on_ground = false;
@@ -695,11 +715,6 @@ pub fn movement_system(
         if p.creative() {
             p.stats.jet = 100.0;
         }
-        // toasts decay
-        for t in p.toasts.iter_mut() {
-            t.1 -= dt;
-        }
-        p.toasts.retain(|t| t.1 > 0.0);
     }
 }
 
@@ -800,6 +815,17 @@ fn move_body(
                     };
                     p.vel[axis] = 0.0;
                 }
+            }
+            // Check each horizontal axis independently so we can skirt
+            // a cliff. Half-height platforms still count as a safe descent.
+            if p.precision_walk
+                && p.on_ground
+                && !p.in_liquid
+                && p.vel.y <= 0.0
+                && contact(next - Vec3::Y * 0.51, &voxel).is_none()
+            {
+                p.vel[axis] = 0.0;
+                continue;
             }
             p.pos = next;
         }
@@ -917,6 +943,7 @@ pub fn collision_system(
         // prevents footsteps while pushing into a wall or feathering a stick.
         let moved = p.pos.xz().distance(before.xz());
         if p.on_ground && p.was_ground && moved > 0.0001 {
+            let sprint = sprint && !p.precision_walk;
             p.step_t += moved / if sprint { 7.2 } else { 4.5 };
             let stride = if sprint { 0.28 } else { 0.38 };
             if p.step_t >= stride {
@@ -926,7 +953,14 @@ pub fn collision_system(
                 audio::play(
                     &mut commands,
                     sfx.step.clone(),
-                    p.surface.step_volume() * (if sprint { 1.25 } else { 1.0 }),
+                    p.surface.step_volume()
+                        * (if p.precision_walk {
+                            0.45
+                        } else if sprint {
+                            1.25
+                        } else {
+                            1.0
+                        }),
                     Some(p.surface.pitch() * jitter),
                 );
                 fx.footstep(p.pos, p.vel, p.surface, sprint);
@@ -1137,9 +1171,10 @@ pub fn camera_system(
                 mode.spring.jump(position);
             }
             tf.translation = position;
-            let reach = world
-                .raycast(look, aim, 22.0)
-                .map_or(22.0, |(_, _, d)| d.max(0.1));
+            let reach = p
+                .laser_reach
+                .unwrap_or_else(|| world.raycast(look, aim, 22.0).map_or(22.0, |(_, _, d)| d))
+                .max(0.1);
             tf.look_at(look + aim * reach, up);
         } else {
             mode.smoothed = false;
@@ -1201,6 +1236,18 @@ pub fn camera_toggle_system(
 #[derive(Resource, Default)]
 pub struct BreakQueue(pub Vec<(Entity, [i32; 3], Vec<DropEntry>, f32)>);
 
+/// Intersect the visible surface, not the center of the creature. Keep
+/// terrain occlusion even when an idle animation pokes through a wall.
+fn laser_contact(to_center: Vec3, dir: Vec3, radius: f32, terrain: f32) -> Option<f32> {
+    let along = to_center.dot(dir);
+    if !(0.0..=terrain).contains(&along) {
+        return None;
+    }
+    let perpendicular_sq = (to_center - dir * along).length_squared();
+    let chord_sq = radius * radius - perpendicular_sq;
+    (chord_sq >= 0.0).then(|| (along - chord_sq.sqrt()).max(0.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn mining_system(
     time: Res<Time>,
@@ -1231,6 +1278,7 @@ pub fn mining_system(
             mouse.pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Left)
         });
     for (pe, mut p) in &mut q {
+        p.laser_reach = None;
         if p.dead || ui.locked() {
             p.mining = None;
             continue;
@@ -1273,25 +1321,23 @@ pub fn mining_system(
         // terrain must still occlude it. Without this cap the creature pass
         // happened before the block raycast and allowed shots through walls.
         let block_hit = world.raycast(origin, dir, 22.0);
-        let mut best = block_hit.map_or(22.0, |(_, _, distance)| distance);
+        let terrain = block_hit.map_or(22.0, |(_, _, distance)| distance);
+        let mut best = terrain;
         let mut hit_ent = None;
         for (ent, c, tf) in creatures.p0().iter() {
             if c.hp <= 0.0 {
                 continue;
             }
             let center = tf.translation + Vec3::Y * c.height * 0.4;
-            let oc = center - origin;
-            let tca = oc.dot(dir);
-            if tca < 0.0 || tca > best {
-                continue;
-            }
-            let d2 = oc.length_squared() - tca * tca;
-            if d2 <= c.radius * c.radius {
-                best = tca;
-                hit_ent = Some((ent, tf.translation));
+            if let Some(t) = laser_contact(center - origin, dir, c.radius, terrain)
+                && t < best
+            {
+                best = t;
+                hit_ent = Some(ent);
             }
         }
-        if let Some((ent, pos)) = hit_ent {
+        p.laser_reach = Some(best);
+        if let Some(ent) = hit_ent {
             p.mining = None;
             if let Ok(mut c) = creatures.p1().get_mut(ent) {
                 c.shoot_t += dt;
@@ -1299,7 +1345,7 @@ pub fn mining_system(
                     c.shoot_t -= 0.28;
                     fx.emit(
                         crate::particles::ParticleStyle::Electric,
-                        pos + Vec3::Y * 0.6,
+                        origin + dir * best,
                         crate::particles::EmitOptions::default()
                             .count(4)
                             .dir(-dir)
@@ -1633,7 +1679,7 @@ pub fn hotbar_system(
                     taken.n,
                     1.2,
                 );
-                audio::play(&mut commands, sfx.click.clone(), 0.4, None);
+                audio::play(&mut commands, sfx.insert.clone(), 0.4, Some(0.85));
             }
         }
     }
@@ -1869,37 +1915,19 @@ pub struct Beam;
 pub fn beam_system(
     mut q: Query<(&mut Transform, &mut Visibility), With<Beam>>,
     player: Query<&Player>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    world: Res<World>,
-    ui: Res<UiState>,
-    horizon_input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
 ) {
     for (mut tf, mut vis) in &mut q {
-        let Ok(p) = player.single() else {
+        let Some((p, reach)) = player
+            .single()
+            .ok()
+            .and_then(|p| p.laser_reach.map(|r| (p, r)))
+        else {
             *vis = Visibility::Hidden;
             continue;
         };
-        let primary_held = horizon_input
-            .as_deref()
-            .map(|hi| {
-                !hi.radial.open
-                    && hi
-                        .held
-                        .is_held(crate::horizon_bridge::PlayerAction::PrimaryMine)
-            })
-            .unwrap_or_else(|| mouse.pressed(MouseButton::Left));
-        let firing = p.hot_idx == -1 && primary_held && !ui.locked() && !p.dead;
-        if !firing {
-            *vis = Visibility::Hidden;
-            continue;
-        }
         let origin = p.eye();
         let dir = p.look_dir();
-        let dist = world
-            .raycast(origin, dir, 22.0)
-            .map(|(_, _, d)| d)
-            .unwrap_or(22.0)
-            .max(0.3);
+        let dist = reach.max(0.03);
         // Offset the muzzle, not the raycast: the beam should converge on
         // the reticle rather than filling the middle of the near plane.
         let right = Vec3::Y.cross(-p.forward());
@@ -2051,6 +2079,36 @@ mod control_tests {
 
     fn floor(_: i32, y: i32, _: i32) -> u8 {
         if y == 0 { ids::SAND } else { ids::AIR }
+    }
+
+    #[test]
+    fn precision_walk_holds_a_ledge_but_allows_sliding_and_jumping() {
+        let floor = |x: i32, y: i32, _: i32| if x < 1 && y == 0 { ids::SAND } else { ids::AIR };
+        for dt in [0.1, 1.0 / 60.0] {
+            let mut p = player(1.);
+            p.on_ground = true;
+            p.precision_walk = true;
+            p.pos.x = 1.28;
+            p.vel = Vec3::new(4.0, -0.1, 1.0);
+            move_body(&mut p, dt, true, floor);
+            assert!(p.on_ground && p.pos.x < 1.3 && p.pos.z > 0.5);
+            assert_eq!(p.vel.x, 0.0);
+            p.jump_buffer_t = JUMP_BUFFER;
+            assert!(p.take_jump());
+            p.vel.x = 4.;
+            move_body(&mut p, dt, true, floor);
+            assert!(!p.on_ground && p.pos.x > 1.3 && p.pos.y > 1.);
+        }
+    }
+
+    #[test]
+    fn laser_stops_at_an_exposed_target_and_never_pierces_cover() {
+        let dir = Vec3::NEG_Z;
+        assert_eq!(laser_contact(dir * 4., dir, 0.5, 6.), Some(3.5));
+        assert_eq!(laser_contact(dir * 4., dir, 0.5, 3.9), None);
+        assert_eq!(laser_contact(dir * 4. + Vec3::X, dir, 0.5, 6.), None);
+        assert_eq!(laser_contact(-dir, dir, 0.5, 6.), None);
+        assert_eq!(laser_contact(dir * 0.2, dir, 0.5, 6.), Some(0.));
     }
 
     #[test]

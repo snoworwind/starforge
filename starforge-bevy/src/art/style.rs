@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Increments when a change alters the meaning of an art ID, palette slot or
 /// manifest field. Consumers compare it before mixing cached artifacts.
-pub const ART_STYLE_VERSION: u32 = 1;
+pub const ART_STYLE_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct PaletteSwatch {
@@ -119,7 +119,7 @@ pub const SCALE_REFERENCES: &[ScaleReference] = &[
     ScaleReference {
         key: "humanoid_height",
         meters: 1.9,
-        source: "char.rs npc_scale target",
+        source: "char.rs humanoid reference height",
     },
     ScaleReference {
         key: "door_clearance",

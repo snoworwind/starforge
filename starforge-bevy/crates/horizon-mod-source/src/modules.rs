@@ -77,9 +77,11 @@ pub fn walk_module_files(
         children(
             &module,
             &file.items,
-            &here,
-            &dir,
-            &here,
+            ModulePaths {
+                here: &here,
+                dir: &dir,
+                include_directory: &here,
+            },
             &cfg,
             every_build,
             include_tests,
@@ -91,14 +93,24 @@ pub fn walk_module_files(
     Ok(files)
 }
 
+/// Inline modules change the module search paths. Only include! keeps
+/// resolving relative to the physical source file.
+struct ModulePaths<'a> {
+    here: &'a Path,
+    dir: &'a Path,
+    include_directory: &'a Path,
+}
+
 /// Queues the module files `items` declare, looking inside inline modules too: a file module
 /// declared in `mod a { mod b; }` lives in `dir/a/b.rs`. A `#[path]` is relative to `here`.
 fn children(
     module: &str,
     items: &[Item],
-    here: &Path,
-    dir: &Path,
-    include_directory: &Path,
+    ModulePaths {
+        here,
+        dir,
+        include_directory,
+    }: ModulePaths<'_>,
     cfg: &[String],
     every_build: bool,
     include_tests: bool,
@@ -186,9 +198,11 @@ fn children(
             children(
                 &child,
                 inner,
-                &inner_dir,
-                &inner_dir,
-                include_directory,
+                ModulePaths {
+                    here: &inner_dir,
+                    dir: &inner_dir,
+                    include_directory,
+                },
                 &cfg,
                 every_build,
                 include_tests,

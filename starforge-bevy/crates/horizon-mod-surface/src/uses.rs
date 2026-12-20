@@ -520,12 +520,11 @@ impl std::error::Error for ScanError {}
 /// whether one holds a macro metavariable.
 type UseStatements<'t> = (Vec<(Vec<&'t str>, &'t str)>, Vec<bool>, bool);
 
+type CheckedTokens<'t> = (Vec<(Token<'t>, usize)>, Vec<usize>, UseStatements<'t>);
+
 /// A file's tokens, each with its line and its first byte, and its `use` statements; or why it
 /// cannot be judged before it is parsed.
-fn checked_tokens<'t>(
-    file: &str,
-    text: &'t str,
-) -> Result<(Vec<(Token<'t>, usize)>, Vec<usize>, UseStatements<'t>), ScanError> {
+fn checked_tokens<'t>(file: &str, text: &'t str) -> Result<CheckedTokens<'t>, ScanError> {
     let mut stream = scan::tokens(text);
     let (mut tokens, mut starts) = (Vec::new(), Vec::new());
     while let Some((token, line, start)) = stream.spanned() {
@@ -1275,8 +1274,8 @@ fn arguments(tokens: &Tokens<'_>, open: usize, close: usize) -> Vec<(usize, usiz
     let mut list = Vec::new();
     let mut depth = 0usize;
     let mut from = open + 1;
-    for at in open + 1..close {
-        match tokens[at].0 {
+    for (at, (token, _)) in tokens.iter().enumerate().take(close).skip(open + 1) {
+        match token {
             Token::Punct(b'(' | b'[' | b'{') => depth += 1,
             Token::Punct(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
             Token::Punct(b',') if depth == 0 => {

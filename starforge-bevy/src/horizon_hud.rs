@@ -63,7 +63,10 @@ impl ExosuitHudState {
         if let Some(parent) = Path::new(HUD_LAYOUT_PATH).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Err(err) = horizon_server_files::durable::write(std::path::Path::new(HUD_LAYOUT_PATH), out.as_bytes()) {
+        if let Err(err) = horizon_server_files::durable::write(
+            std::path::Path::new(HUD_LAYOUT_PATH),
+            out.as_bytes(),
+        ) {
             bevy::log::warn!("failed to save HUD layout {}: {err}", HUD_LAYOUT_PATH);
         }
     }
@@ -146,12 +149,48 @@ fn build_builtin_emote(name: &str) -> Option<Emote> {
             tracks: vec![Track {
                 target: Target::Bone(Bone::RightArm),
                 keys: vec![
-                    EmoteKey { t: 0.0, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0], scale: 1.0, ease: Ease::Smooth },
-                    EmoteKey { t: 8.0, offset: [0.0; 3], rotation: [-2.6, 0.0, -0.35], scale: 1.0, ease: Ease::Smooth },
-                    EmoteKey { t: 16.0, offset: [0.0; 3], rotation: [-2.6, 0.0, 0.35], scale: 1.0, ease: Ease::Smooth },
-                    EmoteKey { t: 24.0, offset: [0.0; 3], rotation: [-2.6, 0.0, -0.35], scale: 1.0, ease: Ease::Smooth },
-                    EmoteKey { t: 32.0, offset: [0.0; 3], rotation: [-2.6, 0.0, 0.25], scale: 1.0, ease: Ease::Smooth },
-                    EmoteKey { t: 40.0, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0], scale: 1.0, ease: Ease::Smooth },
+                    EmoteKey {
+                        t: 0.0,
+                        offset: [0.0; 3],
+                        rotation: [0.0, 0.0, 0.0],
+                        scale: 1.0,
+                        ease: Ease::Smooth,
+                    },
+                    EmoteKey {
+                        t: 8.0,
+                        offset: [0.0; 3],
+                        rotation: [-2.6, 0.0, -0.35],
+                        scale: 1.0,
+                        ease: Ease::Smooth,
+                    },
+                    EmoteKey {
+                        t: 16.0,
+                        offset: [0.0; 3],
+                        rotation: [-2.6, 0.0, 0.35],
+                        scale: 1.0,
+                        ease: Ease::Smooth,
+                    },
+                    EmoteKey {
+                        t: 24.0,
+                        offset: [0.0; 3],
+                        rotation: [-2.6, 0.0, -0.35],
+                        scale: 1.0,
+                        ease: Ease::Smooth,
+                    },
+                    EmoteKey {
+                        t: 32.0,
+                        offset: [0.0; 3],
+                        rotation: [-2.6, 0.0, 0.25],
+                        scale: 1.0,
+                        ease: Ease::Smooth,
+                    },
+                    EmoteKey {
+                        t: 40.0,
+                        offset: [0.0; 3],
+                        rotation: [0.0, 0.0, 0.0],
+                        scale: 1.0,
+                        ease: Ease::Smooth,
+                    },
                 ],
             }],
         }),
@@ -163,18 +202,60 @@ fn build_builtin_emote(name: &str) -> Option<Emote> {
                 Track {
                     target: Target::Bone(Bone::RightArm),
                     keys: vec![
-                        EmoteKey { t: 0.0, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0], scale: 1.0, ease: Ease::InOut },
-                        EmoteKey { t: 10.0, offset: [0.0; 3], rotation: [-2.2, 0.4, 0.3], scale: 1.0, ease: Ease::InOut },
-                        EmoteKey { t: 35.0, offset: [0.0; 3], rotation: [-2.2, 0.4, 0.3], scale: 1.0, ease: Ease::InOut },
-                        EmoteKey { t: 45.0, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0], scale: 1.0, ease: Ease::InOut },
+                        EmoteKey {
+                            t: 0.0,
+                            offset: [0.0; 3],
+                            rotation: [0.0, 0.0, 0.0],
+                            scale: 1.0,
+                            ease: Ease::InOut,
+                        },
+                        EmoteKey {
+                            t: 10.0,
+                            offset: [0.0; 3],
+                            rotation: [-2.2, 0.4, 0.3],
+                            scale: 1.0,
+                            ease: Ease::InOut,
+                        },
+                        EmoteKey {
+                            t: 35.0,
+                            offset: [0.0; 3],
+                            rotation: [-2.2, 0.4, 0.3],
+                            scale: 1.0,
+                            ease: Ease::InOut,
+                        },
+                        EmoteKey {
+                            t: 45.0,
+                            offset: [0.0; 3],
+                            rotation: [0.0, 0.0, 0.0],
+                            scale: 1.0,
+                            ease: Ease::InOut,
+                        },
                     ],
                 },
                 Track {
                     target: Target::Bone(Bone::Head),
                     keys: vec![
-                        EmoteKey { t: 0.0, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0], scale: 1.0, ease: Ease::Smooth },
-                        EmoteKey { t: 12.0, offset: [0.0; 3], rotation: [-0.08, 0.0, 0.0], scale: 1.0, ease: Ease::Smooth },
-                        EmoteKey { t: 45.0, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0], scale: 1.0, ease: Ease::Smooth },
+                        EmoteKey {
+                            t: 0.0,
+                            offset: [0.0; 3],
+                            rotation: [0.0, 0.0, 0.0],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
+                        EmoteKey {
+                            t: 12.0,
+                            offset: [0.0; 3],
+                            rotation: [-0.08, 0.0, 0.0],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
+                        EmoteKey {
+                            t: 45.0,
+                            offset: [0.0; 3],
+                            rotation: [0.0, 0.0, 0.0],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
                     ],
                 },
             ],
@@ -187,19 +268,67 @@ fn build_builtin_emote(name: &str) -> Option<Emote> {
                 Track {
                     target: Target::Bone(Bone::LeftArm),
                     keys: vec![
-                        EmoteKey { t: 0.0, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0], scale: 1.0, ease: Ease::Smooth },
-                        EmoteKey { t: 10.0, offset: [0.0; 3], rotation: [-2.8, 0.0, 0.25], scale: 1.0, ease: Ease::Smooth },
-                        EmoteKey { t: 28.0, offset: [0.0; 3], rotation: [-2.5, 0.0, 0.15], scale: 1.0, ease: Ease::Smooth },
-                        EmoteKey { t: 40.0, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0], scale: 1.0, ease: Ease::Smooth },
+                        EmoteKey {
+                            t: 0.0,
+                            offset: [0.0; 3],
+                            rotation: [0.0, 0.0, 0.0],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
+                        EmoteKey {
+                            t: 10.0,
+                            offset: [0.0; 3],
+                            rotation: [-2.8, 0.0, 0.25],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
+                        EmoteKey {
+                            t: 28.0,
+                            offset: [0.0; 3],
+                            rotation: [-2.5, 0.0, 0.15],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
+                        EmoteKey {
+                            t: 40.0,
+                            offset: [0.0; 3],
+                            rotation: [0.0, 0.0, 0.0],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
                     ],
                 },
                 Track {
                     target: Target::Bone(Bone::RightArm),
                     keys: vec![
-                        EmoteKey { t: 0.0, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0], scale: 1.0, ease: Ease::Smooth },
-                        EmoteKey { t: 10.0, offset: [0.0; 3], rotation: [-2.8, 0.0, -0.25], scale: 1.0, ease: Ease::Smooth },
-                        EmoteKey { t: 28.0, offset: [0.0; 3], rotation: [-2.5, 0.0, -0.15], scale: 1.0, ease: Ease::Smooth },
-                        EmoteKey { t: 40.0, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0], scale: 1.0, ease: Ease::Smooth },
+                        EmoteKey {
+                            t: 0.0,
+                            offset: [0.0; 3],
+                            rotation: [0.0, 0.0, 0.0],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
+                        EmoteKey {
+                            t: 10.0,
+                            offset: [0.0; 3],
+                            rotation: [-2.8, 0.0, -0.25],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
+                        EmoteKey {
+                            t: 28.0,
+                            offset: [0.0; 3],
+                            rotation: [-2.5, 0.0, -0.15],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
+                        EmoteKey {
+                            t: 40.0,
+                            offset: [0.0; 3],
+                            rotation: [0.0, 0.0, 0.0],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
                     ],
                 },
             ],
@@ -212,17 +341,53 @@ fn build_builtin_emote(name: &str) -> Option<Emote> {
                 Track {
                     target: Target::Bone(Bone::LeftArm),
                     keys: vec![
-                        EmoteKey { t: 0.0, offset: [0.0; 3], rotation: [-1.4, 0.0, 0.4], scale: 1.0, ease: Ease::Smooth },
-                        EmoteKey { t: 20.0, offset: [0.0; 3], rotation: [-2.2, 0.0, -0.2], scale: 1.0, ease: Ease::Smooth },
-                        EmoteKey { t: 40.0, offset: [0.0; 3], rotation: [-1.4, 0.0, 0.4], scale: 1.0, ease: Ease::Smooth },
+                        EmoteKey {
+                            t: 0.0,
+                            offset: [0.0; 3],
+                            rotation: [-1.4, 0.0, 0.4],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
+                        EmoteKey {
+                            t: 20.0,
+                            offset: [0.0; 3],
+                            rotation: [-2.2, 0.0, -0.2],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
+                        EmoteKey {
+                            t: 40.0,
+                            offset: [0.0; 3],
+                            rotation: [-1.4, 0.0, 0.4],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
                     ],
                 },
                 Track {
                     target: Target::Bone(Bone::RightArm),
                     keys: vec![
-                        EmoteKey { t: 0.0, offset: [0.0; 3], rotation: [-2.2, 0.0, 0.2], scale: 1.0, ease: Ease::Smooth },
-                        EmoteKey { t: 20.0, offset: [0.0; 3], rotation: [-1.4, 0.0, -0.4], scale: 1.0, ease: Ease::Smooth },
-                        EmoteKey { t: 40.0, offset: [0.0; 3], rotation: [-2.2, 0.0, 0.2], scale: 1.0, ease: Ease::Smooth },
+                        EmoteKey {
+                            t: 0.0,
+                            offset: [0.0; 3],
+                            rotation: [-2.2, 0.0, 0.2],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
+                        EmoteKey {
+                            t: 20.0,
+                            offset: [0.0; 3],
+                            rotation: [-1.4, 0.0, -0.4],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
+                        EmoteKey {
+                            t: 40.0,
+                            offset: [0.0; 3],
+                            rotation: [-2.2, 0.0, 0.2],
+                            scale: 1.0,
+                            ease: Ease::Smooth,
+                        },
                     ],
                 },
             ],
@@ -262,7 +427,9 @@ pub fn horizon_hud_tick_system(
         hud.clicks_rmb.press(now);
     }
     if let Ok(p) = players.single() {
-        hud.speed_tenths = hud.speed.sample(f64::from(p.pos.x), f64::from(p.pos.z), now);
+        hud.speed_tenths = hud
+            .speed
+            .sample(f64::from(p.pos.x), f64::from(p.pos.z), now);
     }
 
     // Advance active emote at 20 Hz ticks
@@ -284,14 +451,25 @@ pub fn horizon_hud_tick_system(
         let in_game = state
             .as_deref()
             .is_some_and(|s| *s.get() == crate::schedule::GameState::Playing);
-        let max_p = server_props.as_deref().map(|p| p.max_players()).unwrap_or(16);
+        let max_p = server_props
+            .as_deref()
+            .map(|p| p.max_players())
+            .unwrap_or(16);
         let (state_key, status) = if !in_game {
             ((false, 0, 0, 0, 0, 0), DiscordStatus::Menus)
         } else {
             let (play_tag, cur_p, cap_p, play) = match net.as_deref() {
                 Some(n) if n.connected && n.role == crate::network::ConnectionRole::Host => {
                     let cur = n.players.len().max(1);
-                    (2, cur, max_p, Play::Hosting { players: cur, max: max_p })
+                    (
+                        2,
+                        cur,
+                        max_p,
+                        Play::Hosting {
+                            players: cur,
+                            max: max_p,
+                        },
+                    )
                 }
                 Some(n) if n.connected => (1, 0, 0, Play::Multiplayer),
                 _ => (0, 0, 0, Play::Singleplayer),
@@ -376,10 +554,7 @@ pub fn exosuit_hud_render_system(
         let place = hud.layout.get(WidgetId::Coords);
         let (x, y) = from_fractions(place.at.unwrap_or((0.015, 0.02)), (220.0, 56.0), screen_sz);
         let dir = facing(p.yaw.to_degrees());
-        let biome = world
-            .as_deref()
-            .map(|w| w.biome().key)
-            .unwrap_or("orbit");
+        let biome = world.as_deref().map(|w| w.biome().key).unwrap_or("orbit");
         egui::Area::new(egui::Id::new("horizon_hud_coords"))
             .fixed_pos(egui::pos2(x, y))
             .interactable(false)
@@ -420,7 +595,11 @@ pub fn exosuit_hud_render_system(
                             "{fps} FPS ({:.1}ms) | Target {}%{}",
                             perf.last_frame_ms,
                             perf.current_scale_percent(),
-                            if input.gamepad_connected { " | PAD" } else { "" }
+                            if input.gamepad_connected {
+                                " | PAD"
+                            } else {
+                                ""
+                            }
                         ),
                     );
                     let emote_str = emotes
@@ -453,7 +632,11 @@ pub fn exosuit_hud_render_system(
                         let secs = eff.details.duration.max(0) as f32 / 20.0;
                         ui.colored_label(
                             rgb(tint_rgb, 255),
-                            format!("● {} Lv.{} ({secs:.1}s)", eff.label, eff.details.amplifier + 1),
+                            format!(
+                                "● {} Lv.{} ({secs:.1}s)",
+                                eff.label,
+                                eff.details.amplifier + 1
+                            ),
                         );
                     }
                 });
@@ -467,12 +650,17 @@ pub fn exosuit_hud_render_system(
         let box_w = kw * scale;
         let box_h = kh * scale;
         let place = hud.layout.get(WidgetId::Keys);
-        let (x, y) = from_fractions(place.at.unwrap_or((0.88, 0.76)), (box_w + 12.0, box_h + 12.0), screen_sz);
+        let (x, y) = from_fractions(
+            place.at.unwrap_or((0.88, 0.76)),
+            (box_w + 12.0, box_h + 12.0),
+            screen_sz,
+        );
         egui::Area::new(egui::Id::new("horizon_hud_keys"))
             .fixed_pos(egui::pos2(x, y))
             .interactable(false)
             .show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(box_w, box_h), egui::Sense::hover());
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(box_w, box_h), egui::Sense::hover());
                 let painter = ui.painter();
                 for k in HudKey::ALL {
                     let (kx, ky, w, h) = key_rect(k);
@@ -522,7 +710,7 @@ pub fn exosuit_emote_pose_system(
     cam_mode: Option<Res<crate::player::PlayerCameraMode>>,
     flight_mode: Option<Res<crate::space::FlightMode>>,
     npc_art: Option<Res<crate::char::NpcArt>>,
-    mut npc_materials: ResMut<Assets<StandardMaterial>>,
+    mut npc_meshes: ResMut<Assets<Mesh>>,
     players: Query<&crate::player::Player>,
     mut rigs: Query<(Entity, &crate::char::NpcRig, &mut Visibility), With<LocalEmoteTarget>>,
     mut transforms: Query<&mut Transform>,
@@ -539,7 +727,7 @@ pub fn exosuit_emote_pose_system(
             let parts = crate::char::spawn_humanoid(
                 &mut commands,
                 art,
-                &mut npc_materials,
+                &mut npc_meshes,
                 &player.appearance,
                 player.pos,
                 player.yaw + std::f32::consts::PI,

@@ -18,11 +18,13 @@ use std::{
 pub type Defaults = BTreeMap<String, Value>;
 static SHARED: Mutex<Vec<(PathBuf, Weak<ItemDefaults>)>> = Mutex::new(Vec::new());
 
+type LoadResult = Result<Arc<ItemDefaults>, (io::ErrorKind, String)>;
+
 /// A resource load already reading and applying hooks to `items.json` for a
 /// root. Several startup tables ask for defaults in parallel; without this
 /// gate they can all miss `SHARED` and rerun the native hook for every item.
 struct InFlight {
-    result: Mutex<Option<Result<Arc<ItemDefaults>, (io::ErrorKind, String)>>>,
+    result: Mutex<Option<LoadResult>>,
     ready: Condvar,
 }
 static IN_FLIGHT: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<InFlight>>>> =

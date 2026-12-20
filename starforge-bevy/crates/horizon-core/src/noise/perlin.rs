@@ -101,7 +101,7 @@ fn calibrate_perlin_volume() -> CpuWisdom {
                 isa,
             )
             .expect("calibration volume fits buffer");
-        noise.add_points_with_isa(&pt_xs, &pt_ys, &pt_zs, 0.25, 0.5, &mut pt_out, isa);
+        noise.add_points_with_isa([&pt_xs, &pt_ys, &pt_zs], 0.25, 0.5, &mut pt_out, isa);
         std::hint::black_box((buf[0], pt_out[0]));
     })
 }
@@ -183,7 +183,7 @@ impl PerlinNoise {
         let dx = (shifted_x - f64::from(cell_x)) as f32;
         let dy = (shifted_y - f64::from(cell_y)) as f32;
         let dz = (shifted_z - f64::from(cell_z)) as f32;
-        self.sample_fast(cell_x, cell_y, cell_z, dx, dy, dz, dy)
+        self.sample([cell_x, cell_y, cell_z], [dx, dy, dz], dy)
     }
 
     /// Scalar `get3(x, +0.0, z)` reusing the immutable Y=0 cell, fade, and
@@ -266,14 +266,10 @@ impl PerlinNoise {
     }
 
     #[inline]
-    fn sample_fast(
+    fn sample(
         &self,
-        cell_x: i32,
-        cell_y: i32,
-        cell_z: i32,
-        dx: f32,
-        dy: f32,
-        dz: f32,
+        [cell_x, cell_y, cell_z]: [i32; 3],
+        [dx, dy, dz]: [f32; 3],
         interpolation_y: f32,
     ) -> f32 {
         let cx = (cell_x & 255) as usize;
@@ -350,18 +346,6 @@ impl PerlinNoise {
                 ],
             )
         })
-    }
-
-    fn sample(&self, cell: [i32; 3], point: [f32; 3], interpolation_y: f32) -> f32 {
-        self.sample_fast(
-            cell[0],
-            cell[1],
-            cell[2],
-            point[0],
-            point[1],
-            point[2],
-            interpolation_y,
-        )
     }
 
     /// Returns the sampled value and adds its gradient into the supplied array.
@@ -815,9 +799,7 @@ impl PerlinNoise {
     /// across arbitrary shifted coordinates using `isa`, matching scalar `get3` bit-for-bit.
     pub(crate) fn add_points_with_isa(
         &self,
-        xs: &[f64],
-        ys: &[f64],
-        zs: &[f64],
+        [xs, ys, zs]: [&[f64]; 3],
         freq: f64,
         amplitude: f32,
         out: &mut [f32],
@@ -960,29 +942,43 @@ struct VolumeCtx<'a> {
     tabulate: bool,
 }
 
+/// Constants shared by all X/Z columns in a SIMD volume.
+struct VolumeKernel<S: Simd> {
+    s: S,
+    lut_y_grads: S::Lut16F32,
+    one: F32<S>,
+    amplitude: F32<S>,
+}
+
+impl<S: Simd> VolumeKernel<S> {
+    #[inline(always)]
+    fn new(s: S, amplitude: f32) -> Self {
+        Self {
+            s,
+            lut_y_grads: s.prepare_lut16_f32(&Y_GRADS_16),
+            one: F32::splat(s, 1.0),
+            amplitude: F32::splat(s, amplitude),
+        }
+    }
+}
+
 impl<'a> VolumeCtx<'a> {
     #[inline(always)]
     fn col_ctx<S: Simd>(
         &self,
-        s: S,
-        lut_y_grads: &'a S::Lut16F32,
-        v_one: F32<S>,
-        v_amp: F32<S>,
-        dx: f32,
-        fade_x: f32,
-        v_fade_x: F32<S>,
+        kernel: &'a VolumeKernel<S>,
+        [dx, dz]: [f32; 2],
+        [fade_x, fade_z]: [f32; 2],
+        [v_fade_x, v_fade_z]: [F32<S>; 2],
         cell_z: i32,
-        dz: f32,
-        fade_z: f32,
-        v_fade_z: F32<S>,
         terms: Option<&'a CornerTerms>,
     ) -> ColCtx<'a, S> {
         ColCtx {
-            s,
+            s: kernel.s,
             offsets: self.offsets,
             fades: self.fades,
             perm_grad: &self.noise.perm_grad,
-            lut_y_grads,
+            lut_y_grads: &kernel.lut_y_grads,
             terms,
             cell_z,
             dx,
@@ -991,8 +987,8 @@ impl<'a> VolumeCtx<'a> {
             fade_z,
             v_fade_x,
             v_fade_z,
-            v_one,
-            v_amp,
+            v_one: kernel.one,
+            v_amp: kernel.amplitude,
             amplitude: self.amplitude,
         }
     }
@@ -1333,8 +1329,8 @@ impl<'a, S: Simd> ColCtx<'a, S> {
             }
             let (xz_dots, y_gradients) = self.cell_dots(xy_perm_ref[y]);
             let end = (y + run).min(size_y);
-            for k in y..end {
-                self.add_scalar_sample(&mut column[k], k, &xz_dots, &y_gradients);
+            for (offset, sample) in column[y..end].iter_mut().enumerate() {
+                self.add_scalar_sample(sample, y + offset, &xz_dots, &y_gradients);
             }
             y = end;
         }
@@ -1381,9 +1377,7 @@ horizon_simd::kernel! {
     /// is set (`size_x * size_y <= STACK_XY_PERM`, < 4 KiB stack), all X columns' `(x, y)`
     /// permutation rows are precomputed once while streaming Z-outer, X-inner sequentially.
     fn add_volume_full<'a, S: Simd>(s: S, ctx: VolumeCtx<'a>, hoist_all_x: bool) {
-        let v_one = F32::splat(s, 1.0);
-        let v_amp = F32::splat(s, ctx.amplitude);
-        let lut_y_grads = s.prepare_lut16_f32(&Y_GRADS_16);
+        let kernel = VolumeKernel::new(s, ctx.amplitude);
         let perm = &ctx.noise.perm;
         let size_y = ctx.size_y;
 
@@ -1423,17 +1417,11 @@ horizon_simd::kernel! {
                 }
                 let terms = ctx.tabulate.then(|| CornerTerms::new(dx, dz));
                 let col = ctx.col_ctx(
-                    s,
-                    &lut_y_grads,
-                    v_one,
-                    v_amp,
-                    dx,
-                    fade_x,
-                    v_fade_x,
+                    &kernel,
+                    [dx, dz],
+                    [fade_x, fade_z],
+                    [v_fade_x, v_fade_z],
                     cell_z,
-                    dz,
-                    fade_z,
-                    v_fade_z,
                     terms.as_ref(),
                 );
                 let xy_ref: &[[u8; 4]] = if hoist_all_x {
@@ -1459,8 +1447,7 @@ fn try_masked_simd_window<S: Simd>(
     xy_perm_ref: &[[u8; 4]],
     cache: &mut CellCache,
     rem: &mut u64,
-    y: usize,
-    cell: i32,
+    (y, cell): (usize, i32),
 ) -> bool {
     let n = S::F32_LANES;
     if n < 4 || y + n > column.len() {
@@ -1526,8 +1513,7 @@ fn try_masked_four_tail<S: Simd>(
     xy_perm_ref: &[[u8; 4]],
     cache: &mut CellCache,
     rem: &mut u64,
-    y: usize,
-    cell: i32,
+    (y, cell): (usize, i32),
 ) -> bool {
     let n = S::F32_LANES;
     if n == 4 || y + 4 > column.len() {
@@ -1564,9 +1550,7 @@ horizon_simd::kernel! {
     /// bitmask tables on 4-lane ISAs, distinct-cell `CornerTerms` gating, and union-extended
     /// partial `xy_perm` fills so sparse columns never regress below scalar.
     fn add_volume_masked<'a, S: Simd>(s: S, ctx: VolumeCtx<'a>, needed: &'a [u64]) {
-        let v_one = F32::splat(s, 1.0);
-        let v_amp = F32::splat(s, ctx.amplitude);
-        let lut_y_grads = s.prepare_lut16_f32(&Y_GRADS_16);
+        let kernel = VolumeKernel::new(s, ctx.amplitude);
         let perm = &ctx.noise.perm;
         let valid_mask = if ctx.size_y == 64 {
             u64::MAX
@@ -1616,17 +1600,11 @@ horizon_simd::kernel! {
                     && needed_count.min(ctx.changes + 1) >= TABULATE_CHANGES)
                     .then(|| CornerTerms::new(dx, dz));
                 let col = ctx.col_ctx(
-                    s,
-                    &lut_y_grads,
-                    v_one,
-                    v_amp,
-                    dx,
-                    fade_x,
-                    v_fade_x,
+                    &kernel,
+                    [dx, dz],
+                    [fade_x, fade_z],
+                    [v_fade_x, v_fade_z],
                     cell_z,
-                    dz,
-                    fade_z,
-                    v_fade_z,
                     terms.as_ref(),
                 );
                 let col_start = (z * ctx.size_x + x) * ctx.size_y;
@@ -1643,8 +1621,7 @@ horizon_simd::kernel! {
                         xy_perm_ref,
                         &mut cache,
                         &mut rem,
-                        y,
-                        cell,
+                        (y, cell),
                     ) || try_masked_four_tail(
                         &col,
                         column,
@@ -1652,8 +1629,7 @@ horizon_simd::kernel! {
                         xy_perm_ref,
                         &mut cache,
                         &mut rem,
-                        y,
-                        cell,
+                        (y, cell),
                     ) {
                         continue;
                     }
@@ -1721,9 +1697,7 @@ fn dot_point_lut<S: Simd>(
     lut_gy: &S::Lut16F32,
     lut_gz: &S::Lut16F32,
     id: &[u8],
-    px: F32<S>,
-    py: F32<S>,
-    pz: F32<S>,
+    [px, py, pz]: [F32<S>; 3],
 ) -> F32<S> {
     (F32::lookup_lut16(s, lut_gx, id) * px + F32::lookup_lut16(s, lut_gy, id) * py)
         + F32::lookup_lut16(s, lut_gz, id) * pz
@@ -1990,14 +1964,14 @@ horizon_simd::kernel! {
                 let fy = smoothstep_v(s, dy);
                 let fz = smoothstep_v(s, dz);
                 let vals = [
-                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[0][k..k + n], dx, dy, dz),
-                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[1][k..k + n], dx1, dy, dz),
-                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[2][k..k + n], dx, dy1, dz),
-                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[3][k..k + n], dx1, dy1, dz),
-                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[4][k..k + n], dx, dy, dz1),
-                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[5][k..k + n], dx1, dy, dz1),
-                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[6][k..k + n], dx, dy1, dz1),
-                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[7][k..k + n], dx1, dy1, dz1),
+                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[0][k..k + n], [dx, dy, dz]),
+                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[1][k..k + n], [dx1, dy, dz]),
+                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[2][k..k + n], [dx, dy1, dz]),
+                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[3][k..k + n], [dx1, dy1, dz]),
+                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[4][k..k + n], [dx, dy, dz1]),
+                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[5][k..k + n], [dx1, dy, dz1]),
+                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[6][k..k + n], [dx, dy1, dz1]),
+                    dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[7][k..k + n], [dx1, dy1, dz1]),
                 ];
                 let res = lerp3_v(fx, fy, fz, vals);
                 if accumulate {
@@ -3308,7 +3282,7 @@ mod tests {
             }
             for isa in Isa::supported_list() {
                 let mut got_3d = initial.clone();
-                noise.add_points_with_isa(&xs, &ys, &zs, freq, 0.5, &mut got_3d, isa);
+                noise.add_points_with_isa([&xs, &ys, &zs], freq, 0.5, &mut got_3d, isa);
                 let mut got_y0 = initial.clone();
                 noise.add_points_y0_with_isa(&xs, &zs, freq, 0.5, &mut got_y0, isa);
                 for i in 0..len {

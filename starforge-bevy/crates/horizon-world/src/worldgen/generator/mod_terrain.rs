@@ -389,10 +389,12 @@ impl OverworldGenerator {
             seed,
             stem,
             stages.structures,
-            None,
-            Some(terrain),
-            coordinate_map,
-            Some(level),
+            StemOptions {
+                terrain: Some(terrain),
+                coordinate_map,
+                dimension: Some(level),
+                ..Default::default()
+            },
         )?
         .with_chunk_shaper(level, seed))
     }

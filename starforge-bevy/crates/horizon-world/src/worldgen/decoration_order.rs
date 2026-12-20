@@ -136,7 +136,7 @@ pub fn vanilla_order(center: (i32, i32), radius: i32) -> Vec<(i32, i32)> {
     // equal keys keep the x-outer, z-inner order a stable sort gives them,
     // through the position in the key rather than a stable sort. The hash is
     // read once per ticket, not once per comparison.
-    let mut tickets: Vec<((i32, Reverse<u64>, u32), (i32, i32))> = (-radius..=radius)
+    let mut tickets: Vec<_> = (-radius..=radius)
         .flat_map(|dx| (-radius..=radius).map(move |dz| (center.0 + dx, center.1 + dz)))
         .enumerate()
         .map(|(i, (x, z))| {

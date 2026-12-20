@@ -8,14 +8,14 @@
 //! Bevy's native `DistanceFog` respectively. Distant LOD and fallback meshes
 //! share a vertex extension so their planet curvature can follow continuously.
 
-use bevy::image::{ImageFilterMode, ImageSampler};
+use crate::art::{ChannelClass, pbr};
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin, StandardMaterial};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType, SpecializedMeshPipelineError};
 use bevy::shader::ShaderRef;
 
-#[derive(ShaderType, Clone, Copy, Debug, Default)]
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlanetCurveUniform {
     pub center_radius: Vec4,
     pub profile: Vec4,
@@ -80,73 +80,14 @@ impl TerrainMaterials {
         images: &mut Assets<Image>,
         atlas: &crate::textures::Atlas,
     ) -> Self {
-        let mut image = Image::new(
-            bevy::render::render_resource::Extent3d {
-                width: 256,
-                height: 256,
-                depth_or_array_layers: 1,
-            },
-            bevy::render::render_resource::TextureDimension::D2,
-            atlas.to_image(),
-            bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
-            bevy::asset::RenderAssetUsages::RENDER_WORLD,
-        );
-        let mut sampler = ImageSampler::default();
-        let d = sampler.get_or_init_descriptor();
-        d.mag_filter = ImageFilterMode::Nearest;
-        d.min_filter = ImageFilterMode::Nearest;
-        d.mipmap_filter = ImageFilterMode::Nearest;
-        image.sampler = sampler;
-        let atlas_image = images.add(image);
-
-        // B04: per-surface roughness/metallic. Occlusion stays 255 so the
-        // vertex AO remains the single AO source (R040).
-        let mut orm = Image::new(
-            bevy::render::render_resource::Extent3d {
-                width: 256,
-                height: 256,
-                depth_or_array_layers: 1,
-            },
-            bevy::render::render_resource::TextureDimension::D2,
-            crate::art::pbr::build_orm_atlas(atlas),
-            bevy::render::render_resource::TextureFormat::Rgba8Unorm,
-            bevy::asset::RenderAssetUsages::RENDER_WORLD,
-        );
-        let mut orm_sampler = ImageSampler::default();
-        let d = orm_sampler.get_or_init_descriptor();
-        d.mag_filter = ImageFilterMode::Nearest;
-        d.min_filter = ImageFilterMode::Nearest;
-        d.mipmap_filter = ImageFilterMode::Nearest;
-        orm.sampler = orm_sampler;
-        let orm_atlas = images.add(orm);
-
-        let mut normal = Image::new(
-            bevy::render::render_resource::Extent3d {
-                width: 256,
-                height: 256,
-                depth_or_array_layers: 1,
-            },
-            bevy::render::render_resource::TextureDimension::D2,
-            crate::art::pbr::build_normal_atlas(atlas),
-            bevy::render::render_resource::TextureFormat::Rgba8Unorm,
-            bevy::asset::RenderAssetUsages::RENDER_WORLD,
-        );
-        let mut normal_sampler = ImageSampler::default();
-        let d = normal_sampler.get_or_init_descriptor();
-        d.mag_filter = ImageFilterMode::Nearest;
-        d.min_filter = ImageFilterMode::Nearest;
-        d.mipmap_filter = ImageFilterMode::Nearest;
-        normal.sampler = normal_sampler;
-        let normal_atlas = images.add(normal);
-
-        let mut glow = crate::art::pbr::image_from_rgba(
-            256,
-            crate::art::pbr::build_emission_atlas(atlas),
-            false,
-        );
-        glow.sampler = ImageSampler::nearest();
-        let emission = images.add(glow);
-        let range = crate::art::pbr::EMISSION_RANGE;
+        let atlas_image = images.add(atlas.terrain_image(ChannelClass::Albedo, atlas.to_image()));
+        let orm_atlas =
+            images.add(atlas.terrain_image(ChannelClass::LinearData, pbr::build_orm_atlas(atlas)));
+        let normal_atlas =
+            images.add(atlas.terrain_image(ChannelClass::Normal, pbr::build_normal_atlas(atlas)));
+        let emission = images
+            .add(atlas.terrain_image(ChannelClass::LinearData, pbr::build_emission_atlas(atlas)));
+        let range = pbr::EMISSION_RANGE;
         let glow_scale = LinearRgba::rgb(range, range, range);
 
         let opaque_material = StandardMaterial {
@@ -194,8 +135,12 @@ impl TerrainMaterials {
             double_sided: true,
             cull_mode: None,
             alpha_mode: AlphaMode::Blend,
+            // Dielectric ripples share the normal atlas and tangent stream.
+            // The old blue metallic surface also turned volcanic pools dark.
+            normal_map_texture: Some(normal_atlas.clone()),
             perceptual_roughness: 0.18,
-            metallic: 0.12,
+            reflectance: 0.35,
+            metallic: 0.0,
             ..default()
         });
         let far = curved_materials.add(ExtendedMaterial {
@@ -247,9 +192,47 @@ fn sync_planet_curve_materials(
         profile: Vec4::new(frame.datum_y, frame.flat_radius, frame.full_radius, 0.0),
     };
     for handle in [&handles.far, &handles.lod] {
-        if let Some(mut material) = materials.get_mut(handle) {
+        // Assets::get_mut queues a GPU material re-upload. A still camera
+        // should not invalidate both curved materials every frame.
+        if materials
+            .get(handle)
+            .is_some_and(|m| m.extension.curve != uniform)
+            && let Some(mut material) = materials.get_mut(handle)
+        {
             material.extension.curve = uniform;
         }
+    }
+}
+
+/// Water and lava share a mesh bucket. Use the current planet's profile
+/// even after switching worlds with the same material handles.
+fn sync_liquid_material(
+    world: Option<Res<crate::world::World>>,
+    handles: Option<Res<TerrainMaterials>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let (Some(world), Some(handles)) = (world, handles) else {
+        return;
+    };
+    let molten = world.biome().lava;
+    let Some(liquid) = materials.get(&handles.water) else {
+        return;
+    };
+    if liquid.emissive_texture.is_some() == molten {
+        return;
+    }
+    let Some(mut liquid) = materials.get_mut(&handles.water) else {
+        return;
+    };
+    if molten {
+        // Emission follows the same ripples and stays visible underground.
+        liquid.emissive_texture = Some(handles.atlas_image.clone());
+        liquid.emissive = LinearRgba::rgb(3.8, 0.76, 0.08);
+        liquid.perceptual_roughness = 0.42;
+    } else {
+        liquid.emissive_texture = None;
+        liquid.emissive = LinearRgba::BLACK;
+        liquid.perceptual_roughness = 0.18;
     }
 }
 
@@ -359,9 +342,42 @@ impl Plugin for MaterialsPlugin {
             )
             .add_systems(
                 PostUpdate,
-                sync_planet_curve_materials
+                (sync_planet_curve_materials, sync_liquid_material)
                     .after(crate::planet_scale::update_visual_frame)
                     .before(bevy::transform::TransformSystems::Propagate),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn liquid_emission_changes_planets_without_allocating_new_maps() {
+        let mut app = App::new();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut images = Assets::<Image>::default();
+        let handles = TerrainMaterials::build(
+            &mut materials,
+            &mut Assets::default(),
+            &mut images,
+            &crate::textures::Atlas::build(),
+        );
+        let water = handles.water.clone();
+        let atlas = handles.atlas_image.clone();
+        app.insert_resource(handles)
+            .insert_resource(materials)
+            .add_systems(Update, sync_liquid_material);
+        for (key, molten) in [("ocean", false), ("volcanic", true), ("lush", false)] {
+            app.insert_resource(crate::world::World::new(7, key, 1));
+            app.update();
+            let assets = app.world().resource::<Assets<StandardMaterial>>();
+            let liquid = assets.get(&water).unwrap();
+            assert_eq!(liquid.emissive_texture.as_ref(), molten.then_some(&atlas));
+            assert_eq!(liquid.emissive.red > 0.0, molten);
+            assert_eq!(liquid.metallic, 0.0);
+            assert!(liquid.normal_map_texture.is_some());
+        }
     }
 }

@@ -54,8 +54,11 @@ fn structure_biome_checks_read_the_region_at_their_own_quart() {
             generator_json,
             &settings,
             true,
-            Some((-64, 384)),
-            Some(&layout),
+            PipelineOptions {
+                level: Some((-64, 384)),
+                regions: Some(&layout),
+                ..Default::default()
+            },
         )
         .expect("pipeline"),
     );

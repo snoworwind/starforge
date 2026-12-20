@@ -39,7 +39,7 @@ use starforge_commands::Dispatcher;
 use starforge_cull::ViewFrustum;
 use starforge_dynres::{DynamicResolution, Pace};
 use starforge_input::{
-    ClickQueue, HeldActions, HotbarQueue, InputSource, MouseLook, QuickAction, QueueLimits,
+    ClickQueue, HeldActions, HotbarQueue, InputSource, MouseLook, QueueLimits, QuickAction,
     RadialMenu, ScrollWheelHandler,
 };
 use starforge_net_limits::{Limiter, Rates};
@@ -171,7 +171,10 @@ impl HorizonPerfState {
             .write(Field::Start(Start {
                 side: Side::Client as i32,
                 started_unix_ms: now_secs * 1000,
-                build: Some(horizon_perf_format::v1::Build { version: env!("CARGO_PKG_VERSION").to_string(), ..Default::default() }),
+                build: Some(horizon_perf_format::v1::Build {
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    ..Default::default()
+                }),
                 ..Start::default()
             }))
             .map_err(|e| e.to_string())?;
@@ -192,7 +195,6 @@ impl HorizonPerfState {
                 side: Side::Client as i32,
                 t: self.elapsed_secs,
                 name: mark_label,
-                ..Mark::default()
             }))
             .map_err(|e| e.to_string())?;
         writer
@@ -994,7 +996,10 @@ impl Default for HorizonCommandBus {
             |ctx, _| {
                 ctx.toggle_scoreboard = true;
                 let next = !ctx.scoreboard_visible;
-                Ok(format!("scoreboard_sidebar={}", if next { "on" } else { "off" }))
+                Ok(format!(
+                    "scoreboard_sidebar={}",
+                    if next { "on" } else { "off" }
+                ))
             },
         );
         dispatcher.register(
@@ -1033,7 +1038,9 @@ impl Default for HorizonCommandBus {
                 let raw = args.read_rest().trim();
                 if !raw.is_empty() {
                     let Ok(dz) = raw.parse::<f32>() else {
-                        return Ok("invalid deadzone float (usage: /gamepad [0.05..0.90])".to_string());
+                        return Ok(
+                            "invalid deadzone float (usage: /gamepad [0.05..0.90])".to_string()
+                        );
                     };
                     if !dz.is_finite()
                         || !(0.05..=horizon_client_input::gamepad::DEADZONE_MAX).contains(&dz)
@@ -1064,7 +1071,10 @@ impl Default for HorizonCommandBus {
             |ctx, _| {
                 ctx.toggle_sprint_mode = true;
                 let next = !ctx.sprint_toggle_mode;
-                Ok(format!("toggle_sprint_mode={}", if next { "on" } else { "off" }))
+                Ok(format!(
+                    "toggle_sprint_mode={}",
+                    if next { "on" } else { "off" }
+                ))
             },
         );
         dispatcher.register(
@@ -1109,7 +1119,11 @@ impl Default for HorizonCommandBus {
             "[tag]",
             "verify SHA256SUMS & Ed25519 signature using horizon-release-sign",
             false,
-            |_ctx, args| Ok(crate::horizon_security::verify_release_checksums(args.read_rest())),
+            |_ctx, args| {
+                Ok(crate::horizon_security::verify_release_checksums(
+                    args.read_rest(),
+                ))
+            },
         );
         Self { dispatcher }
     }
@@ -1147,8 +1161,8 @@ fn horizon_input_sync_system(
     mut prev_gp_sprint: Local<bool>,
 ) {
     input.gamepad_jump_pressed = false;
-    let locked = ui.as_deref().is_some_and(|u| u.locked())
-        || console.as_deref().is_some_and(|c| c.open);
+    let locked =
+        ui.as_deref().is_some_and(|u| u.locked()) || console.as_deref().is_some_and(|c| c.open);
     if locked {
         input.held.clear();
         input.radial.cancel();
@@ -1165,11 +1179,31 @@ fn horizon_input_sync_system(
     let set = |held: &mut HeldActions<PlayerAction>, act: PlayerAction, pressed: bool| {
         held.set(act, InputSource::Keyboard, pressed);
     };
-    set(&mut input.held, PlayerAction::MoveForward, keys.pressed(KeyCode::KeyW));
-    set(&mut input.held, PlayerAction::MoveBack, keys.pressed(KeyCode::KeyS));
-    set(&mut input.held, PlayerAction::MoveLeft, keys.pressed(KeyCode::KeyA));
-    set(&mut input.held, PlayerAction::MoveRight, keys.pressed(KeyCode::KeyD));
-    set(&mut input.held, PlayerAction::Jump, keys.pressed(KeyCode::Space));
+    set(
+        &mut input.held,
+        PlayerAction::MoveForward,
+        keys.pressed(KeyCode::KeyW),
+    );
+    set(
+        &mut input.held,
+        PlayerAction::MoveBack,
+        keys.pressed(KeyCode::KeyS),
+    );
+    set(
+        &mut input.held,
+        PlayerAction::MoveLeft,
+        keys.pressed(KeyCode::KeyA),
+    );
+    set(
+        &mut input.held,
+        PlayerAction::MoveRight,
+        keys.pressed(KeyCode::KeyD),
+    );
+    set(
+        &mut input.held,
+        PlayerAction::Jump,
+        keys.pressed(KeyCode::Space),
+    );
     let shift_pressed = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     set(&mut input.held, PlayerAction::Sprint, shift_pressed);
     let toggle_mode = input.sprint_toggle_mode;
@@ -1180,43 +1214,56 @@ fn horizon_input_sync_system(
             toggle_mode,
         );
         let _ = input.sprint_key.consume_click();
-    } else if keys.just_released(KeyCode::ShiftLeft) || keys.just_released(KeyCode::ShiftRight) {
-        if !shift_pressed {
-            input.sprint_key.key(
-                horizon_client_input::keymapping::KeyAction::Release,
-                false,
-                toggle_mode,
-            );
-        }
+    } else if (keys.just_released(KeyCode::ShiftLeft) || keys.just_released(KeyCode::ShiftRight))
+        && !shift_pressed
+    {
+        input.sprint_key.key(
+            horizon_client_input::keymapping::KeyAction::Release,
+            false,
+            toggle_mode,
+        );
     }
     set(
         &mut input.held,
         PlayerAction::Sneak,
         keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight),
     );
-    input
-        .held
-        .set(PlayerAction::PrimaryMine, InputSource::Mouse, mouse.pressed(MouseButton::Left));
-    input
-        .held
-        .set(PlayerAction::SecondaryPlace, InputSource::Mouse, mouse.pressed(MouseButton::Right));
+    input.held.set(
+        PlayerAction::PrimaryMine,
+        InputSource::Mouse,
+        mouse.pressed(MouseButton::Left),
+    );
+    input.held.set(
+        PlayerAction::SecondaryPlace,
+        InputSource::Mouse,
+        mouse.pressed(MouseButton::Right),
+    );
 
     // Standard PC Gamepad sync via `horizon-client-input::gamepad::PadState` (backend-free, zero DualSense)
     if let Some(gp) = gamepads.iter().next() {
         use horizon_client_input::gamepad::{Button as PadBtn, PadState};
         input.gamepad_connected = true;
-        let dz = input.gamepad_deadzone.clamp(0.05, horizon_client_input::gamepad::DEADZONE_MAX);
-        let finite_clamp = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { 0.0 };
+        let dz = input
+            .gamepad_deadzone
+            .clamp(0.05, horizon_client_input::gamepad::DEADZONE_MAX);
+        let finite_clamp =
+            |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { 0.0 };
         let lx = finite_clamp(gp.get(GamepadAxis::LeftStickX).unwrap_or(0.0), -1.0, 1.0);
         let ly = finite_clamp(gp.get(GamepadAxis::LeftStickY).unwrap_or(0.0), -1.0, 1.0);
         let rx = finite_clamp(gp.get(GamepadAxis::RightStickX).unwrap_or(0.0), -1.0, 1.0);
         let ry = finite_clamp(gp.get(GamepadAxis::RightStickY).unwrap_or(0.0), -1.0, 1.0);
         let lt = finite_clamp(gp.get(GamepadButton::LeftTrigger2).unwrap_or(0.0), 0.0, 1.0);
-        let rt = finite_clamp(gp.get(GamepadButton::RightTrigger2).unwrap_or(0.0), 0.0, 1.0);
-        let mut pad = PadState::default();
-        pad.left = [lx, ly];
-        pad.right = [rx, ry];
-        pad.triggers = [lt, rt];
+        let rt = finite_clamp(
+            gp.get(GamepadButton::RightTrigger2).unwrap_or(0.0),
+            0.0,
+            1.0,
+        );
+        let mut pad = PadState {
+            left: [lx, ly],
+            right: [rx, ry],
+            triggers: [lt, rt],
+            ..default()
+        };
         pad.set(PadBtn::South, gp.pressed(GamepadButton::South));
         pad.set(PadBtn::East, gp.pressed(GamepadButton::East));
         pad.set(PadBtn::LeftStick, gp.pressed(GamepadButton::LeftThumb));
@@ -1224,10 +1271,18 @@ fn horizon_input_sync_system(
         pad.set(PadBtn::RightTrigger, rt > 0.35);
         input.pad_state = pad;
 
-        input.held.set(PlayerAction::MoveForward, InputSource::Gamepad, ly > dz);
-        input.held.set(PlayerAction::MoveBack, InputSource::Gamepad, ly < -dz);
-        input.held.set(PlayerAction::MoveLeft, InputSource::Gamepad, lx < -dz);
-        input.held.set(PlayerAction::MoveRight, InputSource::Gamepad, lx > dz);
+        input
+            .held
+            .set(PlayerAction::MoveForward, InputSource::Gamepad, ly > dz);
+        input
+            .held
+            .set(PlayerAction::MoveBack, InputSource::Gamepad, ly < -dz);
+        input
+            .held
+            .set(PlayerAction::MoveLeft, InputSource::Gamepad, lx < -dz);
+        input
+            .held
+            .set(PlayerAction::MoveRight, InputSource::Gamepad, lx > dz);
         let gp_jump = gp.pressed(GamepadButton::South);
         let gp_sprint = gp.pressed(GamepadButton::LeftThumb);
         let gp_lt = lt > 0.35;
@@ -1255,11 +1310,23 @@ fn horizon_input_sync_system(
         *prev_gp_sprint = gp_sprint;
         *prev_gp_lt = gp_lt;
 
-        input.held.set(PlayerAction::Jump, InputSource::Gamepad, gp_jump);
-        input.held.set(PlayerAction::Sprint, InputSource::Gamepad, gp_sprint);
-        input.held.set(PlayerAction::Sneak, InputSource::Gamepad, gp.pressed(GamepadButton::East));
-        input.held.set(PlayerAction::PrimaryMine, InputSource::Gamepad, rt > 0.35);
-        input.held.set(PlayerAction::SecondaryPlace, InputSource::Gamepad, gp_lt);
+        input
+            .held
+            .set(PlayerAction::Jump, InputSource::Gamepad, gp_jump);
+        input
+            .held
+            .set(PlayerAction::Sprint, InputSource::Gamepad, gp_sprint);
+        input.held.set(
+            PlayerAction::Sneak,
+            InputSource::Gamepad,
+            gp.pressed(GamepadButton::East),
+        );
+        input
+            .held
+            .set(PlayerAction::PrimaryMine, InputSource::Gamepad, rt > 0.35);
+        input
+            .held
+            .set(PlayerAction::SecondaryPlace, InputSource::Gamepad, gp_lt);
     } else if input.gamepad_connected {
         input.gamepad_connected = false;
         *prev_gp_jump = false;
@@ -1318,10 +1385,10 @@ fn horizon_input_sync_system(
         if d.length_squared() > 0.0 {
             input.radial.feed_motion(d.x, d.y, now);
         }
-        if mouse.just_released(MouseButton::Middle) || !mouse.pressed(MouseButton::Middle) {
-            if let Some(act) = input.radial.commit(now) {
-                input.pending_radial_action = Some(act);
-            }
+        if (mouse.just_released(MouseButton::Middle) || !mouse.pressed(MouseButton::Middle))
+            && let Some(act) = input.radial.commit(now)
+        {
+            input.pending_radial_action = Some(act);
         }
     }
 }
@@ -1344,7 +1411,7 @@ fn horizon_perf_tick_system(
     if dt > Duration::ZERO {
         perf.record_frame(dt.as_secs_f32());
         // Periodic WAL flush every ~600 active frames
-        if perf.total_frames > 0 && perf.total_frames % 600 == 0 {
+        if perf.total_frames > 0 && perf.total_frames.is_multiple_of(600) {
             crate::inventory::flush_provenance(Flush::Periodic);
         }
     }
@@ -1368,17 +1435,25 @@ fn horizon_perf_tick_system(
     }
 
     // Exosuit AI Voice Narrator critical suit alerts (rate-limited every 25s)
-    if narrator.enabled {
-        if let Ok(p) = players.single() {
-            let now = perf.elapsed_secs;
-            if !p.dead && p.stats.hp > 0.0 && p.stats.hp < p.stat_max("hp") * 0.35 && now - narrator.last_hp_alert_at > 25.0 {
-                narrator.last_hp_alert_at = now;
-                narrator.announce("Warning: exosuit integrity critical");
-            }
-            if !p.dead && p.stats.o2 > 0.0 && p.stats.o2 < 20.0 && now - narrator.last_o2_alert_at > 25.0 {
-                narrator.last_o2_alert_at = now;
-                narrator.announce("Warning: oxygen reserves low");
-            }
+    if narrator.enabled
+        && let Ok(p) = players.single()
+    {
+        let now = perf.elapsed_secs;
+        if !p.dead
+            && p.stats.hp > 0.0
+            && p.stats.hp < p.stat_max("hp") * 0.35
+            && now - narrator.last_hp_alert_at > 25.0
+        {
+            narrator.last_hp_alert_at = now;
+            narrator.announce("Warning: exosuit integrity critical");
+        }
+        if !p.dead
+            && p.stats.o2 > 0.0
+            && p.stats.o2 < 20.0
+            && now - narrator.last_o2_alert_at > 25.0
+        {
+            narrator.last_o2_alert_at = now;
+            narrator.announce("Warning: oxygen reserves low");
         }
     }
 
@@ -1520,22 +1595,21 @@ fn polytone_fluid_fog_system(
         }
         if mode.as_deref().is_none_or(|m| m.ground_scene())
             && matches!(biome.key, "alien" | "void" | "crystal")
+            && let (Some(rgb), Some(cc)) = (optifine.colors.sky_end, clear_color.as_deref_mut())
         {
-            if let (Some(rgb), Some(cc)) = (optifine.colors.sky_end, clear_color.as_deref_mut()) {
-                let target = Color::srgb(
-                    ((rgb >> 16) & 0xFF) as f32 / 255.0,
-                    ((rgb >> 8) & 0xFF) as f32 / 255.0,
-                    (rgb & 0xFF) as f32 / 255.0,
-                )
-                .to_srgba();
-                let cur = cc.0.to_srgba();
-                // Blend 35% OptiFine sky_end tint onto daynight ClearColor so night & altitude fade stay intact
-                cc.0 = Color::srgb(
-                    cur.red * 0.65 + target.red * 0.35,
-                    cur.green * 0.65 + target.green * 0.35,
-                    cur.blue * 0.65 + target.blue * 0.35,
-                );
-            }
+            let target = Color::srgb(
+                ((rgb >> 16) & 0xFF) as f32 / 255.0,
+                ((rgb >> 8) & 0xFF) as f32 / 255.0,
+                (rgb & 0xFF) as f32 / 255.0,
+            )
+            .to_srgba();
+            let cur = cc.0.to_srgba();
+            // Blend 35% OptiFine sky_end tint onto daynight ClearColor so night & altitude fade stay intact
+            cc.0 = Color::srgb(
+                cur.red * 0.65 + target.red * 0.35,
+                cur.green * 0.65 + target.green * 0.35,
+                cur.blue * 0.65 + target.blue * 0.35,
+            );
         }
         return;
     }
@@ -1637,15 +1711,26 @@ fn horizon_console_ui_system(
         let wedge = std::f32::consts::TAU / (QuickAction::ALL.len() as f32);
         for (idx, action) in QuickAction::ALL.iter().enumerate() {
             let angle = (idx as f32) * wedge;
-            let pos = center + egui::vec2(angle.sin() * (radius * 0.72), -angle.cos() * (radius * 0.72));
+            let pos = center
+                + egui::vec2(
+                    angle.sin() * (radius * 0.72),
+                    -angle.cos() * (radius * 0.72),
+                );
             let selected = input.radial.selected == Some(idx);
-            let pill_col = if selected { accent } else { egui::Color32::from_black_alpha(120) };
+            let pill_col = if selected {
+                accent
+            } else {
+                egui::Color32::from_black_alpha(120)
+            };
             let rect = egui::Rect::from_center_size(pos, egui::vec2(84.0, 26.0));
             painter.rect_filled(rect, 6.0, pill_col);
             painter.rect_stroke(
                 rect,
                 6.0,
-                egui::Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { text_col } else { border }),
+                egui::Stroke::new(
+                    if selected { 2.0 } else { 1.0 },
+                    if selected { text_col } else { border },
+                ),
                 egui::StrokeKind::Inside,
             );
             painter.text(
@@ -1672,7 +1757,13 @@ fn horizon_console_ui_system(
         crate::inventory::provenance_stats();
     let (async_gen, async_mesh, in_flight) = chunk_tasks
         .as_deref()
-        .map(|q| (q.completed_async_gen, q.completed_async_mesh, q.in_flight_total()))
+        .map(|q| {
+            (
+                q.completed_async_gen,
+                q.completed_async_mesh,
+                q.in_flight_total(),
+            )
+        })
         .unwrap_or((0, 0, 0));
 
     egui::Window::new("Horizon Engine Telemetry & Console [F8]")
@@ -1961,9 +2052,11 @@ impl Plugin for HorizonBridgePlugin {
         let wal_active = crate::inventory::init_provenance_wal();
         horizon_hooks::engine::seal();
         let profile = HorizonSystemProfile::default();
-        let mut guards = HorizonRuntimeGuards::default();
-        guards.hooks_sealed = true;
-        guards.wal_active = wal_active;
+        let guards = HorizonRuntimeGuards {
+            hooks_sealed: true,
+            wal_active,
+            ..default()
+        };
         info!(
             "Horizon Bridge (PC Wave 8) initialized: SIMD={} ({}x f32), CPUs={} (JobPool={}), power={} (limited={}), WAL={}",
             profile.simd_name,
@@ -2020,7 +2113,8 @@ impl Plugin for HorizonBridgePlugin {
                     crate::horizon_rpg::exosuit_attributes_tick_system
                         .before(crate::schedule::GameSet::GroundPlayer),
                     crate::horizon_hud::horizon_hud_tick_system,
-                    crate::horizon_hud::exosuit_emote_pose_system.after(crate::schedule::GameSet::CommonNpc),
+                    crate::horizon_hud::exosuit_emote_pose_system
+                        .after(crate::schedule::GameSet::CommonNpc),
                 )
                     .run_if(in_state(crate::schedule::GameState::Playing)),
             )

@@ -1305,11 +1305,11 @@ impl MusicEngine {
 
         let mut left = 0.0;
         let mut right = 0.0;
-        for index in 0..2 {
-            if !self.layers[index].active {
+        for layer in &mut self.layers {
+            if !layer.active {
                 continue;
             }
-            let (l, r) = self.layers[index].process(dt, intensity);
+            let (l, r) = layer.process(dt, intensity);
             left += l;
             right += r;
         }

@@ -1,19 +1,9 @@
 //! Original voxel humanoids with a small articulated rig and role-specific gear.
 
 use crate::save::Appearance;
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-
-/// The retired third-party models remain in the package as licensed reserves.
-pub const RESERVED_NPC_MODELS: [&str; 8] = [
-    "models/npc/adventurer_barbarian.glb",
-    "models/npc/adventurer_knight.glb",
-    "models/npc/adventurer_mage.glb",
-    "models/npc/adventurer_rogue.glb",
-    "models/npc/adventurer_rogue_hooded.glb",
-    "models/npc/alien.glb",
-    "models/npc/astronaut_a.glb",
-    "models/npc/astronaut_b.glb",
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NpcRole {
@@ -54,24 +44,21 @@ impl NpcRole {
             Self::Traveler => Color::srgb_u8(0x55, 0xb5, 0xe8),
         }
     }
-
-    fn work_gesture(self) -> f32 {
-        match self {
-            Self::Miner | Self::Engineer => 0.12,
-            Self::Botanist | Self::Cartographer => 0.07,
-            Self::Settler | Self::Traveler => 0.0,
-        }
-    }
 }
 
 #[derive(Resource)]
 pub struct NpcArt {
-    cube: Handle<Mesh>,
+    fabric: Handle<StandardMaterial>,
 }
 
-fn setup_npc_art(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>) {
+fn setup_npc_art(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
     commands.insert_resource(NpcArt {
-        cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
+        fabric: materials.add(StandardMaterial {
+            perceptual_roughness: 0.74,
+            metallic: 0.055,
+            reflectance: 0.21,
+            ..default()
+        }),
     });
 }
 
@@ -84,6 +71,10 @@ pub struct HumanoidParts {
     pub arm_r: Entity,
     pub leg_l: Entity,
     pub leg_r: Entity,
+    elbows: [Entity; 2],
+    knees: [Entity; 2],
+    boots: [Entity; 2],
+    eyes: Entity,
 }
 
 #[derive(Component)]
@@ -94,10 +85,17 @@ pub struct NpcRig {
     arm_r: Entity,
     leg_l: Entity,
     leg_r: Entity,
+    elbows: [Entity; 2],
+    knees: [Entity; 2],
+    boots: [Entity; 2],
+    eyes: Entity,
     role: NpcRole,
     phase: f32,
-    last_position: Vec3,
-    gait: f32,
+    motion: Motion,
+    gaze: Vec2,
+    feet_at_rest: bool,
+    wave_time: f32,
+    near: bool,
 }
 
 impl NpcRig {
@@ -116,15 +114,15 @@ impl NpcRig {
 
 #[derive(Clone)]
 struct Palette {
-    skin: Handle<StandardMaterial>,
-    hair: Handle<StandardMaterial>,
-    coat: Handle<StandardMaterial>,
-    trim: Handle<StandardMaterial>,
-    pants: Handle<StandardMaterial>,
-    boots: Handle<StandardMaterial>,
-    dark: Handle<StandardMaterial>,
-    eye: Handle<StandardMaterial>,
-    role: Handle<StandardMaterial>,
+    skin: Color,
+    hair: Color,
+    coat: Color,
+    trim: Color,
+    pants: Color,
+    boots: Color,
+    dark: Color,
+    eye: Color,
+    role: Color,
 }
 
 fn parse_color(hex: &str, fallback: [u8; 3]) -> Color {
@@ -138,54 +136,42 @@ fn parse_color(hex: &str, fallback: [u8; 3]) -> Color {
     Color::srgb_u8(r, g, b)
 }
 
-fn solid_material(
-    materials: &mut Assets<StandardMaterial>,
-    color: Color,
-) -> Handle<StandardMaterial> {
-    materials.add(StandardMaterial {
-        base_color: color,
-        perceptual_roughness: 1.0,
-        metallic: 0.0,
-        reflectance: 0.08,
-        ..default()
-    })
-}
-
-fn make_palette(
-    materials: &mut Assets<StandardMaterial>,
-    appearance: &Appearance,
-    role: NpcRole,
-) -> Palette {
+fn make_palette(appearance: &Appearance, role: NpcRole) -> Palette {
     Palette {
-        skin: solid_material(materials, parse_color(&appearance.skin, [216, 174, 133])),
-        hair: solid_material(materials, parse_color(&appearance.hair, [67, 48, 35])),
-        coat: solid_material(materials, parse_color(&appearance.suit, [68, 90, 108])),
-        trim: solid_material(materials, parse_color(&appearance.trim, [53, 176, 190])),
-        pants: solid_material(materials, parse_color(&appearance.pants, [48, 58, 66])),
-        boots: solid_material(materials, parse_color(&appearance.boots, [35, 36, 37])),
-        dark: solid_material(materials, Color::srgb_u8(35, 41, 45)),
-        eye: solid_material(materials, Color::srgb_u8(27, 33, 38)),
-        role: solid_material(materials, role.emblem()),
+        skin: parse_color(&appearance.skin, [216, 174, 133]),
+        hair: parse_color(&appearance.hair, [67, 48, 35]),
+        coat: parse_color(&appearance.suit, [68, 90, 108]),
+        trim: parse_color(&appearance.trim, [53, 176, 190]),
+        pants: parse_color(&appearance.pants, [48, 58, 66]),
+        boots: parse_color(&appearance.boots, [35, 36, 37]),
+        dark: Color::srgb_u8(35, 41, 45),
+        eye: Color::srgb_u8(27, 33, 38),
+        role: role.emblem(),
     }
 }
 
-fn box_part(
-    commands: &mut Commands,
-    art: &NpcArt,
-    parent: Entity,
-    material: &Handle<StandardMaterial>,
-    center: Vec3,
-    size: Vec3,
-) -> Entity {
-    commands
-        .spawn((
-            Mesh3d(art.cube.clone()),
-            MeshMaterial3d(material.clone()),
-            Transform::from_translation(center).with_scale(size),
-            ChildOf(parent),
-            crate::InGame,
-        ))
-        .id()
+/// Assemble all clothing and equipment on the same joint into one indexed
+/// surface. The palette lives in vertex colours, so every avatar can share
+/// one material while retaining the colours selected in the character editor.
+#[derive(Default)]
+struct JointMesh {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    colours: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+}
+
+impl JointMesh {
+    fn finish(self) -> Mesh {
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::RENDER_WORLD,
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colours)
+        .with_inserted_indices(Indices::U32(self.indices))
+    }
 }
 
 fn joint(commands: &mut Commands, parent: Entity, position: Vec3) -> Entity {
@@ -199,454 +185,74 @@ fn joint(commands: &mut Commands, parent: Entity, position: Vec3) -> Entity {
         .id()
 }
 
-fn make_head(
-    commands: &mut Commands,
-    art: &NpcArt,
-    head: Entity,
-    palette: &Palette,
-    appearance: &Appearance,
-    role: NpcRole,
-) {
-    box_part(
-        commands,
-        art,
-        head,
-        &palette.skin,
-        Vec3::ZERO,
-        Vec3::new(0.5, 0.5, 0.48),
-    );
-    // Pixel eyes and a small, readable nose give the face a distinct silhouette.
-    for x in [-0.115, 0.115] {
-        box_part(
-            commands,
-            art,
-            head,
-            &palette.eye,
-            Vec3::new(x, 0.035, 0.251),
-            Vec3::new(0.065, 0.075, 0.025),
-        );
-        box_part(
-            commands,
-            art,
-            head,
-            &palette.hair,
-            Vec3::new(x, 0.115, 0.25),
-            Vec3::new(0.09, 0.04, 0.028),
-        );
-    }
-    box_part(
-        commands,
-        art,
-        head,
-        &palette.skin,
-        Vec3::new(0.0, -0.075, 0.31),
-        Vec3::new(0.13, 0.18, 0.16),
-    );
-
-    if appearance.helmet {
-        box_part(
-            commands,
-            art,
-            head,
-            &palette.coat,
-            Vec3::new(0.0, 0.285, -0.005),
-            Vec3::new(0.54, 0.13, 0.53),
-        );
-        box_part(
-            commands,
-            art,
-            head,
-            &palette.trim,
-            Vec3::new(0.0, 0.22, 0.24),
-            Vec3::new(0.43, 0.075, 0.055),
-        );
-    } else {
-        let hair = appearance.hair_style.as_str();
-        box_part(
-            commands,
-            art,
-            head,
-            &palette.hair,
-            Vec3::new(0.0, 0.255, -0.015),
-            Vec3::new(0.54, 0.12, 0.5),
-        );
-        match hair {
-            "long" => {
-                for x in [-0.23, 0.23] {
-                    box_part(
-                        commands,
-                        art,
-                        head,
-                        &palette.hair,
-                        Vec3::new(x, -0.07, -0.11),
-                        Vec3::new(0.09, 0.38, 0.3),
-                    );
-                }
-            }
-            "pony" | "bun" => {
-                box_part(
-                    commands,
-                    art,
-                    head,
-                    &palette.hair,
-                    Vec3::new(0.0, 0.18, -0.3),
-                    Vec3::new(0.18, 0.18, 0.18),
-                );
-                if hair == "pony" {
-                    box_part(
-                        commands,
-                        art,
-                        head,
-                        &palette.hair,
-                        Vec3::new(0.13, 0.02, -0.38),
-                        Vec3::new(0.11, 0.28, 0.12),
-                    );
-                }
-            }
-            "mohawk" => {
-                box_part(
-                    commands,
-                    art,
-                    head,
-                    &palette.hair,
-                    Vec3::new(0.0, 0.34, 0.015),
-                    Vec3::new(0.14, 0.16, 0.34),
-                );
-            }
-            _ => {}
-        }
-    }
-
-    // Different head gear makes role silhouettes legible before the player gets close.
-    match role {
-        NpcRole::Miner => {
-            box_part(
-                commands,
-                art,
-                head,
-                &palette.role,
-                Vec3::new(0.0, 0.29, 0.28),
-                Vec3::new(0.13, 0.1, 0.07),
-            );
-        }
-        NpcRole::Engineer => {
-            for x in [-0.27, 0.27] {
-                box_part(
-                    commands,
-                    art,
-                    head,
-                    &palette.dark,
-                    Vec3::new(x, 0.0, 0.0),
-                    Vec3::new(0.07, 0.18, 0.19),
-                );
-            }
-        }
-        NpcRole::Botanist => {
-            box_part(
-                commands,
-                art,
-                head,
-                &palette.role,
-                Vec3::new(-0.2, 0.31, -0.02),
-                Vec3::new(0.2, 0.11, 0.18),
-            );
-            box_part(
-                commands,
-                art,
-                head,
-                &palette.trim,
-                Vec3::new(-0.27, 0.4, -0.02),
-                Vec3::new(0.12, 0.1, 0.12),
-            );
-        }
-        NpcRole::Cartographer => {
-            box_part(
-                commands,
-                art,
-                head,
-                &palette.role,
-                Vec3::new(0.0, 0.31, 0.0),
-                Vec3::new(0.61, 0.1, 0.55),
-            );
-            box_part(
-                commands,
-                art,
-                head,
-                &palette.dark,
-                Vec3::new(0.0, 0.05, 0.264),
-                Vec3::new(0.39, 0.045, 0.035),
-            );
-        }
-        NpcRole::Settler | NpcRole::Traveler => {}
-    }
+fn enamel(rgb: u32) -> Color {
+    Color::srgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
-fn add_tool(commands: &mut Commands, art: &NpcArt, hand: Entity, palette: &Palette, role: NpcRole) {
-    match role {
-        NpcRole::Miner => {
-            box_part(
-                commands,
-                art,
-                hand,
-                &palette.dark,
-                Vec3::new(0.0, -0.27, 0.08),
-                Vec3::new(0.075, 0.55, 0.075),
-            );
-            box_part(
-                commands,
-                art,
-                hand,
-                &palette.role,
-                Vec3::new(0.0, -0.55, 0.08),
-                Vec3::new(0.36, 0.11, 0.12),
-            );
-        }
-        NpcRole::Engineer => {
-            box_part(
-                commands,
-                art,
-                hand,
-                &palette.dark,
-                Vec3::new(0.0, -0.22, 0.08),
-                Vec3::new(0.075, 0.42, 0.075),
-            );
-            box_part(
-                commands,
-                art,
-                hand,
-                &palette.role,
-                Vec3::new(0.0, -0.42, 0.08),
-                Vec3::new(0.25, 0.1, 0.1),
-            );
-        }
-        NpcRole::Botanist => {
-            box_part(
-                commands,
-                art,
-                hand,
-                &palette.dark,
-                Vec3::new(0.0, -0.2, 0.08),
-                Vec3::new(0.22, 0.24, 0.2),
-            );
-            box_part(
-                commands,
-                art,
-                hand,
-                &palette.role,
-                Vec3::new(0.0, -0.06, 0.08),
-                Vec3::new(0.12, 0.22, 0.12),
-            );
-            box_part(
-                commands,
-                art,
-                hand,
-                &palette.trim,
-                Vec3::new(0.12, 0.03, 0.08),
-                Vec3::new(0.12, 0.1, 0.09),
-            );
-        }
-        NpcRole::Cartographer => {
-            box_part(
-                commands,
-                art,
-                hand,
-                &palette.role,
-                Vec3::new(0.0, -0.2, 0.12),
-                Vec3::new(0.3, 0.25, 0.035),
-            );
-            box_part(
-                commands,
-                art,
-                hand,
-                &palette.trim,
-                Vec3::new(0.0, -0.2, 0.145),
-                Vec3::new(0.18, 0.035, 0.012),
-            );
-        }
-        NpcRole::Settler | NpcRole::Traveler => {
-            box_part(
-                commands,
-                art,
-                hand,
-                &palette.role,
-                Vec3::new(0.0, -0.19, 0.1),
-                Vec3::new(0.16, 0.22, 0.15),
-            );
-        }
-    }
-}
+mod head;
+mod limbs;
+mod torso;
+mod voxel;
+use voxel::Vox;
 
 fn build_body(
     commands: &mut Commands,
     art: &NpcArt,
     root: Entity,
-    materials: &mut Assets<StandardMaterial>,
+    meshes: &mut Assets<Mesh>,
     appearance: &Appearance,
     role: NpcRole,
 ) -> HumanoidParts {
-    let palette = make_palette(materials, appearance, role);
+    let palette = make_palette(appearance, role);
     let torso = joint(commands, root, Vec3::new(0.0, 1.02, 0.0));
-    let head = joint(commands, root, Vec3::new(0.0, 1.51, 0.0));
-    let arm_l = joint(commands, torso, Vec3::new(-0.37, 0.27, 0.0));
-    let arm_r = joint(commands, torso, Vec3::new(0.37, 0.27, 0.0));
-    let leg_l = joint(commands, root, Vec3::new(-0.16, 0.82, 0.0));
-    let leg_r = joint(commands, root, Vec3::new(0.16, 0.82, 0.0));
+    let head = joint(commands, root, Vec3::new(0.0, 1.554, 0.0));
+    let arm_l = joint(commands, torso, Vec3::new(-0.35, 0.27, 0.0));
+    let arm_r = joint(commands, torso, Vec3::new(0.35, 0.27, 0.0));
+    let leg_l = joint(commands, root, Vec3::new(-0.15, 0.82, 0.0));
+    let leg_r = joint(commands, root, Vec3::new(0.15, 0.82, 0.0));
 
-    // Layered tunic, collar, apron, belt, pockets, shoulder plates and a pack.
-    box_part(
-        commands,
-        art,
-        torso,
-        &palette.coat,
-        Vec3::new(0.0, 0.02, 0.0),
-        Vec3::new(0.59, 0.68, 0.39),
-    );
-    box_part(
-        commands,
-        art,
-        torso,
-        &palette.trim,
-        Vec3::new(0.0, 0.36, 0.02),
-        Vec3::new(0.39, 0.12, 0.41),
-    );
-    box_part(
-        commands,
-        art,
-        torso,
-        &palette.pants,
-        Vec3::new(0.0, -0.29, 0.0),
-        Vec3::new(0.62, 0.12, 0.4),
-    );
-    box_part(
-        commands,
-        art,
-        torso,
-        &palette.role,
-        Vec3::new(0.0, -0.1, 0.204),
-        Vec3::new(0.33, 0.35, 0.035),
-    );
-    box_part(
-        commands,
-        art,
-        torso,
-        &palette.trim,
-        Vec3::new(0.0, 0.19, 0.211),
-        Vec3::new(0.1, 0.26, 0.026),
-    );
-    for x in [-0.2, 0.2] {
-        box_part(
-            commands,
-            art,
-            torso,
-            &palette.role,
-            Vec3::new(x, 0.34, 0.0),
-            Vec3::new(0.22, 0.16, 0.43),
-        );
+    let elbows = [arm_l, arm_r].map(|a| joint(commands, a, Vec3::NEG_Y * 0.30));
+    let knees = [leg_l, leg_r].map(|l| joint(commands, l, Vec3::NEG_Y * BONE));
+    let boots = knees.map(|k| joint(commands, k, Vec3::NEG_Y * BONE));
+    let eyes = joint(commands, head, Vec3::new(0., 0.025, 0.225));
+    let mut eye_mesh = JointMesh::default();
+    let mut torso_mesh = JointMesh::default();
+    let mut head_mesh = JointMesh::default();
+    torso::model(&mut torso_mesh, &palette, role);
+    let limbs::Limbs {
+        sleeve,
+        thigh,
+        shin,
+        boot,
+        arms,
+    } = limbs::outfit(&palette, role);
+    head::model(&mut head_mesh, &mut eye_mesh, &palette, appearance, role);
+    let [left_arm, right_arm] = arms;
+    for (joints, surface) in [
+        ([arm_l, arm_r], sleeve),
+        ([leg_l, leg_r], thigh),
+        (knees, shin),
+        (boots, boot),
+    ] {
+        let mesh = meshes.add(surface.finish());
+        for bone in joints {
+            commands
+                .entity(bone)
+                .insert((Mesh3d(mesh.clone()), MeshMaterial3d(art.fabric.clone())));
+        }
     }
-    box_part(
-        commands,
-        art,
-        torso,
-        &palette.dark,
-        Vec3::new(0.0, 0.0, -0.245),
-        Vec3::new(0.36, 0.4, 0.16),
-    );
-    box_part(
-        commands,
-        art,
-        torso,
-        &palette.trim,
-        Vec3::new(0.0, -0.17, -0.34),
-        Vec3::new(0.38, 0.09, 0.05),
-    );
-    box_part(
-        commands,
-        art,
-        torso,
-        &palette.role,
-        Vec3::new(0.21, -0.11, 0.23),
-        Vec3::new(0.18, 0.2, 0.07),
-    );
-    box_part(
-        commands,
-        art,
-        torso,
-        &palette.dark,
-        Vec3::new(0.0, -0.28, 0.23),
-        Vec3::new(0.12, 0.12, 0.065),
-    );
-
-    for arm in [arm_l, arm_r] {
-        box_part(
-            commands,
-            art,
-            arm,
-            &palette.coat,
-            Vec3::new(0.0, -0.15, 0.0),
-            Vec3::new(0.2, 0.34, 0.22),
-        );
-        box_part(
-            commands,
-            art,
-            arm,
-            &palette.trim,
-            Vec3::new(0.0, -0.32, 0.0),
-            Vec3::new(0.205, 0.08, 0.225),
-        );
-        box_part(
-            commands,
-            art,
-            arm,
-            &palette.coat,
-            Vec3::new(0.0, -0.43, 0.0),
-            Vec3::new(0.17, 0.2, 0.18),
-        );
-        box_part(
-            commands,
-            art,
-            arm,
-            &palette.skin,
-            Vec3::new(0.0, -0.57, 0.035),
-            Vec3::new(0.16, 0.16, 0.17),
-        );
+    for (bone, mesh) in [
+        (head, head_mesh),
+        (torso, torso_mesh),
+        (eyes, eye_mesh),
+        (elbows[0], left_arm),
+        (elbows[1], right_arm),
+    ] {
+        commands.entity(bone).insert((
+            Mesh3d(meshes.add(mesh.finish())),
+            MeshMaterial3d(art.fabric.clone()),
+        ));
     }
-    for leg in [leg_l, leg_r] {
-        box_part(
-            commands,
-            art,
-            leg,
-            &palette.pants,
-            Vec3::new(0.0, -0.21, 0.0),
-            Vec3::new(0.22, 0.42, 0.25),
-        );
-        box_part(
-            commands,
-            art,
-            leg,
-            &palette.pants,
-            Vec3::new(0.0, -0.52, 0.0),
-            Vec3::new(0.2, 0.26, 0.22),
-        );
-        box_part(
-            commands,
-            art,
-            leg,
-            &palette.boots,
-            Vec3::new(0.0, -0.75, 0.055),
-            Vec3::new(0.27, 0.17, 0.34),
-        );
-        box_part(
-            commands,
-            art,
-            leg,
-            &palette.role,
-            Vec3::new(0.0, -0.62, 0.116),
-            Vec3::new(0.205, 0.055, 0.025),
-        );
-    }
-
-    make_head(commands, art, head, &palette, appearance, role);
-    add_tool(commands, art, arm_r, &palette, role);
 
     HumanoidParts {
         root,
@@ -656,13 +262,17 @@ fn build_body(
         arm_r,
         leg_l,
         leg_r,
+        eyes,
+        elbows,
+        knees,
+        boots,
     }
 }
 
 pub fn spawn_humanoid(
     commands: &mut Commands,
     art: &NpcArt,
-    materials: &mut Assets<StandardMaterial>,
+    meshes: &mut Assets<Mesh>,
     appearance: &Appearance,
     pos: Vec3,
     yaw: f32,
@@ -678,7 +288,7 @@ pub fn spawn_humanoid(
             crate::InGame,
         ))
         .id();
-    let parts = build_body(commands, art, root, materials, appearance, role);
+    let parts = build_body(commands, art, root, meshes, appearance, role);
     commands.entity(root).insert(NpcRig {
         head: parts.head,
         torso: parts.torso,
@@ -688,8 +298,15 @@ pub fn spawn_humanoid(
         leg_r: parts.leg_r,
         role,
         phase,
-        last_position: pos,
-        gait: 0.0,
+        elbows: parts.elbows,
+        knees: parts.knees,
+        boots: parts.boots,
+        eyes: parts.eyes,
+        motion: Motion::new(pos),
+        gaze: Vec2::ZERO,
+        feet_at_rest: false,
+        wave_time: 2.0,
+        near: false,
     });
     parts
 }
@@ -697,61 +314,341 @@ pub fn spawn_humanoid(
 pub fn spawn_villager(
     commands: &mut Commands,
     art: &NpcArt,
-    materials: &mut Assets<StandardMaterial>,
+    meshes: &mut Assets<Mesh>,
     appearance: &Appearance,
     pos: Vec3,
     yaw: f32,
     village_seed: u32,
 ) -> HumanoidParts {
-    spawn_humanoid(
+    let parts = spawn_humanoid(
         commands,
         art,
-        materials,
+        meshes,
         appearance,
         pos,
         yaw,
         NpcRole::from_seed(village_seed),
-    )
+    );
+    commands.entity(parts.root).insert(VillageResident);
+    parts
+}
+
+#[derive(Component)]
+pub(crate) struct VillageResident;
+
+const BONE: f32 = 0.3825;
+const SOLE: f32 = 0.085;
+
+struct Motion {
+    last: Vec3,
+    travel: Vec3,
+    cycle: f32,
+    gait: f32,
+    run: f32,
+    airborne: f32,
+    landing: f32,
+    was_airborne: bool,
+}
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+impl Motion {
+    fn new(pos: Vec3) -> Self {
+        Self {
+            last: pos,
+            travel: Vec3::Z,
+            cycle: 0.,
+            gait: 0.,
+            run: 0.,
+            airborne: 0.,
+            landing: 0.,
+            was_airborne: false,
+        }
+    }
+
+    fn advance(&mut self, pos: Vec3, orientation: Quat, dt: f32, airborne: Option<bool>) {
+        let d = pos - self.last;
+        if !d.is_finite() || d.length_squared() > 9.0 {
+            *self = Self::new(pos);
+            return;
+        }
+        self.last = pos;
+        let flight = airborne.unwrap_or(d.y.abs() > dt * 2.3);
+        if !flight && self.was_airborne {
+            self.landing = self.airborne * 0.086;
+        }
+        self.was_airborne = flight;
+        self.airborne += (f32::from(flight) - self.airborne) * (1. - (-dt * 16.).exp());
+        self.landing *= (-dt * 11.).exp();
+        let flat = Vec3::new(d.x, 0., d.z);
+        let distance = flat.length();
+        let speed = distance / dt.max(0.0001);
+        let walk = smooth(speed / 1.05) * (1. - self.airborne);
+        self.gait += (walk - self.gait) * (1. - (-dt * 13.).exp());
+        self.run += (smooth((speed - 2.4) / 3.2) - self.run) * (1. - (-dt * 7.).exp());
+        if distance > 0.0001 && !flight {
+            let dir = orientation.inverse() * (flat / distance);
+            self.travel = self.travel.lerp(
+                dir,
+                if self.gait < 0.12 {
+                    1.
+                } else {
+                    1. - (-dt * 18.).exp()
+                },
+            );
+            self.cycle = (self.cycle + distance / self.stride()).fract();
+        }
+    }
+
+    fn stride(&self) -> f32 {
+        1.1 + 0.56 * self.run
+    }
+
+    fn hip(&self) -> f32 {
+        let compression = (self.cycle * std::f32::consts::TAU).cos().powi(2);
+        0.82 - self.gait * (0.018 + compression * 0.05) - self.landing
+    }
+
+    /// The planted foot moves back by the exact distance covered by the root.
+    /// Swing starts and ends at that same velocity (cubic Hermite return).
+    fn target(&self, side: usize) -> (Vec3, f32) {
+        let phase = (self.cycle + side as f32 * 0.5).fract();
+        let support = 0.52 - 0.16 * self.run;
+        let swing = ((phase - support) / (1.0 - support)).clamp(0., 1.);
+        let along = (support * 0.5 - phase + smooth(swing)) * self.stride();
+        let lift = (swing * std::f32::consts::PI).sin().powi(2);
+        let foot = self.travel * (along * self.gait)
+            + Vec3::Y * (SOLE + lift * self.gait * (0.13 + 0.085 * self.run));
+        let air = if side == 0 {
+            Vec3::new(0., 0.286, 0.12)
+        } else {
+            Vec3::new(0., 0.183, -0.147)
+        };
+        let pitch = (0.47 - swing * 0.65) * lift * self.gait + self.airborne * 0.26;
+        (foot.lerp(air, self.airborne), pitch)
+    }
+}
+
+/// Analytic two-bone solve in root space. The knee points forward even on
+/// strafes. Counter-rotate the ankle to keep both soles level in support.
+fn leg_pose(hip: f32, target: Vec3, pitch: f32) -> [Quat; 3] {
+    let line = (target - Vec3::Y * hip).clamp_length_max(BONE * 2.);
+    let axis = line.normalize_or(Vec3::NEG_Y);
+    let forward = (Vec3::Z - axis * axis.z).normalize_or(Vec3::X);
+    let knee = line * 0.5 + forward * (BONE * BONE - line.length_squared() * 0.25).max(0.).sqrt();
+    let thigh = Quat::from_rotation_arc(Vec3::NEG_Y, knee.normalize_or(Vec3::NEG_Y));
+    let shin = Quat::from_rotation_arc(Vec3::NEG_Y, (line - knee).normalize_or(Vec3::NEG_Y));
+    [
+        thigh,
+        thigh.inverse() * shin,
+        shin.inverse() * Quat::from_rotation_x(pitch),
+    ]
+}
+
+/// Torso lean, head pitch and relative shoulder/elbow bends in radians.
+#[derive(Default, Debug, PartialEq)]
+struct Gesture {
+    lean: f32,
+    nod: f32,
+    shoulder: [f32; 2],
+    bend: [f32; 2],
+    roll: [f32; 2],
+}
+
+fn job_pose(role: NpcRole, t: f32, weight: f32) -> Gesture {
+    let beat = t.rem_euclid(6.5);
+    let w = weight * smooth(beat / 0.85) * smooth((3.6 - beat) / 0.9);
+    let pulse = (beat * 6.4).sin() * w;
+    let mut pose = Gesture::default();
+    match role {
+        NpcRole::Settler => {
+            // Cradle a parcel and shift it higher.
+            pose.shoulder = [-0.12 * w, -0.22 * w];
+            pose.bend = [0.8 * w, 1.18 * w + 0.08 * pulse];
+            pose.nod = 0.19 * w;
+            pose.roll = [0.16 * w, -0.14 * w];
+        }
+        NpcRole::Miner => {
+            // Test the hammer's balance in two low arcs.
+            pose.bend[1] = 0.68 * w + 0.36 * pulse;
+            pose.shoulder[1] = -0.22 * w + 0.14 * pulse;
+            pose.lean = 0.12 * w;
+            pose.nod = 0.18 * w;
+        }
+        NpcRole::Engineer => {
+            // Reach for the comms set with the free hand.
+            pose.shoulder[0] = -0.47 * w;
+            pose.bend = [2.18 * w + 0.07 * pulse, 0.39 * w];
+            pose.roll[0] = 0.18 * w;
+            pose.nod = 0.13 * w + 0.05 * pulse;
+        }
+        NpcRole::Botanist => {
+            // Tilt and check the specimen.
+            pose.lean = 0.16 * w;
+            pose.nod = 0.31 * w;
+            pose.shoulder[1] = -0.54 * w;
+            pose.bend[1] = 0.76 * w + 0.09 * pulse;
+            pose.roll[1] = -0.13 * w + 0.06 * pulse;
+        }
+        NpcRole::Cartographer => {
+            // Raise the chart, then sight the horizon.
+            pose.bend = [0.69 * w, 1.36 * w];
+            pose.shoulder[1] = -0.69 * w;
+            pose.roll = [0.18 * w, -0.19 * w];
+            pose.nod = (0.42 - 0.54 * smooth((beat - 1.8) * 2.)) * w;
+        }
+        NpcRole::Traveler => {}
+    }
+    pose
+}
+
+fn greeting(t: f32) -> f32 {
+    smooth(t / 0.37) * smooth((1.86 - t) / 0.43)
 }
 
 pub fn npc_animation_system(
     time: Res<Time>,
-    mut rigs: Query<(&mut NpcRig, &Transform)>,
+    player: Query<&crate::player::Player>,
+    mut rigs: Query<(
+        &mut NpcRig,
+        &mut Transform,
+        &Visibility,
+        Has<VillageResident>,
+        Has<crate::horizon_hud::LocalEmoteTarget>,
+    )>,
     mut bones: Query<&mut Transform, Without<NpcRig>>,
 ) {
-    let dt = time.delta_secs().clamp(0.0, 0.1);
-    if dt <= 0.0 {
+    let dt = time.delta_secs().clamp(0., 0.1);
+    if dt <= 0. {
         return;
     }
-    for (mut rig, root) in &mut rigs {
-        let speed = root.translation.distance(rig.last_position) / dt;
-        rig.last_position = root.translation;
-        let target_gait = (speed / 2.4).clamp(0.0, 1.0);
-        rig.gait += (target_gait - rig.gait) * (dt * 8.0).min(1.0);
-        rig.phase += dt * (1.15 + rig.gait * 5.2);
-        let breathe = (rig.phase * 1.7).sin();
-        let swing = (rig.phase * 1.35).sin() * 0.55 * rig.gait;
-        let gesture = (rig.phase * 2.1).sin() * rig.role.work_gesture() * (1.0 - rig.gait);
-
-        if let Ok(mut head) = bones.get_mut(rig.head) {
-            head.translation.y = 1.51 + breathe * 0.012;
-            head.rotation = Quat::from_rotation_y((rig.phase * 0.37).sin() * 0.12);
+    let player = player.single().ok().filter(|p| !p.dead);
+    for (mut rig, mut root, visibility, resident, local) in &mut rigs {
+        if *visibility == Visibility::Hidden {
+            rig.motion.last = root.translation;
+            continue;
         }
+        let now = time.elapsed_secs() + rig.phase;
+        let t = now * 1.76;
+        let mut gaze = Vec2::new((now * 0.63).sin() * 0.13, (t * 0.44).sin() * 0.043);
+        let mut attention = 0.;
+        if resident && let Some(p) = player {
+            let offset = p.eye() - root.translation - Vec3::Y * 1.577;
+            let distance = offset.length();
+            if distance < 10.0 && distance > 0.12 {
+                let relative = root.rotation.inverse() * offset;
+                let yaw = relative.x.atan2(relative.z);
+                // Turn only the resident's facing, never the interaction point.
+                if distance < 7.5 && yaw.abs() > 0.35 {
+                    root.rotate_y((yaw - yaw.signum() * 0.35).clamp(-dt * 2.8, dt * 2.8));
+                }
+                attention = smooth((10.0 - distance) / 3.5);
+                let pitch = -relative.y.atan2(relative.xz().length());
+                gaze = gaze.lerp(
+                    Vec2::new(yaw.clamp(-0.87, 0.87), pitch.clamp(-0.47, 0.45)),
+                    attention,
+                );
+                if !rig.near && distance < 5.7 && yaw.abs() < 0.84 {
+                    rig.wave_time = 0.;
+                    rig.near = true;
+                }
+            }
+            if distance > 8.0 {
+                rig.near = false;
+            }
+        } else if local && let Some(p) = player {
+            gaze = Vec2::new(0., (-p.pitch).clamp(-0.56, 0.52));
+        }
+        rig.wave_time = (rig.wave_time + dt).min(2.0);
+        let wave = greeting(rig.wave_time);
+        let air = if local {
+            player.map(|p| !p.on_ground && !p.in_liquid)
+        } else {
+            None
+        };
+        rig.motion.advance(root.translation, root.rotation, dt, air);
+        // Most village residents stand still. After settling the last stride,
+        // preserve both planted legs and skip six transform writes per frame.
+        let at_rest = rig.motion.gait + rig.motion.airborne + rig.motion.landing < 0.0001;
+        let solve_legs = !at_rest || !rig.feet_at_rest;
+        rig.feet_at_rest = at_rest;
+        let motion = &rig.motion;
+        let hip = motion.hip();
+        let gait = motion.gait;
+        let stride = (motion.cycle * std::f32::consts::TAU).cos() * gait;
+        let airborne = motion.airborne;
+        let work = job_pose(
+            rig.role,
+            now,
+            (1.0 - gait) * (1.0 - attention) * (1.0 - wave),
+        );
+        let sway = stride * 0.079;
+        let leaning = work.lean + gait * (0.08 + motion.run * 0.09) + motion.landing;
+        let breath = t.sin() * (1.0 - gait) * 0.009;
+        let chest = Quat::from_euler(
+            EulerRot::YXZ,
+            sway,
+            leaning,
+            (t * 0.5).sin() * 0.012 + stride * 0.029,
+        );
+        let torso_pos = Vec3::new(stride * 0.018, hip + 0.20 + breath, 0.);
         if let Ok(mut torso) = bones.get_mut(rig.torso) {
-            torso.translation.y = 1.02 + breathe * 0.008;
-            torso.rotation = Quat::from_rotation_z((rig.phase * 0.8).sin() * 0.025);
+            torso.translation = torso_pos;
+            torso.rotation = chest;
         }
-        if let Ok(mut arm) = bones.get_mut(rig.arm_l) {
-            arm.rotation = Quat::from_rotation_x(swing + gesture * 0.35);
+        for i in 0..2 {
+            let sign = if i == 0 { -1.0 } else { 1.0 };
+            if solve_legs {
+                let (foot, pitch) = motion.target(i);
+                let angles = leg_pose(hip, foot, pitch);
+                let thigh = [rig.leg_l, rig.leg_r][i];
+                for (j, bone) in [thigh, rig.knees[i], rig.boots[i]].into_iter().enumerate() {
+                    if let Ok(mut tf) = bones.get_mut(bone) {
+                        if j == 0 {
+                            tf.translation.y = hip;
+                        }
+                        tf.rotation = angles[j];
+                    }
+                }
+            }
+            let lift = if i == 0 { wave } else { 0. };
+            let shoulder = -sign * stride * 0.57 + work.shoulder[i] - lift * 0.35;
+            let roll = sign * (0.09 + airborne * 0.39 + lift * 1.08) + work.roll[i];
+            if let Ok(mut arm) = bones.get_mut([rig.arm_l, rig.arm_r][i]) {
+                arm.rotation = Quat::from_euler(EulerRot::ZXY, roll, shoulder, 0.);
+            }
+            let flex = 0.17 + work.bend[i] + lift * 0.21 + gait * 0.43 + airborne * 0.37;
+            if let Ok(mut elbow) = bones.get_mut(rig.elbows[i]) {
+                elbow.rotation =
+                    Quat::from_rotation_z(lift * (-1.78 + (rig.wave_time * 12.).sin() * 0.51))
+                        * Quat::from_rotation_x(-flex);
+            }
         }
-        if let Ok(mut arm) = bones.get_mut(rig.arm_r) {
-            arm.rotation = Quat::from_rotation_x(-swing - gesture);
+        let study = match rig.role {
+            NpcRole::Engineer => -0.4,
+            NpcRole::Cartographer => 0.65,
+            NpcRole::Botanist => 0.79,
+            _ => 0.31,
+        };
+        let goal = gaze
+            + Vec2::new(
+                -sway * 0.47 + work.nod * study,
+                work.nod + wave * (now * 7.).sin() * 0.065,
+            );
+        let look = rig.gaze.lerp(goal, 1. - (-dt * 9.).exp());
+        rig.gaze = look;
+        if let Ok(mut head) = bones.get_mut(rig.head) {
+            head.translation = torso_pos + chest * (Vec3::Y * 0.534);
+            head.rotation = Quat::from_euler(EulerRot::YXZ, look.x, look.y, -wave * 0.09);
         }
-        if let Ok(mut leg) = bones.get_mut(rig.leg_l) {
-            leg.rotation = Quat::from_rotation_x(-swing * 0.8);
-        }
-        if let Ok(mut leg) = bones.get_mut(rig.leg_r) {
-            leg.rotation = Quat::from_rotation_x(swing * 0.8);
+        if let Ok(mut eyes) = bones.get_mut(rig.eyes) {
+            let blink = (now.rem_euclid(3.5 + rig.phase * 0.16) - 0.125).abs();
+            eyes.scale.y = 0.065 + 0.935 * smooth(blink / 0.092);
+            eyes.translation.x = (gaze.x - look.x).clamp(-0.6, 0.6) * 0.026;
+            eyes.translation.y = 0.025 - (goal.y - look.y).clamp(-0.4, 0.4) * 0.015;
         }
     }
 }
@@ -766,5 +663,225 @@ impl Plugin for CharPlugin {
                 .in_set(crate::schedule::GameSet::CommonNpc)
                 .run_if(in_state(crate::schedule::GameState::Playing)),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faces_keep_both_eyes_clear_of_hair_and_equipment() {
+        for role in NpcRole::SHOWCASE.into_iter().chain([NpcRole::Traveler]) {
+            for style in ["none", "short", "long", "pony", "mohawk", "bun"] {
+                for helmet in [false, true] {
+                    let mut a = Appearance::random(if helmet { 683 } else { 684 });
+                    a.helmet = helmet;
+                    a.hair_style = style.into();
+                    let mut head = JointMesh::default();
+                    let mut eyes = JointMesh::default();
+                    head::model(&mut head, &mut eyes, &make_palette(&a, role), &a, role);
+                    for mesh in [&head, &eyes] {
+                        assert!(!mesh.indices.is_empty());
+                        assert!(mesh.normals.iter().all(|p| Vec3::from(*p).is_normalized()));
+                        assert!(mesh.indices.len() < 3 * 5500);
+                    }
+                    // A conservative test against the projected bounds of every
+                    // face in front of the eyes, including the gaze travel range.
+                    for tri in head.indices.as_chunks::<3>().0 {
+                        let [a, b, c] =
+                            [0, 1, 2].map(|i| Vec3::from(head.positions[tri[i] as usize]));
+                        let lo = a.min(b).min(c);
+                        let hi = a.max(b).max(c);
+                        if hi.z < 0.247 || lo.y > 0.049 || hi.y < -0.024 {
+                            continue;
+                        }
+                        for x in [-0.10, 0.10] {
+                            assert!(
+                                hi.x < x - 0.042 || lo.x > x + 0.042,
+                                "obstructed eye on {role:?}, {style}, helmet={helmet}: {lo:?}..{hi:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn voxel_outfits_fit_the_rig_and_have_consistent_winding() {
+        for role in NpcRole::SHOWCASE.into_iter().chain([NpcRole::Traveler]) {
+            let p = make_palette(&Appearance::random(683), role);
+            let mut chest = JointMesh::default();
+            torso::model(&mut chest, &p, role);
+            let parts = limbs::outfit(&p, role);
+            let low = parts
+                .boot
+                .positions
+                .iter()
+                .map(|p| p[1])
+                .fold(f32::INFINITY, f32::min);
+            assert!((low + 0.05).abs() < 0.001);
+            for mesh in [
+                &parts.sleeve,
+                &parts.thigh,
+                &parts.shin,
+                &parts.boot,
+                &parts.arms[0],
+                &parts.arms[1],
+                &chest,
+            ] {
+                assert!(!mesh.indices.is_empty() && mesh.indices.len() < 3 * 4200);
+                for t in mesh.indices.as_chunks::<3>().0 {
+                    let [a, b, c] = t.map(|index| Vec3::from(mesh.positions[index as usize]));
+                    assert!(
+                        (b - a)
+                            .cross(c - a)
+                            .dot(Vec3::from(mesh.normals[t[0] as usize]))
+                            > 0.
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_roles_share_a_material_and_reuse_paired_limb_meshes() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Time>()
+            .add_systems(Update, npc_animation_system)
+            .add_systems(Startup, (setup_npc_art, spawn_crew).chain());
+        fn spawn_crew(mut commands: Commands, art: Res<NpcArt>, mut meshes: ResMut<Assets<Mesh>>) {
+            for (index, role) in NpcRole::SHOWCASE
+                .into_iter()
+                .chain([NpcRole::Traveler])
+                .enumerate()
+            {
+                let mut appearance = Appearance::random(index as u32);
+                appearance.helmet = index % 2 == 0;
+                spawn_humanoid(
+                    &mut commands,
+                    &art,
+                    &mut meshes,
+                    &appearance,
+                    Vec3::X * index as f32,
+                    0.,
+                    role,
+                );
+            }
+        }
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(1. / 60.));
+        app.update();
+        let world = app.world_mut();
+        for rig in world.query::<&NpcRig>().iter(world) {
+            assert!(rig.feet_at_rest);
+            for joint in rig.knees.into_iter().chain(rig.elbows).chain(rig.boots) {
+                assert!(
+                    world
+                        .get::<Transform>(joint)
+                        .unwrap()
+                        .rotation
+                        .is_normalized()
+                );
+            }
+        }
+        assert_eq!(world.query::<&NpcRig>().iter(world).count(), 6);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(), 6 * 13);
+        assert_eq!(world.resource::<Assets<Mesh>>().len(), 6 * 9);
+        assert_eq!(world.resource::<Assets<StandardMaterial>>().len(), 1);
+        for (_, mesh) in world.resource::<Assets<Mesh>>().iter() {
+            assert!(mesh.count_vertices() > 0);
+            assert!(mesh.contains_attribute(Mesh::ATTRIBUTE_COLOR));
+        }
+    }
+    #[test]
+    fn stance_is_grounded_and_ankles_cancel_knee_rotation() {
+        for dir in [Vec3::Z, Vec3::NEG_Z, Vec3::X, Vec3::NEG_X] {
+            for run in [0., 0.5, 1.] {
+                let mut m = Motion::new(Vec3::ZERO);
+                m.gait = 1.;
+                m.run = run;
+                m.travel = dir;
+                for i in 0..=100 {
+                    let support = 0.52 - 0.16 * run;
+                    m.cycle = i as f32 * 0.01 * support;
+                    let (target, pitch) = m.target(0);
+                    let [thigh, knee, ankle] = leg_pose(m.hip(), target, pitch);
+                    let sole = Vec3::Y * m.hip()
+                        + thigh * (Vec3::NEG_Y * BONE)
+                        + (thigh * knee) * (Vec3::NEG_Y * BONE)
+                        + (thigh * knee * ankle) * (Vec3::NEG_Y * SOLE);
+                    assert!(sole.y.abs() < 0.0001);
+                    let traveled = m.cycle * m.stride();
+                    let expected = dir * (0.5 * support * m.stride());
+                    assert!(expected.distance(sole + dir * traveled) < 0.0001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn travel_controls_phase_and_stop_eases_out_without_phantom_steps() {
+        let mut m = Motion::new(Vec3::ZERO);
+        let dt = 1. / 60.;
+        for i in 1..=60 {
+            m.advance(
+                Vec3::Z * (i as f32 * dt * 2.),
+                Quat::IDENTITY,
+                dt,
+                Some(false),
+            );
+        }
+        let cycle = m.cycle;
+        assert!((cycle - (2.0 / 1.1_f32).fract()).abs() < 0.0001);
+        let pos = m.last;
+        m.advance(pos, Quat::IDENTITY, dt, Some(false));
+        assert!(m.gait > 0.6 && m.gait < 1.0);
+        for _ in 0..60 {
+            m.advance(pos, Quat::IDENTITY, dt, Some(false));
+        }
+        assert!(m.gait < 0.0001);
+        assert_eq!(m.cycle, cycle);
+        m.advance(Vec3::splat(40.), Quat::IDENTITY, dt, None);
+        assert_eq!(m.gait, 0.);
+        assert_eq!(m.airborne, 0.);
+    }
+
+    #[test]
+    fn jump_tucks_the_legs_then_absorbs_landing() {
+        let mut m = Motion::new(Vec3::ZERO);
+        for i in 1..=12 {
+            m.advance(
+                Vec3::Y * (i as f32 * 0.08),
+                Quat::IDENTITY,
+                1. / 60.,
+                Some(true),
+            );
+        }
+        assert!(m.target(0).0.y > m.target(1).0.y);
+        assert_eq!(m.cycle, 0.);
+        m.advance(Vec3::ZERO, Quat::IDENTITY, 1. / 60., Some(false));
+        let first = m.hip();
+        for _ in 0..60 {
+            m.advance(Vec3::ZERO, Quat::IDENTITY, 1. / 60., Some(false));
+        }
+        assert!(first < m.hip() && (m.hip() - 0.82).abs() < 0.0001);
+    }
+
+    #[test]
+    fn roles_are_distinct_and_greeting_returns_to_rest() {
+        for (i, role) in NpcRole::SHOWCASE.iter().enumerate() {
+            for other in &NpcRole::SHOWCASE[..i] {
+                assert_ne!(job_pose(*role, 1.5, 1.), job_pose(*other, 1.5, 1.));
+            }
+        }
+        assert_eq!(job_pose(NpcRole::Traveler, 1.5, 1.), Gesture::default());
+        assert_eq!(greeting(0.), 0.);
+        assert_eq!(greeting(0.9), 1.);
+        assert_eq!(greeting(2.), 0.);
     }
 }

@@ -10,7 +10,6 @@ use crate::daynight::{DayTime, day_factor};
 use crate::particles::{EmitOptions, ParticleStyle, ParticleSystem};
 use crate::player::Player;
 use crate::schedule::GameState;
-use crate::tween::exp_approach;
 
 pub const HERD_RADIUS: f32 = 14.0;
 pub const STARTLE_RADIUS: f32 = 5.5;
@@ -20,16 +19,16 @@ pub const WAKE_DISTANCE: f32 = 8.0;
 /// neighbour. Separated for testability.
 pub fn cohesion_steer(self_pos: Vec3, neighbour: Vec3, strength: f32) -> Vec3 {
     let offset = neighbour - self_pos;
-    let distance = offset.length();
-    if !(0.001..=HERD_RADIUS).contains(&distance) {
+    let distance = offset.length_squared();
+    if !(0.000001..=HERD_RADIUS * HERD_RADIUS).contains(&distance) {
         return Vec3::ZERO;
     }
-    offset.normalize_or_zero() * strength
+    offset * (strength / distance.sqrt())
 }
 
 /// Should a passive creature be resting at this time of day?
-pub fn rests_at(night: f32, already_resting: bool) -> bool {
-    night > 0.7 || already_resting
+pub fn rests_at(night: f32, distance: f32) -> bool {
+    night > 0.7 && distance > WAKE_DISTANCE
 }
 
 /// Vocal pitch per species: gives each animal a recognizable voice.
@@ -37,11 +36,11 @@ pub fn species_voice(kind: &str) -> (f32, f32) {
     match kind {
         "strider" => (0.72, 0.9),
         "hopper" => (1.25, 1.5),
-        "crab" => (0.55, 0.7),
-        "beetle" => (0.45, 0.6),
-        "manta" => (1.5, 1.9),
-        "blob" => (0.35, 0.5),
-        "sentinel" => (0.28, 0.4),
+        "crab" => (0.83, 1.04),
+        "beetle" => (0.66, 0.81),
+        "manta" => (1.08, 1.28),
+        "blob" => (0.92, 1.15),
+        "sentinel" => (0.62, 0.69),
         _ => (0.8, 1.1),
     }
 }
@@ -62,6 +61,7 @@ pub fn wildlife_system(
     player: Query<&Player>,
     mut creatures: Query<(Entity, &mut Creature, &mut Transform)>,
     mut fx: ParticleSystem,
+    mut positions: Local<Vec<(Entity, Vec3, &'static str)>>,
 ) {
     let Ok(player) = player.single() else { return };
     let dt = time.delta_secs().clamp(0.0, 0.1);
@@ -71,18 +71,26 @@ pub fn wildlife_system(
         .unwrap_or(0.0);
 
     // Snapshot positions so steering can look at neighbours without aliasing.
-    let positions: Vec<(Entity, Vec3, &'static str, f32)> = creatures
-        .iter()
-        .filter(|(_, c, _)| c.hp > 0.0 && !c.fading)
-        .map(|(e, c, t)| (e, t.translation, c.kind, c.hp))
-        .collect();
+    positions.clear();
+    positions.extend(
+        creatures
+            .iter()
+            .filter(|(_, c, t)| {
+                c.hp > 0.0
+                    && !c.fading
+                    && t.translation.distance_squared(player.pos) <= (56.0 + HERD_RADIUS).powi(2)
+            })
+            .map(|(e, c, t)| (e, t.translation, c.kind)),
+    );
 
     state.scan_timer -= dt;
     if state.scan_timer <= 0.0 {
         state.scan_timer = 1.5;
         state.near_species.clear();
-        for (_, position, kind, _) in &positions {
-            if position.distance(player.pos) < 40.0 && !state.near_species.contains(kind) {
+        for (_, position, kind) in positions.iter() {
+            if position.distance_squared(player.pos) < 40.0 * 40.0
+                && !state.near_species.contains(kind)
+            {
                 state.near_species.push(*kind);
             }
         }
@@ -103,7 +111,7 @@ pub fn wildlife_system(
         let threatened = creature.aggro_t > 0.0 && creature.hp < 3.0;
 
         // ---------- Startle ----------
-        if !is_sentinel && distance < STARTLE_RADIUS && player.vel.length() > 5.5 {
+        if !is_sentinel && distance < STARTLE_RADIUS && player.vel.length_squared() > 5.5 * 5.5 {
             creature.walking = true;
             let away = transform.translation - player.pos;
             if let Some(dir) = away.try_normalize() {
@@ -114,22 +122,24 @@ pub fn wildlife_system(
         }
 
         // ---------- Night resting (passive species only) ----------
-        if !aggressive_species && !is_sentinel && creature.aggro_t <= 0.0 {
-            if night > 0.7 && distance > WAKE_DISTANCE {
-                creature.walking = false;
-                creature.vel.x = exp_approach(creature.vel.x, 0.0, 2.5, dt);
-                creature.vel.z = exp_approach(creature.vel.z, 0.0, 2.5, dt);
-            } else if rests_at(night, !creature.walking) {
-                // Woken by the player: resume wandering briskly.
-                creature.walking = true;
-            }
+        if !aggressive_species
+            && !is_sentinel
+            && creature.aggro_t <= 0.0
+            && rests_at(night, distance)
+        {
+            creature.walking = false;
+            creature.vel.x = 0.0;
+            creature.vel.z = 0.0;
+            // Let the ordinary idle timer wake the herd after sunrise or on
+            // approach. Forced walking with zero velocity froze daytime AI.
+            creature.ai_t = 0.25;
         }
 
         // ---------- Herd cohesion ----------
         if creature.walking && !threatened && !is_sentinel {
             let mut neighbours = 0.0f32;
             let mut pull = Vec3::ZERO;
-            for (other, position, kind, _) in &positions {
+            for (other, position, kind) in positions.iter() {
                 if *other == entity || *kind != creature.kind {
                     continue;
                 }
@@ -147,7 +157,7 @@ pub fn wildlife_system(
             // Soft speed cap so cohesion never outruns the base speed.
             let horizontal = Vec2::new(creature.vel.x, creature.vel.z);
             let cap = creature.speed * 2.2;
-            if horizontal.length() > cap {
+            if horizontal.length_squared() > cap * cap {
                 let scale = cap / horizontal.length();
                 creature.vel.x *= scale;
                 creature.vel.z *= scale;
@@ -157,10 +167,14 @@ pub fn wildlife_system(
         // ---------- Footstep dust ----------
         let horizontal_speed = Vec2::new(creature.vel.x, creature.vel.z).length();
         if creature.grounded && creature.walking && horizontal_speed > 0.25 {
-            // `creatures::creatures_system` already advances `creature.anim_t`;
-            // sample its phase here without double-mutating it.
-            let stride = (horizontal_speed * 0.55).max(0.18);
-            if creature.anim_t % stride < dt * 2.0 {
+            // anim_t is distance travelled. Faster creatures leave more
+            // frequent tracks, with a longer pace for the tall strider.
+            let stride = match creature.kind {
+                "strider" | "hopper" => 1.12,
+                "manta" => 1.48,
+                _ => 0.72,
+            };
+            if creature.anim_t % stride < dt * horizontal_speed {
                 let dust = match creature.kind {
                     "crab" | "beetle" => ParticleStyle::Sand,
                     "manta" | "blob" => ParticleStyle::Frost,
@@ -238,7 +252,7 @@ pub fn wildlife_audio_system(
         },
         position + Vec3::Y * 0.8,
         if angry { 0.22 } else { 0.12 },
-        Some(pitch),
+        Some(pitch.clamp(0.62, 1.5)),
     );
 }
 
@@ -272,9 +286,9 @@ mod tests {
 
     #[test]
     fn resting_follows_night() {
-        assert!(!rests_at(0.1, false));
-        assert!(rests_at(0.9, false));
-        assert!(rests_at(0.1, true));
+        assert!(!rests_at(0.1, 12.0));
+        assert!(rests_at(0.9, 12.0));
+        assert!(!rests_at(0.9, 4.0));
     }
 
     #[test]

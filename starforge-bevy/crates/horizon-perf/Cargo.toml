@@ -2,7 +2,7 @@
 name = "horizon-perf"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.87"
 license = "LGPL-3.0-or-later"
 publish = false
 description = "Dev tool that reads .hzperf captures (docs/perf-platform.md §2.2): readers, summary, list and follow"

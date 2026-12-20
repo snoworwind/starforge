@@ -3,7 +3,7 @@ name = "horizon-release-sign"
 version = "0.1.0"
 edition = "2024"
 license = "LGPL-3.0-or-later"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Signed release checksums: release.yml signs SHA256SUMS, the launcher and horizon-server check them before installing"
 
 [dependencies]

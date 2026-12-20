@@ -33,12 +33,14 @@ pub struct Folder {
 
 static OPEN: Mutex<Vec<(PathBuf, Weak<Folder>)>> = Mutex::new(Vec::new());
 
+type LoadResult = Result<Arc<Folder>, (io::ErrorKind, String)>;
+
 /// A loader already reading a folder. Resource tables start on several
 /// threads; without this small single-flight gate, two of them can both miss
 /// `OPEN` and walk/read the same tag or recipe directory before either has a
 /// chance to publish its bytes.
 struct InFlight {
-    result: Mutex<Option<Result<Arc<Folder>, (io::ErrorKind, String)>>>,
+    result: Mutex<Option<LoadResult>>,
     ready: Condvar,
 }
 static IN_FLIGHT: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<InFlight>>>> =

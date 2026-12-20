@@ -242,7 +242,9 @@ fn open_regular_nofollow(base: &Path, path: &Path) -> Result<(File, u64), FileOp
                     return Err(FileOpenErr::Other("symlink refused".to_string()));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(FileOpenErr::NotFound),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FileOpenErr::NotFound);
+            }
             Err(e) => return Err(FileOpenErr::Other(e.to_string())),
         }
     }
@@ -251,9 +253,17 @@ fn open_regular_nofollow(base: &Path, path: &Path) -> Result<(File, u64), FileOp
     opts.read(true);
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
     opts.custom_flags(0x8000); // O_NOFOLLOW (arm/aarch64 Linux)
-    #[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
     opts.custom_flags(0x20000); // O_NOFOLLOW (x86/x86_64 Linux)
-    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
     opts.custom_flags(0x0100); // O_NOFOLLOW
 
     let file = opts.open(path).map_err(|e| {

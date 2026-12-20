@@ -116,7 +116,7 @@ jobs:
       - name: Package executable, assets and licenses
         run: python -B .github/scripts/package_release.py --tag "$RELEASE_TAG" --target "$RELEASE_TARGET" --binary "starforge-bevy/target/$RELEASE_TARGET/release/starforge-bevy.exe" --output "$RUNNER_TEMP/release"
 
-      - name: Verify the extracted minimal package
+      - name: Verify the extracted game assets
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -128,7 +128,7 @@ jobs:
           $env:STARFORGE_ASSET_DIR = Join-Path $packageRoot 'assets'
           foreach ($optional in @('models/external', 'models/earth')) {
             if (Test-Path -LiteralPath (Join-Path $env:STARFORGE_ASSET_DIR $optional)) {
-              throw "Optional model directory must not be shipped: $optional"
+              throw "Retired model directory must not be shipped: $optional"
             }
           }
           Push-Location $verifyRoot
@@ -186,9 +186,7 @@ jobs:
             cat > release-notes.md <<'NOTES'
           下载 Windows x64 ZIP，完整解压后运行 `starforge-bevy.exe`，并保留旁边的 `assets/` 目录。`SHA256SUMS.txt` 提供下载文件的 SHA-256 校验值。
 
-          压缩包包含仓库内素材及许可。可选的外部飞船、空间站和地球模型需另行下载，详情见包内 `README.md` 和 `CREDITS.md`。
-
-          未安装大模型时，飞船、空间站和起源星使用程序化替代外观，可直接开始基础游戏。
+          模型、音效和运行资源已全部随包提供。请解压到新目录，避免旧版文件残留。按 L 选择「星灯复联」开始四站引航任务，按住 Ctrl 可在建设时沿平台边缘慢走。
           NOTES
             flags=()
             if [[ "$PRERELEASE" == true ]]; then

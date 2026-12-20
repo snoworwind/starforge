@@ -19,17 +19,9 @@ use crate::horizon_rpg::ExosuitAttributes;
 use crate::storms::{StormKind, StormState};
 
 /// Live planetary game rules backed by `horizon_client_core::gamerules::GameRules`.
-#[derive(Resource)]
+#[derive(Resource, Default)]
 pub struct StarforgeGameRules {
     pub rules: GameRules,
-}
-
-impl Default for StarforgeGameRules {
-    fn default() -> Self {
-        Self {
-            rules: GameRules::default(),
-        }
-    }
 }
 
 const SUPPORTED_GAMERULES: &[&str] = &[
@@ -213,10 +205,10 @@ pub fn horizon_gameplay_tick_system(
                 && attrs.resist_storm.value() < 0.75
             {
                 if let Some(eff) = attrs.effects.get_mut("starforge:hazard_exposure") {
-                eff.details.duration = 40;
-            } else {
-                attrs.apply_effect("starforge:hazard_exposure", "风暴滞阻", 40, 0, 0xF5_9E_0B);
-            }
+                    eff.details.duration = 40;
+                } else {
+                    attrs.apply_effect("starforge:hazard_exposure", "风暴滞阻", 40, 0, 0xF5_9E_0B);
+                }
             }
         } else {
             bossbars.bars.remove("starforge:storm");
@@ -280,7 +272,13 @@ pub fn horizon_gameplay_tick_system(
             .set("累计分配栈", "colony", stacks.min(i32::MAX as u64) as i32);
         let online = net
             .as_deref()
-            .map(|n| if n.connected { n.players.len().max(1) } else { 1 })
+            .map(|n| {
+                if n.connected {
+                    n.players.len().max(1)
+                } else {
+                    1
+                }
+            })
             .unwrap_or(1);
         scoreboard.board.set("在线探险家", "colony", online as i32);
         let async_chunks = chunk_tasks
@@ -300,7 +298,9 @@ pub fn horizon_gameplay_tick_system(
         let entries = scoreboard.board.list_scores(&obj_name);
         scoreboard.cached_entries.clear();
         for e in entries {
-            scoreboard.cached_entries.push((e.owner, e.value.to_string()));
+            scoreboard
+                .cached_entries
+                .push((e.owner, e.value.to_string()));
         }
     }
 }
@@ -366,10 +366,8 @@ pub fn horizon_gameplay_ui_system(
             p.rect_filled(rect, 3.0, egui::Color32::from_black_alpha(180));
             let frac = bar.progress().clamp(0.0, 1.0);
             if frac > 0.0 {
-                let fill_rect = egui::Rect::from_min_size(
-                    rect.min,
-                    egui::vec2(bar_w * frac, bar_h),
-                );
+                let fill_rect =
+                    egui::Rect::from_min_size(rect.min, egui::vec2(bar_w * frac, bar_h));
                 p.rect_filled(fill_rect, 3.0, fill);
             }
             p.rect_stroke(
@@ -383,37 +381,37 @@ pub fn horizon_gameplay_ui_system(
     }
 
     // 2. Right-side Colony Scoreboard sidebar (toggled via `/scoreboard` or F8)
-    if scoreboard.visible {
-        if let Some(obj) = scoreboard.board.display_objective("sidebar") {
-            let title = obj.display_name.as_str().unwrap_or(&obj.name);
-            egui::Area::new(egui::Id::new("horizon_scoreboard_sidebar"))
-                .fixed_pos(egui::pos2(screen.right() - 210.0, screen.center().y + 20.0))
-                .interactable(false)
-                .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_black_alpha(165))
-                        .corner_radius(6.0)
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            ui.set_min_width(185.0);
-                            ui.colored_label(egui::Color32::from_rgb(0xFF, 0xD1, 0x66), title);
-                            ui.separator();
-                            for (owner, value) in &scoreboard.cached_entries {
-                                ui.horizontal(|ui| {
-                                    ui.label(owner);
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.colored_label(
-                                                egui::Color32::from_rgb(0x7D, 0xFF, 0x8A),
-                                                value.as_str(),
-                                            );
-                                        },
-                                    );
-                                });
-                            }
-                        });
-                });
-        }
+    if scoreboard.visible
+        && let Some(obj) = scoreboard.board.display_objective("sidebar")
+    {
+        let title = obj.display_name.as_str().unwrap_or(&obj.name);
+        egui::Area::new(egui::Id::new("horizon_scoreboard_sidebar"))
+            .fixed_pos(egui::pos2(screen.right() - 210.0, screen.center().y + 20.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_black_alpha(165))
+                    .corner_radius(6.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_min_width(185.0);
+                        ui.colored_label(egui::Color32::from_rgb(0xFF, 0xD1, 0x66), title);
+                        ui.separator();
+                        for (owner, value) in &scoreboard.cached_entries {
+                            ui.horizontal(|ui| {
+                                ui.label(owner);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(0x7D, 0xFF, 0x8A),
+                                            value.as_str(),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                    });
+            });
     }
 }

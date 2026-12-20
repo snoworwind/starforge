@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 /// The file in the prepared resources.
 pub const FILE: &str = "datafix-tables.json";
 
+type TemplateRename = (String, String, Vec<(String, String)>);
 type Pairs = &'static [(&'static str, &'static str)];
 type Strs = &'static [&'static str];
 type IntNames = &'static [(i32, &'static str)];
@@ -108,7 +109,7 @@ struct Raw {
     block_entity_ids: Vec<(String, String)>,
     item_to_block_entity_v99: Vec<(String, String)>,
     item_potions: Vec<(i32, String)>,
-    structure_template_renames: Vec<(String, String, Vec<(String, String)>)>,
+    structure_template_renames: Vec<TemplateRename>,
     block_state_data: Vec<String>,
 }
 

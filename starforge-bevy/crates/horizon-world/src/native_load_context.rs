@@ -15,6 +15,10 @@ pub enum DataLoadOrigin {
     ClientPreload,
 }
 
+type ModSettings = Arc<[(String, String)]>;
+type ModSettingsSnapshot = Arc<[(String, ModSettings)]>;
+type FluidTagsSnapshot = Arc<[(String, Arc<[String]>)]>;
+
 /// Immutable metadata captured with the loaded item data. Later data loads
 /// borrow the same registry snapshot instead of scanning it again.
 pub struct LoadInputs {
@@ -22,7 +26,7 @@ pub struct LoadInputs {
     /// The fluid tags a recipe load reads for its ingredients' `#tags`:
     /// each tag id to its fluids, in the sources' order. Empty until a load
     /// that reads recipe resources fills them.
-    fluid_tags: Arc<[(String, Arc<[String]>)]>,
+    fluid_tags: FluidTagsSnapshot,
     settings_root: PathBuf,
 }
 
@@ -52,7 +56,7 @@ impl LoadInputs {
 #[derive(Clone)]
 struct Snapshot {
     inputs: Arc<LoadInputs>,
-    settings: Arc<[(String, Arc<[(String, String)]>)]>,
+    settings: ModSettingsSnapshot,
 }
 
 impl Snapshot {
@@ -68,7 +72,7 @@ impl Snapshot {
 
     /// The fluid tags the inputs carry, each tag's fluids in the sources'
     /// order; empty until a load that reads recipe resources fills them.
-    fn fluid_tags(&self) -> &Arc<[(String, Arc<[String]>)]> {
+    fn fluid_tags(&self) -> &FluidTagsSnapshot {
         &self.inputs.fluid_tags
     }
 
@@ -85,9 +89,7 @@ impl Snapshot {
     }
 }
 
-fn shared_settings(
-    settings: BTreeMap<String, BTreeMap<String, String>>,
-) -> Arc<[(String, Arc<[(String, String)]>)]> {
+fn shared_settings(settings: BTreeMap<String, BTreeMap<String, String>>) -> ModSettingsSnapshot {
     settings
         .into_iter()
         .map(|(id, values)| (id, values.into_iter().collect()))
@@ -124,7 +126,7 @@ impl LoadContext {
         origin: DataLoadOrigin,
         inputs: Arc<LoadInputs>,
         mod_ids: impl IntoIterator<Item = &'a str>,
-        settings: Arc<[(String, Arc<[(String, String)]>)]>,
+        settings: ModSettingsSnapshot,
     ) -> Self {
         let ids: std::collections::BTreeSet<_> = mod_ids.into_iter().collect();
         let settings = if settings.iter().all(|(id, _)| ids.contains(id.as_str())) {
@@ -176,7 +178,7 @@ impl LoadContext {
 
     /// The fluid tags this load's recipe pass reads: each tag id to its
     /// fluids, in the sources' order. Empty where no recipe pass filled them.
-    pub fn fluid_tags(&self) -> &Arc<[(String, Arc<[String]>)]> {
+    pub fn fluid_tags(&self) -> &FluidTagsSnapshot {
         self.snapshot.fluid_tags()
     }
 

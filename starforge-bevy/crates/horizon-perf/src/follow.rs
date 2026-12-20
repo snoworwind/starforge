@@ -7,6 +7,10 @@ use crate::inflate::GzipInflater;
 
 /// One top-level field of a `Capture`, yielded once its last byte has arrived.
 #[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Public streaming API passes owned fields directly into the capture without a per-field allocation."
+)]
 pub enum Entry {
     Format(u32),
     Field(Field),

@@ -1106,13 +1106,13 @@ fn fix_profile_properties(v: Option<&Tag>) -> Option<Tag> {
         return None;
     };
     // asMap collects into a HashMap: the property names in Java hash order.
-    let mut entries: Vec<(String, Vec<(String, Option<String>)>)> = map
+    let mut entries: Vec<_> = map
         .iter()
         .map(|(k, list)| {
             let props = stream(Some(list))
                 .iter()
                 .map(|p| (as_string(p.get("Value"), ""), as_str(p.get("Signature"))))
-                .collect();
+                .collect::<Vec<_>>();
             (k.to_string_lossy(), props)
         })
         .collect();

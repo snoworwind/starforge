@@ -934,13 +934,13 @@ const MAX_SAVE_BYTES: u64 = 64 * 1024 * 1024;
 
 fn read_bytes_bounded(path: &PathBuf) -> Result<Vec<u8>, std::io::Error> {
     use std::io::Read;
-    if let Ok(sm) = std::fs::symlink_metadata(path) {
-        if sm.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "symlink save path refused",
-            ));
-        }
+    if let Ok(sm) = std::fs::symlink_metadata(path)
+        && sm.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symlink save path refused",
+        ));
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -988,27 +988,24 @@ fn read_bytes_bounded(path: &PathBuf) -> Result<Vec<u8>, std::io::Error> {
 
 fn write_bytes(path: &PathBuf, bytes: &[u8]) -> bool {
     if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Err(err) = std::fs::create_dir_all(parent) {
-                bevy::log::warn!("failed to create save dir {}: {err}", parent.display());
-                return false;
-            }
+        if !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            bevy::log::warn!("failed to create save dir {}: {err}", parent.display());
+            return false;
         }
         // Preserve previous valid generation in `.{name}.bak` so `read_json` fallback
         // remains genuinely functional if a newer save is externally truncated or corrupted.
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if let Ok(prev) = read_bytes_bounded(path) {
-                let prev_valid = !prev.is_empty()
-                    && (!name.ends_with(".json")
-                        || serde_json::from_slice::<serde_json::Value>(&prev).is_ok());
-                if prev_valid {
-                    let bak = parent.join(format!(".{name}.bak"));
-                    if let Err(err) = horizon_server_files::durable::write(&bak, &prev) {
-                        bevy::log::warn!(
-                            "durable backup write failed for {}: {err}",
-                            bak.display()
-                        );
-                    }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && let Ok(prev) = read_bytes_bounded(path)
+        {
+            let prev_valid = !prev.is_empty()
+                && (!name.ends_with(".json")
+                    || serde_json::from_slice::<serde_json::Value>(&prev).is_ok());
+            if prev_valid {
+                let bak = parent.join(format!(".{name}.bak"));
+                if let Err(err) = horizon_server_files::durable::write(&bak, &prev) {
+                    bevy::log::warn!("durable backup write failed for {}: {err}", bak.display());
                 }
             }
         }
@@ -1112,6 +1109,8 @@ pub struct Settings {
     pub show_fps: bool,
     #[serde(default)]
     pub pixelated: bool,
+    #[serde(default)]
+    pub anti_alias: crate::visual::AntiAlias,
     #[serde(default = "default_enabled")]
     pub clouds: bool,
     #[serde(default = "default_enabled")]
@@ -1180,6 +1179,7 @@ impl Default for Settings {
             ambience_volume: default_ambience_volume(),
             show_fps: false,
             pixelated: false,
+            anti_alias: crate::visual::AntiAlias::default(),
             clouds: true,
             weather: true,
             cloud_coverage: default_cloud_coverage(),

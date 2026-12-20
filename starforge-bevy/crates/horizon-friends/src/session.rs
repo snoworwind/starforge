@@ -69,6 +69,10 @@ pub(crate) type Listen<'a> = Box<dyn FnOnce(Sender<TcpStream>, Instant, Arc<Atom
 
 /// Settle a session on the relayed stream `relay` (already protected) or a
 /// direct one.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep the shared host and guest handshake inputs explicit at both call sites"
+)]
 pub(crate) fn settle(
     relay: Secure,
     key: &Key,

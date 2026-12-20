@@ -8,7 +8,8 @@ use super::foley::{BrokenSurface, Contacts};
 use super::{SFX_PEAK, Sfx, master_volume, set_master_volume, unit_gain};
 use crate::player::Player;
 use crate::quests::{FlagEvent, PlacedEvent};
-use crate::space::FlightMode;
+use crate::space::{FlightMode, ShipState};
+use crate::ui::{Panel, UiState};
 use crate::world::World as VoxelWorld;
 
 const MAX_VOICES: usize = 24;
@@ -39,6 +40,8 @@ impl Priority {
             &sfx.break_block,
             &sfx.place,
             &sfx.click,
+            &sfx.shoot,
+            &sfx.scan,
             &sfx.pulse,
             &sfx.warp,
             &sfx.dock,
@@ -64,9 +67,19 @@ struct Request {
 }
 
 impl Request {
-    fn outranks(&self, other: &Self) -> bool {
-        self.priority > other.priority
-            || (self.priority == other.priority && self.level > other.level)
+    // Approximate audibility for admission only. Rodio owns panning and final
+    // distance attenuation. A distant impact must not steal a nearby hit.
+    fn rank(&self, listener: Option<Vec3>) -> f32 {
+        match self.position.zip(listener) {
+            Some((point, origin)) => self.level / (1.0 + point.distance_squared(origin) / 400.0),
+            None => self.level,
+        }
+    }
+
+    fn compare(&self, other: &Self, listener: Option<Vec3>) -> std::cmp::Ordering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| self.rank(listener).total_cmp(&other.rank(listener)))
     }
 
     fn duplicate(&self, other: &Self) -> bool {
@@ -80,21 +93,33 @@ impl Request {
 }
 
 #[derive(Resource, Default)]
-pub struct PendingSounds(Vec<Request>);
+pub struct PendingSounds {
+    requests: Vec<Request>,
+    listener: Option<Vec3>,
+}
+
+/// Rank every request in a frame against one consistent camera position.
+pub(super) fn snapshot_listener(
+    listener: Query<&GlobalTransform, With<bevy::audio::SpatialListener>>,
+    mut pending: ResMut<PendingSounds>,
+) {
+    pending.listener = listener.single().ok().map(GlobalTransform::translation);
+}
 
 impl PendingSounds {
     fn push(&mut self, next: Request) {
-        if let Some(old) = self.0.iter_mut().find(|r| next.duplicate(r)) {
-            if next.outranks(old) {
+        let listener = self.listener;
+        if let Some(old) = self.requests.iter_mut().find(|r| next.duplicate(r)) {
+            if next.compare(old, listener).is_gt() {
                 *old = next;
             }
-        } else if self.0.len() < MAX_VOICES {
-            self.0.push(next);
-        } else if let Some(weakest) = self.0.iter_mut().min_by(|a, b| {
-            a.priority
-                .cmp(&b.priority)
-                .then_with(|| a.level.total_cmp(&b.level))
-        }) && next.outranks(weakest)
+        } else if self.requests.len() < MAX_VOICES {
+            self.requests.push(next);
+        } else if let Some(weakest) = self
+            .requests
+            .iter_mut()
+            .min_by(|a, b| a.compare(b, listener))
+            && next.compare(weakest, listener).is_gt()
         {
             *weakest = next;
         }
@@ -110,7 +135,7 @@ impl PendingSounds {
             _ => return,
         };
         if let Some(request) = self
-            .0
+            .requests
             .iter_mut()
             .find(|r| r.position.is_none() && &r.clip == old)
         {
@@ -118,6 +143,47 @@ impl PendingSounds {
             request.priority = Priority::Action;
         }
     }
+}
+
+/// The panel hotkeys may already have requested a plain click. Upgrade
+/// that request once and give mouse-only transitions the same feedback.
+pub(super) fn panel_cues(
+    state: Res<State<crate::GameState>>,
+    ui: Res<UiState>,
+    sfx: Res<Sfx>,
+    machines: Query<&crate::factory::Machine>,
+    mut previous: Local<Panel>,
+    mut pending: ResMut<PendingSounds>,
+) {
+    if *state.get() != crate::GameState::Playing {
+        *previous = Panel::None;
+        return;
+    }
+    if *previous == ui.panel {
+        return;
+    }
+    *previous = ui.panel;
+    let (clip, level) = match ui.panel {
+        Panel::None => (&sfx.ui_close, 0.32),
+        Panel::Machine(e)
+            if machines
+                .get(e)
+                .is_ok_and(|m| m.kind == crate::factory::MachineKind::Chest) =>
+        {
+            (&sfx.open_chest, 0.48)
+        }
+        _ => (&sfx.ui_open, 0.39),
+    };
+    pending
+        .requests
+        .retain(|r| r.position.is_some() || r.clip != sfx.click);
+    pending.push(Request {
+        clip: clip.clone(),
+        position: None,
+        level,
+        pitch: 1.0,
+        priority: Priority::Action,
+    });
 }
 
 pub(super) fn queue(
@@ -169,8 +235,8 @@ impl OneShotSound {
         }
     }
 
-    /// Rate-limit across frame boundaries too. When a long recording would
-    /// prevent a fresh hit, replace its oldest tail, not the newest attack.
+    /// Rate-limit across frame boundaries. A new hit may replace the oldest
+    /// tail of a cue after its attack has played.
     fn admit(self, voices: &mut Vec<(Entity, Self)>, commands: &mut Commands) -> bool {
         let mut same = 0;
         let mut oldest = None;
@@ -269,7 +335,7 @@ pub fn limit_one_shots(
             });
         }
     }
-    if pending.0.is_empty() {
+    if pending.requests.is_empty() {
         return;
     }
     let placed = placed
@@ -280,13 +346,12 @@ pub fn limit_one_shots(
         .single()
         .ok()
         .filter(|_| mode.as_deref().is_none_or(|m| *m == FlightMode::Planet));
-    pending.0.sort_unstable_by(|a, b| {
-        b.priority
-            .cmp(&a.priority)
-            .then_with(|| b.level.total_cmp(&a.level))
-    });
+    let listener = pending.listener;
+    pending
+        .requests
+        .sort_unstable_by(|a, b| b.compare(a, listener));
     let mut attacks = 0;
-    for request in pending.0.drain(..) {
+    for request in pending.requests.drain(..) {
         if attacks >= MAX_ATTACKS {
             break;
         }
@@ -359,16 +424,87 @@ fn bus_gain(previous: f32, total: f32, dt: f32) -> f32 {
     }
 }
 
-pub(super) fn balance_mix(
+/// Smooth RPM and gain changes on the live sink. This keeps the turbine's
+/// phase continuous while accelerating, even at the atmosphere handoff.
+fn approach(current: f32, target: f32, dt: f32, time_constant: f32) -> f32 {
+    if (current - target).abs() < 0.0001 {
+        target
+    } else {
+        current + (target - current) * (1.0 - (-dt / time_constant).exp())
+    }
+}
+
+fn engine_settings(speed: f32, pulsing: bool) -> (f32, f32) {
+    let throttle = unit_gain(speed.abs() / crate::space::BOOST_SPEED).sqrt();
+    let boost = if pulsing { 0.17 } else { 0.0 };
+    (
+        0.79 + 0.43 * throttle + boost,
+        0.39 + 0.36 * throttle + boost,
+    )
+}
+
+pub(super) fn animate_loops(
     time: Res<Time>,
     settings: Res<crate::save::Settings>,
     sfx: Res<Sfx>,
+    ship: Option<Res<ShipState>>,
+    players: Query<&Player>,
     ambience: Option<Res<crate::music::AmbienceManager>>,
+    mut loops: Query<(
+        &AudioPlayer,
+        &super::LoopSound,
+        &mut Gain,
+        &mut PlaybackSettings,
+        Option<&AudioSink>,
+        Option<&SpatialAudioSink>,
+    )>,
+) {
+    let dt = time.delta_secs();
+    for (clip, base, mut gain, mut playback, sink, spatial) in &mut loops {
+        let (speed, target, response) = if clip.0 == sfx.rain {
+            let sheltered = ambience.as_deref().is_some_and(|a| {
+                a.underground || a.kind == crate::music::ambience::AmbienceKind::Submerged
+            });
+            let rain = unit_gain(settings.ambience_volume);
+            (1.0, rain * if sheltered { 0.12 } else { 1.0 }, 0.19)
+        } else if clip.0 == sfx.engine_loop
+            && let Some(ship) = ship.as_deref()
+        {
+            let (speed, target) = engine_settings(ship.speed, ship.pulsing);
+            (speed, target, 0.14)
+        } else if clip.0 == sfx.jet
+            && let Ok(player) = players.single()
+        {
+            let lift = unit_gain(player.vel.y / 8.5);
+            (0.92 + 0.25 * lift, 0.66 + 0.15 * lift, 0.047)
+        } else {
+            (1.0, 0.7, 0.07)
+        };
+        gain.0 = if target == 0.0 {
+            0.0
+        } else {
+            approach(gain.0, target * base.level, dt, response)
+        };
+        let speed = approach(playback.speed, speed, dt, response);
+        if playback.speed != speed {
+            playback.speed = speed;
+            if let Some(sink) = sink {
+                sink.set_speed(speed);
+            }
+            if let Some(sink) = spatial {
+                sink.set_speed(speed);
+            }
+        }
+    }
+}
+
+pub(super) fn balance_mix(
+    time: Res<Time>,
+    settings: Res<crate::save::Settings>,
     mut scale: Local<f32>,
     mut voices: Query<(
         &Gain,
         Option<&OneShotSound>,
-        Option<&AudioPlayer>,
         &mut PlaybackSettings,
         Option<&mut AudioSink>,
         Option<&mut SpatialAudioSink>,
@@ -378,32 +514,26 @@ pub(super) fn balance_mix(
         set_master_volume(settings.volume);
     }
     let master = master_volume();
-    let sheltered = ambience.as_deref().is_some_and(|a| {
-        a.underground || a.kind == crate::music::ambience::AmbienceKind::Submerged
-    });
-    let rain = unit_gain(settings.ambience_volume) * if sheltered { 0.12 } else { 1.0 };
-    let level = |gain: &Gain, voice: Option<&OneShotSound>, player: Option<&AudioPlayer>| {
+    let level = |gain: &Gain, voice: Option<&OneShotSound>| {
         if let Some(voice) = voice {
-            let tail = ((voice.age - 0.16) * 2.6).clamp(0.0, 0.78);
+            let tail = ((voice.age - 0.28) * 1.9).clamp(0.0, 0.78);
             let weight = match voice.priority {
                 Priority::World => 0.54,
                 Priority::Warning => 1.12,
                 _ => 1.0,
             };
             gain.0 * weight * (1.0 - tail)
-        } else if player.is_some_and(|p| p.0 == sfx.rain) {
-            gain.0 * rain
         } else {
-            gain.0 * 0.7
+            gain.0
         }
     };
     let total = voices
         .iter()
-        .map(|(gain, voice, clip, ..)| level(gain, voice, clip))
+        .map(|(gain, voice, ..)| level(gain, voice))
         .sum();
     *scale = bus_gain(*scale, total, time.delta_secs());
-    for (gain, voice, clip, mut playback, sink, spatial) in &mut voices {
-        let volume = Volume::Linear(level(gain, voice, clip) * *scale * master);
+    for (gain, voice, mut playback, sink, spatial) in &mut voices {
+        let volume = Volume::Linear(level(gain, voice) * *scale * master);
         if playback.volume == volume {
             continue;
         }
@@ -422,6 +552,83 @@ mod tests {
     use super::*;
     use crate::audio::foley::{ContactSound, build_contacts};
     use crate::audio::{AMBIENCE_PEAK, MUSIC_PEAK, play, play_spatial};
+
+    #[test]
+    fn close_spatial_hits_survive_a_full_queue() {
+        let sfx = Sfx::build(&mut Assets::default(), 1.0);
+        let origin = Vec3::splat(500.0);
+        let mut pending = PendingSounds {
+            listener: Some(origin),
+            ..default()
+        };
+        let hit = |point, level| Request {
+            clip: sfx.laser_hit.clone(),
+            position: Some(point),
+            level,
+            pitch: 1.0,
+            priority: Priority::World,
+        };
+        for i in 0..MAX_VOICES {
+            pending.push(hit(Vec3::X * (5 * i) as f32, 0.9));
+        }
+        pending.push(hit(origin, 0.2));
+        assert_eq!(pending.requests.len(), MAX_VOICES);
+        assert!(pending.requests.iter().any(|r| r.position == Some(origin)));
+    }
+
+    #[test]
+    fn engine_pitch_tracks_throttle_and_slews_independently_of_frame_rate() {
+        let drift = engine_settings(0.0, false);
+        let cruise = engine_settings(crate::space::MAX_SPEED, false);
+        let pulse = engine_settings(crate::space::PULSE_SPEED, true);
+        assert!(drift.0 < cruise.0 && cruise.0 < pulse.0);
+        assert!(drift.1 < cruise.1 && cruise.1 < pulse.1);
+        assert_eq!(engine_settings(f32::NAN, false), drift);
+        let full = approach(drift.0, pulse.0, 0.1, 0.14);
+        let half = approach(drift.0, pulse.0, 0.05, 0.14);
+        assert!(drift.0 < half && half < full && full < pulse.0);
+        assert!((full - approach(half, pulse.0, 0.05, 0.14)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn panel_edges_upgrade_clicks_and_leave_held_panels_silent() {
+        let mut app = App::new();
+        let sfx = Sfx::build(&mut Assets::default(), 1.0);
+        let click = sfx.click.clone();
+        let open = sfx.ui_open.clone();
+        let close = sfx.ui_close.clone();
+        let chest = sfx.open_chest.clone();
+        app.insert_resource(sfx)
+            .insert_resource(State::new(crate::GameState::Playing))
+            .init_resource::<UiState>()
+            .init_resource::<PendingSounds>()
+            .add_systems(PostUpdate, panel_cues);
+        let machine = app
+            .world_mut()
+            .spawn(crate::factory::Machine {
+                pos: [0; 3],
+                kind: crate::factory::MachineKind::Chest,
+                dir: 0,
+                active: false,
+            })
+            .id();
+        for (panel, expected) in [
+            (Panel::Inventory, open),
+            (Panel::None, close),
+            (Panel::Machine(machine), chest),
+        ] {
+            let world = app.world_mut();
+            world.resource_mut::<UiState>().panel = panel;
+            play(&mut world.commands(), click.clone(), 0.45, None);
+            world.flush();
+            app.update();
+            let mut pending = app.world_mut().resource_mut::<PendingSounds>();
+            assert_eq!(pending.requests.len(), 1);
+            assert_eq!(pending.requests.pop().unwrap().clip, expected);
+            app.update();
+            assert!(app.world().resource::<PendingSounds>().requests.is_empty());
+        }
+    }
 
     #[test]
     fn peak_budget_attacks_immediately_and_recovers_smoothly() {
@@ -448,9 +655,9 @@ mod tests {
             });
         }
         pending.flight_edge(FlightMode::Space, FlightMode::Warping, &sfx);
-        assert_eq!(pending.0.len(), 2);
-        assert_eq!(pending.0[0].clip, sfx.laser_hit);
-        assert_eq!(pending.0[1].clip, sfx.warp);
+        assert_eq!(pending.requests.len(), 2);
+        assert_eq!(pending.requests[0].clip, sfx.laser_hit);
+        assert_eq!(pending.requests[1].clip, sfx.warp);
     }
 
     #[test]
@@ -486,7 +693,10 @@ mod tests {
             }
         }
         app.world_mut().flush();
-        assert_eq!(app.world().resource::<PendingSounds>().0.len(), MAX_VOICES);
+        assert_eq!(
+            app.world().resource::<PendingSounds>().requests.len(),
+            MAX_VOICES
+        );
         app.update();
         {
             let world = app.world_mut();

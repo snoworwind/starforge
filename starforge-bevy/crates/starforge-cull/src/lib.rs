@@ -16,9 +16,19 @@ impl Plane {
     pub fn from_vec4(x: f32, y: f32, z: f32, w: f32) -> Self {
         let len = (x * x + y * y + z * z).sqrt();
         if len > 1e-12 {
-            Self { nx: x / len, ny: y / len, nz: z / len, d: w / len }
+            Self {
+                nx: x / len,
+                ny: y / len,
+                nz: z / len,
+                d: w / len,
+            }
         } else {
-            Self { nx: 0.0, ny: 0.0, nz: 0.0, d: 0.0 }
+            Self {
+                nx: 0.0,
+                ny: 0.0,
+                nz: 0.0,
+                d: 0.0,
+            }
         }
     }
 }
@@ -38,16 +48,20 @@ impl ViewFrustum {
         let r1 = row(1);
         let r2 = row(2);
         let r3 = row(3);
-        let add = |a: [f32; 4], b: [f32; 4]| Plane::from_vec4(a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]);
-        let sub = |a: [f32; 4], b: [f32; 4]| Plane::from_vec4(a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]);
+        let add = |a: [f32; 4], b: [f32; 4]| {
+            Plane::from_vec4(a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3])
+        };
+        let sub = |a: [f32; 4], b: [f32; 4]| {
+            Plane::from_vec4(a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3])
+        };
         Self {
             planes: [
-                add(r3, r0), // left:   w + x >= 0
-                sub(r3, r0), // right:  w - x >= 0
-                add(r3, r1), // bottom: w + y >= 0
-                sub(r3, r1), // top:    w - y >= 0
+                add(r3, r0),                                  // left:   w + x >= 0
+                sub(r3, r0),                                  // right:  w - x >= 0
+                add(r3, r1),                                  // bottom: w + y >= 0
+                sub(r3, r1),                                  // top:    w - y >= 0
                 Plane::from_vec4(r2[0], r2[1], r2[2], r2[3]), // z >= 0 (far in reverse-Z)
-                sub(r3, r2), // w - z >= 0 (near in reverse-Z)
+                sub(r3, r2),                                  // w - z >= 0 (near in reverse-Z)
             ],
         }
     }

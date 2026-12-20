@@ -154,6 +154,8 @@ struct SectionFacts {
     reaches: bool,
 }
 
+type ScannedSection<C> = (C, SectionFacts);
+
 /// Entries of the per-thread cache of moved multi-cell non-full shapes (stairs, slabs, walls, fences...).
 const MOVED_SHAPES: usize = 512;
 type MovedShapes = [Option<(BlockPos, VoxelShape, VoxelShape)>; MOVED_SHAPES];
@@ -278,10 +280,10 @@ pub struct BlockCollisionScan<'w, 'c, W: BlockCollisionWorld> {
     budget: usize,
     /// The last cell's chunk and its section's facts: the cells of a row in one chunk share
     /// them, so most cells need one comparison.
-    here: Option<(W::Chunk, SectionFacts)>,
+    here: Option<ScannedSection<W::Chunk>>,
     /// The `here` before, with `missing_stays`: a row across a chunk border goes back and forth
     /// between the two.
-    there: Option<(W::Chunk, SectionFacts)>,
+    there: Option<ScannedSection<W::Chunk>>,
     /// The facts of the last sections cells were in, replaced in turn. A box
     /// across a chunk border goes back and forth between two columns on every
     /// row, so one remembered section is asked again at each crossing.
@@ -362,7 +364,7 @@ impl<'w, 'c, W: BlockCollisionWorld> BlockCollisionScan<'w, 'c, W> {
         &mut self,
         at: ChunkPos,
         section_y: i32,
-    ) -> Result<Option<(W::Chunk, SectionFacts)>, CollisionScanError<W::Error>> {
+    ) -> Result<Option<ScannedSection<W::Chunk>>, CollisionScanError<W::Error>> {
         if self.missing_stays
             && let Some((chunk, facts)) = self.there
             && facts.at == at

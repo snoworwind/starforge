@@ -20,19 +20,18 @@ pub type BoundBlockTags = (
     Arc<BoundTags>,
 );
 
+type LazyTag = (
+    Vec<String>,
+    std::sync::OnceLock<Arc<BTreeSet<BlockStateId>>>,
+);
+
 /// Block tags' states by tag name, each bound the first time it is read: of
 /// vanilla's 300 block tags (406,779 states in all), world generation reads a
 /// few dozen. A tag's blocks are checked when it is made, so binding it later
 /// cannot fail; once bound, reading it takes no lock.
 pub struct BoundTags {
     blocks: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
-    tags: BTreeMap<
-        String,
-        (
-            Vec<String>,
-            std::sync::OnceLock<Arc<BTreeSet<BlockStateId>>>,
-        ),
-    >,
+    tags: BTreeMap<String, LazyTag>,
 }
 impl BoundTags {
     /// The states of the tag `name`, bound on first use.

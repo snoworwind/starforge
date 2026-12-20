@@ -17,6 +17,7 @@ use crate::{
 };
 use std::io;
 type Error<E> = <E as ArmorWorld>::Error;
+type CombatResult<T, E, A> = Result<T, ServerDamageError<Error<E>, <A as HealthAttributes>::Error>>;
 pub trait CombatEnvironment<A: HealthAttributes = EntityAttributes>:
     ServerDamageEnvironment<A>
     + ServerPlayerHurtWorld<Error = <Self as ArmorWorld>::Error>
@@ -75,7 +76,7 @@ impl<'a, A: HealthAttributes, E: CombatEnvironment<A>> ServerPlayerCombat<'a, E,
         &mut self,
         state: &mut HurtState<E::Source>,
         damage: f32,
-    ) -> Result<bool, ServerDamageError<Error<E>, A::Error>> {
+    ) -> CombatResult<bool, E, A> {
         server_player_hurt_server(state, self, damage)
     }
     /// [`Self::hurt`] up to `hurtHelmet`; none for a hit refused on the way.
@@ -83,7 +84,7 @@ impl<'a, A: HealthAttributes, E: CombatEnvironment<A>> ServerPlayerCombat<'a, E,
         &mut self,
         state: &mut HurtState<E::Source>,
         damage: f32,
-    ) -> Result<Option<PendingHurt<E::UseItem>>, ServerDamageError<Error<E>, A::Error>> {
+    ) -> CombatResult<Option<PendingHurt<E::UseItem>>, E, A> {
         server_player_hurt_until_helmet(state, self, damage)
     }
     /// The rest of a hit whose helmet the caller has worn.
@@ -91,7 +92,7 @@ impl<'a, A: HealthAttributes, E: CombatEnvironment<A>> ServerPlayerCombat<'a, E,
         &mut self,
         state: &mut HurtState<E::Source>,
         hit: PendingHurt<E::UseItem>,
-    ) -> Result<bool, ServerDamageError<Error<E>, A::Error>> {
+    ) -> CombatResult<bool, E, A> {
         living_hurt::hurt_after_helmet(state, self, hit)
     }
     pub fn finish_selected_equipment(
@@ -99,7 +100,7 @@ impl<'a, A: HealthAttributes, E: CombatEnvironment<A>> ServerPlayerCombat<'a, E,
         state: &mut HurtState<E::Source>,
         mut selected: living_hurt::SelectedHurt<E::UseItem>,
         inner: Option<bool>,
-    ) -> Result<bool, ServerDamageError<Error<E>, A::Error>> {
+    ) -> CombatResult<bool, E, A> {
         if let Some(bypass) = inner {
             self.apply_equipment_inner(&mut selected.hit.container, selected.damage, bypass)?;
         }

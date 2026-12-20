@@ -9,6 +9,8 @@
 //! all of them therefore see the same coherent frame (one-frame latency is the
 //! documented contract, and `prev_view_proj` supports reprojection history).
 
+mod antialias;
+pub use antialias::AntiAlias;
 mod capabilities;
 mod diagnostics;
 mod frame;
@@ -209,6 +211,7 @@ pub struct VisualPlugin;
 
 impl Plugin for VisualPlugin {
     fn build(&self, app: &mut App) {
+        antialias::install(app);
         app.init_resource::<WorldEpoch>()
             .init_resource::<VisualLifecycle>()
             .init_resource::<VisualLifecycleDiagnostics>()

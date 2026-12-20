@@ -16,11 +16,10 @@ fn program(v: &Json) -> Result<Program, String> {
     }
 }
 
+type Programs = BTreeMap<String, Program>;
+
 /// The expression fields of `object` named in `keys`, and its `customs` map.
-fn expressions(
-    object: &Map<String, Json>,
-    keys: &[&str],
-) -> Result<(BTreeMap<String, Program>, BTreeMap<String, Program>), String> {
+fn expressions(object: &Map<String, Json>, keys: &[&str]) -> Result<(Programs, Programs), String> {
     let mut fields = BTreeMap::new();
     for key in keys {
         if let Some(v) = object.get(*key) {

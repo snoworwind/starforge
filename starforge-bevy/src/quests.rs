@@ -340,7 +340,7 @@ pub fn village_side_quest_system(
     world: Option<Res<crate::world::World>>,
     ui: Res<crate::ui::UiState>,
     npc_art: Res<crate::char::NpcArt>,
-    mut npc_materials: ResMut<Assets<StandardMaterial>>,
+    mut npc_meshes: ResMut<Assets<Mesh>>,
     mut commands: Commands,
 ) {
     if *mode != crate::space::FlightMode::Planet {
@@ -384,7 +384,7 @@ pub fn village_side_quest_system(
         let human = crate::char::spawn_villager(
             &mut commands,
             &npc_art,
-            &mut npc_materials,
+            &mut npc_meshes,
             &app,
             villager_pos,
             std::f32::consts::PI,
@@ -457,7 +457,9 @@ pub fn village_side_quest_system(
         }
         Some(false) => {
             // 委托进行中：提醒
-            let Some(sq) = quests.side.as_ref() else { return; };
+            let Some(sq) = quests.side.as_ref() else {
+                return;
+            };
             quests.side_dialog = Some(QuestDialog {
                 name: "村民".into(),
                 lines: vec![

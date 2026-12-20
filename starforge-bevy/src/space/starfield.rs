@@ -39,10 +39,12 @@ fn star_mesh(seed: u32) -> Mesh {
     let mut rng = Rng::new(seed ^ 0x5A17_E11A);
     let tilt = Quat::from_rotation_y(rng.range_f(0.0, std::f32::consts::TAU))
         * Quat::from_rotation_x(rng.range_f(0.32, 0.82));
-    let mut positions = Vec::with_capacity((FIELD + BELT) * 6);
+    const COLUMNS: usize = 160;
+    const ROWS: usize = 30;
+    let mut positions = Vec::with_capacity((FIELD + BELT) * 6 + COLUMNS * (ROWS + 1));
     let mut normals = Vec::with_capacity(positions.capacity());
     let mut colors = Vec::with_capacity(positions.capacity());
-    let mut indices = Vec::with_capacity((FIELD + BELT) * 14);
+    let mut indices = Vec::with_capacity((FIELD + BELT) * 16 + COLUMNS * ROWS * 6);
     for i in 0..FIELD + BELT {
         let angle = rng.range_f(0.0, std::f32::consts::TAU);
         let (sin, cos) = angle.sin_cos();
@@ -98,6 +100,41 @@ fn star_mesh(seed: u32) -> Mesh {
             diamond(3.0, 0.32, 0.48);
         }
     }
+    // A dim, broken belt of interstellar dust sits behind the point stars.
+    // Sample the same inclined great circle, connecting the final longitude
+    // back to zero with indices. No transparent sky texture or second pass.
+    let noise = crate::rng::Noise2::new(seed ^ 0x965c_32a4);
+    let first = positions.len() as u32;
+    let index = |x: usize, y: usize| first + ((x % COLUMNS) * (ROWS + 1) + y) as u32;
+    for x in 0..COLUMNS {
+        let a = std::f32::consts::TAU * x as f32 / COLUMNS as f32;
+        let (s, c) = a.sin_cos();
+        let center = 0.048 * (3. * a).sin();
+        let spread = 0.18 + 0.055 * (5. * a).cos();
+        let hue = 0.5 + 0.5 * (2. * a).sin();
+        let tint = Vec3::new(0.13, 0.45, 0.84).lerp(Vec3::new(0.49, 0.29, 0.84), hue);
+        for row in 0..=ROWS {
+            // Densest sampling on the stellar equator.
+            let t = 2. * row as f32 / ROWS as f32 - 1.;
+            let y = center + 0.90 * t * (0.26 + 0.74 * t.abs());
+            let h = (1. - y * y).sqrt();
+            let dir = tilt * Vec3::new(h * c, y, h * s);
+            let v = noise.fbm2(4. * c + 5. * y, 4. * s - 6. * y, 3, 2.1, 0.53);
+            let ribbon = ((y - center) / spread) + v * 0.58;
+            let density = (-ribbon * ribbon).exp() * (0.42 + 0.85 * v).max(0.);
+            let lane = 1. - 0.69 * (-(ribbon * 5. + 0.47).powi(2)).exp();
+            let fade = 1. - crate::planet_scale::smoothstep(0.64, 1., t.abs());
+            let base = Vec3::new(0.0015, 0.0032, 0.0080);
+            let color = (base + tint * (0.068 * density * lane)) * fade;
+            positions.push((dir * RADIUS).to_array());
+            normals.push((-dir).to_array());
+            colors.push(color.extend(1.).to_array());
+            if row < ROWS {
+                let (p, q) = (index(x, row), index(x + 1, row));
+                indices.extend([p, q, p + 1, p + 1, q, q + 1]);
+            }
+        }
+    }
     let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::RENDER_WORLD,
@@ -137,7 +174,7 @@ mod tests {
         let Some(Indices::U32(indices)) = mesh.indices() else {
             panic!("star indices missing")
         };
-        for triangle in indices.chunks_exact(3) {
+        for triangle in indices.as_chunks::<3>().0.iter() {
             let at = |i: usize| Vec3::from(vertices[triangle[i] as usize]);
             let normal = (at(1) - at(0)).cross(at(2) - at(0));
             assert!(normal.dot(at(0)) < 0.0);

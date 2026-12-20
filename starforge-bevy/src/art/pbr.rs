@@ -213,9 +213,10 @@ fn roughness_override(key: &str) -> Option<f32> {
 
 fn alpha_for(material: &SurfaceMaterial) -> PbrAlpha {
     match material.key {
-        "water" => PbrAlpha::Blend,
-        "glass" => PbrAlpha::Cutout,
-        _ if material.family == MaterialFamily::Foliage => PbrAlpha::Cutout,
+        "water" | "glass" => PbrAlpha::Blend,
+        "leaves" | "sodium_plant" | "oxygen_plant" | "carbon_fern" | "glow_shroom" => {
+            PbrAlpha::Cutout
+        }
         _ => PbrAlpha::Opaque,
     }
 }
@@ -284,22 +285,33 @@ fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
 /// Tangent-space normal map for one 16×16 tile, derived from albedo relief.
 pub fn build_normal_map(tile: &[Pixel; 256], strength: f32) -> Vec<u8> {
     let heights = tile.map(luma);
-    let height = |x: i64, y: i64| -> f32 {
-        let x = x.rem_euclid(16) as usize;
-        let y = y.rem_euclid(16) as usize;
-        heights[y * 16 + x]
-    };
+    let index = |x: i32, y: i32| -> usize { (y.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize };
     let mut out = vec![0u8; 256 * 4];
-    for y in 0..16i64 {
-        for x in 0..16i64 {
-            let dx = height(x + 1, y) - height(x - 1, y);
-            let dy = height(x, y + 1) - height(x, y - 1);
-            let scale = strength * 6.0;
-            let mut normal = Vec3::new(-dx * scale, -dy * scale, 1.0).normalize_or_zero();
-            if normal.length_squared() < 0.5 {
-                normal = Vec3::Z;
-            }
-            let i = (y as usize * 16 + x as usize) * 4;
+    for y in 0..16 {
+        for x in 0..16 {
+            let center = index(x, y);
+            // A transparent cutout is empty space, not a black valley in
+            // the height field. Extrapolate the current level at its edge.
+            let h = |dx, dy| {
+                let i = index(x + dx, y + dy);
+                if tile[i][3] == 0 {
+                    heights[center]
+                } else {
+                    heights[i]
+                }
+            };
+            // Sobel's 1:2:1 footprint suppresses isolated high-frequency
+            // highlights at grazing sun angles. Limit the steepness of a
+            // painted edge so it cannot invert the apparent face lighting.
+            let dx = (h(1, -1) - h(-1, -1)) + 2.0 * (h(1, 0) - h(-1, 0)) + (h(1, 1) - h(-1, 1));
+            let dy = (h(-1, 1) - h(-1, -1)) + 2.0 * (h(0, 1) - h(0, -1)) + (h(1, 1) - h(1, -1));
+            let slope = if tile[center][3] == 0 {
+                Vec2::ZERO
+            } else {
+                (Vec2::new(-dx, -dy) * strength).clamp_length_max(0.65)
+            };
+            let normal = slope.extend(1.0).normalize();
+            let i = center * 4;
             out[i] = ((normal.x * 0.5 + 0.5) * 255.0).round() as u8;
             out[i + 1] = ((normal.y * 0.5 + 0.5) * 255.0).round() as u8;
             out[i + 2] = ((normal.z * 0.5 + 0.5) * 255.0).round() as u8;
@@ -399,7 +411,7 @@ pub fn build_emission_atlas(atlas: &Atlas) -> Vec<u8> {
         let pbr = surface_pbr(material);
         let mut pixels = build_emission_map(tile, &pbr);
         if let Some(tint) = emission_tint(&pbr) {
-            for px in pixels.chunks_exact_mut(4) {
+            for px in pixels.as_chunks_mut::<4>().0 {
                 let mask = px[0] as f32 / EMISSION_RANGE;
                 px[0] = (mask * tint.red).round() as u8;
                 px[1] = (mask * tint.green).round() as u8;
@@ -600,6 +612,10 @@ mod tests {
     fn alpha_modes_match_the_legacy_material_split() {
         let water = material_by_key("water").unwrap();
         assert_eq!(surface_pbr(water).alpha, PbrAlpha::Blend);
+        assert_eq!(
+            surface_pbr(material_by_key("glass").unwrap()).alpha,
+            PbrAlpha::Blend
+        );
         let leaves = material_by_key("leaves").unwrap();
         assert_eq!(surface_pbr(leaves).alpha, PbrAlpha::Cutout);
         let grass = material_by_key("grass_top").unwrap();
@@ -628,6 +644,21 @@ mod tests {
         let tilted = build_normal_map(&step, 0.5);
         let edge = (7 * 16 + 8) * 4;
         assert!(tilted[edge + 2] < 250, "edge texel must tilt away from +Z");
+    }
+
+    #[test]
+    fn missing_cutout_pixels_do_not_throw_false_relief_on_flat_leaves() {
+        let mut tile = [[180u8, 225, 120, 255]; 256];
+        for i in (0..256).step_by(3) {
+            tile[i] = [0; 4];
+        }
+        let map = build_normal_map(&tile, 0.4);
+        assert!(
+            map.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == [128, 128, 255, 255])
+        );
     }
 
     #[test]

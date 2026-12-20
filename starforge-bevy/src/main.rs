@@ -147,12 +147,12 @@ fn smoke_exit(
         f.frames += 1;
         // Exercise every guild page inside the real egui/render schedule.
         // Optional captures are useful for visual review without UI automation.
-        if [20, 40, 60, 80].contains(&f.frames) {
+        if [20, 40, 60, 80, 100].contains(&f.frames) {
             ui_state.panel = ui::Panel::Frontier;
             ui_state.frontier_tab = ((f.frames - 20) / 20) as usize;
             println!("SMOKE_FRONTIER tab={}", ui_state.frontier_tab);
         }
-        if [30, 50, 70, 90].contains(&f.frames)
+        if [30, 50, 70, 90, 110].contains(&f.frames)
             && let Ok(dir) = std::env::var("STARFORGE_SMOKE_CAPTURE")
         {
             use bevy::render::view::screenshot::{Screenshot, save_to_disk};
@@ -162,7 +162,7 @@ fn smoke_exit(
                 .spawn(Screenshot::primary_window())
                 .observe(save_to_disk(path));
         }
-        if f.frames == 100 {
+        if f.frames == 118 {
             ui_state.close_panel();
         }
         // 自测第二阶段：120 帧后切换到太空，验证太空场景/飞行/相机管线。
@@ -316,7 +316,7 @@ fn loading_system(
     mut images: ResMut<Assets<Image>>,
     mut scattering_mediums: ResMut<Assets<ScatteringMedium>>,
     atlas: Res<AtlasRes>,
-    asset_server: Res<AssetServer>,
+    mut ship_library: ResMut<space::ShipLibrary>,
     mut contexts: EguiContexts,
     mut next: ResMut<NextState<GameState>>,
     mut artwork: ResMut<menu::Artwork>,
@@ -382,7 +382,7 @@ fn loading_system(
             &mut meshes,
             &mut stdmats,
             &mut scattering_mediums,
-            &asset_server,
+            &mut ship_library,
             world,
             spawn,
             difficulty,
@@ -403,7 +403,7 @@ fn spawn_scene(
     meshes: &mut Assets<Mesh>,
     stdmats: &mut Assets<StandardMaterial>,
     scattering_mediums: &mut Assets<ScatteringMedium>,
-    asset_server: &AssetServer,
+    ship_library: &mut space::ShipLibrary,
     mut world: World,
     spawn: Vec3,
     difficulty: data::Difficulty,
@@ -696,11 +696,11 @@ fn spawn_scene(
     } else {
         p.pos
     };
-    let (ship_ent, flames, ship_spawn_pos) = space::spawn_initial_ship(
+    let (ship_ent, ship_spawn_pos) = space::spawn_initial_ship(
         commands,
         meshes,
         stdmats,
-        asset_server,
+        ship_library,
         &world,
         ship_anchor,
         &ship_data,
@@ -722,7 +722,6 @@ fn spawn_scene(
     commands.insert_resource(world);
     commands.insert_resource(ShipAsset {
         entity: Some(ship_ent),
-        flames,
         data: ship_data.clone(),
     });
     p.toast("欢迎来到星穹熔炉 · W A S D 移动 · Tab 背包");

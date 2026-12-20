@@ -46,7 +46,10 @@ impl fmt::Display for CodecError {
             Self::UnsupportedVersion(v) => write!(f, "unsupported chunk record version {v}"),
             Self::UnknownCodec(c) => write!(f, "unknown chunk codec tag {c}"),
             Self::ChecksumMismatch { expected, actual } => {
-                write!(f, "chunk xxh3 mismatch: expected {expected:#x}, got {actual:#x}")
+                write!(
+                    f,
+                    "chunk xxh3 mismatch: expected {expected:#x}, got {actual:#x}"
+                )
             }
             Self::DecompressFailed(e) => write!(f, "chunk decompression failed: {e}"),
         }
@@ -124,14 +127,11 @@ pub fn encode_rle_u16(pairs: &[u16]) -> Vec<u8> {
 /// Decode a framed byte record back into RLE `[run, id]` u16 pairs.
 pub fn decode_rle_u16(framed: &[u8]) -> Result<Vec<u16>, CodecError> {
     let raw = decode_frame(framed)?;
-    if raw.len() % 2 != 0 {
+    let (words, extra) = raw.as_chunks::<2>();
+    if !extra.is_empty() {
         return Err(CodecError::Truncated);
     }
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    for chunk in raw.chunks_exact(2) {
-        out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-    }
-    Ok(out)
+    Ok(words.iter().copied().map(u16::from_le_bytes).collect())
 }
 
 /// Ergonomic wrapper around `horizon-chunk-store::sector::SectorStore` for Starforge worlds.
@@ -196,10 +196,10 @@ impl ChunkSectorDb {
     pub fn load_all_mods(&self) -> io::Result<HashMap<String, Vec<u16>>> {
         let mut out = HashMap::new();
         for key in self.store.keys(KIND_CHUNK)? {
-            if let Some(bytes) = self.store.read(key)? {
-                if let Ok(pairs) = decode_rle_u16(&bytes) {
-                    out.insert(format!("{},{}", key.x, key.z), pairs);
-                }
+            if let Some(bytes) = self.store.read(key)?
+                && let Ok(pairs) = decode_rle_u16(&bytes)
+            {
+                out.insert(format!("{},{}", key.x, key.z), pairs);
             }
         }
         Ok(out)
@@ -224,7 +224,10 @@ mod tests {
 
         // Flip a bit and confirm XXH3 catches corruption.
         framed[10] ^= 0x01;
-        assert!(matches!(decode_frame(&framed), Err(CodecError::ChecksumMismatch { .. })));
+        assert!(matches!(
+            decode_frame(&framed),
+            Err(CodecError::ChecksumMismatch { .. })
+        ));
     }
 
     #[test]

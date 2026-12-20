@@ -19,8 +19,6 @@ server-files = ["dep:horizon-server-files", "dep:horizon-java-properties"]
 
 mod-build = ["dep:horizon-mod-api-gen"]
 
-# Mod files exposed to the launcher and registry without exposing engine dependencies.
-
 [dependencies]
 horizon-guest-stack = { path = "../horizon-guest-stack" }
 horizon-mod-api-gen = { path = "../horizon-mod-api-gen", optional = true }

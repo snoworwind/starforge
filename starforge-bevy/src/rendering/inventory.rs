@@ -23,7 +23,7 @@ use serde::Serialize;
 
 use crate::visual::RenderCapabilities;
 
-pub const PASS_INVENTORY_SCHEMA_VERSION: u32 = 1;
+pub const PASS_INVENTORY_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TargetRecord {
@@ -198,6 +198,8 @@ pub const COLOR_CHAIN: &[ColorStage] = &[
 /// What anti-aliasing paths the locked build can run and which blockers apply.
 #[derive(Clone, Debug, Serialize)]
 pub struct AaMatrix {
+    /// Refreshed when the player changes the 3D smoothing method.
+    pub post_process: &'static str,
     pub msaa_current: String,
     pub msaa_x4_supported: bool,
     pub hdr_target: bool,
@@ -282,9 +284,7 @@ pub fn derive_aa_matrix(
         .unwrap_or_else(|| "absent".to_string());
     let depth_prepass_active = primary.is_some_and(|record| record.depth_prepass);
     let mut notes = vec![
-        "MSAA and post-process AA cannot be combined blindly; D06 selects the shipping path (R045)"
-            .to_string(),
-        "FXAA/SMAA/TAA components are compiled in the locked bevy_core_pipeline build".to_string(),
+        "MSAA stays off for SSAO. The 3D camera selects one anti-aliasing method before UI composition.".to_string(),
     ];
     if !depth_prepass_active {
         notes.push(
@@ -295,6 +295,7 @@ pub fn derive_aa_matrix(
         notes.push("rgba16float MULTISAMPLE_X4 is not reported by the adapter".into());
     }
     AaMatrix {
+        post_process: "Off",
         msaa_current,
         msaa_x4_supported: capabilities.hdr_color.sample4,
         hdr_target: capabilities.hdr_supported(),

@@ -165,6 +165,10 @@ impl Dropped {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The bounded channel stores fields inline to avoid a heap allocation on every sample."
+)]
 enum Item {
     Field(Field),
     Raw(Vec<u8>),

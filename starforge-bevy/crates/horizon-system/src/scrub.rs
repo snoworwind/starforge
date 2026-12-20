@@ -106,12 +106,11 @@ fn user_folders(text: &str) -> String {
     out
 }
 
+type TokenMatcher = fn(&[u8], usize) -> Option<(usize, &'static str)>;
+
 /// Replaces every match of `matcher` (which returns the length of a match starting at a byte
 /// offset, if one does) with its label.
-fn replace_tokens(
-    text: &str,
-    matcher: fn(&[u8], usize) -> Option<(usize, &'static str)>,
-) -> String {
+fn replace_tokens(text: &str, matcher: TokenMatcher) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;

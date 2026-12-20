@@ -1,5 +1,4 @@
-//! Short, reusable contact layers. Keep the original boot/tool recording;
-//! change what it hits, without spawning a second copy of the recording.
+//! Short material-specific contact layers for the synthesized boot and tool cues.
 
 use bevy::prelude::*;
 use rodio::buffer::SamplesBuffer;
@@ -89,7 +88,7 @@ impl Contact {
 
     /// A filtered scrape plus two inharmonic resonances. The quieter second
     /// burst is the sole releasing, or a few grains falling after impact.
-    fn render(self) -> SamplesBuffer {
+    fn render(self, alternate: bool) -> SamplesBuffer {
         const RATE: u32 = 22_050;
         let (tone, ring, grit, decay) = match self {
             Self::Rock => (360.0, 0.40, 1_650.0, 0.022),
@@ -101,23 +100,52 @@ impl Contact {
             Self::Leaf => (280.0, 0.09, 4_100.0, 0.034),
             Self::Water => (440.0, 0.25, 1_150.0, 0.055),
         };
-        let mut rng = NoiseRng::new(0x539D_31CE ^ self as u32);
+        let seed = if alternate { 0x9A7B_5374 } else { 0x539D_31CE };
+        let mut rng = NoiseRng::new(seed ^ self as u32);
+        let release_time = 0.052 + 0.011 * rng.next_bipolar();
         let mut filter = Biquad::band_pass(RATE as f32, grit, 0.75);
         let frames = RATE as usize / 6;
-        let samples: Vec<f32> = (0..frames)
+        let mut samples: Vec<f32> = (0..frames)
             .map(|i| {
                 let t = i as f32 / RATE as f32;
                 let attack = (t * 900.0).min(1.0);
-                let release = ((frames - i) as f32 / 180.0).min(1.0);
                 let env = (-t / decay).exp();
-                let scuff = (-(t - 0.052).abs() * 75.0).exp();
+                let scuff = (-(t - release_time).abs() * 75.0).exp();
                 let phase = std::f32::consts::TAU * t * tone;
                 let resonance = phase.sin() * 0.66 + (phase * 2.71).sin() * 0.34;
                 let noise = filter.process(rng.next_bipolar());
                 let value = resonance * ring * env + noise * (1.0 - ring) * (env + scuff * 0.46);
-                (value * attack * release).clamp(-1.0, 1.0)
+                value * attack
             })
             .collect();
+        // A handful of independent micro-impacts per sole. Tiny pitch ramps
+        // give water a bubble sound and snow a short compressed squeak.
+        let (count, hz, bend, duration, gain) = match self {
+            Self::Rock => (8, 1_150.0, 0.0, 0.009, 0.14),
+            Self::Metal => (2, 2_300.0, 0.0, 0.039, 0.14),
+            Self::Glass => (4, 3_700.0, 0.0, 0.025, 0.11),
+            Self::Wood => (3, 540.0, -0.12, 0.018, 0.17),
+            Self::Sand => (46, 2_400.0, -0.17, 0.005, 0.09),
+            Self::Snow => (23, 1_200.0, 0.24, 0.011, 0.1),
+            Self::Leaf => (19, 3_100.0, -0.14, 0.008, 0.11),
+            Self::Water => (11, 760.0, 0.78, 0.028, 0.14),
+        };
+        for _ in 0..count {
+            let offset = 0.006 + rng.next01() * 0.094;
+            let start = (offset * RATE as f32) as usize;
+            let len = (duration * RATE as f32) as usize;
+            let cycles = hz * duration * (1.0 + 0.41 * rng.next_bipolar());
+            let level = gain * (1.0 - 4.0 * offset);
+            for (i, sample) in samples[start..start + len].iter_mut().enumerate() {
+                let u = i as f32 / len as f32;
+                let phase = std::f32::consts::TAU * cycles * u * (1.0 + 0.5 * bend * u);
+                let envelope = (u * 12.0).min(1.0) * (1.0 - u).powi(2);
+                *sample += phase.sin() * envelope * level;
+            }
+        }
+        for (i, sample) in samples.iter_mut().rev().enumerate() {
+            *sample = (*sample * (i as f32 / 180.0).min(1.0)).clamp(-0.94, 0.94);
+        }
         SamplesBuffer::new(
             std::num::NonZero::new(1).unwrap(),
             std::num::NonZero::new(RATE).unwrap(),
@@ -139,12 +167,10 @@ impl Decodable for ContactSound {
 }
 
 #[derive(Resource)]
-pub struct Contacts([Handle<ContactSound>; MATERIALS.len()]);
+pub struct Contacts([[Handle<ContactSound>; 2]; MATERIALS.len()]);
 
 pub(super) fn build_contacts(mut commands: Commands, mut assets: ResMut<Assets<ContactSound>>) {
-    commands.insert_resource(Contacts(
-        MATERIALS.map(|m| assets.add(ContactSound(m.render()))),
-    ));
+    commands.insert_resource(Contacts::build(&mut assets));
 }
 
 #[derive(Default, Resource)]
@@ -175,6 +201,10 @@ pub(super) struct Accent {
 }
 
 impl Contacts {
+    fn build(assets: &mut Assets<ContactSound>) -> Self {
+        Self(MATERIALS.map(|m| [false, true].map(|alt| assets.add(ContactSound(m.render(alt))))))
+    }
+
     pub(super) fn accent(
         &self,
         sfx: &Sfx,
@@ -207,7 +237,7 @@ impl Contacts {
             let rise = 0.94 + 0.19 * progress;
             (material, 1.08 * rise, 0.45, material.tool_pitch() * rise)
         } else if clip == &sfx.break_block {
-            // The original recording already has a material-specific pitch.
+            // The breaking tool already has a material-specific pitch.
             (broken.0?, 0.87, 0.48, 1.0)
         } else if clip == &sfx.place {
             let material = Contact::from_id(placed?);
@@ -216,7 +246,7 @@ impl Contacts {
             return None;
         };
         Some(Accent {
-            clip: self.0[material as usize].clone(),
+            clip: self.0[material as usize][usize::from(variation < 0.0)].clone(),
             speed: speed * (1.0 + variation * 0.064),
             level,
             base_pitch: pitch * (1.0 + variation * 0.026),
@@ -244,13 +274,13 @@ mod tests {
     fn final_mining_tick_keeps_the_contact_after_the_target_is_cleared() {
         let sfx = Sfx::build(&mut Assets::default(), 1.0);
         let mut assets = Assets::default();
-        let contacts = Contacts(MATERIALS.map(|m| assets.add(ContactSound(m.render()))));
+        let contacts = Contacts::build(&mut assets);
         let player = Player::new(data::Difficulty::Normal);
         let broken = BrokenSurface(Some(Contact::Glass));
         let hit = contacts
             .accent(&sfx, &sfx.dig, &player, None, &broken, None, 0.0)
             .unwrap();
-        assert_eq!(hit.clip, contacts.0[Contact::Glass as usize]);
+        assert_eq!(hit.clip, contacts.0[Contact::Glass as usize][0]);
         assert!(hit.base_pitch > Contact::Glass.tool_pitch());
         let placed = contacts
             .accent(
@@ -263,7 +293,7 @@ mod tests {
                 0.0,
             )
             .unwrap();
-        assert_eq!(placed.clip, contacts.0[Contact::Metal as usize]);
+        assert_eq!(placed.clip, contacts.0[Contact::Metal as usize][0]);
         assert!(
             contacts
                 .accent(&sfx, &sfx.click, &player, None, &broken, None, 0.0)
@@ -275,12 +305,16 @@ mod tests {
     fn contact_buffers_are_bounded_deterministic_and_fade_out() {
         for (index, material) in MATERIALS.into_iter().enumerate() {
             assert_eq!(material as usize, index);
-            let samples: Vec<_> = material.render().collect();
-            assert_eq!(samples, material.render().collect::<Vec<_>>());
-            assert_eq!(samples[0], 0.0);
-            assert!(samples.last().unwrap().abs() < 0.001);
-            assert!(samples.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
-            assert!(samples.iter().any(|x| x.abs() > 0.05));
+            let pair =
+                [false, true].map(|alternate| material.render(alternate).collect::<Vec<_>>());
+            assert_ne!(pair[0], pair[1]);
+            for (alternate, samples) in [false, true].into_iter().zip(pair) {
+                assert_eq!(samples, material.render(alternate).collect::<Vec<_>>());
+                assert_eq!(samples[0], 0.0);
+                assert_eq!(*samples.last().unwrap(), 0.0);
+                assert!(samples.iter().all(|x| x.is_finite() && x.abs() <= 0.94));
+                assert!(samples.iter().any(|x| x.abs() > 0.05));
+            }
         }
     }
 }

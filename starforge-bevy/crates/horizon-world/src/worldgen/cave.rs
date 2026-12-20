@@ -136,8 +136,8 @@ impl LakeFeature {
             let zs: [f64; 16] = std::array::from_fn(|v| square(v as i32, zp, zr));
             for xx in 1..15 {
                 for zz in 1..15 {
-                    for yy in 1..7 {
-                        if xs[xx] + ys[yy] + zs[zz] < 1.0 {
+                    for (yy, &y_squared) in ys.iter().enumerate().take(7).skip(1) {
+                        if xs[xx] + y_squared + zs[zz] < 1.0 {
                             grid[xx * 16 + zz] |= 1 << yy;
                         }
                     }

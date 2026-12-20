@@ -6,7 +6,7 @@ use super::{DRIFT, Ramp, Rng, TS, Tile, clumps, dot, rect, swatch};
 fn bedrock(tile: &mut Tile, rng: &mut Rng, rock: Ramp) {
     clumps(tile, rng, rock);
     for (x, bend) in DRIFT.into_iter().enumerate() {
-        if x < 5 || x > 10 {
+        if !(5..=10).contains(&x) {
             dot(tile, x, 3 + bend, rock[1]);
             dot(tile, x, 4 + bend, rock[3]);
         }

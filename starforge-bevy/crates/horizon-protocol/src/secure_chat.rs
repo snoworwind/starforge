@@ -159,6 +159,10 @@ impl DecodeError {
 /// A message the chain let through: unsigned (PlayerChatMessage.unsigned)
 /// or signed at a link of the sender's chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "signature stays inline to preserve the Copy event API"
+)]
 pub enum Unpacked {
     Unsigned,
     Signed { index: i32, signature: Signature },
@@ -278,6 +282,10 @@ pub enum Validated {
 /// `PlayerInfo.messageValidator`: how a client checks one player's chat
 /// (`SignedMessageValidator`).
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the last accepted message is replaced for every signed chat packet without allocating"
+)]
 pub enum MessageValidator {
     /// `ACCEPT_UNSIGNED`: any message, its signature dropped.
     AcceptUnsigned,
@@ -471,15 +479,15 @@ impl LastSeenValidator {
             ));
         }
         let mut seen = Vec::with_capacity(LAST_SEEN);
-        for i in 0..LAST_SEEN {
-            let entry = self.tracked[i];
+        for (i, slot) in self.tracked.iter_mut().take(LAST_SEEN).enumerate() {
+            let entry = *slot;
             if bit(i) {
                 let Some((s, _)) = entry else {
                     return Err(format!(
                         "Last seen update acknowledged unknown or previously ignored message at index {i}"
                     ));
                 };
-                self.tracked[i] = Some((s, false));
+                *slot = Some((s, false));
                 seen.push(s);
             } else {
                 if let Some((_, false)) = entry {
@@ -487,7 +495,7 @@ impl LastSeenValidator {
                         "Last seen update ignored previously acknowledged message at index {i}"
                     ));
                 }
-                self.tracked[i] = None;
+                *slot = None;
             }
         }
         if checksum != 0 && checksum != self::checksum(&seen) {

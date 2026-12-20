@@ -1,7 +1,7 @@
 //! Corner minimap: a cached top-down terrain snapshot with live entity markers.
 //!
 //! Terrain is sampled from the generative height field plus the loaded chunk
-//! voxels, refreshed four times a second into one egui texture. Markers are
+//! voxels. A rolling cache rechecks chunk revisions every 350 ms. Markers are
 //! drawn every frame on top. `N` toggles the map on the ground (in space the
 //! same key opens the ship computer, so the two never conflict).
 
@@ -10,7 +10,11 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::player::Player;
 use crate::schedule::GameState;
-use crate::ui::UiState;
+use crate::ui::{
+    ScanMarker, UiState,
+    cartography::{Projection, Survey},
+};
+use egui::{Color32, Rect, Stroke, vec2};
 
 pub const MAP_PIXELS: usize = 132;
 const REFRESH_SECONDS: f32 = 0.35;
@@ -18,29 +22,30 @@ const REFRESH_SECONDS: f32 = 0.35;
 #[derive(Resource)]
 pub struct MinimapState {
     pub visible: bool,
-    pub texture: Option<egui::TextureHandle>,
-    pub refresh_timer: f32,
-    pub zoom: f32,
-    last_zoom: f32,
-    terrain_dirty: bool,
-    last_seed: u32,
-    last_biome: &'static str,
-    pub center: Vec2,
+    refresh_timer: f32,
+    survey: Survey,
 }
 
 impl Default for MinimapState {
     fn default() -> Self {
         Self {
-            last_zoom: 0.0,
-            terrain_dirty: true,
-            last_seed: 0,
-            last_biome: "",
             visible: true,
-            texture: None,
             refresh_timer: 0.0,
-            zoom: 3.0,
-            center: Vec2::ZERO,
+            survey: Survey::default(),
         }
+    }
+}
+
+/// A compact map leaves room for the centered suit controls and hotbar. Don't
+/// sample terrain when there isn't room for even the small instrument.
+pub(crate) fn map_size(viewport: Rect) -> f32 {
+    if viewport.width() < 480.0 || viewport.height() < 380.0 {
+        0.0
+    } else {
+        ((viewport.width() - 350.0) * 0.42)
+            .min(viewport.height() * 0.25)
+            .clamp(96.0, 176.0)
+            .floor()
     }
 }
 
@@ -81,53 +86,21 @@ pub fn surface_color(key: &str, height: i32) -> (u8, u8, u8) {
     (adjust(base.0), adjust(base.1), adjust(base.2))
 }
 
-/// Samples the terrain into a fresh texture.
-pub fn sample_minimap(
-    world: &crate::world::World,
-    center: Vec2,
-    zoom: f32,
-    size: usize,
-) -> egui::ColorImage {
-    let mut pixels = Vec::with_capacity(size * size);
-    for py in 0..size {
-        for px in 0..size {
-            let wx = center.x + (px as f32 - size as f32 * 0.5) * zoom;
-            let wz = center.y + (py as f32 - size as f32 * 0.5) * zoom;
-            let x = wx.floor() as i32;
-            let z = wz.floor() as i32;
-            let (height, key) = if world.chunks.contains_key(&crate::world::ckey(
-                x.div_euclid(crate::data::CHUNK),
-                z.div_euclid(crate::data::CHUNK),
-            )) {
-                let h = world.top_at(x, z).clamp(1, crate::data::WORLD_H - 1);
-                let id = world.get(x, h, z);
-                if id == crate::data::ids::AIR {
-                    (world.g.height_at(x as f32, z as f32), world.biome().deep)
-                } else {
-                    (h, crate::data::block_by_id(id).key)
-                }
-            } else {
-                (world.g.height_at(x as f32, z as f32), world.biome().grass)
-            };
-            let (r, g, b) = surface_color(key, height);
-            pixels.push(egui::Color32::from_rgb(r, g, b));
-        }
-    }
-    egui::ColorImage {
-        size: [size, size],
-        pixels,
-        source_size: egui::vec2(size as f32, size as f32),
-    }
-}
-
 /// N toggles the minimap on the ground.
 pub fn minimap_hotkey_system(
     keys: Res<ButtonInput<KeyCode>>,
     ui_state: Res<UiState>,
     mode: Res<crate::space::FlightMode>,
     mut minimap: ResMut<MinimapState>,
+    console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
 ) {
-    if ui_state.locked() || mode.space_scene() {
+    if ui_state.locked()
+        || console.as_deref().is_some_and(|c| c.open)
+        || !matches!(
+            *mode,
+            crate::space::FlightMode::Planet | crate::space::FlightMode::Seated
+        )
+    {
         return;
     }
     if keys.just_pressed(KeyCode::KeyN) {
@@ -146,6 +119,7 @@ pub fn minimap_system(
     player: Query<&Player>,
     creatures: Query<(&crate::creatures::Creature, &Transform)>,
     machines: Query<&crate::factory::Machine>,
+    scans: Query<&ScanMarker>,
     game: Option<Res<crate::space::SpaceGame>>,
 ) {
     if ui_state.locked()
@@ -163,69 +137,80 @@ pub fn minimap_system(
     if !crate::ui::egui_fonts_ready(ctx) {
         return;
     }
-    // Refresh the cached terrain texture on a timer / when the player moved
-    // far enough for the old snapshot to be useless.
-    let center = Vec2::new(player.pos.x, player.pos.z);
-    minimap.refresh_timer -= time.delta_secs();
-    if world.stream_dirty {
-        minimap.terrain_dirty = true;
-    }
-    let world_changed = minimap.last_seed != world.seed || minimap.last_biome != world.biome().key;
-    let drifted = minimap.center.distance(center) > minimap.zoom * 6.0;
-    let moved_or_zoomed = minimap.center.distance_squared(center) >= 0.25
-        || (minimap.last_zoom - minimap.zoom).abs() > 1e-4
-        || minimap.terrain_dirty;
-    if minimap.texture.is_none() || drifted || world_changed || (minimap.refresh_timer <= 0.0 && moved_or_zoomed) {
-        minimap.refresh_timer = REFRESH_SECONDS;
-        minimap.center = center;
-        minimap.last_zoom = minimap.zoom;
-        minimap.terrain_dirty = false;
-        minimap.last_seed = world.seed;
-        minimap.last_biome = world.biome().key;
-        let image = sample_minimap(&world, center, minimap.zoom, MAP_PIXELS);
-        match &mut minimap.texture {
-            Some(handle) => handle.set(image, egui::TextureOptions::NEAREST),
-            None => {
-                minimap.texture =
-                    Some(ctx.load_texture("minimap", image, egui::TextureOptions::NEAREST));
-            }
-        }
-    }
-    let Some(texture) = &minimap.texture else {
+    let viewport = ctx.content_rect();
+    let size = map_size(viewport);
+    if size == 0.0 {
         return;
-    };
-    let viewport = ctx.viewport_rect();
-    let map_size = 176.0;
-    // Reserve room for the caption below the map and the viewport safe area.
-    const BOTTOM_MARGIN: f32 = 16.0;
-    const CAPTION_GAP: f32 = 6.0;
-    const CAPTION_HEIGHT: f32 = 14.0;
-    let origin = egui::pos2(
-        viewport.left() + 16.0,
-        viewport.bottom() - map_size - BOTTOM_MARGIN - CAPTION_GAP - CAPTION_HEIGHT,
+    }
+    let frame = Rect::from_min_size(
+        viewport.left_bottom() + vec2(16.0, -size - 37.0),
+        egui::Vec2::splat(size),
     );
-    let rect = egui::Rect::from_min_size(origin, egui::vec2(map_size, map_size));
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Middle,
         egui::Id::new("minimap"),
     ));
-    painter.rect_filled(
-        rect.expand(3.0),
-        egui::CornerRadius::same(8),
-        egui::Color32::from_rgba_unmultiplied(8, 12, 18, 210),
+    let shell = Rect::from_min_max(frame.min - vec2(4.0, 4.0), frame.max + vec2(4.0, 25.0));
+    let dark = Color32::from_rgba_unmultiplied(6, 20, 34, 232);
+    let teal = Color32::from_rgb(102, 238, 216);
+    painter.rect(
+        shell,
+        4,
+        dark,
+        Stroke::new(1.0, Color32::from_rgb(48, 93, 112)),
+        egui::StrokeKind::Inside,
     );
-    painter.image(
-        texture.id(),
-        rect,
-        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-        egui::Color32::WHITE,
-    );
-    // World -> map transform.
-    let world_to_map = |position: Vec3| -> egui::Pos2 {
-        let dx = (position.x - center.x) / minimap.zoom;
-        let dz = (position.z - center.y) / minimap.zoom;
-        egui::pos2(rect.center().x + dx, rect.center().y + dz)
+    let view = Projection {
+        frame,
+        center: Vec2::new(player.pos.x, player.pos.z),
+        blocks_per_point: MAP_PIXELS as f32 * 3.0 / size,
     };
+    minimap.refresh_timer -= time.delta_secs();
+    let due = minimap.refresh_timer <= 0.0;
+    if due {
+        minimap.refresh_timer = REFRESH_SECONDS;
+    }
+    minimap.survey.draw(
+        &painter,
+        &world,
+        view,
+        3,
+        [MAP_PIXELS + 16; 2],
+        due,
+        Color32::from_rgb(208, 224, 235),
+    );
+    let rect = frame.shrink(3.0);
+    let world_to_map = |position: Vec3| view.at(position.x, position.z);
+    // 50-m range ring, independent of map size.
+    painter.circle_stroke(
+        frame.center(),
+        50.0 / view.blocks_per_point,
+        Stroke::new(1.0, Color32::from_white_alpha(86)),
+    );
+    // Paint compass points below markers so a due-north return arrow can
+    // still be seen. Small maps keep the single north reference.
+    for (label, pos) in [
+        ("N", frame.center_top() + vec2(0.0, 8.0)),
+        ("W", frame.left_center() + vec2(8.0, 0.0)),
+        ("E", frame.right_center() - vec2(8.0, 0.0)),
+        ("S", frame.center_bottom() - vec2(0.0, 8.0)),
+    ] {
+        if size < 132.0 && label != "N" {
+            continue;
+        }
+        painter.rect_filled(Rect::from_center_size(pos, vec2(16.0, 16.0)), 2, dark);
+        painter.text(
+            pos,
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::monospace(11.5),
+            if label == "N" {
+                teal
+            } else {
+                Color32::from_gray(224)
+            },
+        );
+    }
     // Machines.
     for machine in &machines {
         let position = Vec3::new(
@@ -235,10 +220,12 @@ pub fn minimap_system(
         );
         let p = world_to_map(position);
         if rect.contains(p) {
-            painter.rect_filled(
-                egui::Rect::from_center_size(p, egui::vec2(3.0, 3.0)),
-                egui::CornerRadius::ZERO,
-                egui::Color32::from_rgb(0x35, 0xe0, 0xe8),
+            painter.rect(
+                Rect::from_center_size(p, vec2(4.0, 4.0)),
+                0,
+                teal,
+                Stroke::new(0.75, dark),
+                egui::StrokeKind::Outside,
             );
         }
     }
@@ -260,18 +247,48 @@ pub fn minimap_system(
         } else {
             egui::Color32::from_rgb(0xff, 0xd9, 0x66)
         };
-        painter.circle_filled(p, 2.2, color);
+        painter.circle(p, 2.2, color, Stroke::new(0.9, dark));
     }
-    // Parked ship.
-    if let Some(game) = game.as_deref() {
-        let p = world_to_map(game.ship_pos);
+    // Live resource echoes use hollow diamonds so they remain distinguishable
+    // from factory squares even without colour.
+    for scan in &scans {
+        let [x, _, z] = scan.cell;
+        let p = view.at(x as f32 + 0.5, z as f32 + 0.5);
         if rect.contains(p) {
-            painter.circle_filled(p, 3.2, egui::Color32::from_rgb(0xf0, 0xf0, 0xf0));
-            painter.circle_stroke(
-                p,
-                5.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(0x35, 0xe0, 0xe8)),
-            );
+            let up = vec2(0.0, 3.0);
+            let right = vec2(3.0, 0.0);
+            painter.add(egui::Shape::convex_polygon(
+                vec![p - up, p + right, p + up, p - right],
+                dark,
+                Stroke::new(1.0, teal),
+            ));
+        }
+    }
+    if let Some(game) = game.as_deref() {
+        for mark in &game.marks {
+            let pos = view.at(mark.x as f32, mark.z as f32);
+            if rect.shrink(2.0).contains(pos) {
+                painter.line_segment([pos, pos - vec2(0.0, 5.0)], Stroke::new(2.0, dark));
+                painter.circle(
+                    pos - vec2(0.0, 4.0),
+                    2.5,
+                    Color32::from_rgb(255, 195, 85),
+                    Stroke::new(1.0, dark),
+                );
+            }
+        }
+        // The home beacon becomes a bearing arrow beyond the survey area.
+        let p = world_to_map(game.ship_pos);
+        let bounds = frame.shrink(8.0);
+        if bounds.contains(p) {
+            painter.circle(p, 5.0, dark, Stroke::new(1.5, teal));
+            painter.circle_filled(p, 2.5, Color32::WHITE);
+        } else {
+            let d = p - bounds.center();
+            let edge = bounds.center() + d * (bounds.width() * 0.5 / d.x.abs().max(d.y.abs()));
+            let dir = d.normalized();
+            painter.circle_filled(edge, 7.0, dark);
+            painter.arrow(edge - dir * 5.0, dir * 10.0, Stroke::new(2.0, teal));
         }
     }
     // Player arrow (map is north-up, arrow follows yaw).
@@ -287,33 +304,25 @@ pub fn minimap_system(
         egui::Color32::from_rgb(0xff, 0xff, 0xff),
         egui::Stroke::new(1.0, egui::Color32::from_rgb(0x10, 0x14, 0x1a)),
     ));
-    // Border + compass.
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::same(6),
-        egui::Stroke::new(1.5, egui::Color32::from_rgb(0x35, 0x46, 0x55)),
-        egui::StrokeKind::Middle,
-    );
-    let label = |text: &str, pos: egui::Pos2| {
-        painter.text(
-            pos,
-            egui::Align2::CENTER_CENTER,
-            text,
-            egui::FontId::proportional(10.0),
-            egui::Color32::from_gray(190),
-        );
-    };
-    label("N", egui::pos2(rect.center().x, rect.top() + 8.0));
-    label("S", egui::pos2(rect.center().x, rect.bottom() - 8.0));
-    label("W", egui::pos2(rect.left() + 9.0, rect.center().y));
-    label("E", egui::pos2(rect.right() - 9.0, rect.center().y));
-    // Biome caption.
+    let caption = frame.left_bottom() + vec2(2.0, 12.0);
+    let heading = (-player.yaw.to_degrees()).round().rem_euclid(360.0) as u16;
     painter.text(
-        egui::pos2(rect.left(), rect.bottom() + CAPTION_GAP),
-        egui::Align2::LEFT_TOP,
-        format!("{} · N 隐藏", world.biome().name),
+        caption,
+        egui::Align2::LEFT_CENTER,
+        format!("{heading:03}°"),
+        egui::FontId::monospace(12.0),
+        teal,
+    );
+    painter.text(
+        caption + vec2(size - 4.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        if size >= 132.0 {
+            "半径 50 m  ·  N 隐藏"
+        } else {
+            "N 隐藏"
+        },
         egui::FontId::proportional(11.0),
-        egui::Color32::from_gray(160),
+        Color32::from_rgb(193, 220, 234),
     );
 }
 
@@ -358,10 +367,10 @@ mod tests {
     }
 
     #[test]
-    fn sampled_image_has_requested_size() {
-        let world = crate::world::World::new(42, "lush", 3);
-        let image = sample_minimap(&world, Vec2::ZERO, 3.0, 16);
-        assert_eq!(image.size, [16, 16]);
-        assert_eq!(image.pixels.len(), 16 * 16);
+    fn compact_map_leaves_room_for_centered_ability_keys() {
+        for width in [480.0, 640.0, 720.0, 850.0, 1024.0] {
+            let frame = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 720.0));
+            assert!(20.0 + map_size(frame) < width * 0.5 - 77.0);
+        }
     }
 }

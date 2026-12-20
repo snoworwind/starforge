@@ -29,6 +29,10 @@ pub struct Advancement {
     pub x: f32,
     pub y: f32,
 }
+
+/// A criterion name and its optional completion time in epoch milliseconds.
+pub type CriterionProgress = (String, Option<i64>);
+
 /// `ClientboundUpdateAdvancementsPacket`: whether it replaces what the
 /// client has, the advancements added and removed, the progress of each
 /// changed one (criterion, when obtained in epoch milliseconds), and whether
@@ -38,7 +42,7 @@ pub struct UpdateAdvancements {
     pub reset: bool,
     pub added: Vec<Advancement>,
     pub removed: Vec<String>,
-    pub progress: Vec<(String, Vec<(String, Option<i64>)>)>,
+    pub progress: Vec<(String, Vec<CriterionProgress>)>,
     pub show: bool,
 }
 impl Codec<UpdateAdvancements> for UpdateAdvancements {

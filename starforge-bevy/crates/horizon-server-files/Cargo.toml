@@ -3,7 +3,7 @@ name = "horizon-server-files"
 version = "0.1.0"
 edition = "2024"
 license = "LGPL-3.0-or-later"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "The dedicated server's vanilla files: server.properties, eula.txt, ops, whitelist and bans, and account lookups"
 
 [dependencies]

@@ -13,9 +13,12 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use std::collections::HashMap;
 
+pub(crate) mod cartography;
 mod hud;
 mod panels;
 mod slots;
+
+pub(crate) use panels::style as panel_style;
 
 const INK: egui::Color32 = egui::Color32::from_rgb(228, 244, 249);
 const DIM: egui::Color32 = egui::Color32::from_rgb(166, 197, 210);
@@ -49,7 +52,9 @@ pub(crate) struct HudCamera<'w, 's> {
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
-pub(crate) struct HudRuntime<'w> {
+pub(crate) struct HudRuntime<'w, 's> {
+    markers: Query<'w, 's, &'static ScanMarker>,
+    day: Option<Res<'w, crate::daynight::DayTime>>,
     power: Res<'w, crate::factory::Power>,
     lod: Res<'w, crate::lod::LodRuntime>,
     minimap: Option<Res<'w, crate::minimap::MinimapState>>,
@@ -82,7 +87,7 @@ pub enum Panel {
     Station,
     /// 空间站买船中心（停泊服务菜单进入）
     BuyShip,
-    /// 边疆公会（L）：委托、远征、调查、里程碑。
+    /// 边疆公会（L）：委托、远征、调查、里程碑和星灯复联。
     Frontier,
     /// 星际图鉴（K）：方块/物品/生态/生物/机器收录。
     Codex,
@@ -314,7 +319,7 @@ pub fn research_system(
                 sub: tech.desc.to_string(),
                 dur: 3.2,
             });
-            audio::play(&mut commands, sfx.craft.clone(), 0.6, None);
+            audio::play(&mut commands, sfx.research.clone(), 0.6, None);
             if let Ok(mut p) = player.single_mut() {
                 p.toast(format!("科技解锁：{}", tech.name));
             }
@@ -442,6 +447,7 @@ pub fn ship_label_system(
     game: Option<Res<crate::space::SpaceGame>>,
     ship_asset: Res<crate::space::ShipAsset>,
     ui_state: Res<UiState>,
+    player: Query<&Player>,
     camera: HudCamera,
     gt_q: Query<&GlobalTransform>,
     tf_q: Query<&Transform>,
@@ -471,12 +477,24 @@ pub fn ship_label_system(
                 .or_else(|| tf_q.get(e).ok().map(|t| t.translation))
         })
         .unwrap_or(game.ship_pos);
+    // A nearby ship is identifiable by its hull. Reserve the top centre for
+    // short-lived HUD messages instead of drawing two badges through each other.
+    let nearby = player.single().ok();
+    if nearby.is_some_and(|p| p.eye().distance_squared(ship_pos) < 100.0) {
+        return;
+    }
     let screen = ctx.content_rect();
     let Some(pos) = hud::projected(camera, camera_transform, screen, ship_pos + Vec3::Y * 7.0)
     else {
         return;
     };
     if !screen.contains(pos) || screen.width() < 180.0 || screen.height() < 100.0 {
+        return;
+    }
+    if (ui_state.big.is_some() || nearby.is_some_and(|p| !p.toasts.is_empty()))
+        && (pos.x - screen.center().x).abs() < 350.0
+        && pos.y < screen.center().y + 24.0
+    {
         return;
     }
     let paint = ctx.layer_painter(egui::LayerId::new(
@@ -505,10 +523,21 @@ pub fn ship_label_system(
 /// 大字提示消息接收 + 计时衰减。
 pub fn big_message_system(
     time: Res<Time>,
+    mut players: Query<&mut Player>,
     mut ui: ResMut<UiState>,
     mut ev: MessageReader<crate::quests::BigMessageEvent>,
 ) {
     let dt = time.delta_secs();
+    // Movement is disabled in orbit and in panels, but the HUD is still
+    // running. Advance its timers here so discoveries do not stay on screen.
+    for mut player in &mut players {
+        if !player.toasts.is_empty() {
+            player.toasts.retain_mut(|(_, lifetime)| {
+                *lifetime -= dt;
+                *lifetime > 0.0
+            });
+        }
+    }
     if let Some((_, _, t)) = ui.big.as_mut() {
         *t -= dt;
         if *t <= 0.0 {
@@ -544,7 +573,7 @@ pub fn inventory_panel_system(
     research: Res<Research>,
     world: Res<World>,
     icons: Res<IconMaterials>,
-    mut tab: Local<usize>,
+    mut recipes_ui: Local<panels::RecipesUi>,
 ) {
     if ui_state.panel != Panel::Inventory {
         return;
@@ -570,6 +599,12 @@ pub fn inventory_panel_system(
                 if ui.button("整理").clicked() {
                     sort_request = true;
                 }
+                let occupied = p.inv.slots.iter().flatten().count();
+                let capacity = p.inv.slots.len();
+                ui.colored_label(
+                    if occupied >= capacity { ALERT } else { DIM },
+                    format!("背包 {occupied}/{capacity}"),
+                );
                 ui.colored_label(AMBER, format!("Cr {}", p.credits));
                 if let Some(c) = cursor {
                     ui.colored_label(MINT, format!("手持：{} ×{}", item_name(&c.item), c.n));
@@ -581,7 +616,7 @@ pub fn inventory_panel_system(
             ui.separator();
             let mut bag = |ui: &mut egui::Ui| panels::bag(ui, &cache, p, cursor, &mut actions);
             let mut recipes = |ui: &mut egui::Ui| {
-                craft_request = panels::crafting(ui, &cache, p, &research, &mut tab);
+                craft_request = panels::crafting(ui, &cache, p, &research, &mut recipes_ui);
             };
             if ui.available_width() >= 760.0 {
                 ui.columns(2, |cols| {
@@ -734,22 +769,20 @@ pub fn inventory_panel_system(
             }
             InvAction::Shift(i) => {
                 // 快速移动：热栏 ↔ 储物
-                let target_range: Vec<usize> = if i < crate::inventory::HOTBAR {
-                    (crate::inventory::HOTBAR..36).collect()
-                } else {
-                    (0..crate::inventory::HOTBAR).collect()
-                };
+                let slots = p.inv.slots.len().min(crate::inventory::INV_SLOTS);
+                let split = crate::inventory::HOTBAR.min(slots);
+                let target_range = if i < split { split..slots } else { 0..split };
                 let Some(s) = p.inv.slots[i].clone() else {
                     continue;
                 };
                 let stack = data::item_by_key(&s.item).map(|i| i.stack).unwrap_or(250);
                 // 先合并到部分堆
                 let mut moved = 0;
-                for t in &target_range {
+                for t in target_range.clone() {
                     if moved >= s.n {
                         break;
                     }
-                    if let Some(ts) = &mut p.inv.slots[*t]
+                    if let Some(ts) = &mut p.inv.slots[t]
                         && ts.item == s.item
                         && ts.n < stack
                     {
@@ -759,13 +792,13 @@ pub fn inventory_panel_system(
                     }
                 }
                 // 再放入空格
-                for t in &target_range {
+                for t in target_range {
                     if moved >= s.n {
                         break;
                     }
-                    if p.inv.slots[*t].is_none() {
+                    if p.inv.slots[t].is_none() {
                         let add = (s.n - moved).min(stack);
-                        p.inv.slots[*t] = Some(Slot {
+                        p.inv.slots[t] = Some(Slot {
                             item: s.item.clone(),
                             n: add,
                             stack_id: None,
@@ -1428,7 +1461,7 @@ pub fn machine_panel_system(
                         if crate::factory::machine_insert(machine, &mut st, &s.item) {
                             let removed = p.inv.take_from_slot(i, 1);
                             debug_assert_eq!(removed.as_ref().map(|taken| taken.n), Some(1));
-                            audio::play(&mut commands, sfx.click.clone(), 0.4, None);
+                            audio::play(&mut commands, sfx.insert.clone(), 0.4, None);
                         }
                     } else {
                         p.toast("不是燃料");
@@ -1442,7 +1475,7 @@ pub fn machine_panel_system(
                     if crate::factory::machine_insert(machine, &mut st, &s.item) {
                         let removed = p.inv.take_from_slot(i, 1);
                         debug_assert_eq!(removed.as_ref().map(|taken| taken.n), Some(1));
-                        audio::play(&mut commands, sfx.click.clone(), 0.4, None);
+                        audio::play(&mut commands, sfx.insert.clone(), 0.4, None);
                     } else {
                         p.toast("机器不接受该物品");
                     }
@@ -1514,7 +1547,7 @@ pub fn machine_panel_system(
                 {
                     let removed = p.inv.take_from_slot(i, 1);
                     debug_assert_eq!(removed.as_ref().map(|taken| taken.n), Some(1));
-                    audio::play(&mut commands, sfx.click.clone(), 0.4, None);
+                    audio::play(&mut commands, sfx.insert.clone(), 0.4, None);
                 }
             }
             MachinePanelAction::SetRecipe(id) => {
@@ -1581,7 +1614,7 @@ pub fn machine_panel_system(
                     if crate::factory::machine_insert(machine, &mut st, &s.item) {
                         let removed = p.inv.take_from_slot(i, 1);
                         debug_assert_eq!(removed.as_ref().map(|taken| taken.n), Some(1));
-                        audio::play(&mut commands, sfx.click.clone(), 0.4, None);
+                        audio::play(&mut commands, sfx.insert.clone(), 0.4, None);
                     } else {
                         p.toast("机器不接受该物品");
                         audio::play(&mut commands, sfx.error.clone(), 0.4, None);
@@ -1713,6 +1746,7 @@ pub fn setup_egui(
             .push("noto_sc".to_string());
     }
     ctx.set_fonts(fonts);
+    panels::install_theme(ctx);
     // register all item icons as egui textures
     for (key, h) in &images.map {
         let id = contexts.add_image(bevy_egui::EguiTextureHandle::Strong(h.clone()));
@@ -1989,6 +2023,22 @@ pub fn pause_panel_system(
                         {
                             let _ = crate::save::save_settings(&settings);
                         }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("抗锯齿");
+                            for choice in crate::visual::AntiAlias::ALL {
+                                if ui
+                                    .selectable_value(
+                                        &mut settings.anti_alias,
+                                        choice,
+                                        choice.label(),
+                                    )
+                                    .changed()
+                                {
+                                    let _ = crate::save::save_settings(&settings);
+                                }
+                            }
+                        });
+                        ui.small("自动使用时域抗锯齿，低配使用 FXAA。像素风模式保持原始像素。");
                         // A03: toggles show the resolved state, not the raw request. An
                         // unsupported feature is disabled and explains the fallback.
                         let mut climate_changed = false;
@@ -2200,10 +2250,10 @@ pub fn panel_hotkeys_system(
     input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
 ) {
     if console.as_deref().is_some_and(|c| c.open) {
-        if keys.just_pressed(KeyCode::Escape) {
-            if let Some(c) = console.as_deref_mut() {
-                c.open = false;
-            }
+        if keys.just_pressed(KeyCode::Escape)
+            && let Some(c) = console.as_deref_mut()
+        {
+            c.open = false;
         }
         return;
     }
@@ -2476,7 +2526,7 @@ pub fn scan_system(
                 p.toast(text);
             }
         }
-        audio::play(&mut commands, sfx.pickup.clone(), 0.6, None);
+        audio::play(&mut commands, sfx.scan.clone(), 0.6, None);
         if let Some(screen) = screen.as_deref_mut() {
             screen.scanned();
         }
@@ -3098,6 +3148,7 @@ pub fn creative_panel_system(
     mut ui_state: ResMut<UiState>,
     mut commands: Commands,
     sfx: Res<audio::Sfx>,
+    mut category: Local<&'static str>,
 ) {
     if ui_state.panel != Panel::Creative {
         return;
@@ -3107,7 +3158,7 @@ pub fn creative_panel_system(
         return;
     }
     let mut close = false;
-    let mut give: Vec<(String, i32)> = Vec::new();
+    let mut give: Vec<(&str, i32)> = Vec::new();
     let mut open = true;
     panels::window(ctx, "创造物品库", [476.0, 560.0])
         .open(&mut open)
@@ -3125,6 +3176,18 @@ pub fn creative_panel_system(
                     }
                 });
             });
+            ui.horizontal_wrapped(|ui| {
+                for (filter, label) in [
+                    ("", "全部"),
+                    ("res", "资源"),
+                    ("mat", "材料"),
+                    ("blk", "方块"),
+                    ("mach", "机器"),
+                    ("equip", "装备"),
+                ] {
+                    ui.selectable_value(&mut *category, filter, label);
+                }
+            });
             ui.separator();
             let columns = ((ui.available_width() + 4.0) / 52.0)
                 .floor()
@@ -3133,12 +3196,16 @@ pub fn creative_panel_system(
                 .num_columns(columns)
                 .spacing([4.0, 4.0])
                 .show(ui, |ui| {
-                    for (i, item) in data::ITEMS.iter().enumerate() {
+                    for (i, item) in data::ITEMS
+                        .iter()
+                        .filter(|item| category.is_empty() || item.cat == *category)
+                        .enumerate()
+                    {
                         let resp = slots::Tile::item(item.key).button(ui, &cache, 48.0);
                         if resp.clicked() {
-                            give.push((item.key.to_string(), 64));
+                            give.push((item.key, 64));
                         } else if resp.secondary_clicked() {
-                            give.push((item.key.to_string(), 1));
+                            give.push((item.key, 1));
                         }
                         if (i + 1) % columns == 0 {
                             ui.end_row();
@@ -3153,9 +3220,13 @@ pub fn creative_panel_system(
         && let Ok(mut p) = player.single_mut()
     {
         for (item, n) in give {
-            p.inv.add_item(&item, n);
+            let added = p.inv.add_item(item, n);
+            if added < n {
+                p.toast(format!("背包已满，获得{} ×{added}", item_name(item)));
+            }
+            let sound = if added == 0 { &sfx.error } else { &sfx.pickup };
+            audio::play(&mut commands, sound.clone(), 0.5, None);
         }
-        audio::play(&mut commands, sfx.pickup.clone(), 0.5, None);
     }
 }
 
@@ -3171,13 +3242,13 @@ pub struct MapState {
     /// 星系地图当前悬停/点击选择。必须跨帧保存，否则点击星点后下一帧
     /// `galaxy_map_system` 会用旧的跃迁锁定值覆盖它，导致锁定按钮失效。
     pub galaxy_sel: Option<u32>,
+    center: Option<Vec2>,
+    local: bool,
+    survey: cartography::Survey,
+    next_refresh: f64,
+    region: Option<(u32, &'static str, IVec2, i32)>,
+    structures: Vec<crate::world::Structure>,
 }
-
-/// 地图可见区域（世界生成范围，JS genStructures x∈[-650,650] z∈[-220,220]）。
-const MAP_X0: i32 = -650;
-const MAP_X1: i32 = 650;
-const MAP_Z0: i32 = -220;
-const MAP_Z1: i32 = 220;
 
 pub fn planet_map_system(
     mut contexts: EguiContexts,
@@ -3185,12 +3256,18 @@ pub fn planet_map_system(
     mut game: ResMut<crate::space::SpaceGame>,
     mut map: ResMut<MapState>,
     player: Query<&Player>,
+    time: Res<Time>,
     world: Res<World>,
     machines: Query<(&crate::factory::Machine, &crate::factory::MachineState)>,
     mut commands: Commands,
     sfx: Res<audio::Sfx>,
 ) {
     if ui_state.panel != Panel::Map {
+        if map.center.is_some() {
+            map.center = None;
+            map.pending = None;
+            map.sel = None;
+        }
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else { return };
@@ -3198,201 +3275,218 @@ pub fn planet_map_system(
         return;
     }
     let Ok(p) = player.single() else { return };
-    let mut close = false;
+    map.center.get_or_insert(Vec2::new(p.pos.x, p.pos.z));
     let mut add_req = false;
     let mut del_req: Option<usize> = None;
     let mut toggle_req: Option<usize> = None;
-    let cw = (ctx.content_rect().width() - 88.0).clamp(220.0, 560.0);
-    let ch = cw * 340.0 / 560.0;
-    let sx = cw / (MAP_X1 - MAP_X0) as f32;
-    let sz = ch / (MAP_Z1 - MAP_Z0) as f32;
-    let to_canvas = |wx: f32, wz: f32| -> egui::Pos2 {
-        egui::pos2((wx - MAP_X0 as f32) * sx, ch - (wz - MAP_Z0 as f32) * sz)
-    };
-    let to_world = |px: f32, py: f32| -> (i32, i32) {
-        (
-            ((px / sx) as i32 + MAP_X0).clamp(MAP_X0, MAP_X1),
-            (((ch - py) / sz) as i32 + MAP_Z0).clamp(MAP_Z0, MAP_Z1),
-        )
-    };
     let mut open = true;
-    panels::window(ctx, "星球全息地图", [600.0, 520.0])
+    panels::window(ctx, "星球全息地图", [628.0, 608.0])
         .open(&mut open)
         .show(ctx, |ui| {
             panels::style(ui);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "X {:.0} · Z {:.0} · 标记 {} 个",
-                        p.pos.x,
-                        p.pos.z,
-                        game.marks.len()
-                    ))
-                    .size(12.0)
-                    .color(egui::Color32::from_rgb(0x7f, 0x9d, 0xb0)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("✕ 关闭 (Esc)").clicked() {
-                        close = true;
-                    }
-                });
+            let here = Vec2::new(p.pos.x, p.pos.z);
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(MINT, world.biome().name);
+                ui.monospace(format!("X {:.0}  Z {:.0}", p.pos.x, p.pos.z));
+                if ui.button("定位自己").clicked() {
+                    map.sel = None;
+                    map.center = Some(here);
+                }
+                if ui.button("飞船").clicked() {
+                    map.sel = None;
+                    map.center = Some(Vec2::new(game.ship_pos.x, game.ship_pos.z));
+                }
+                if ui.button("原点").clicked() {
+                    map.sel = None;
+                    map.center = Some(Vec2::ZERO);
+                }
+                ui.selectable_value(&mut map.local, false, "区域");
+                ui.selectable_value(&mut map.local, true, "近景");
             });
+            let width = (ui.available_width() - 10.0).clamp(160.0, 604.0);
             let (resp, painter) =
-                ui.allocate_painter(egui::vec2(cw, ch), egui::Sense::click_and_drag());
+                ui.allocate_painter(egui::vec2(width, width * 0.56), egui::Sense::click());
             let rect = resp.rect;
-            // 底图
-            painter.rect_filled(
-                rect,
-                egui::CornerRadius::same(4),
-                egui::Color32::from_rgb(0x07, 0x10, 0x1a),
-            );
-            // 网格
-            for gx in (MAP_X0..=MAP_X1).step_by(130) {
-                let a = to_canvas(gx as f32, MAP_Z0 as f32);
-                let b = to_canvas(gx as f32, MAP_Z1 as f32);
-                painter.line_segment(
-                    [
-                        rect.min + egui::vec2(a.x, a.y),
-                        rect.min + egui::vec2(b.x, b.y),
-                    ],
-                    egui::Stroke::new(
-                        1.0,
-                        egui::Color32::from_rgba_unmultiplied(0x1d, 0x3a, 0x52, 0x80),
-                    ),
-                );
-            }
-            for gz in (MAP_Z0..=MAP_Z1).step_by(110) {
-                let a = to_canvas(MAP_X0 as f32, gz as f32);
-                let b = to_canvas(MAP_X1 as f32, gz as f32);
-                painter.line_segment(
-                    [
-                        rect.min + egui::vec2(a.x, a.y),
-                        rect.min + egui::vec2(b.x, b.y),
-                    ],
-                    egui::Stroke::new(
-                        1.0,
-                        egui::Color32::from_rgba_unmultiplied(0x1d, 0x3a, 0x52, 0x80),
-                    ),
-                );
-            }
-            let pin = |painter: &egui::Painter,
-                       pos: egui::Pos2,
-                       color: egui::Color32,
-                       label: Option<&str>| {
-                let r = egui::Rect::from_center_size(pos, egui::vec2(7.0, 7.0));
-                painter.circle_filled(pos, 4.0, color);
-                if let Some(l) = label {
-                    painter.text(
-                        pos + egui::vec2(6.0, -6.0),
-                        egui::Align2::LEFT_TOP,
-                        l,
-                        egui::FontId::proportional(11.0),
-                        egui::Color32::from_rgb(0xc9, 0xe6, 0xee),
-                    );
-                }
-                let _ = r;
+            let spacing = if map.local { 3 } else { 10 };
+            let view = cartography::Projection {
+                frame: rect,
+                center: map.center.unwrap_or(here),
+                blocks_per_point: 132.0 * spacing as f32 / width,
             };
-            // 村庄 / 遗迹（无限地表：只画地图窗口内的结构）
-            for s in world
-                .g
-                .structures_in_rect(MAP_X0 - 24, MAP_Z0 - 24, MAP_X1 + 24, MAP_Z1 + 24)
-            {
+            let due = time.elapsed_secs_f64() >= map.next_refresh;
+            if due {
+                map.next_refresh = time.elapsed_secs_f64() + 0.5;
+            }
+            map.survey.draw(
+                &painter,
+                &world,
+                view,
+                spacing,
+                [148, 90],
+                due,
+                egui::Color32::from_rgb(112, 140, 163),
+            );
+            let grid = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(38));
+            let step = if map.local { 50.0 } else { 200.0 };
+            let min = view.inverse(rect.min);
+            let max = view.inverse(rect.max);
+            for gx in (min.x / step).ceil() as i32..=(max.x / step).floor() as i32 {
+                let x = view.at(gx as f32 * step, 0.0).x;
+                painter.vline(x, rect.y_range(), grid);
+            }
+            for gz in (min.y / step).ceil() as i32..=(max.y / step).floor() as i32 {
+                let y = view.at(0.0, gz as f32 * step).y;
+                painter.hline(rect.x_range(), y, grid);
+            }
+            let cursor = resp.hover_pos();
+            let pin = |pos: egui::Pos2, color, label: &str, show: bool| {
+                if !rect.contains(pos) {
+                    return;
+                }
+                let near = cursor.is_some_and(|c| c.distance_sq(pos) <= 110.0);
+                painter.circle(
+                    pos,
+                    if near { 5.5 } else { 4.0 },
+                    color,
+                    egui::Stroke::new(1.5, WELL),
+                );
+                if near || show {
+                    let right = pos.x <= rect.center().x;
+                    let align = if right {
+                        egui::Align2::LEFT_CENTER
+                    } else {
+                        egui::Align2::RIGHT_CENTER
+                    };
+                    let label = painter.layout(
+                        label.into(),
+                        egui::FontId::proportional(12.0),
+                        INK,
+                        width * 0.42,
+                    );
+                    let here = pos + egui::vec2(if right { 8.0 } else { -8.0 }, 0.0);
+                    let bounds = align.anchor_size(here, label.size() + egui::vec2(10.0, 4.0));
+                    painter.rect_filled(bounds, 2, WELL);
+                    painter.galley(bounds.min + egui::vec2(5.0, 2.0), label, INK);
+                }
+            };
+            let village = egui::Color32::from_rgb(140, 245, 141);
+            let ruin = egui::Color32::from_rgb(243, 173, 96);
+            // WorldGen caches structure plans, but building the display list
+            // still clones huts. Keep it until the visible chart changes.
+            let region = (
+                world.seed,
+                world.biome().key,
+                view.center.as_ivec2(),
+                spacing,
+            );
+            if map.region != Some(region) {
+                map.region = Some(region);
+                map.structures = world.g.structures_in_rect(
+                    min.x.floor() as i32,
+                    min.y.floor() as i32,
+                    max.x.ceil() as i32,
+                    max.y.ceil() as i32,
+                );
+            }
+            for s in &map.structures {
+                let (x, z) = s.center();
+                let pos = view.at(x as f32, z as f32);
                 match s {
-                    crate::world::Structure::Village { x, z, .. } => {
-                        pin(
-                            &painter,
-                            rect.min + to_canvas(x as f32, z as f32).to_vec2(),
-                            egui::Color32::from_rgb(0x4d, 0xc8, 0x6a),
-                            None,
-                        );
-                    }
-                    crate::world::Structure::Ruin { x, z, .. } => {
-                        pin(
-                            &painter,
-                            rect.min + to_canvas(x as f32, z as f32).to_vec2(),
-                            egui::Color32::from_rgb(0xd8, 0xb0, 0x38),
-                            None,
-                        );
-                    }
+                    crate::world::Structure::Village { .. } => pin(pos, village, "村庄", false),
+                    crate::world::Structure::Ruin { .. } => pin(pos, ruin, "遗迹", false),
                 }
             }
-            // 信标方块（金色菱形）
             for (m, bs) in &machines {
                 if let crate::factory::MachineState::Beacon(bc) = bs {
                     pin(
-                        &painter,
-                        rect.min
-                            + to_canvas(m.pos[0] as f32 + 0.5, m.pos[2] as f32 + 0.5).to_vec2(),
-                        egui::Color32::from_rgb(0xff, 0xa0, 0x30),
-                        Some(&bc.label),
+                        view.at(m.pos[0] as f32 + 0.5, m.pos[2] as f32 + 0.5),
+                        AMBER,
+                        &bc.label,
+                        true,
                     );
                 }
             }
-            // 飞船
-            pin(
-                &painter,
-                rect.min + to_canvas(game.ship_pos.x, game.ship_pos.z).to_vec2(),
-                egui::Color32::from_rgb(0x35, 0xe0, 0xe8),
-                Some("🚀"),
-            );
-            // 玩家箭头（按朝向）
-            {
-                let pp = rect.min + to_canvas(p.pos.x, p.pos.z).to_vec2();
-                let ang = -p.yaw;
-                let dir = egui::vec2(ang.sin(), -ang.cos()) * 10.0;
-                let mut pts = vec![
-                    pp + dir,
-                    pp + egui::vec2(-dir.y, dir.x) * 0.6,
-                    pp + egui::vec2(dir.y, -dir.x) * 0.6,
-                ];
-                pts.push(pp + dir);
-                painter.add(egui::Shape::line(
-                    pts,
-                    egui::Stroke::new(2.0, egui::Color32::from_rgb(0x7d, 0xff, 0x8a)),
-                ));
-            }
-            // 用户标记
-            for (i, m) in game.marks.iter().enumerate() {
-                let c = if m.gal {
-                    egui::Color32::from_rgb(0xc0, 0x7d, 0xff)
+            for (i, mark) in game.marks.iter().enumerate() {
+                let color = if mark.gal {
+                    egui::Color32::from_rgb(203, 166, 255)
                 } else {
-                    egui::Color32::from_rgb(0xff, 0xd1, 0x66)
+                    AMBER
                 };
-                let pp = rect.min + to_canvas(m.x as f32, m.z as f32).to_vec2();
-                pin(&painter, pp, c, Some(&m.label));
-                if map.sel == Some(i) {
-                    painter.rect_stroke(
-                        egui::Rect::from_center_size(pp, egui::vec2(14.0, 14.0)),
-                        egui::CornerRadius::same(7),
-                        egui::Stroke::new(1.5, egui::Color32::WHITE),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-            }
-            // 待添加点
-            if let Some((mx, mz)) = map.pending {
                 pin(
-                    &painter,
-                    rect.min + to_canvas(mx as f32, mz as f32).to_vec2(),
-                    egui::Color32::from_rgb(0xff, 0x44, 0x44),
-                    None,
+                    view.at(mark.x as f32, mark.z as f32),
+                    color,
+                    &mark.label,
+                    map.sel == Some(i),
                 );
             }
-            // 点击拾取
-            if resp.clicked()
-                && let Some(pos) = resp.interact_pointer_pos()
-            {
-                let (wx, wz) = to_world(pos.x - rect.min.x, pos.y - rect.min.y);
-                map.pending = Some((wx, wz));
+            pin(
+                view.at(game.ship_pos.x, game.ship_pos.z),
+                MINT,
+                "飞船",
+                true,
+            );
+            if let Some((mx, mz)) = map.pending {
+                pin(view.at(mx as f32, mz as f32), ALERT, "待标记", true);
             }
+            let pp = view.at(p.pos.x, p.pos.z);
+            if rect.contains(pp) {
+                let forward = p.forward();
+                let dir = egui::vec2(forward.x, forward.z);
+                let side = egui::vec2(dir.y, -dir.x);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        pp + dir * 9.0,
+                        pp - dir * 5.0 + side * 5.0,
+                        pp - dir * 5.0 - side * 5.0,
+                    ],
+                    INK,
+                    egui::Stroke::new(1.5, WELL),
+                ));
+            }
+            if let Some(pos) = cursor {
+                let world_pos = view.inverse(pos);
+                let (x, z) = (world_pos.x.round() as i32, world_pos.y.round() as i32);
+                let crosshair = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(110));
+                painter.vline(pos.x, rect.y_range(), crosshair);
+                painter.hline(rect.x_range(), pos.y, crosshair);
+                let y = if pos.y < rect.center().y {
+                    rect.bottom() - 17.0
+                } else {
+                    rect.top() + 17.0
+                };
+                hud::badge(
+                    &painter,
+                    egui::pos2(rect.center().x, y),
+                    width - 12.0,
+                    format!("X {x}   Z {z}   ·   距你 {:.0} m", world_pos.distance(here)),
+                    12.0,
+                    INK,
+                );
+                if resp.clicked() {
+                    map.pending = Some((x, z));
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(DIM, format!("上北  ·  每格 {step:.0} m"));
+                ui.colored_label(village, "● 村庄");
+                ui.colored_label(ruin, "● 遗迹");
+                ui.colored_label(DIM, "点击地图选点  ·  Esc 关闭");
+            });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.label("标记名");
-                ui.add(egui::TextEdit::singleline(&mut map.name).desired_width(160.0));
-                ui.checkbox(&mut map.gal, "✦ 全星系显示");
-                let can_add = map.pending.is_some() && !map.name.trim().is_empty();
+                ui.add(
+                    egui::TextEdit::singleline(&mut map.name)
+                        .char_limit(128)
+                        .desired_width(154.0),
+                );
+                ui.checkbox(&mut map.gal, "全星系显示");
+                let can_add = map.pending.is_some_and(|(x, z)| {
+                    x.unsigned_abs() <= 1_000_000 && z.unsigned_abs() <= 1_000_000
+                }) && !map.name.trim().is_empty()
+                    && game.marks.len() < 4096;
                 if ui
-                    .add_enabled(can_add, egui::Button::new("⚑ 添加标记"))
+                    .add_enabled(can_add, egui::Button::new("添加标记"))
                     .clicked()
                 {
                     add_req = true;
@@ -3407,7 +3501,7 @@ pub fn planet_map_system(
             });
             ui.separator();
             ui.label(
-                egui::RichText::new("标记列表（⚑ 切换全星系 · 🗑 删除）")
+                egui::RichText::new("点击标记名称定位")
                     .size(12.0)
                     .color(egui::Color32::from_rgb(0x7f, 0x9d, 0xb0)),
             );
@@ -3422,25 +3516,23 @@ pub fn planet_map_system(
                         .clicked()
                     {
                         map.sel = if sel { None } else { Some(i) };
+                        map.center = Some(if sel {
+                            here
+                        } else {
+                            Vec2::new(m.x as f32, m.z as f32)
+                        });
                         map.pending = None;
                     }
-                    if ui
-                        .button(if m.gal {
-                            "✦ 全星系"
-                        } else {
-                            "⚑ 本星球"
-                        })
-                        .clicked()
-                    {
+                    if ui.button(if m.gal { "全星系" } else { "本星球" }).clicked() {
                         toggle_req = Some(i);
                     }
-                    if ui.button("🗑").clicked() {
+                    if ui.button("删除").clicked() {
                         del_req = Some(i);
                     }
                 });
             }
         });
-    if close || !open {
+    if !open {
         ui_state.close_panel();
         map.pending = None;
         map.sel = None;
@@ -3449,11 +3541,19 @@ pub fn planet_map_system(
         game.marks.push(crate::space::Mark {
             x: mx,
             z: mz,
-            y: world.top_at(mx, mz) + 1,
+            y: if world
+                .get_chunk(mx.div_euclid(data::CHUNK), mz.div_euclid(data::CHUNK))
+                .is_some()
+            {
+                world.top_at(mx, mz)
+            } else {
+                world.g.height_at(mx as f32, mz as f32)
+            } + 1,
             label: map.name.trim().to_string(),
             gal: map.gal,
         });
         map.name.clear();
+        map.sel = Some(game.marks.len() - 1);
         audio::play(&mut commands, sfx.click.clone(), 0.5, None);
     }
     if let Some(i) = del_req

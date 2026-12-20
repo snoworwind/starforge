@@ -1000,13 +1000,12 @@ fn read_removed(r: &mut Reader, negative: usize) -> Result<Vec<i32>> {
     Ok(removed)
 }
 
+type AddedComponent<'a> = (i32, Component, std::borrow::Cow<'a, [u8]>);
+
 /// An added component `raw` (the sender's id) and its value from `r`: its pinned id, the value, and the
 /// value's bytes in the pinned layout. An older server's component the pinned version lacks is read past
 /// (`None`), and one whose layout changed since that server's version is read in its layout.
-pub(crate) fn read_added<'a>(
-    raw: i32,
-    r: &mut Reader<'a>,
-) -> Result<Option<(i32, Component, std::borrow::Cow<'a, [u8]>)>> {
+pub(crate) fn read_added<'a>(raw: i32, r: &mut Reader<'a>) -> Result<Option<AddedComponent<'a>>> {
     // Every way a stack holds another passes through here.
     let _nested = Nested::enter()?;
     if let Some(name) = ids::dropped_component(raw) {
@@ -1436,10 +1435,13 @@ fn skip_dropped(name: &str, r: &mut Reader) -> Result<()> {
     }
 }
 
+/// Added component values and removed component IDs in wire order.
+pub type DecodedPatch = (Vec<(i32, Component)>, Vec<i32>);
+
 impl WirePatch {
     /// The components and removals a patch in this form holds, read as
     /// [`DelimitedSlot`] does.
-    pub fn decode(patch: &[u8]) -> Result<(Vec<(i32, Component)>, Vec<i32>)> {
+    pub fn decode(patch: &[u8]) -> Result<DecodedPatch> {
         let mut r = Reader::new(patch);
         let positive = r.count(65536)?;
         let negative = r.count(65536)?;

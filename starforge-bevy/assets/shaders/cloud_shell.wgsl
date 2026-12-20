@@ -229,6 +229,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let phase = mix(henyey_greenstein(mu, -0.18), henyey_greenstein(mu, params.quality.w), 0.82);
     let direct_light = params.sun_color.rgb * params.sun.w * phase * view.exposure;
     let diffuse_light = params.ambient.rgb * params.sun_color.w * view.exposure;
+    // A broad, nearly isotropic second lobe softens the terminator without
+    // another density or shadow march. Its contribution peaks on cloud rims.
+    let bounce_light = params.sun_color.rgb * (params.sun.w * view.exposure * INV_FOUR_PI * 0.45);
     let shade = debug_mode == 0u || debug_mode == 4u;
 
     for (var i = 0u; i < MAX_STEPS; i += 1u) {
@@ -246,8 +249,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 if params.sun.w > 0.0 {
                     light_trans = light_transmittance(sample_position);
                 }
-                let ambient = diffuse_light * (0.42 + 0.58 * light_trans);
-                radiance += transmittance * (direct_light * light_trans + ambient) * sample_alpha;
+                let indirect = bounce_light * (sqrt(light_trans) - light_trans);
+                let ambient = diffuse_light * mix(vec3<f32>(0.42, 0.48, 0.62), vec3<f32>(1.0), light_trans);
+                let incoming = direct_light * light_trans + ambient + indirect;
+                radiance += transmittance * incoming * sample_alpha;
             }
             transmittance *= sample_transmittance;
             max_density = max(max_density, density);

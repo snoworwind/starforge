@@ -8,32 +8,32 @@ STARFORGE 已完成从浏览器 Three.js 版本到原生 Bevy 版本的主线迁
 
 ```powershell
 cd starforge-bevy
-cargo run --release
-cargo run -- --smoke
+cargo run --locked --release
+cargo run --locked -- --smoke
 ```
 
 功能、操作、素材许可和测试说明见 [`starforge-bevy/README.md`](starforge-bevy/README.md)。
 
-Bevy 版全面美术提升的工程规划见 [`美术与视觉质量升级方案`](starforge-bevy/docs/art-overhaul/README.md)：包含源码现状审计、贴图与材质、光影与体积云、地形与自动建筑、工厂与角色、全界面 UI，以及约新增 5 万行 Rust 的分阶段工作包和验收要求。该文档为待实施方案。
+## 这个版本可以体验什么
 
-新增 **沉浸感与表现升级**：程序化实时音乐（每颗星球/洞穴/太空/空间站/跃迁独立音景，战斗与昼夜自适应）、实时环境氛围声、雷暴/极光/沙暴/流星雨天气事件、20+ 粒子预设、镜头震动与第一人称手感、体素环境光遮蔽、外骨骼主动技能、星际图鉴（K）、40+ 成就（J）、小地图（N）、摄影模式（F2）与情境引导。
-
-**从着陆到建厂**：新建世界时可预览生态风险、资源和角色外观，加载页显示实际区块进度。52 张方块贴图重新绘制，25 种机器有独立外形和运行反馈，脚步与工具碰撞声随材质变化。
+- **从地面到轨道**。四种机身、四级飞船、四种空间站、五种小行星和星球地貌由游戏生成。六种动物和遗迹守卫共有 28 段骨骼动作。村民会注视你、向你招手，并按职业穿戴不同装备。
+- **光影与声音**。默认模式的 62 种方块表面共用五级分材质纹理，设置中可选自动抗锯齿、清晰 SMAA、快速 FXAA 或关闭，也可保留经典像素模式。33 个原创音效配合实时音乐、材质脚步、天气和引擎反馈。
+- **控制与界面**。按住 Ctrl 沿建筑边缘慢走，V 切换视角。按 M 定位自己和飞船，按 N 开关小地图，打开 Tab 背包后可按材料搜索配方。
+- **星灯复联**。按 L 进入四站接线挑战。第一站免费，鼠标左、右键旋转线路，点亮所有节点并修复断口后即可结算。后续关卡需要工厂制造的配件。
 
 **边疆公会**：30 种循环委托、7 条远征（28 阶段）、16 种生态调查、13 个里程碑和可连续接取的村庄委托。按 **L → 远征故事 → 风中邮局** 接取新路线，下船后按 **C** 实地测向。找回最后一袋信，选择快递或声音档案业务。详见[玩法与存档说明](starforge-bevy/FRONTIER_EXPANSION.md)。
 
-发布时请将 `assets/` 放在可执行文件旁边；Bevy 版会固定从可执行文件所在目录读取
-模型、纹理、动画和着色器，不依赖启动时的当前工作目录。
+运行时将 `assets/` 与可执行文件放在一起。仓库中已包括全部模型和声音，无需外部素材包。美术制作与校验见 [素材来源](starforge-bevy/CREDITS.md) 和 [风格规范](starforge-bevy/art/style-guide.md)。[历史美术规划](starforge-bevy/docs/art-overhaul/README.md) 记录设计背景。
 
-> 注意：外部飞船和空间站模型体积较大，不包含在 Git 仓库中。基础版使用程序化
-> 飞船、空间站和起源星外观即可运行。如需完整模型，请按
-> [`starforge-bevy/CREDITS.md`](starforge-bevy/CREDITS.md) 中的来源链接下载，并按
-> [`assets/licenses/models-directory-audit.md`](starforge-bevy/assets/licenses/models-directory-audit.md)
-> 的目录结构解压到 `starforge-bevy/assets/models/external/`。
+## 原生 Bevy 实机截图
+
+![野外相遇](starforge-bevy/docs/screenshots/encounter.png)
+
+工程师、植物学家与漫步兽在种子 4242 的原生游戏场景中合影。角色用 2.5 厘米的体素搭建，眨眼和注视由独立关节驱动。[查看停泊飞船](starforge-bevy/docs/screenshots/lander.png) · [查看星球轨道](starforge-bevy/docs/screenshots/orbit.png) · [截图复现与画面选项](starforge-bevy/README.md#画面与角色)
 
 ## GitHub 自动发布
 
-推送与 `starforge-bevy/Cargo.toml` 版本一致的 `v*` 标签（如 `v0.1.0`）后，
+推送与 `starforge-bevy/Cargo.toml` 版本一致的 `v*` 标签（如 `v0.21.0-horizon.21`）后，
 GitHub Actions 会运行检查与测试、构建 Windows x64 版本，并自动发布包含可执行文件、
 仓库内素材和许可证的 ZIP 及 SHA-256 校验文件。支持手动重跑和预发布标签。
 配置与操作见 [`发布说明`](starforge-bevy/RELEASING.md)。
@@ -59,4 +59,4 @@ starforge/
 └── *_SPEC.md         # 移植规格与核对资料
 ```
 
-代码按 [MIT License](LICENSE) 发布；第三方素材许可见 Bevy 工程中的 [`CREDITS.md`](starforge-bevy/CREDITS.md)。
+原作代码采用 [MIT](LICENSE)。合入组件及二进制的许可见 [第三方声明](starforge-bevy/THIRD_PARTY_NOTICES.md)，字体许可见 [素材登记簿](starforge-bevy/CREDITS.md)。

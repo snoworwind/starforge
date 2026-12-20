@@ -94,6 +94,8 @@ fn poisoned() -> io::Error {
     )
 }
 
+type RegionShard = RwLock<HashMap<RegionKey, Arc<Region>>>;
+
 pub struct SectorStore {
     vfs: Arc<dyn Vfs>,
     root: PathBuf,
@@ -102,7 +104,7 @@ pub struct SectorStore {
     /// (`evict`) only while the map holds the one reference to it. Failed-write cleanup
     /// can detach a region even while a reader holds a reference; reads use the current
     /// map entry under the shard lock.
-    shards: Box<[RwLock<HashMap<RegionKey, Arc<Region>>>]>,
+    shards: Box<[RegionShard]>,
     /// Regions in `shards`.
     open_regions: AtomicUsize,
     /// Ticks when a region is used in the bounded cache.

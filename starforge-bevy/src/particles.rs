@@ -1101,14 +1101,13 @@ impl FootSurface {
     /// Classify a voxel block key into a footstep family.
     pub fn from_block_key(key: &str) -> Self {
         match key {
-            "sand" | "sandstone" | "salt" | "ash" | "salt_block" => Self::Sand,
+            "sand" | "sandstone" | "salt" | "ash" | "salt_block" | "gravel" | "clay" => Self::Sand,
             "snow" | "ice" | "ice_panel" => Self::Snow,
             "water" => Self::Water,
             "lava" => Self::Lava,
-            "grass" | "red_moss" | "redmoss" | "redmoss_block" | "leaves" | "dirt" | "fern" => {
-                Self::Grass
-            }
-            "log" | "planks" | "mush_stem" | "mush_cap" => Self::Wood,
+            "grass" | "prairie" | "meadow" | "loam" | "peat" | "podzol" | "red_moss"
+            | "redmoss" | "redmoss_block" | "leaves" | "dirt" | "fern" => Self::Grass,
+            "log" | "pine_log" | "birch_log" | "planks" | "mush_stem" | "mush_cap" => Self::Wood,
             "metal" | "machine" | "grating" | "dark_panel" | "white_panel" | "rust_plate"
             | "warning_block" | "habitat_floor" | "copper_block" | "gold_block"
             | "titanium_block" | "belt" | "furnace" | "assembler" | "refinery" | "reactor"

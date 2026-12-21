@@ -616,8 +616,7 @@ impl Plugin for SuitPlugin {
             .add_systems(
                 Update,
                 suit_hud_system
-                    .after(crate::schedule::GameSet::UiBeginPass)
-                    .before(crate::schedule::GameSet::UiEndPass)
+                    .in_set(crate::schedule::GameSet::HudMain)
                     .run_if(in_state(GameState::Playing))
                     .run_if(in_planet_mode),
             );

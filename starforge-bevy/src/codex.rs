@@ -208,7 +208,33 @@ pub fn entries(category: CodexCategory) -> Vec<CodexEntry> {
 }
 
 fn creature_catalogue() -> Vec<CodexEntry> {
-    const SPECIES: [(&str, &str, &str); 7] = [
+    const SPECIES: [(&str, &str, &str); 13] = [
+        (
+            "aurora",
+            "极光枝角鹿",
+            "花甸与白桦林的食草动物，受惊会逃跑，可获得鹿肉与角质纤维。",
+        ),
+        (
+            "embercat",
+            "烬纹猎猫",
+            "密林伏击者，近身扑击前会压低重心。掉落鲜肉和腺酶。",
+        ),
+        (
+            "ram",
+            "星岩盘角兽",
+            "栖息在雪岭及山坡，领地内冲撞并击退入侵者。产出角质纤维。",
+        ),
+        ("ibis", "霞羽长喙鹭", "在河岸与海岛觅食，掉落禽肉与轻羽。"),
+        (
+            "skiff",
+            "电帆鳐",
+            "海岛上方滑翔的电感生物，近距离放电消耗护盾。产出电囊。",
+        ),
+        (
+            "halite",
+            "棱盐钳蛛",
+            "盐原伏击者，以盐晶散射攻击，掉落盐晶腺和甲壳。",
+        ),
         (
             "strider",
             "漫步兽",
@@ -604,7 +630,7 @@ mod tests {
             .count();
         assert_eq!(machines.len(), machine_blocks);
         let creatures = entries(CodexCategory::Creature);
-        assert_eq!(creatures.len(), 7);
+        assert_eq!(creatures.len(), 13);
     }
 
     #[test]

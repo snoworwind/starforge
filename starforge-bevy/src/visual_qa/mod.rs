@@ -266,7 +266,7 @@ fn build_family_materials(
         ));
         let normal = images.add(pbr::image_from_rgba(
             16,
-            pbr::build_normal_map(tile, pbr.normal_strength),
+            pbr::surface_normal(tile, pbr),
             false,
         ));
         let orm = images.add(pbr::image_from_rgba(

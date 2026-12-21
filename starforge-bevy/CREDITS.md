@@ -6,8 +6,8 @@
 
 | 游戏中的物体 | 制作与加载方式 |
 |---|---|
-| 六种野生动物、遗迹守卫 | `tools/forge_fauna.py` 生成网格、蒙皮、关节和待机、行走、受惊、攻击四段动作。七个独立的 GLB 位于 `assets/models/creatures/`，由 `src/creatures.rs` 加载 |
-| 村民、旅客与联机角色 | [`src/char/`](src/char/) 用局部体素网格建立方脸、像素表情、发型与头盔、工作服、手套和职业工具。步态、招手、注视和职业动作由关节实时驱动 |
+| 十二种野生动物、遗迹守卫 | `tools/forge_fauna.py` 生成网格、蒙皮、关节和待机、行走、受惊、攻击四段动作。十三个独立的 GLB 位于 `assets/models/creatures/`，由 `src/creatures.rs` 加载 |
+| 殖民地联络官、旅客与联机角色 | [`src/char/`](src/char/) 用局部体素网格建立方脸、像素表情、发型与头盔、工作服、手套和职业工具。步态、招手、注视和职业动作由关节实时驱动 |
 | 玩家、商人与访客飞船 | `src/space/ship_mesh.rs` 组合四种机身和 C/B/A/S 等级，按机型设计风挡、座椅、翼梢、散热片与液压支架，按喷口位置绘制尾焰 |
 | 空间站 | `src/space/station_mesh.rs` 定义四种站体的塔、环、辐条、泊位与运动部件。碰撞体和可见结构共用尺寸 |
 | 小行星与行星表面 | `src/space/rocks.rs` 构造五种岩体。星球外观由 `src/space/planet.rs` 按地貌和种子异步绘制 |
@@ -34,4 +34,4 @@ cargo run --locked -- --art-audit
 cargo run --locked -- --texture-audit
 ```
 
-去掉 `--check` 会重建相应文件。清单 v3 检查 7 个 GLB、33 个 WAV 和 4 个着色器的路径、大小写和未引用文件。发行版可用 `STARFORGE_ASSET_DIR` 将核对目录指向解压后的 `assets/`。
+去掉 `--check` 会重建相应文件。清单 v3 检查 13 个 GLB、33 个 WAV 和 5 个着色器的路径、大小写和未引用文件。发行版可用 `STARFORGE_ASSET_DIR` 将核对目录指向解压后的 `assets/`。

@@ -54,6 +54,41 @@ pub(crate) fn map_size(viewport: Rect) -> f32 {
 pub fn surface_color(key: &str, height: i32) -> (u8, u8, u8) {
     let base = match key {
         "grass" => (94, 158, 72),
+        "meadow" => (139, 178, 78),
+        "gneiss" => (89, 95, 97),
+        "shell_sand" => (215, 198, 152),
+        "coralstone" => (180, 134, 116),
+        "tidal_mud" => (86, 87, 49),
+        "silt" => (128, 116, 72),
+        "dune_sand" => (220, 173, 101),
+        "redbed" => (176, 90, 56),
+        "steppe" => (180, 157, 82),
+        "scrub" => (135, 131, 65),
+        "heath" => (113, 115, 53),
+        "cedar_duff" => (97, 82, 52),
+        "moss" => (81, 119, 50),
+        "humus" => (86, 61, 43),
+        "karst" => (135, 145, 107),
+        "fell" => (148, 171, 83),
+        "till" => (119, 117, 121),
+        "blue_ice" => (145, 197, 218),
+        "larch_duff" => (134, 112, 61),
+        "beach_sand" => (231, 206, 151),
+        "chalk" => (217, 209, 184),
+
+        "prairie" => (183, 158, 76),
+        "clay" | "shingles" => (169, 86, 55),
+        "peat" | "loam" | "podzol" => (94, 75, 48),
+        "cedar_leaf" | "redwood_leaf" => (39, 85, 55),
+        "larch_leaf" => (184, 161, 55),
+        "palm_leaf" | "willow_leaf" | "mangrove_leaf" => (97, 140, 53),
+        "palm_log" | "willow_log" | "cedar_log" | "mangrove_log" | "redwood_log" | "larch_log"
+        | "pine_log" | "birch_log" => (154, 126, 77),
+        "needles" => (33, 82, 68),
+        "birch_leaf" => (140, 175, 67),
+        "acacia_leaf" => (153, 151, 64),
+        "jungle_leaf" => (31, 103, 48),
+        "limestone" | "gravel" => (173, 165, 142),
         "red_moss" => (156, 82, 74),
         "dirt" => (122, 90, 60),
         "stone" => (120, 122, 126),
@@ -238,8 +273,10 @@ pub fn minimap_system(
         if !rect.contains(p) {
             continue;
         }
-        let aggressive = matches!(creature.kind, "crab" | "beetle" | "hopper" | "sentinel")
-            && creature.aggro_t > 0.0;
+        let aggressive = matches!(
+            creature.kind,
+            "crab" | "beetle" | "hopper" | "skiff" | "halite" | "embercat" | "ram" | "sentinel"
+        ) && creature.aggro_t > 0.0;
         let color = if creature.kind == "sentinel" {
             egui::Color32::from_rgb(0xff, 0x55, 0x55)
         } else if aggressive {

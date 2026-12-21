@@ -1,4 +1,4 @@
-//! 两章主线 + 村庄支线 — port of main.js QUESTS / checkQuest / announceQuest.
+//! 两章主线 + 殖民地支线 — port of main.js QUESTS / checkQuest / announceQuest.
 
 use bevy::prelude::*;
 use std::collections::HashMap;
@@ -18,12 +18,12 @@ pub struct Quests {
     pub placed: HashMap<String, i32>,
     /// 主线对话框（打字机）
     pub dialog: Option<QuestDialog>,
-    /// 村庄支线对话（可交易/领取奖励）
+    /// 殖民地支线对话（可交易/领取奖励）
     pub side_dialog: Option<QuestDialog>,
     pub announce_t: f32,
     pub announce: Option<(String, String, f32)>,
     pub done_t: f32,
-    /// 村庄支线 NPC（靠近村庄时生成）
+    /// 殖民地支线 NPC（靠近殖民地时生成）
     pub villager: Option<Entity>,
     pub villager_pos: Option<Vec3>,
 }
@@ -252,7 +252,7 @@ pub fn quest_tick_system(
     }
 }
 
-/// 村庄支线：玩家靠近村庄时若有村民 NPC，按 E 领取/交付。
+/// 殖民地支线：玩家靠近殖民地时若有殖民地联络官 NPC，按 E 领取/交付。
 pub fn side_quest_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut quests: ResMut<Quests>,
@@ -289,7 +289,7 @@ pub fn side_quest_system(
                                 if have >= sq.need {
                                     p.inv.remove_item(&sq.item, sq.need);
                                     p.credits = p.credits.saturating_add(sq.reward);
-                                    p.toast(format!("村庄感谢你！+₪{}", sq.reward));
+                                    p.toast(format!("殖民地感谢你！+₪{}", sq.reward));
                                     if let Some(side) = quests.side.as_mut() {
                                         side.done = true;
                                     }
@@ -328,9 +328,9 @@ pub fn side_quest_system(
     }
 }
 
-// ---------- 村庄支线（NPC 生成 + 领取委托） ----------
+// ---------- 殖民地支线（NPC 生成 + 领取委托） ----------
 
-/// 靠近村庄时生成村民 NPC；按 E 领取支线委托。
+/// 靠近殖民地时生成殖民地联络官 NPC；按 E 领取支线委托。
 #[allow(clippy::too_many_arguments)]
 pub fn village_side_quest_system(
     mode: Res<crate::space::FlightMode>,
@@ -352,7 +352,7 @@ pub fn village_side_quest_system(
     }
     let Some(world) = world else { return };
     let Ok(p) = player.single() else { return };
-    // 找最近村庄（无限地表：按格哈希查玩家附近区域）
+    // 找最近殖民地（无限地表：按格哈希查玩家附近区域）
     let mut best: Option<(i32, i32, i32, f32)> = None;
     let (px, pz) = (p.pos.x as i32, p.pos.z as i32);
     for s in world
@@ -369,15 +369,16 @@ pub fn village_side_quest_system(
         }
     }
     let Some((vx, vz, vh, _d)) = best else {
-        // 远离村庄：移除村民
+        // 远离殖民地：移除殖民地联络官
         if let Some(e) = quests.villager.take() {
             commands.entity(e).despawn();
         }
         quests.villager_pos = None;
         return;
     };
-    // 村民生成
-    let villager_pos = Vec3::new(vx as f32 + 0.5, vh as f32 + 1.0, vz as f32 + 0.5);
+    // 殖民地联络官生成
+    // The central column holds the beacon. Stand beside it on the plaza.
+    let villager_pos = Vec3::new(vx as f32 + 2.5, vh as f32 + 1.0, vz as f32 + 0.5);
     if quests.villager.is_none() {
         let app = crate::save::Appearance::random((vx as u32) ^ (vz as u32));
         let village_seed = (vx as u32).wrapping_mul(31) ^ (vz as u32).wrapping_mul(57);
@@ -393,7 +394,7 @@ pub fn village_side_quest_system(
         quests.villager = Some(human.root);
         quests.villager_pos = Some(villager_pos);
     }
-    // 星球切换保护：村民位置距上次太远（旧星球实体未清理）
+    // 星球切换保护：殖民地联络官位置距上次太远（旧星球实体未清理）
     if let Some(op) = quests.villager_pos
         && op.distance(villager_pos) > 100.0
     {
@@ -444,9 +445,9 @@ pub fn village_side_quest_system(
             });
             let name = data::item_by_key(&item).map(|i| i.name).unwrap_or(&item);
             quests.side_dialog = Some(QuestDialog {
-                name: "村民".into(),
+                name: "殖民地联络官".into(),
                 lines: vec![
-                    format!("旅行者！我们村庄急需 {name} ×{need}。"),
+                    format!("旅行者！我们殖民地急需 {name} ×{need}。"),
                     format!("带回来给你 ₪{reward} 报酬和 4 点公会声望。完成后可继续接单。"),
                     "再按一次 E 交付。".into(),
                 ],
@@ -461,7 +462,7 @@ pub fn village_side_quest_system(
                 return;
             };
             quests.side_dialog = Some(QuestDialog {
-                name: "村民".into(),
+                name: "殖民地联络官".into(),
                 lines: vec![
                     format!(
                         "还需要 {} ×{}，我在这里等你。",
@@ -584,7 +585,7 @@ mod tests {
         for fps in [15, 30, 60, 144] {
             let mut app = dialog_test_app(fps);
             let dialog = QuestDialog {
-                name: "村民".into(),
+                name: "殖民地联络官".into(),
                 lines: vec!["星".repeat(80)],
                 idx: 0,
                 chars: Default::default(),
@@ -637,7 +638,7 @@ mod tests {
                 done: false,
             });
             quests.side_dialog = Some(QuestDialog {
-                name: "村民".into(),
+                name: "殖民地联络官".into(),
                 lines: vec!["旅行者，请带来十块碳。".into(), "谢谢你的帮助！".into()],
                 idx: 0,
                 chars: Default::default(),
@@ -794,7 +795,7 @@ mod tests {
         });
         // 模拟侧任务对话框关闭动作（交物品）
         q.side_dialog = Some(QuestDialog {
-            name: "村民".into(),
+            name: "殖民地联络官".into(),
             lines: vec!["交付".into()],
             idx: 0,
             chars: 0.0,

@@ -1,9 +1,7 @@
 //! One borrowed slot view for the HUD, containers, inventory and recipes.
 
 use super::{ALERT, AMBER, DIM, EguiIcons, INK, MINT, RULE, Slot, WELL, data};
-use bevy_egui::egui::{
-    self, Align2, Color32, FontId, Painter, Rect, Stroke, StrokeKind, Vec2, pos2, vec2,
-};
+use bevy_egui::egui::{self, Align2, Color32, FontId, Painter, Rect, Stroke, Vec2, pos2, vec2};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Tile<'a> {
@@ -59,7 +57,57 @@ impl<'a> Tile<'a> {
         } else {
             (Color32::from_rgba_unmultiplied(11, 30, 46, 232), RULE, 1.0)
         };
-        painter.rect(rect, 4, fill, Stroke::new(width, edge), StrokeKind::Inside);
+        let item = data::item_by_key(self.key);
+        let stripe = match item.map(|d| d.cat) {
+            _ if data::nutrition(self.key).is_some() => Color32::from_rgb(165, 239, 112),
+            Some("mach") => AMBER,
+            Some("equip") => Color32::from_rgb(201, 157, 255),
+            Some("blk") => Color32::from_rgb(140, 174, 199),
+            Some("mat") => MINT,
+            _ => Color32::from_rgb(98, 184, 255),
+        };
+        let corner = (size * 0.16).min(8.);
+        let (l, t, r, b) = (
+            rect.left() + 1.,
+            rect.top() + 1.,
+            rect.right() - 1.,
+            rect.bottom() - 1.,
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pos2(l, t),
+                pos2(r - corner, t),
+                pos2(r, t + corner),
+                pos2(r, b),
+                pos2(l + corner, b),
+                pos2(l, b - corner),
+            ],
+            fill,
+            Stroke::new(width, edge),
+        ));
+        if size >= 28. && !self.key.is_empty() {
+            let accent = if self.selected { AMBER } else { stripe };
+            painter.line_segment(
+                [pos2(r - corner, t), pos2(r, t + corner)],
+                Stroke::new(2., accent),
+            );
+            painter.line_segment(
+                [pos2(l, b - corner), pos2(l + corner, b)],
+                Stroke::new(2., accent),
+            );
+            if let (Some(n), Some(def)) = (self.count, item) {
+                let span = (size * 0.46).round();
+                let start = pos2(l + 2., b - corner - 2.);
+                painter.line_segment([start, start - vec2(0., span)], Stroke::new(2., WELL));
+                painter.line_segment(
+                    [
+                        start,
+                        start - vec2(0., (span * n as f32 / def.stack as f32).clamp(2., span)),
+                    ],
+                    Stroke::new(2., accent),
+                );
+            }
+        }
         if size >= 28.0 {
             let inset = rect.shrink(3.0);
             painter.hline(
@@ -174,6 +222,7 @@ impl<'a> Tile<'a> {
         {
             response.on_hover_ui(|ui| {
                 let category = match item.cat {
+                    _ if data::nutrition(item.key).is_some() => "密封餐",
                     "res" => "资源",
                     "mat" => "材料",
                     "blk" => "方块",

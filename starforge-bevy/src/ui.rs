@@ -590,7 +590,7 @@ pub fn inventory_panel_system(
     let Ok(p) = player.single() else { return };
     let drop_mult = p.difficulty.drop_mult();
     let mut open = true;
-    panels::window(ctx, "外骨骼背包", [864.0, 650.0])
+    panels::window(ctx, "ORBIT   /   外骨骼物资终端", [946.0, 704.0])
         .open(&mut open)
         .show(ctx, |ui| {
             panels::style(ui);
@@ -888,6 +888,14 @@ pub fn inventory_panel_system(
                 let Some(slot) = p.inv.slots.get(index).cloned().flatten() else {
                     continue;
                 };
+                if data::nutrition(&slot.item).is_some() {
+                    if p.eat(index) {
+                        audio::play(&mut commands, sfx.pickup.clone(), 0.6, None);
+                    } else {
+                        p.toast("营养已充足");
+                    }
+                    continue;
+                }
                 let used = match slot.item.as_str() {
                     "medkit" if p.stats.hp < p.stat_max("hp") => {
                         let max_hp = p.stat_max("hp");
@@ -921,7 +929,11 @@ pub fn inventory_panel_system(
     if let Some((idx, count)) = craft_request {
         let r = &data::RECIPES[idx];
         let mut crafted = 0;
-        let out_n = (r.output.1 as f32 * drop_mult).round() as i32;
+        let out_n = if r.station == "galley" {
+            r.output.1
+        } else {
+            (r.output.1 as f32 * drop_mult).round() as i32
+        };
         for _ in 0..count {
             if !p.inv.pay_items(r.inputs) {
                 break;
@@ -945,7 +957,12 @@ pub fn inventory_panel_system(
         if crafted > 0 {
             audio::play(&mut commands, sfx.craft.clone(), 0.6, None);
             p.toast(format!(
-                "合成：{} ×{}",
+                "{} · {} ×{}",
+                if r.station == "galley" {
+                    "烹饪完成"
+                } else {
+                    "合成完成"
+                },
                 data::item_by_key(r.output.0)
                     .map(|i| i.name)
                     .unwrap_or(r.output.0),
@@ -2428,7 +2445,7 @@ fn nearby_prompt(pos: Vec3, ship: Option<Vec3>, villager: Option<Vec3>) -> Optio
     if ship.is_some_and(|s| pos.distance_squared(s) <= 4.5 * 4.5) {
         Some("[E] 检查飞船 / 登船")
     } else if villager.is_some_and(|v| pos.distance_squared(v) <= 3.5 * 3.5) {
-        Some("[E] 与村民交谈")
+        Some("[E] 与殖民地联络官交谈")
     } else {
         None
     }
@@ -2562,7 +2579,7 @@ pub fn scan_system(
                         if dx * dx + dz * dz > r2 {
                             continue;
                         }
-                        let id = chunk.data[crate::world::lidx(lx, y, lz)];
+                        let id = chunk.cell(crate::world::lidx(lx, y, lz));
                         if id == 0 {
                             continue;
                         }
@@ -3179,6 +3196,7 @@ pub fn creative_panel_system(
             ui.horizontal_wrapped(|ui| {
                 for (filter, label) in [
                     ("", "全部"),
+                    ("food", "餐食"),
                     ("res", "资源"),
                     ("mat", "材料"),
                     ("blk", "方块"),
@@ -3198,7 +3216,11 @@ pub fn creative_panel_system(
                 .show(ui, |ui| {
                     for (i, item) in data::ITEMS
                         .iter()
-                        .filter(|item| category.is_empty() || item.cat == *category)
+                        .filter(|item| {
+                            category.is_empty()
+                                || item.cat == *category
+                                || (*category == "food" && data::nutrition(item.key).is_some())
+                        })
                         .enumerate()
                     {
                         let resp = slots::Tile::item(item.key).button(ui, &cache, 48.0);
@@ -3392,7 +3414,7 @@ pub fn planet_map_system(
                 let (x, z) = s.center();
                 let pos = view.at(x as f32, z as f32);
                 match s {
-                    crate::world::Structure::Village { .. } => pin(pos, village, "村庄", false),
+                    crate::world::Structure::Village { .. } => pin(pos, village, "殖民地", false),
                     crate::world::Structure::Ruin { .. } => pin(pos, ruin, "遗迹", false),
                 }
             }
@@ -3468,7 +3490,7 @@ pub fn planet_map_system(
             }
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(DIM, format!("上北  ·  每格 {step:.0} m"));
-                ui.colored_label(village, "● 村庄");
+                ui.colored_label(village, "● 殖民地");
                 ui.colored_label(ruin, "● 遗迹");
                 ui.colored_label(DIM, "点击地图选点  ·  Esc 关闭");
             });

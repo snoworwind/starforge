@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-pub const SAVE_VERSION: u32 = 5;
+pub const SAVE_VERSION: u32 = 7;
 
 /// 外观（捏人）— 与原始 char record appearance 字段一致。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -177,7 +177,7 @@ pub struct CharData {
     pub pos: [f32; 3],
     pub yaw: f32,
     pub pitch: f32,
-    pub stats: [f32; 6], // hp, shield, o2, haz, jet, laser
+    pub stats: [f32; 7], // hp, shield, o2, haz, jet, laser, satiety
     pub inv: Vec<Option<Slot>>,
     #[serde(default)]
     pub equipment: crate::player::Equipment,
@@ -461,6 +461,7 @@ pub fn save_char(
             p.stats.haz,
             p.stats.jet,
             p.stats.laser,
+            p.stats.satiety,
         ],
         inv: p.inv.slots.clone(),
         equipment: p.equipment.clone(),

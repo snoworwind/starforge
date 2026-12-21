@@ -75,6 +75,7 @@ pub struct Creature {
     /// Neutral creatures retaliate for a short period after being attacked.
     pub aggro_t: f32,
     pub attack_cd: f32,
+    pub windup: f32,
 }
 
 /// Animation graph prepared before a creature scene is instantiated.
@@ -207,6 +208,9 @@ pub fn creature_animation_system(
         // Rising edges only. The guard recoils once on acquiring a target,
         // then braces its torso and keeps its scanner trained during pursuit.
         let alarmed = observer.is_some_and(|p| {
+            if p.creative() {
+                return false;
+            }
             let d2 = position.distance_squared(p.pos);
             if creature.kind == "sentinel" {
                 d2 < 16.0 * 16.0
@@ -298,6 +302,7 @@ impl Creature {
             hit_t: 0.0,
             aggro_t: 0.0,
             attack_cd: 0.0,
+            windup: 0.,
         }
     }
 }
@@ -507,6 +512,13 @@ impl CreatureSpawner {
 /// The mantle floats above the ground in the rig itself.
 pub fn creature_model(kind: &str) -> (&'static str, f32, f32) {
     let model = match kind {
+        "aurora" => "models/creatures/aurora.glb",
+        "embercat" => "models/creatures/embercat.glb",
+        "ram" => "models/creatures/ram.glb",
+        "ibis" => "models/creatures/ibis.glb",
+        "skiff" => "models/creatures/skiff.glb",
+        "halite" => "models/creatures/halite.glb",
+
         "hopper" => "models/creatures/hopper.glb",
         "crab" => "models/creatures/crab.glb",
         "beetle" => "models/creatures/beetle.glb",
@@ -520,7 +532,9 @@ pub fn creature_model(kind: &str) -> (&'static str, f32, f32) {
 
 fn species_speed(kind: &str) -> f32 {
     match kind {
-        "crab" | "beetle" => 0.7,
+        "halite" | "crab" | "beetle" => 0.7,
+        "ibis" => 0.95,
+        "ram" | "skiff" => 1.25,
         "hopper" => 1.45,
         "manta" => 1.05,
         "blob" => 0.35,
@@ -549,7 +563,11 @@ fn register_cell(spawner: &mut CreatureSpawner, world: &World, cx: i32, cz: i32,
         // different set of candidate columns as chunks stream back in.
         return;
     }
-    let mut rnd = Rng::new(crate::rng::batch_seed(world.seed, cx, cz));
+    let seed = crate::rng::batch_seed(world.seed, cx, cz);
+    let mut rnd = Rng::new(seed);
+    // The low six bits encode the chosen candidate, never the species.
+    let marine = world.biome().key == "ocean"
+        && fauna_at(world, 0., 0., u64::from(seed) << 6) == Some("skiff");
     let ccx = cx as f32 * CRE_CELL + CRE_CELL / 2.0;
     let ccz = cz as f32 * CRE_CELL + CRE_CELL / 2.0;
     let mut cands: Vec<Cand> = Vec::new();
@@ -565,7 +583,7 @@ fn register_cell(spawner: &mut CreatureSpawner, world: &World, cx: i32, cz: i32,
             wz = ccz + ang.sin() * dist;
             let ix = wx.floor() as i32;
             let iz = wz.floor() as i32;
-            ok = world.creature_ground_at(ix, iz).is_some();
+            ok = faunal_surface(world, ix, iz, marine).is_some();
             if ok {
                 break;
             }
@@ -628,6 +646,71 @@ fn register_cell(spawner: &mut CreatureSpawner, world: &World, cx: i32, cz: i32,
     }
 }
 
+// Only the electric ray can clear an open water column, never lava or canopy.
+fn faunal_surface(world: &World, x: i32, z: i32, marine: bool) -> Option<i32> {
+    if marine && world.biome().key == "ocean" {
+        let y = world.top_at(x, z);
+        if world.get(x, y, z) == data::ids::WATER {
+            return Some(y);
+        }
+    }
+    world.creature_ground_at(x, z)
+}
+
+// Use the saved home anchor. Crossing an ecotone cannot change a reloaded animal.
+fn fauna_at(world: &World, x: f32, z: f32, nid: u64) -> Option<&'static str> {
+    use crate::world::ecology::Region::*;
+    let biome = world.biome();
+    if biome.haz.is_some() {
+        return None;
+    }
+    let pool: &[&str] = match biome.key {
+        "ocean" => &["skiff", "ibis", "crab", "blob"],
+        "salt" => &["halite", "manta", "beetle"],
+        "lush" => match world.g.origin(x, z).1 {
+            Sea | Beach | River | Marsh | Fjord | Lagoon | Reef | Mangrove | Delta | PalmCoast => {
+                &["ibis", "crab", "ibis", "blob"]
+            }
+            Meadow | Birch | Prairie | Steppe | Heath | AlpineMeadow => {
+                &["aurora", "strider", "hopper", "aurora"]
+            }
+            Oak | Rainforest | Taiga | Cedar | Redwood | CloudForest | Karst | Larch => {
+                &["embercat", "aurora", "beetle", "strider"]
+            }
+            Savanna | Desert | Badlands | Chaparral | Dunes => {
+                &["hopper", "ram", "embercat", "strider"]
+            }
+            Tundra | Scree | Crag | Alpine | Moraine | Glacier | ChalkCliff => {
+                &["ram", "manta", "ram"]
+            }
+        },
+        _ => return None,
+    };
+    Some(pool[((nid >> 6) as usize) % pool.len()])
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Strike {
+    Pounce,
+    Ram,
+    Discharge,
+    Shards,
+    Bite,
+}
+fn tactic(kind: &str, provoked: bool, dist: f32, creative: bool) -> Option<Strike> {
+    if creative {
+        return None;
+    }
+    match kind {
+        "embercat" if provoked || dist < 8. => Some(Strike::Pounce),
+        "ram" if provoked || dist < 4. => Some(Strike::Ram),
+        "skiff" if provoked || dist < 4. => Some(Strike::Discharge),
+        "halite" if provoked || dist < 7. => Some(Strike::Shards),
+        "crab" | "beetle" | "hopper" if provoked => Some(Strike::Bite),
+        _ => None,
+    }
+}
+
 /// 物化兽群（首次生成或卸载后重载）：重校验地形，淡入出场，保留血量。
 #[allow(clippy::too_many_arguments)]
 fn materialize_herd(
@@ -651,14 +734,20 @@ fn materialize_herd(
     // 地形被破坏（水/树）→ 保持休眠，等恢复
     let ix = h.x.floor() as i32;
     let iz = h.z.floor() as i32;
-    let Some(gy) = world.creature_ground_at(ix, iz) else {
+    let Some(kind) = fauna_at(world, h.home_x, h.home_z, nid) else {
         return false;
     };
-    let kind = data::biome_animal_kind(world.biome().key);
+    let Some(gy) = faunal_surface(world, ix, iz, kind == "skiff") else {
+        return false;
+    };
     let (model, scale, y_off) = creature_model(kind);
     // The player ray uses a sphere at 40% of this height. Centre on the
     // solid torso, not on the highest frond or tip of a wing.
     let (height, radius) = match kind {
+        "embercat" => (1.6, 0.57),
+        "halite" => (1.6, 0.77),
+        "skiff" => (2.32, 0.79),
+        "aurora" | "ibis" => (2.65, 0.65),
         "hopper" => (1.95, 0.64),
         "crab" => (1.66, 0.76),
         "beetle" => (1.92, 0.72),
@@ -698,6 +787,7 @@ fn materialize_herd(
                 hit_t: 0.0,
                 aggro_t: 0.0,
                 attack_cd: 0.0,
+                windup: 0.,
             },
             crate::InGame,
             animation,
@@ -728,6 +818,16 @@ pub fn creature_spawn_system(
     player: Query<&Player>,
     rules: Option<Res<crate::horizon_gameplay::StarforgeGameRules>>,
 ) {
+    let Some(candidates) = world.biome().herd_candidates else {
+        // Terrain transitions may overlap the previous world's deferred despawns.
+        // A sterile world must never retain a live herd or award kill loot.
+        for (e, c, _) in &creatures {
+            if c.kind != "sentinel" {
+                commands.entity(e).try_despawn();
+            }
+        }
+        return;
+    };
     if !rules
         .as_deref()
         .map(|r| r.bool_rule("spawn_mobs"))
@@ -737,9 +837,6 @@ pub fn creature_spawn_system(
     }
     let dt = time.delta_secs();
     let Ok(p) = player.single() else { return };
-    let Some(animal) = world.biome().animal else {
-        return;
-    };
     // Streaming and spawning are independent of simulation frame rate. A
     // short maintenance step still lets a player cancel a 0.8s fade-out.
     spawner.timer -= dt;
@@ -762,7 +859,7 @@ pub fn creature_spawn_system(
                 let chunk =
                     |i: i32| (i * CRE_CELL as i32 + CRE_CELL as i32 / 2).div_euclid(data::CHUNK);
                 if world.get_chunk(chunk(cx), chunk(cz)).is_some() {
-                    register_cell(&mut spawner, &world, cx, cz, animal.4);
+                    register_cell(&mut spawner, &world, cx, cz, candidates);
                 }
             }
         }
@@ -862,6 +959,7 @@ pub fn creature_system(
     time: Res<Time>,
     mode: Res<crate::space::FlightMode>,
     mut q: Query<(&mut Creature, &mut Transform)>,
+    mut fx: crate::particles::ParticleSystem,
     world: Res<World>,
     mut player: Query<&mut Player>,
 ) {
@@ -871,7 +969,7 @@ pub fn creature_system(
     };
     let player_pos = p.pos;
     for (mut c, mut tf) in &mut q {
-        if c.hp <= 0.0 {
+        if c.hp <= 0.0 || world.biome().haz.is_some() || c.speed == 0. {
             continue;
         }
         // 守卫由 sentinel_system 单独驱动
@@ -919,7 +1017,9 @@ pub fn creature_system(
             }
         }
         let mut pos = tf.translation;
-        let current_ground = world.creature_ground_at(pos.x.floor() as i32, pos.z.floor() as i32);
+        let glide = c.kind == "skiff";
+        let current_ground =
+            faunal_surface(&world, pos.x.floor() as i32, pos.z.floor() as i32, glide);
         let mut ground = current_ground;
         if c.walking {
             // Horizontal movement is accepted only when the destination is a
@@ -934,8 +1034,12 @@ pub fn creature_system(
                 .dot(horizontal.normalize_or_zero());
             let step = dt * alignment.clamp(0.12, 1.);
             let candidate = pos + Vec3::new(c.vel.x * step, 0.0, c.vel.z * step);
-            let next_ground =
-                world.creature_ground_at(candidate.x.floor() as i32, candidate.z.floor() as i32);
+            let next_ground = faunal_surface(
+                &world,
+                candidate.x.floor() as i32,
+                candidate.z.floor() as i32,
+                glide,
+            );
             let step_ok = match (current_ground, next_ground) {
                 (Some(from), Some(to)) => (to - from).abs() <= 1,
                 _ => false,
@@ -956,17 +1060,105 @@ pub fn creature_system(
         }
         let player_delta = player_pos - pos;
         let player_dist = player_delta.xz().length();
-        if c.aggro_t > 0.0 && matches!(c.kind, "crab" | "beetle" | "hopper") {
-            c.walking = true;
-            c.dir = Vec3::new(player_delta.x, 0.0, player_delta.z).normalize_or_zero();
-            c.vel.x = c.dir.x * c.speed * 1.8;
-            c.vel.z = c.dir.z * c.speed * 1.8;
-            if can_melee_player(*mode, player_delta, 1.5) && c.attack_cd <= 0.0 {
-                c.attack_cd = 1.2;
-                p.damage(if c.kind == "beetle" { 2.0 } else { 1.0 });
+        if p.creative() || p.dead || *mode != crate::space::FlightMode::Planet {
+            c.aggro_t = 0.;
+            c.windup = 0.;
+        } else if !c.fading
+            && player_delta.y.abs() < 3.
+            && player_dist < 16.
+            && let Some(action) = tactic(c.kind, c.aggro_t > 0., player_dist, p.creative())
+        {
+            use crate::particles::{EmitOptions, ParticleStyle};
+            use Strike::*;
+            let reach = match action {
+                Shards => 6.5,
+                Discharge => 3.9,
+                Ram => 2.1,
+                _ => 1.7,
+            };
+            let aim = player_delta + Vec3::Y * (0.9 - c.height * 0.4);
+            let muzzle = pos + Vec3::Y * c.height * 0.4;
+            let clear = world
+                .raycast(muzzle, aim.normalize_or_zero(), aim.length())
+                .is_none();
+            if clear {
+                if c.aggro_t <= 0. {
+                    c.aggro_t = 3.;
+                }
+                let dir = Vec3::new(player_delta.x, 0., player_delta.z).normalize_or_zero();
+                c.dir = dir;
+                let chase = player_dist > reach * 0.78;
+                c.walking = chase;
+                let velocity = if chase {
+                    c.speed * if action == Ram { 3.2 } else { 1.85 }
+                } else {
+                    0.
+                };
+                c.vel.x = dir.x * velocity;
+                c.vel.z = dir.z * velocity;
+                if action == Pounce
+                    && c.grounded
+                    && c.attack_cd <= 0.
+                    && (1.8..3.4).contains(&player_dist)
+                {
+                    c.vel.y = 4.9;
+                    c.grounded = false;
+                }
+                if c.attack_cd <= 0. && can_melee_player(*mode, player_delta, reach) {
+                    c.attack_cd = if action == Bite { 1.35 } else { 2.55 };
+                    c.windup = 0.23;
+                    fx.emit(
+                        ParticleStyle::Electric,
+                        muzzle,
+                        EmitOptions::default().count(3).speed(0.4, 1.1),
+                    );
+                } else if c.windup > 0. {
+                    c.windup = (c.windup - dt).max(0.);
+                    if c.windup == 0. && can_melee_player(*mode, player_delta, reach) {
+                        match action {
+                            Ram => {
+                                p.damage(2.);
+                                if !p.dead {
+                                    p.vel += dir * 7. + Vec3::Y * 4.;
+                                }
+                            }
+                            Pounce => {
+                                p.damage(2.5);
+                            }
+                            Discharge => {
+                                p.stats.shield = (p.stats.shield - 2.).max(0.);
+                                p.damage(1.);
+                            }
+                            Bite => {
+                                p.damage(if c.kind == "beetle" { 2. } else { 1. });
+                            }
+                            Shards => {
+                                p.damage(1.5);
+                            }
+                        }
+                        if matches!(action, Shards | Discharge) {
+                            for i in 0..8 {
+                                fx.emit(
+                                    if action == Shards {
+                                        ParticleStyle::Frost
+                                    } else {
+                                        ParticleStyle::Electric
+                                    },
+                                    muzzle + aim * (i as f32 / 8.),
+                                    EmitOptions::default().count(2).dir(dir).speed(1., 3.),
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                c.windup = 0.;
             }
-        } else if (matches!(c.kind, "manta" | "blob") && player_dist < 4.0)
-            || (c.kind == "strider" && c.aggro_t > 5.0)
+        } else {
+            c.windup = 0.;
+        }
+        if (matches!(c.kind, "manta" | "blob" | "ibis" | "aurora") && player_dist < 4.)
+            || (matches!(c.kind, "aurora" | "ibis" | "strider") && c.aggro_t > 5.)
         {
             // Timid fauna flees rather than sharing the same passive wander AI.
             c.walking = true;
@@ -988,7 +1180,7 @@ pub fn creature_system(
         pos += Vec3::Y * c.vel.y * dt;
         // 所有物种以地表为原点，悬浮、跳动交给骨骼动画。
         if ground.is_none() {
-            ground = world.creature_ground_at(pos.x.floor() as i32, pos.z.floor() as i32);
+            ground = faunal_surface(&world, pos.x.floor() as i32, pos.z.floor() as i32, glide);
         }
         let Some(ground) = ground else {
             // The streaming ring is still catching up.  Do not snap to an
@@ -1096,17 +1288,28 @@ pub fn creature_despawn_system(
             );
         } else {
             let n = 1 + (rng.next() * 2.0) as i32;
+            let harvest = match c.kind {
+                "ibis" | "hopper" => "poultry",
+                "skiff" | "manta" | "crab" | "halite" => "reef_flesh",
+                "blob" | "beetle" => "gel",
+                _ => "venison",
+            };
             spawn_drop(
                 &mut commands,
                 &world,
                 &icons,
                 tf.translation + Vec3::Y * 0.4,
                 Vec3::new(0.0, 2.2, 0.0),
-                "carbon".into(),
+                harvest.into(),
                 n,
                 0.4,
             );
             let biome_loot = match c.kind {
+                "aurora" | "ram" => Some(("horn_fiber", n)),
+                "embercat" => Some(("enzyme", 1)),
+                "ibis" => Some(("plume", n)),
+                "skiff" => Some(("volt_sac", 1)),
+                "halite" => Some(("salt_gland", 1)),
                 "hopper" => Some(("spores", 1 + (rng.next() * 2.0) as i32)),
                 "crab" => Some(("chitin", 1 + (rng.next() * 2.0) as i32)),
                 "beetle" => Some(("chitin", 2 + (rng.next() * 2.0) as i32)),
@@ -1261,6 +1464,7 @@ pub fn sentinel_system(
                             hit_t: 0.0,
                             aggro_t: 0.0,
                             attack_cd: 0.0,
+                            windup: 0.,
                         },
                         crate::InGame,
                         animation,
@@ -1279,7 +1483,10 @@ pub fn sentinel_system(
         c.hit_t = (c.hit_t - dt).max(0.);
         c.attack_cd = (c.attack_cd - dt).max(0.);
         let dist = tf.translation.distance(ppos);
-        if dist < 16.0 {
+        if dist < 16.0
+            && player.single().is_ok_and(|p| !p.creative() && !p.dead)
+            && *mode == crate::space::FlightMode::Planet
+        {
             let dir = (ppos - tf.translation).normalize_or_zero();
             let next = tf.translation + dir * c.speed * dt;
             let from_ground = world.creature_ground_at(
@@ -1610,10 +1817,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skiff_crosses_water_without_enabling_land_animals_or_lava() {
+        for biome in ["ocean", "volcanic"] {
+            let mut world = World::new(11, biome, 3);
+            world.set(0, 90, 0, data::ids::WATER);
+            assert_eq!(
+                faunal_surface(&world, 0, 0, true),
+                (biome == "ocean").then_some(90)
+            );
+            assert_eq!(faunal_surface(&world, 0, 0, false), None);
+        }
+    }
+    #[test]
+    fn habitat_and_creative_rules() {
+        for b in data::BIOMES {
+            let world = World::new(11, b.key, 3);
+            assert_eq!(b.herd_candidates.is_some(), b.haz.is_none(), "{}", b.key);
+            for seed in 0..12 {
+                assert_eq!(
+                    fauna_at(&world, 144., 120., seed * 64).is_none(),
+                    b.haz.is_some()
+                );
+            }
+        }
+        for kind in [
+            "embercat", "ram", "skiff", "halite", "crab", "beetle", "hopper",
+        ] {
+            assert!(tactic(kind, true, 1., true).is_none());
+            assert!(tactic(kind, true, 1., false).is_some());
+        }
+    }
+    #[test]
     fn each_species_has_its_own_self_contained_motion_and_reaction_rig() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
         for kind in [
-            "strider", "hopper", "crab", "beetle", "manta", "blob", "sentinel",
+            "aurora", "embercat", "ram", "ibis", "skiff", "halite", "strider", "hopper", "crab",
+            "beetle", "manta", "blob", "sentinel",
         ] {
             let (model, scale, foot) = creature_model(kind);
             assert_eq!(model, format!("models/creatures/{kind}.glb"));
@@ -1677,6 +1916,54 @@ mod tests {
         register_cell(&mut spawner, &world, 2, -1, 10);
         assert_eq!(spawner.cells[&(2, -1)].mask, 4);
         assert!(spawner.herds.is_empty());
+    }
+
+    #[test]
+    fn shard_damage_respect_creative_and_cover() {
+        use crate::data::{Difficulty, ids};
+        for (difficulty, cover, hurt) in [
+            (Difficulty::Normal, false, true),
+            (Difficulty::Normal, true, false),
+            (Difficulty::Creative, false, false),
+        ] {
+            let mut app = App::new();
+            let mut clock = Time::<()>::default();
+            clock.advance_by(Duration::from_millis(50));
+            let mut world = World::new(11, "salt", 3);
+            for x in 2..=7 {
+                world.set(x, 87, 5, ids::STONE);
+            }
+            if cover {
+                world.set(4, 88, 5, ids::STONE);
+            }
+            app.insert_resource(clock)
+                .insert_resource(world)
+                .insert_resource(crate::space::FlightMode::Planet)
+                .add_systems(Update, creature_system);
+            let mut p = Player::new(difficulty);
+            p.pos = Vec3::new(6.5, 88., 5.5);
+            let player = app.world_mut().spawn(p).id();
+            let pos = Vec3::new(2.5, 88., 5.5);
+            let mut animal = Creature::new(pos);
+            animal.kind = "halite";
+            animal.ai_t = 5.;
+            animal.aggro_t = 4.;
+            let entity = app
+                .world_mut()
+                .spawn((animal, Transform::from_translation(pos)))
+                .id();
+            for _ in 0..9 {
+                app.update();
+            }
+            assert_eq!(
+                app.world().get::<Player>(player).unwrap().stats.shield < 6.,
+                hurt
+            );
+            assert_eq!(
+                app.world().get::<Creature>(entity).unwrap().attack_cd > 0.,
+                hurt
+            );
+        }
     }
 
     fn drop_test_app() -> App {
@@ -1955,4 +2242,31 @@ mod tests {
         assert!(spawner.herds.is_empty());
         assert_eq!(spawner.cells[&(0, 0)].mask & 0b110, 0b110);
     }
+}
+
+/// Posed lineup for the opt-in visual regression scene, using gameplay clips.
+pub(crate) fn showcase(
+    commands: &mut Commands,
+    assets: &AssetServer,
+    graphs: &mut Assets<AnimationGraph>,
+    library: &mut CreatureAnimationLibrary,
+    kind: &'static str,
+    pos: Vec3,
+) {
+    let (model, _, _) = creature_model(kind);
+    let mut animal = Creature::new(pos);
+    animal.ai_t = 120.;
+    animal.speed = 0.;
+    animal.kind = kind;
+    animal.dir = Vec3::new(0.36, 0., 0.93);
+    commands
+        .spawn((
+            WorldAssetRoot(assets.load(GltfAssetLabel::Scene(0).from_asset(model))),
+            Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(0.36)),
+            Visibility::default(),
+            animal,
+            crate::InGame,
+            creature_animation_setup(model, assets, graphs, library),
+        ))
+        .observe(creature_animation_ready);
 }

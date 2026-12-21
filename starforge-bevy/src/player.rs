@@ -17,7 +17,7 @@ use bevy::window::{CursorGrabMode, CursorOptions};
 pub const W: f32 = 0.3;
 pub const H: f32 = 1.8;
 pub const EYE: f32 = 1.62;
-pub const JETPACK_CEILING: f32 = 118.0;
+pub const JETPACK_CEILING: f32 = data::WORLD_H as f32 + 32.0;
 const COYOTE_TIME: f32 = 0.12;
 const JUMP_BUFFER: f32 = 0.15;
 const MAX_PHYSICS_DT: f32 = 0.1;
@@ -35,6 +35,7 @@ pub struct Stats {
     pub haz: f32,
     pub jet: f32,
     pub laser: f32,
+    pub satiety: f32,
 }
 
 impl Stats {
@@ -46,10 +47,12 @@ impl Stats {
             haz: 100.0,
             jet: 100.0,
             laser: 100.0,
+            satiety: 100.,
         }
     }
     pub fn get(&self, name: &str) -> f32 {
         match name {
+            "satiety" => self.satiety,
             "hp" => self.hp,
             "shield" => self.shield,
             "o2" => self.o2,
@@ -60,6 +63,7 @@ impl Stats {
     }
     pub fn get_mut(&mut self, name: &str) -> &mut f32 {
         match name {
+            "satiety" => &mut self.satiety,
             "hp" => &mut self.hp,
             "shield" => &mut self.shield,
             "o2" => &mut self.o2,
@@ -233,6 +237,31 @@ impl Player {
         }
     }
 
+    pub fn eat(&mut self, index: usize) -> bool {
+        if self.dead {
+            return false;
+        }
+        let Some(stack) = self.inv.slots.get(index).and_then(Option::as_ref) else {
+            return false;
+        };
+        let Some((food, heal, air)) = data::nutrition(&stack.item) else {
+            return false;
+        };
+        let max_air = self.stat_max("o2");
+        if self.stats.satiety >= 100.
+            && (heal == 0. || self.stats.hp >= self.stat_max("hp"))
+            && (air == 0. || self.stats.o2 >= max_air)
+        {
+            return false;
+        }
+        if self.inv.take_from_slot(index, 1).is_none() {
+            return false;
+        }
+        self.stats.satiety = (self.stats.satiety + food).min(100.);
+        self.stats.hp = (self.stats.hp + heal).min(self.stat_max("hp"));
+        self.stats.o2 = (self.stats.o2 + air).min(max_air);
+        true
+    }
     pub fn creative(&self) -> bool {
         self.difficulty == Difficulty::Creative
     }
@@ -1054,6 +1083,19 @@ pub fn survival_system(
         let biome = world.biome();
         // O₂ 无条件消耗（JS player.js:700）——与是否在水中无关
         if !p.creative() {
+            let burn = if p.vel.xz().length_squared() > 25. {
+                0.125
+            } else {
+                0.075
+            };
+            let previous = p.stats.satiety;
+            p.stats.satiety = (previous - burn * dt).max(0.);
+            if previous > 20. && p.stats.satiety <= 20. {
+                p.toast("营养不足 · 背包内可烹饪，快捷栏右键食用");
+            }
+            if p.stats.satiety <= 0. {
+                p.dmg_acc += dt * 0.10;
+            }
             let life_support_mul = if p.equipment.bonus("o2_capacity") > 0.0 {
                 0.75
             } else {
@@ -1078,6 +1120,7 @@ pub fn survival_system(
         if p.creative() {
             let max_o2 = p.stat_max("o2");
             let max_shield = p.stat_max("shield");
+            p.stats.satiety = 100.;
             p.stats.haz = 100.0;
             p.stats.o2 = max_o2;
             p.stats.shield = max_shield;
@@ -1495,6 +1538,12 @@ pub fn placement_system(
         let Some(slot) = p.selected_item() else {
             continue;
         };
+        if place_triggered && data::nutrition(&slot.item).is_some() {
+            if !p.eat(selected_index) {
+                p.toast("营养已充足");
+            }
+            continue;
+        }
         let stocked = slot.n > 0 || p.creative();
         let Some(block_key) = data::item_by_key(&slot.item).and_then(|d| d.block) else {
             continue;
@@ -2449,5 +2498,43 @@ mod equipment_tests {
         equipment.sanitize();
         assert!(equipment.suit.is_none());
         assert_eq!(equipment.tool.as_deref(), Some("laser_mk2"));
+    }
+}
+
+#[cfg(test)]
+mod nutrition_tests {
+    use super::*;
+    #[test]
+    fn meals_pay_once_and_clamp_recovery() {
+        let mut p = Player::new(Difficulty::Normal);
+        p.inv.add_item("banquet", 2);
+        let i = p
+            .inv
+            .slots
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|s| s.item == "banquet"))
+            .unwrap();
+        assert!(!p.eat(i));
+        p.stats.hp = 7.;
+        p.stats.o2 = 95.;
+        p.stats.satiety = 50.;
+        assert!(p.eat(i));
+        assert_eq!((p.stats.hp, p.stats.o2, p.stats.satiety), (8., 100., 100.));
+        assert_eq!(p.inv.count_item("banquet"), 1);
+        assert!(!p.eat(i));
+    }
+    #[test]
+    fn galley_uses_harvest_and_fuel() {
+        let mut p = Player::new(Difficulty::Normal);
+        let recipe = data::RECIPES
+            .iter()
+            .find(|r| r.id == "cook_ration")
+            .unwrap();
+        p.inv.add_item("greens", 1);
+        assert!(!p.inv.pay_items(recipe.inputs));
+        assert_eq!(p.inv.count_item("greens"), 1);
+        p.inv.add_item("carbon", 1);
+        assert!(p.inv.pay_items(recipe.inputs));
+        assert!(data::nutrition(recipe.output.0).is_some());
     }
 }

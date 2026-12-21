@@ -26,7 +26,7 @@ use serde::Serialize;
 
 /// Bumped when a change alters the meaning of a material ID, family or the
 /// face-role mapping. Consumers compare it before mixing cached artifacts.
-pub const MATERIAL_CATALOG_VERSION: u32 = 1;
+pub const MATERIAL_CATALOG_VERSION: u32 = 2;
 
 /// Fallback used by the legacy code path when a tile key is not registered.
 /// The catalog audit turns any real occurrence into a hard failure.
@@ -344,6 +344,98 @@ pub const SURFACE_MATERIALS: &[SurfaceMaterial] = &[
     surface!(60, "medbay_top", Painted, Metal, None),
     surface!(61, "slab", Rock, Stone, None),
     surface!(62, "concrete", Painted, Stone, None),
+    surface!(63, "meadow", Grass, Plant, None),
+    surface!(64, "meadow_side", Grass, Plant, None),
+    surface!(65, "prairie", Grass, Plant, None),
+    surface!(66, "prairie_side", Grass, Plant, None),
+    surface!(67, "podzol", Soil, Soft, None),
+    surface!(68, "peat", Soil, Soft, None),
+    surface!(69, "loam", Soil, Soft, None),
+    surface!(70, "clay", Soil, Soft, None),
+    surface!(71, "granite", Rock, Stone, None),
+    surface!(72, "limestone", Rock, Stone, None),
+    surface!(73, "slate", Rock, Stone, None),
+    surface!(74, "pine_log", Wood, Wood, None),
+    surface!(75, "birch_log", Wood, Wood, None),
+    surface!(76, "needles", Foliage, Plant, None),
+    surface!(77, "birch_leaf", Foliage, Plant, None),
+    surface!(78, "acacia_leaf", Foliage, Plant, None),
+    surface!(79, "jungle_leaf", Foliage, Plant, None),
+    surface!(80, "wildgrass", Foliage, Plant, None),
+    surface!(81, "poppy", Foliage, Plant, None),
+    surface!(82, "daisy", Foliage, Plant, None),
+    surface!(83, "lavender", Foliage, Plant, None),
+    surface!(84, "reeds", Foliage, Plant, None),
+    surface!(85, "cattail", Foliage, Plant, None),
+    surface!(86, "sage", Foliage, Plant, None),
+    surface!(87, "cactus", Foliage, Plant, None),
+    surface!(88, "bluebell", Foliage, Plant, None),
+    surface!(89, "cotton_grass", Foliage, Plant, None),
+    surface!(90, "shingles", Rock, Stone, None),
+    surface!(91, "fieldstone", Rock, Stone, None),
+    surface!(92, "gneiss", Rock, Stone, None),
+    surface!(93, "shell_sand", Soil, Soft, None),
+    surface!(94, "coralstone", Rock, Stone, None),
+    surface!(95, "tidal_mud", Soil, Soft, None),
+    surface!(96, "silt", Soil, Soft, None),
+    surface!(97, "dune_sand", Soil, Soft, None),
+    surface!(98, "redbed", Rock, Stone, None),
+    surface!(99, "steppe", Grass, Plant, None),
+    surface!(100, "steppe_side", Grass, Plant, None),
+    surface!(101, "scrub", Grass, Plant, None),
+    surface!(102, "scrub_side", Grass, Plant, None),
+    surface!(103, "heath", Grass, Plant, None),
+    surface!(104, "heath_side", Grass, Plant, None),
+    surface!(105, "cedar_duff", Soil, Soft, None),
+    surface!(106, "moss", Grass, Plant, None),
+    surface!(107, "moss_side", Grass, Plant, None),
+    surface!(108, "humus", Soil, Soft, None),
+    surface!(109, "karst", Rock, Stone, None),
+    surface!(110, "fell", Grass, Plant, None),
+    surface!(111, "fell_side", Grass, Plant, None),
+    surface!(112, "till", Rock, Stone, None),
+    surface!(113, "blue_ice", Ice, Ice, None),
+    surface!(114, "larch_duff", Soil, Soft, None),
+    surface!(115, "beach_sand", Soil, Soft, None),
+    surface!(116, "chalk", Rock, Stone, None),
+    surface!(117, "palm_log", Wood, Wood, None),
+    surface!(118, "willow_log", Wood, Wood, None),
+    surface!(119, "cedar_log", Wood, Wood, None),
+    surface!(120, "redwood_log", Wood, Wood, None),
+    surface!(121, "larch_log", Wood, Wood, None),
+    surface!(122, "mangrove_log", Wood, Wood, None),
+    surface!(123, "palm_leaf", Foliage, Plant, None),
+    surface!(124, "willow_leaf", Foliage, Plant, None),
+    surface!(125, "cedar_leaf", Foliage, Plant, None),
+    surface!(126, "redwood_leaf", Foliage, Plant, None),
+    surface!(127, "larch_leaf", Foliage, Plant, None),
+    surface!(128, "mangrove_leaf", Foliage, Plant, None),
+    surface!(129, "sea_lavender", Foliage, Plant, None),
+    surface!(130, "sea_oats", Foliage, Plant, None),
+    surface!(131, "marsh_iris", Foliage, Plant, None),
+    surface!(132, "rush", Foliage, Plant, None),
+    surface!(133, "lotus", Foliage, Plant, None),
+    surface!(134, "agave", Foliage, Plant, None),
+    surface!(135, "yucca", Foliage, Plant, None),
+    surface!(136, "prickly", Foliage, Plant, None),
+    surface!(137, "sagebrush", Foliage, Plant, None),
+    surface!(138, "feather", Foliage, Plant, None),
+    surface!(139, "rosemary", Foliage, Plant, None),
+    surface!(140, "heather", Foliage, Plant, None),
+    surface!(141, "bilberry", Foliage, Plant, None),
+    surface!(142, "foxglove", Foliage, Plant, None),
+    surface!(143, "sorrel", Foliage, Plant, None),
+    surface!(144, "bracken", Foliage, Plant, None),
+    surface!(145, "orchid", Foliage, Plant, None),
+    surface!(146, "banana", Foliage, Plant, None),
+    surface!(147, "bromeliad", Foliage, Plant, None),
+    surface!(148, "edelweiss", Foliage, Plant, None),
+    surface!(149, "gentian", Foliage, Plant, None),
+    surface!(150, "saxifrage", Foliage, Plant, None),
+    surface!(151, "lichen", Foliage, Plant, None),
+    surface!(152, "juniper", Foliage, Plant, None),
+    surface!(153, "beargrass", Foliage, Plant, None),
+    surface!(154, "anemone", Foliage, Plant, None),
 ];
 
 pub const MATERIAL_COUNT: usize = SURFACE_MATERIALS.len();
@@ -720,8 +812,8 @@ mod tests {
     /// B02 golden values: captured when the catalog froze the legacy mapping.
     /// A change here means saves/business IDs or the block→material binding
     /// moved; that requires an ADR, not a golden update.
-    const GOLDEN_ID_FINGERPRINT: u64 = 15794410180736732047;
-    const GOLDEN_FACE_FINGERPRINT: u64 = 16956356181302620687;
+    const GOLDEN_ID_FINGERPRINT: u64 = 1493983946663473934;
+    const GOLDEN_FACE_FINGERPRINT: u64 = 10313132902417584726;
 
     #[test]
     fn ids_and_keys_are_unique_and_contiguous() {
@@ -791,8 +883,8 @@ mod tests {
                 block.key
             );
         }
-        // 86 non-air blocks × 6 faces.
-        assert_eq!(bindings, 516);
+        // 172 non-air blocks × 6 faces.
+        assert_eq!(bindings, 172 * FACE_COUNT);
     }
 
     #[test]
@@ -933,15 +1025,14 @@ mod tests {
     fn catalog_report_covers_registry_without_failures() {
         let report = catalog_report();
         assert_eq!(report.materials, MATERIAL_COUNT);
-        assert_eq!(report.blocks, 86);
-        assert_eq!(report.face_bindings, 86 * FACE_COUNT);
+        assert_eq!(report.blocks, 172);
+        assert_eq!(report.face_bindings, 172 * FACE_COUNT);
         assert_eq!(report.failure_count(), 0, "{report:?}");
         assert_eq!(
             report.unused_materials,
             vec![
                 "belt_turn".to_string(),
                 "furnace_on".to_string(),
-                "gravel".to_string(),
                 "wind_pole".to_string(),
             ],
             "reserve layers changed; wire or retire them deliberately"
@@ -954,7 +1045,7 @@ mod tests {
     fn snapshot_lists_every_material_and_block() {
         let snapshot = catalog_snapshot();
         assert_eq!(snapshot.materials.len(), MATERIAL_COUNT);
-        assert_eq!(snapshot.blocks.len(), 86);
+        assert_eq!(snapshot.blocks.len(), 172);
         assert_eq!(snapshot.id_fingerprint, id_fingerprint());
         assert_eq!(snapshot.face_fingerprint, face_fingerprint());
         for block in &snapshot.blocks {

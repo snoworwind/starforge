@@ -58,7 +58,8 @@ impl Contact {
             | ids::ICE_PANEL
             | ids::CRYSTAL_LAMP => Self::Glass,
             ids::DIRT | ids::ASH | ids::SALT_BLOCK => Self::Sand,
-            ids::LEAVES | ids::REDMOSS | ids::REDMOSS_BLOCK => Self::Leaf,
+            _ if block.fancy => Self::Leaf,
+            ids::REDMOSS | ids::REDMOSS_BLOCK => Self::Leaf,
             ids::COAL_ORE => Self::Rock,
             ids::METAL
             | ids::GRATING

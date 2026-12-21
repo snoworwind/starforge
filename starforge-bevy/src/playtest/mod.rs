@@ -604,6 +604,11 @@ impl Plugin for PlaytestPlugin {
             }
             PlaytestMode::Visual1080p => {
                 app.init_resource::<visual_1080p::VisualQaDriver>()
+                    .configure_sets(
+                        Update,
+                        GameSet::HudMain
+                            .run_if(|driver: Res<visual_1080p::VisualQaDriver>| !driver.landscape),
+                    )
                     .add_systems(
                         Update,
                         visual_1080p::visual_1080p_step_system
@@ -741,7 +746,9 @@ fn invariant_watchdog_system(
             ),
         );
     }
-    let ent_count = entities.len();
+    // Bevy 0.19 len() reports allocated indices. Its geometric growth
+    // triggered false leak alerts during normal chunk streaming.
+    let ent_count = entities.count_spawned();
     rec.peak_entities = rec.peak_entities.max(ent_count);
     if rec.frame == 25 {
         rec.baseline_entities = Some(ent_count);
@@ -757,6 +764,7 @@ fn invariant_watchdog_system(
 
     // 3. Survival stat invariants
     let stats_ok = p.stats.hp.is_finite()
+        && (0.0..=100.).contains(&p.stats.satiety)
         && p.stats.shield.is_finite()
         && p.stats.o2.is_finite()
         && p.stats.haz.is_finite()
@@ -885,9 +893,20 @@ fn invariant_watchdog_system(
     }
 }
 
-fn playtest_drain_exit_system(mut rec: ResMut<PlaytestRecorder>) {
+fn playtest_drain_exit_system(
+    mut rec: ResMut<PlaytestRecorder>,
+    captures: Query<(), With<Screenshot>>,
+) {
+    // Bevy despawns the screenshot entity after the save observer runs.
+    // Avoid rendering another 18 frames once all visual captures have drained.
+    let drained = rec.config.mode == PlaytestMode::Visual1080p
+        && captures.is_empty()
+        && rec
+            .screenshots
+            .last()
+            .is_some_and(|shot| rec.frame > shot.frame + 2);
     if let Some(left) = rec.drain_countdown.as_mut() {
-        if *left == 0 {
+        if *left == 0 || drained {
             let pass = rec.finalize_and_write();
             std::process::exit(if pass { 0 } else { 1 });
         }

@@ -27,6 +27,13 @@ pub struct PlanetCurveExtension {
     pub curve: PlanetCurveUniform,
 }
 
+// Use the offset only for transparent sorting, never for depth testing.
+fn clear_sort_bias(descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor) {
+    if let Some(depth) = descriptor.depth_stencil.as_mut() {
+        depth.bias.constant = 0;
+    }
+}
+
 impl MaterialExtension for PlanetCurveExtension {
     fn vertex_shader() -> ShaderRef {
         "shaders/planet_curvature.wgsl".into()
@@ -38,10 +45,11 @@ impl MaterialExtension for PlanetCurveExtension {
 
     fn specialize(
         _pipeline: &bevy::pbr::MaterialExtensionPipeline,
-        _descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
         _layout: &MeshVertexBufferLayoutRef,
         _key: bevy::pbr::MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        clear_sort_bias(descriptor);
         Ok(())
     }
 }
@@ -54,12 +62,17 @@ pub struct WaterReflectionUniform {
     pub sky_zenith: Vec4,
     pub sky_horizon: Vec4,
     pub sun_color_cloud: Vec4,
+    pub cloud_layer: Vec4,
+    pub surface: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
 pub struct WaterReflectionExtension {
-    #[uniform(100)]
+    #[uniform(101)]
     pub water: WaterReflectionUniform,
+    #[texture(102, dimension = "3d")]
+    #[sampler(103)]
+    pub cloud_density: Option<Handle<Image>>,
 }
 
 impl MaterialExtension for WaterReflectionExtension {
@@ -85,23 +98,31 @@ pub struct CurvedWaterReflectionExtension {
     pub curve: PlanetCurveUniform,
     #[uniform(101)]
     pub water: WaterReflectionUniform,
+    #[texture(102, dimension = "3d")]
+    #[sampler(103)]
+    pub cloud_density: Option<Handle<Image>>,
 }
 
 impl MaterialExtension for CurvedWaterReflectionExtension {
     fn vertex_shader() -> ShaderRef {
-        "shaders/lod_water_reflection.wgsl".into()
+        PlanetCurveExtension::vertex_shader()
+    }
+
+    fn prepass_vertex_shader() -> ShaderRef {
+        PlanetCurveExtension::prepass_vertex_shader()
     }
 
     fn fragment_shader() -> ShaderRef {
-        "shaders/lod_water_reflection.wgsl".into()
+        "shaders/water_reflection.wgsl".into()
     }
 
     fn specialize(
         _pipeline: &bevy::pbr::MaterialExtensionPipeline,
-        _descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
         _layout: &MeshVertexBufferLayoutRef,
         _key: bevy::pbr::MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        clear_sort_bias(descriptor);
         Ok(())
     }
 }
@@ -124,6 +145,7 @@ pub struct TerrainMaterials {
     /// Opaque, fully rough material for hierarchical LOD sections. Keeping it
     /// separate from `far` avoids transparent-section sorting seams.
     pub lod: Handle<CurvedTerrainMaterial>,
+    pub lod_detail: Handle<CurvedTerrainMaterial>,
     pub lod_water: Handle<CurvedWaterMaterial>,
     pub atlas_image: Handle<Image>,
     /// B04 ORM atlas (R=occlusion 255, G=roughness, B=metallic), aligned with
@@ -194,6 +216,8 @@ impl TerrainMaterials {
             sky_zenith: Vec4::new(0.14, 0.34, 0.72, 1.0),
             sky_horizon: Vec4::new(0.56, 0.72, 0.88, 0.0),
             sun_color_cloud: Vec4::new(1.0, 0.96, 0.88, 0.55),
+            cloud_layer: Vec4::ZERO,
+            surface: Vec4::ZERO,
         };
         let water = water_materials.add(ExtendedMaterial {
             base: StandardMaterial {
@@ -210,6 +234,7 @@ impl TerrainMaterials {
             },
             extension: WaterReflectionExtension {
                 water: default_water_uniform,
+                cloud_density: None,
             },
         });
         let far = curved_materials.add(ExtendedMaterial {
@@ -217,7 +242,10 @@ impl TerrainMaterials {
                 base_color: Color::WHITE,
                 double_sided: true,
                 cull_mode: None,
-                // RGB 来自顶点色，alpha 由 CPU 写入近景挖空环。
+                // The blended fallback grid spans the camera. Sorting by its
+                // center paints it over transparent water wherever the opaque
+                // LOD is absent. Draw it after clouds and before local water.
+                depth_bias: -4096.0,
                 alpha_mode: AlphaMode::Blend,
                 ..default()
             },
@@ -228,8 +256,19 @@ impl TerrainMaterials {
                 base_color: Color::WHITE,
                 double_sided: true,
                 cull_mode: None,
-                perceptual_roughness: 0.96,
-                reflectance: 0.12,
+                perceptual_roughness: 0.87,
+                reflectance: 0.5,
+                ..default()
+            },
+            extension: PlanetCurveExtension::default(),
+        });
+        let lod_detail = curved_materials.add(ExtendedMaterial {
+            base: StandardMaterial {
+                base_color_texture: Some(atlas_image.clone()),
+                perceptual_roughness: 0.87,
+                double_sided: true,
+                cull_mode: None,
+                alpha_mode: AlphaMode::Mask(0.35),
                 ..default()
             },
             extension: PlanetCurveExtension::default(),
@@ -239,14 +278,20 @@ impl TerrainMaterials {
                 base_color: Color::WHITE,
                 double_sided: true,
                 cull_mode: None,
-                perceptual_roughness: 0.12,
-                reflectance: 0.55,
+                // Use the same pass as exact water so opaque-only atmosphere
+                // and screen-space shading cannot reveal the LOD boundary.
+                // Output alpha stays one. Sort between fallback and local water.
+                alpha_mode: AlphaMode::Blend,
+                depth_bias: -2048.0,
+                perceptual_roughness: 0.14,
+                reflectance: 0.5,
                 metallic: 0.0,
                 ..default()
             },
             extension: CurvedWaterReflectionExtension {
                 curve: PlanetCurveUniform::default(),
                 water: default_water_uniform,
+                cloud_density: None,
             },
         });
         Self {
@@ -258,6 +303,7 @@ impl TerrainMaterials {
             water,
             far,
             lod,
+            lod_detail,
             lod_water,
             atlas_image,
             orm_atlas,
@@ -277,7 +323,11 @@ fn sync_planet_curve_materials(
         center_radius: frame.center.extend(frame.radius),
         profile: Vec4::new(frame.datum_y, frame.flat_radius, frame.full_radius, 0.0),
     };
-    for handle in [&handles.far, &handles.lod] {
+    for handle in [&handles.far, &handles.lod, &handles.lod_detail] {
+        let mut uniform = uniform;
+        if handle != &handles.far {
+            uniform.profile.w = frame.flat_radius;
+        }
         if materials
             .get(handle)
             .is_some_and(|m| m.extension.curve != uniform)
@@ -304,7 +354,8 @@ fn sync_liquid_material(
     handles: Option<Res<TerrainMaterials>>,
     time: Option<Res<Time>>,
     celestial: Option<Res<crate::visual::CelestialLighting>>,
-    cloud_tuning: Option<Res<crate::weather::CloudTuning>>,
+    climate: Option<Res<crate::weather::ClimateRuntime>>,
+    clouds: Option<Res<Assets<crate::weather::CloudShellMaterial>>>,
     mut water_materials: ResMut<Assets<WaterMaterial>>,
     mut lod_water_materials: Option<ResMut<Assets<CurvedWaterMaterial>>>,
 ) {
@@ -330,10 +381,11 @@ fn sync_liquid_material(
             Vec3::new(1.0, 0.96, 0.88),
         )
     };
-    let cloud_cov = cloud_tuning
+    let cloud = climate
         .as_deref()
-        .map(|ct| ct.coverage.clamp(0.0, 1.0))
-        .unwrap_or(0.55);
+        .and_then(|runtime| clouds.as_deref()?.get(runtime.active_clouds()?));
+    let params = cloud.map(|m| m.params).unwrap_or_default();
+    let cloud_density = cloud.map(|m| m.density.clone());
 
     // Calibrate zenith & horizon reflection colors to daylight phase.
     let dusk = (1.0_f32 - (daylight - 0.25_f32).abs() * 3.5_f32).clamp(0.0, 1.0);
@@ -352,7 +404,19 @@ fn sync_liquid_material(
         sun_dir_time: sun_dir.extend(t),
         sky_zenith: zenith.extend(daylight),
         sky_horizon: horizon.extend(if molten { 1.0 } else { 0.0 }),
-        sun_color_cloud: sun_col.extend(cloud_cov),
+        sun_color_cloud: sun_col.extend(params.quality.x),
+        cloud_layer: Vec4::new(
+            params.wind.x,
+            params.wind.y,
+            params.shell.z,
+            params.quality.y,
+        ),
+        surface: Vec4::new(
+            (world.covered_radius.max(0) * crate::data::CHUNK) as f32,
+            params.center_radius.y + params.shell.x,
+            params.shell.y - params.shell.x,
+            0.0,
+        ),
     };
 
     if let Some(mut liquid) = water_materials.get_mut(&handles.water) {
@@ -368,6 +432,7 @@ fn sync_liquid_material(
             }
         }
         liquid.extension.water = uniform;
+        liquid.extension.cloud_density = cloud_density.clone();
     }
     if let Some(lw_mats) = lod_water_materials.as_deref_mut()
         && let Some(mut lw) = lw_mats.get_mut(&handles.lod_water)
@@ -378,6 +443,7 @@ fn sync_liquid_material(
             lw.base.emissive = LinearRgba::BLACK;
         }
         lw.extension.water = uniform;
+        lw.extension.cloud_density = cloud_density;
     }
 }
 

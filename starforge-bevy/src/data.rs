@@ -1,7 +1,7 @@
 //! Game data: blocks, items, recipes, tech tree, biomes — 1:1 port of js/data.js.
 
 pub const CHUNK: i32 = 16;
-pub const WORLD_H: i32 = 96;
+pub const WORLD_H: i32 = 256;
 pub const SEA: i32 = 32;
 pub const SEA_Y: f32 = 28.0; // neutral height / curvature grow anchor
 
@@ -242,6 +242,92 @@ pub mod ids {
     pub const GEOTHERMAL: u8 = 89;
     pub const COLONY_CORE: u8 = 90;
     pub const TURRET: u8 = 91;
+    pub const MEADOW: u8 = 92;
+    pub const PRAIRIE: u8 = 93;
+    pub const PODZOL: u8 = 94;
+    pub const PEAT: u8 = 95;
+    pub const LOAM: u8 = 96;
+    pub const CLAY: u8 = 97;
+    pub const GRAVEL: u8 = 98;
+    pub const GRANITE: u8 = 99;
+    pub const LIMESTONE: u8 = 100;
+    pub const SLATE: u8 = 101;
+    pub const PINE_LOG: u8 = 102;
+    pub const BIRCH_LOG: u8 = 103;
+    pub const NEEDLES: u8 = 104;
+    pub const BIRCH_LEAF: u8 = 105;
+    pub const ACACIA_LEAF: u8 = 106;
+    pub const JUNGLE_LEAF: u8 = 107;
+    pub const WILDGRASS: u8 = 108;
+    pub const POPPY: u8 = 109;
+    pub const DAISY: u8 = 110;
+    pub const LAVENDER: u8 = 111;
+    pub const REEDS: u8 = 112;
+    pub const CATTAIL: u8 = 113;
+    pub const SAGE: u8 = 114;
+    pub const CACTUS: u8 = 115;
+    pub const BLUEBELL: u8 = 116;
+    pub const COTTON_GRASS: u8 = 117;
+    pub const SHINGLES: u8 = 118;
+    pub const FIELDSTONE: u8 = 119;
+    pub const GNEISS: u8 = 120;
+    pub const SHELL_SAND: u8 = 121;
+    pub const CORALSTONE: u8 = 122;
+    pub const TIDAL_MUD: u8 = 123;
+    pub const SILT: u8 = 124;
+    pub const DUNE_SAND: u8 = 125;
+    pub const REDBED: u8 = 126;
+    pub const STEPPE: u8 = 127;
+    pub const SCRUB: u8 = 128;
+    pub const HEATH: u8 = 129;
+    pub const CEDAR_DUFF: u8 = 130;
+    pub const MOSS: u8 = 131;
+    pub const HUMUS: u8 = 132;
+    pub const KARST: u8 = 133;
+    pub const FELL: u8 = 134;
+    pub const TILL: u8 = 135;
+    pub const BLUE_ICE: u8 = 136;
+    pub const LARCH_DUFF: u8 = 137;
+    pub const BEACH_SAND: u8 = 138;
+    pub const CHALK: u8 = 139;
+    pub const PALM_LOG: u8 = 140;
+    pub const WILLOW_LOG: u8 = 141;
+    pub const CEDAR_LOG: u8 = 142;
+    pub const REDWOOD_LOG: u8 = 143;
+    pub const LARCH_LOG: u8 = 144;
+    pub const MANGROVE_LOG: u8 = 145;
+    pub const PALM_LEAF: u8 = 146;
+    pub const WILLOW_LEAF: u8 = 147;
+    pub const CEDAR_LEAF: u8 = 148;
+    pub const REDWOOD_LEAF: u8 = 149;
+    pub const LARCH_LEAF: u8 = 150;
+    pub const MANGROVE_LEAF: u8 = 151;
+    pub const SEA_LAVENDER: u8 = 152;
+    pub const SEA_OATS: u8 = 153;
+    pub const MARSH_IRIS: u8 = 154;
+    pub const RUSH: u8 = 155;
+    pub const LOTUS: u8 = 156;
+    pub const AGAVE: u8 = 157;
+    pub const YUCCA: u8 = 158;
+    pub const PRICKLY: u8 = 159;
+    pub const SAGEBRUSH: u8 = 160;
+    pub const FEATHER: u8 = 161;
+    pub const ROSEMARY: u8 = 162;
+    pub const HEATHER: u8 = 163;
+    pub const BILBERRY: u8 = 164;
+    pub const FOXGLOVE: u8 = 165;
+    pub const SORREL: u8 = 166;
+    pub const BRACKEN: u8 = 167;
+    pub const ORCHID: u8 = 168;
+    pub const BANANA: u8 = 169;
+    pub const BROMELIAD: u8 = 170;
+    pub const EDELWEISS: u8 = 171;
+    pub const GENTIAN: u8 = 172;
+    pub const SAXIFRAGE: u8 = 173;
+    pub const LICHEN: u8 = 174;
+    pub const JUNIPER: u8 = 175;
+    pub const BEARGRASS: u8 = 176;
+    pub const ANEMONE: u8 = 177;
 }
 
 const NO_DROPS: &[DropEntry] = &[];
@@ -324,6 +410,18 @@ const D_OXYGEN2: &[DropEntry] = &[DropEntry {
     n: 2,
     chance: 1.0,
 }];
+const D_GREENS: &[DropEntry] = &[
+    DropEntry {
+        item: "carbon",
+        n: 1,
+        chance: 1.,
+    },
+    DropEntry {
+        item: "greens",
+        n: 1,
+        chance: 1.,
+    },
+];
 const D_CARBON1: &[DropEntry] = &[DropEntry {
     item: "carbon",
     n: 1,
@@ -694,7 +792,7 @@ pub const BLOCKS: &[Block] = &[
     block!(12, "gold_ore", "金矿脉", 3.0, Tiles::new("gold_ore"), D_GOLD_ORE, ore: true),
     block!(13, "sodium_plant", "钠素花", 0.05, Tiles::new("sodium_plant"), D_SODIUM2, solid: false, cross: true),
     block!(14, "oxygen_plant", "氧素花", 0.05, Tiles::new("oxygen_plant"), D_OXYGEN2, solid: false, cross: true),
-    block!(15, "fern", "碳蕨", 0.05, Tiles::new("carbon_fern"), D_CARBON1, solid: false, cross: true),
+    block!(15, "fern", "碳蕨", 0.05, Tiles::new("carbon_fern"), D_GREENS, solid: false, cross: true),
     block!(16, "water", "水", f32::NAN, Tiles::new("water"), NO_DROPS, solid: false, transparent: true, liquid: true),
     block!(17, "planks", "碳板", 0.9, Tiles::new("planks"), D_PLANKS),
     block!(18, "glass", "玻璃", 0.4, Tiles::new("glass"), D_GLASS, transparent: true),
@@ -995,6 +1093,524 @@ pub const BLOCKS: &[Block] = &[
     block!(89, "geothermal", "地热发电机", 2.2, Tiles::full("reactor_side", "basalt", "basalt"), &[DropEntry { item: "geothermal_b", n: 1, chance: 1.0 }], machine: Some("geothermal")),
     block!(90, "colony_core", "殖民核心", 2.0, Tiles::full("medbay_top", "concrete", "metal_dark"), &[DropEntry { item: "colony_core_b", n: 1, chance: 1.0 }], machine: Some("colony_core"), glow: true),
     block!(91, "turret", "自动防御炮塔", 1.8, Tiles::full("assembler_top", "metal", "metal_dark"), &[DropEntry { item: "turret_b", n: 1, chance: 1.0 }], machine: Some("turret"), lowbox: Some(0.72)),
+    block!(
+        92,
+        "meadow",
+        "花甸草皮",
+        0.7,
+        Tiles::full("meadow", "meadow_side", "dirt"),
+        &[DropEntry {
+            item: "meadow_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        93,
+        "prairie",
+        "旱草皮",
+        0.7,
+        Tiles::full("prairie", "prairie_side", "dirt"),
+        &[DropEntry {
+            item: "prairie_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        94,
+        "podzol",
+        "灰化土",
+        0.7,
+        Tiles::new("podzol"),
+        &[DropEntry {
+            item: "podzol_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        95,
+        "peat",
+        "泥炭",
+        0.7,
+        Tiles::new("peat"),
+        &[DropEntry {
+            item: "peat_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        96,
+        "loam",
+        "腐殖土",
+        0.7,
+        Tiles::new("loam"),
+        &[DropEntry {
+            item: "loam_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        97,
+        "clay",
+        "红陶土",
+        0.7,
+        Tiles::new("clay"),
+        &[DropEntry {
+            item: "clay_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        98,
+        "gravel",
+        "河砾",
+        0.7,
+        Tiles::new("gravel"),
+        &[DropEntry {
+            item: "gravel_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        99,
+        "granite",
+        "花岗岩",
+        1.5,
+        Tiles::new("granite"),
+        &[DropEntry {
+            item: "granite_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        100,
+        "limestone",
+        "石灰岩",
+        1.5,
+        Tiles::new("limestone"),
+        &[DropEntry {
+            item: "limestone_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        101,
+        "slate",
+        "板岩",
+        1.5,
+        Tiles::new("slate"),
+        &[DropEntry {
+            item: "slate_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        102,
+        "pine_log",
+        "云杉木",
+        1.1,
+        Tiles::full("log_top", "pine_log", "log_top"),
+        D_CARBON3
+    ),
+    block!(
+        103,
+        "birch_log",
+        "白桦木",
+        1.1,
+        Tiles::full("log_top", "birch_log", "log_top"),
+        D_CARBON3
+    ),
+    block!(104, "needles", "云杉针叶", 0.25, Tiles::new("needles"), D_LEAVES, transparent: true, fancy: true),
+    block!(105, "birch_leaf", "白桦叶", 0.25, Tiles::new("birch_leaf"), D_LEAVES, transparent: true, fancy: true),
+    block!(106, "acacia_leaf", "金合欢叶", 0.25, Tiles::new("acacia_leaf"), D_LEAVES, transparent: true, fancy: true),
+    block!(107, "jungle_leaf", "雨林阔叶", 0.25, Tiles::new("jungle_leaf"), D_LEAVES, transparent: true, fancy: true),
+    block!(108, "wildgrass", "野草", 0.05, Tiles::new("wildgrass"), D_GREENS, solid: false, cross: true),
+    block!(109, "poppy", "虞美人", 0.05, Tiles::new("poppy"), D_CARBON1, solid: false, cross: true),
+    block!(110, "daisy", "雏菊", 0.05, Tiles::new("daisy"), D_CARBON1, solid: false, cross: true),
+    block!(111, "lavender", "薰衣草", 0.05, Tiles::new("lavender"), D_CARBON1, solid: false, cross: true),
+    block!(112, "reeds", "芦苇", 0.05, Tiles::new("reeds"), D_GREENS, solid: false, cross: true),
+    block!(113, "cattail", "香蒲", 0.05, Tiles::new("cattail"), D_CARBON1, solid: false, cross: true),
+    block!(114, "sage", "蒿草", 0.05, Tiles::new("sage"), D_CARBON1, solid: false, cross: true),
+    block!(115, "cactus", "仙人掌", 0.05, Tiles::new("cactus"), D_CARBON1, solid: false, cross: true),
+    block!(116, "bluebell", "风铃草", 0.05, Tiles::new("bluebell"), D_CARBON1, solid: false, cross: true),
+    block!(117, "cotton_grass", "棉花莎草", 0.05, Tiles::new("cotton_grass"), D_CARBON1, solid: false, cross: true),
+    block!(
+        118,
+        "shingles",
+        "赤陶瓦",
+        1.5,
+        Tiles::new("shingles"),
+        &[DropEntry {
+            item: "shingles_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        119,
+        "fieldstone",
+        "毛石砌块",
+        1.5,
+        Tiles::new("fieldstone"),
+        &[DropEntry {
+            item: "fieldstone_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        120,
+        "gneiss",
+        "片麻岩",
+        1.9,
+        Tiles::new("gneiss"),
+        &[DropEntry {
+            item: "gneiss_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        121,
+        "shell_sand",
+        "贝壳砂",
+        0.65,
+        Tiles::new("shell_sand"),
+        &[DropEntry {
+            item: "shell_sand_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        122,
+        "coralstone",
+        "珊瑚灰岩",
+        1.9,
+        Tiles::new("coralstone"),
+        &[DropEntry {
+            item: "coralstone_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        123,
+        "tidal_mud",
+        "潮滩泥",
+        0.65,
+        Tiles::new("tidal_mud"),
+        &[DropEntry {
+            item: "tidal_mud_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        124,
+        "silt",
+        "冲积土",
+        0.65,
+        Tiles::new("silt"),
+        &[DropEntry {
+            item: "silt_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        125,
+        "dune_sand",
+        "风积砂",
+        0.65,
+        Tiles::new("dune_sand"),
+        &[DropEntry {
+            item: "dune_sand_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        126,
+        "redbed",
+        "红砂岩",
+        1.9,
+        Tiles::new("redbed"),
+        &[DropEntry {
+            item: "redbed_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        127,
+        "steppe",
+        "干草甸草皮",
+        0.65,
+        Tiles::full("steppe", "steppe_side", "dirt"),
+        &[DropEntry {
+            item: "steppe_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        128,
+        "scrub",
+        "灌丛草皮",
+        0.65,
+        Tiles::full("scrub", "scrub_side", "dirt"),
+        &[DropEntry {
+            item: "scrub_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        129,
+        "heath",
+        "石南草皮",
+        0.65,
+        Tiles::full("heath", "heath_side", "dirt"),
+        &[DropEntry {
+            item: "heath_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        130,
+        "cedar_duff",
+        "雪松腐殖土",
+        0.65,
+        Tiles::new("cedar_duff"),
+        &[DropEntry {
+            item: "cedar_duff_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        131,
+        "moss",
+        "苔藓地被",
+        0.65,
+        Tiles::full("moss", "moss_side", "dirt"),
+        &[DropEntry {
+            item: "moss_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        132,
+        "humus",
+        "红杉腐殖土",
+        0.65,
+        Tiles::new("humus"),
+        &[DropEntry {
+            item: "humus_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        133,
+        "karst",
+        "溶蚀灰岩",
+        1.9,
+        Tiles::new("karst"),
+        &[DropEntry {
+            item: "karst_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        134,
+        "fell",
+        "高山草皮",
+        0.65,
+        Tiles::full("fell", "fell_side", "dirt"),
+        &[DropEntry {
+            item: "fell_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        135,
+        "till",
+        "冰碛砾石",
+        1.9,
+        Tiles::new("till"),
+        &[DropEntry {
+            item: "till_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        136,
+        "blue_ice",
+        "冰川蓝冰",
+        0.65,
+        Tiles::new("blue_ice"),
+        &[DropEntry {
+            item: "blue_ice_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        137,
+        "larch_duff",
+        "松针腐殖土",
+        0.65,
+        Tiles::new("larch_duff"),
+        &[DropEntry {
+            item: "larch_duff_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        138,
+        "beach_sand",
+        "海滨细砂",
+        0.65,
+        Tiles::new("beach_sand"),
+        &[DropEntry {
+            item: "beach_sand_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        139,
+        "chalk",
+        "白垩岩",
+        1.9,
+        Tiles::new("chalk"),
+        &[DropEntry {
+            item: "chalk_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        140,
+        "palm_log",
+        "椰木",
+        1.9,
+        Tiles::full("log_top", "palm_log", "log_top"),
+        &[DropEntry {
+            item: "palm_log_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        141,
+        "willow_log",
+        "柳木",
+        1.9,
+        Tiles::full("log_top", "willow_log", "log_top"),
+        &[DropEntry {
+            item: "willow_log_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        142,
+        "cedar_log",
+        "雪松木",
+        1.9,
+        Tiles::full("log_top", "cedar_log", "log_top"),
+        &[DropEntry {
+            item: "cedar_log_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        143,
+        "redwood_log",
+        "红杉木",
+        1.9,
+        Tiles::full("log_top", "redwood_log", "log_top"),
+        &[DropEntry {
+            item: "redwood_log_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        144,
+        "larch_log",
+        "落叶松木",
+        1.9,
+        Tiles::full("log_top", "larch_log", "log_top"),
+        &[DropEntry {
+            item: "larch_log_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(
+        145,
+        "mangrove_log",
+        "红树木",
+        1.9,
+        Tiles::full("log_top", "mangrove_log", "log_top"),
+        &[DropEntry {
+            item: "mangrove_log_b",
+            n: 1,
+            chance: 1.0
+        }]
+    ),
+    block!(146,"palm_leaf","椰叶",0.25,Tiles::new("palm_leaf"),&[DropEntry{item:"palm_leaf_b",n:1,chance:1.0}],transparent:true,fancy:true),
+    block!(147,"willow_leaf","柳叶",0.25,Tiles::new("willow_leaf"),&[DropEntry{item:"willow_leaf_b",n:1,chance:1.0}],transparent:true,fancy:true),
+    block!(148,"cedar_leaf","雪松叶",0.25,Tiles::new("cedar_leaf"),&[DropEntry{item:"cedar_leaf_b",n:1,chance:1.0}],transparent:true,fancy:true),
+    block!(149,"redwood_leaf","红杉叶",0.25,Tiles::new("redwood_leaf"),&[DropEntry{item:"redwood_leaf_b",n:1,chance:1.0}],transparent:true,fancy:true),
+    block!(150,"larch_leaf","落叶松叶",0.25,Tiles::new("larch_leaf"),&[DropEntry{item:"larch_leaf_b",n:1,chance:1.0}],transparent:true,fancy:true),
+    block!(151,"mangrove_leaf","红树叶",0.25,Tiles::new("mangrove_leaf"),&[DropEntry{item:"mangrove_leaf_b",n:1,chance:1.0}],transparent:true,fancy:true),
+    block!(152,"sea_lavender","补血草",0.05,Tiles::new("sea_lavender"),&[DropEntry{item:"sea_lavender_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(153,"sea_oats","滨麦",0.05,Tiles::new("sea_oats"),&[DropEntry{item:"sea_oats_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(154,"marsh_iris","黄菖蒲",0.05,Tiles::new("marsh_iris"),&[DropEntry{item:"marsh_iris_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(155,"rush","灯心草",0.05,Tiles::new("rush"),&[DropEntry{item:"rush_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(156,"lotus","泽莲",0.05,Tiles::new("lotus"),&[DropEntry{item:"lotus_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(157,"agave","龙舌兰",0.05,Tiles::new("agave"),&[DropEntry{item:"agave_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(158,"yucca","丝兰",0.05,Tiles::new("yucca"),&[DropEntry{item:"yucca_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(159,"prickly","仙人掌扇",0.05,Tiles::new("prickly"),&[DropEntry{item:"prickly_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(160,"sagebrush","蒿丛",0.05,Tiles::new("sagebrush"),&[DropEntry{item:"sagebrush_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(161,"feather","针茅",0.05,Tiles::new("feather"),&[DropEntry{item:"feather_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(162,"rosemary","迷迭香",0.05,Tiles::new("rosemary"),&[DropEntry{item:"rosemary_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(163,"heather","欧石楠",0.05,Tiles::new("heather"),&[DropEntry{item:"heather_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(164,"bilberry","越橘",0.05,Tiles::new("bilberry"),&[DropEntry{item:"bilberry_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(165,"foxglove","毛地黄",0.05,Tiles::new("foxglove"),&[DropEntry{item:"foxglove_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(166,"sorrel","酢浆草",0.05,Tiles::new("sorrel"),&[DropEntry{item:"sorrel_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(167,"bracken","蕨丛",0.05,Tiles::new("bracken"),&[DropEntry{item:"bracken_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(168,"orchid","石斛",0.05,Tiles::new("orchid"),&[DropEntry{item:"orchid_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(169,"banana","芭蕉苗",0.05,Tiles::new("banana"),&[DropEntry{item:"banana_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(170,"bromeliad","凤梨科花丛",0.05,Tiles::new("bromeliad"),&[DropEntry{item:"bromeliad_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(171,"edelweiss","雪绒花",0.05,Tiles::new("edelweiss"),&[DropEntry{item:"edelweiss_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(172,"gentian","龙胆",0.05,Tiles::new("gentian"),&[DropEntry{item:"gentian_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(173,"saxifrage","虎耳草",0.05,Tiles::new("saxifrage"),&[DropEntry{item:"saxifrage_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(174,"lichen","地衣",0.05,Tiles::new("lichen"),&[DropEntry{item:"lichen_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(175,"juniper","矮杜松",0.05,Tiles::new("juniper"),&[DropEntry{item:"juniper_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(176,"beargrass","熊草",0.05,Tiles::new("beargrass"),&[DropEntry{item:"beargrass_b",n:1,chance:1.0}],solid:false,cross:true),
+    block!(177,"anemone","银莲花",0.05,Tiles::new("anemone"),&[DropEntry{item:"anemone_b",n:1,chance:1.0}],solid:false,cross:true),
 ];
 
 const BLOCK_INDEX_BY_ID: [usize; 256] = {
@@ -1006,6 +1622,24 @@ const BLOCK_INDEX_BY_ID: [usize; 256] = {
     }
     table
 };
+
+pub fn is_log(id: u8) -> bool {
+    matches!(
+        id,
+        ids::LOG
+            | ids::PINE_LOG
+            | ids::BIRCH_LOG
+            | ids::PALM_LOG
+            | ids::WILLOW_LOG
+            | ids::CEDAR_LOG
+            | ids::REDWOOD_LOG
+            | ids::LARCH_LOG
+            | ids::MANGROVE_LOG
+    )
+}
+pub fn is_tree(id: u8) -> bool {
+    is_log(id) || block_by_id(id).fancy
+}
 
 pub fn block_by_id(id: u8) -> &'static Block {
     &BLOCKS[BLOCK_INDEX_BY_ID[id as usize]]
@@ -1114,7 +1748,36 @@ macro_rules! item {
     };
 }
 
+/// Satiety, healing and oxygen from one sealed serving.
+pub fn nutrition(key: &str) -> Option<(f32, f32, f32)> {
+    Some(match key {
+        "ration" => (25., 0., 0.),
+        "roast" => (42., 1., 0.),
+        "smoked" => (32., 0., 22.),
+        "chowder" => (38., 1., 8.),
+        "jelly" => (24., 0., 32.),
+        "broth" => (68., 2., 36.),
+        "banquet" => (84., 4., 20.),
+        _ => return None,
+    })
+}
 pub const ITEMS: &[Item] = &[
+    item!(res "greens", "嫩叶簇", "greens", 60, 18, "蕨类与野草的可食部分。"),
+    item!(res "venison", "兽里脊", "venison", 60, 18, "可在熔炉或便携热厨中加热。"),
+    item!(res "poultry", "轻禽肉", "poultry", 60, 18, "可制成低脂烤肉。"),
+    item!(res "reef_flesh", "潮汐鲜肉", "reef_flesh", 60, 18, "适合制成海鲜餐。"),
+    item!(res "gel", "营养凝胶", "gel", 60, 18, "可制成高蛋白冻。"),
+    item!(res "salt_gland", "盐晶腺", "salt_gland", 60, 18, "盐原钳蛛的矿物腺，制作电解质汤。"),
+    item!(res "plume", "霞羽", "plume", 60, 18, "长喙鹭的轻质羽片，能与角质纤维编织。"),
+    item!(res "horn_fiber", "角质纤维", "horn_fiber", 60, 18, "可与羽片编织成生物纤维。"),
+    item!(res "volt_sac", "电囊", "volt_sac", 60, 18, "电帆鳐的储能器官，可加工成电路板。"),
+    item!(mat "ration", "藻叶口粮", "ration", 20, 46, "右键食用 · 饱食 +25  生命 +0  氧气 +0"),
+    item!(mat "roast", "炙烤里脊", "roast", 20, 46, "右键食用 · 饱食 +42  生命 +1  氧气 +0"),
+    item!(mat "smoked", "烟熏轻禽", "smoked", 20, 46, "右键食用 · 饱食 +32  生命 +0  氧气 +22"),
+    item!(mat "chowder", "潮汐浓汤", "chowder", 20, 46, "右键食用 · 饱食 +38  生命 +1  氧气 +8"),
+    item!(mat "jelly", "离心蛋白冻", "jelly", 20, 46, "右键食用 · 饱食 +24  生命 +0  氧气 +32"),
+    item!(mat "broth", "矿盐复合汤", "broth", 20, 46, "右键食用 · 饱食 +68  生命 +2  氧气 +36"),
+    item!(mat "banquet", "极光焗拼盘", "banquet", 20, 46, "右键食用 · 饱食 +84  生命 +4  氧气 +20"),
     item!(res "carbon", "碳", "carbon", 250, 4, "一切有机物的基础，也是基础燃料。"),
     item!(res "oxygen", "氧气", "oxygen", 250, 6, "为生命维持系统充能。"),
     item!(res "sodium", "钠", "sodium", 250, 8, "为危险防护装置充能。"),
@@ -1204,6 +1867,76 @@ pub const ITEMS: &[Item] = &[
     item!(blk "salt_block_b", "精制盐晶块", "salt_block", 250, 14, "洁白半晶质的装饰块。"),
     item!(blk "ash_brick_b", "灰烬耐火砖", "ash_brick", 250, 16, "由灰烬与玄武岩烧结而成。"),
     item!(blk "murk_block_b", "荧沼生态砖", "murk_block", 250, 18, "散发微光的沼泽生态建材。"),
+    item!(blk "meadow_b", "花甸草皮", "meadow", 250, 2, "可采集并用于庭院或建筑。"),
+    item!(blk "prairie_b", "旱草皮", "prairie", 250, 2, "可采集并用于庭院或建筑。"),
+    item!(blk "podzol_b", "灰化土", "podzol", 250, 2, "可采集并用于庭院或建筑。"),
+    item!(blk "peat_b", "泥炭", "peat", 250, 2, "可采集并用于庭院或建筑。"),
+    item!(blk "loam_b", "腐殖土", "loam", 250, 2, "可采集并用于庭院或建筑。"),
+    item!(blk "clay_b", "红陶土", "clay", 250, 2, "可采集并用于庭院或建筑。"),
+    item!(blk "gravel_b", "河砾", "gravel", 250, 2, "可采集并用于庭院或建筑。"),
+    item!(blk "granite_b", "花岗岩", "granite", 250, 2, "可采集并用于庭院或建筑。"),
+    item!(blk "limestone_b", "石灰岩", "limestone", 250, 2, "可采集并用于庭院或建筑。"),
+    item!(blk "slate_b", "板岩", "slate", 250, 2, "可采集并用于庭院或建筑。"),
+    item!(blk "shingles_b", "赤陶瓦", "shingles", 250, 2, "可采集并用于庭院或建筑。"),
+    item!(blk "fieldstone_b", "毛石砌块", "fieldstone", 250, 2, "可采集并用于庭院或建筑。"),
+    item!(blk "gneiss_b", "片麻岩", "gneiss", 250, 2, "起源星自然建材。"),
+    item!(blk "shell_sand_b", "贝壳砂", "shell_sand", 250, 2, "起源星自然建材。"),
+    item!(blk "coralstone_b", "珊瑚灰岩", "coralstone", 250, 2, "起源星自然建材。"),
+    item!(blk "tidal_mud_b", "潮滩泥", "tidal_mud", 250, 2, "起源星自然建材。"),
+    item!(blk "silt_b", "冲积土", "silt", 250, 2, "起源星自然建材。"),
+    item!(blk "dune_sand_b", "风积砂", "dune_sand", 250, 2, "起源星自然建材。"),
+    item!(blk "redbed_b", "红砂岩", "redbed", 250, 2, "起源星自然建材。"),
+    item!(blk "steppe_b", "干草甸草皮", "steppe", 250, 2, "起源星自然建材。"),
+    item!(blk "scrub_b", "灌丛草皮", "scrub", 250, 2, "起源星自然建材。"),
+    item!(blk "heath_b", "石南草皮", "heath", 250, 2, "起源星自然建材。"),
+    item!(blk "cedar_duff_b", "雪松腐殖土", "cedar_duff", 250, 2, "起源星自然建材。"),
+    item!(blk "moss_b", "苔藓地被", "moss", 250, 2, "起源星自然建材。"),
+    item!(blk "humus_b", "红杉腐殖土", "humus", 250, 2, "起源星自然建材。"),
+    item!(blk "karst_b", "溶蚀灰岩", "karst", 250, 2, "起源星自然建材。"),
+    item!(blk "fell_b", "高山草皮", "fell", 250, 2, "起源星自然建材。"),
+    item!(blk "till_b", "冰碛砾石", "till", 250, 2, "起源星自然建材。"),
+    item!(blk "blue_ice_b", "冰川蓝冰", "blue_ice", 250, 2, "起源星自然建材。"),
+    item!(blk "larch_duff_b", "松针腐殖土", "larch_duff", 250, 2, "起源星自然建材。"),
+    item!(blk "beach_sand_b", "海滨细砂", "beach_sand", 250, 2, "起源星自然建材。"),
+    item!(blk "chalk_b", "白垩岩", "chalk", 250, 2, "起源星自然建材。"),
+    item!(blk "palm_log_b", "椰木", "palm_log", 250, 2, "起源星自然建材。"),
+    item!(blk "willow_log_b", "柳木", "willow_log", 250, 2, "起源星自然建材。"),
+    item!(blk "cedar_log_b", "雪松木", "cedar_log", 250, 2, "起源星自然建材。"),
+    item!(blk "redwood_log_b", "红杉木", "redwood_log", 250, 2, "起源星自然建材。"),
+    item!(blk "larch_log_b", "落叶松木", "larch_log", 250, 2, "起源星自然建材。"),
+    item!(blk "mangrove_log_b", "红树木", "mangrove_log", 250, 2, "起源星自然建材。"),
+    item!(blk "palm_leaf_b", "椰叶", "palm_leaf", 250, 2, "起源星自然建材。"),
+    item!(blk "willow_leaf_b", "柳叶", "willow_leaf", 250, 2, "起源星自然建材。"),
+    item!(blk "cedar_leaf_b", "雪松叶", "cedar_leaf", 250, 2, "起源星自然建材。"),
+    item!(blk "redwood_leaf_b", "红杉叶", "redwood_leaf", 250, 2, "起源星自然建材。"),
+    item!(blk "larch_leaf_b", "落叶松叶", "larch_leaf", 250, 2, "起源星自然建材。"),
+    item!(blk "mangrove_leaf_b", "红树叶", "mangrove_leaf", 250, 2, "起源星自然建材。"),
+    item!(blk "sea_lavender_b", "补血草", "sea_lavender", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "sea_oats_b", "滨麦", "sea_oats", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "marsh_iris_b", "黄菖蒲", "marsh_iris", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "rush_b", "灯心草", "rush", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "lotus_b", "泽莲", "lotus", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "agave_b", "龙舌兰", "agave", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "yucca_b", "丝兰", "yucca", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "prickly_b", "仙人掌扇", "prickly", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "sagebrush_b", "蒿丛", "sagebrush", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "feather_b", "针茅", "feather", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "rosemary_b", "迷迭香", "rosemary", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "heather_b", "欧石楠", "heather", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "bilberry_b", "越橘", "bilberry", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "foxglove_b", "毛地黄", "foxglove", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "sorrel_b", "酢浆草", "sorrel", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "bracken_b", "蕨丛", "bracken", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "orchid_b", "石斛", "orchid", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "banana_b", "芭蕉苗", "banana", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "bromeliad_b", "凤梨科花丛", "bromeliad", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "edelweiss_b", "雪绒花", "edelweiss", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "gentian_b", "龙胆", "gentian", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "saxifrage_b", "虎耳草", "saxifrage", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "lichen_b", "地衣", "lichen", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "juniper_b", "矮杜松", "juniper", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "beargrass_b", "熊草", "beargrass", 250, 2, "可移栽的起源星原生植物。"),
+    item!(blk "anemone_b", "银莲花", "anemone", 250, 2, "可移栽的起源星原生植物。"),
     item!(mach "furnace_b", "熔炉", "furnace", 50, 80, "烧炼矿石。燃料：碳/煤。"),
     item!(mach "miner_b", "自动采矿机", "miner", 50, 500, "放置在矿脉上自动开采。需电力。"),
     item!(mach "belt_b", "传送带", "belt", 200, 60, "运输物品。朝放置者视线方向传送。"),
@@ -1235,19 +1968,6 @@ pub fn item_by_key(key: &str) -> Option<&'static Item> {
     ITEMS.iter().find(|i| i.key == key)
 }
 
-/// 生态动物体型，六种轮廓分别对应一套骨架与动作。
-pub fn biome_animal_kind(biome_key: &str) -> &'static str {
-    match biome_key {
-        "lush" | "fungal" => "strider",
-        "alien" | "redmoss" | "hive" => "hopper",
-        "salt" | "frozen" => "manta",
-        "desert" | "volcanic" | "ashen" | "ferrous" | "obsidian" => "crab",
-        "crystal" | "amber" => "beetle",
-        "ocean" | "murk" => "blob",
-        _ => "strider",
-    }
-}
-
 /// Fuel value in furnace burn-seconds per item.
 pub fn fuel_value(item: &str) -> f32 {
     match item {
@@ -1263,7 +1983,7 @@ pub struct Recipe {
     pub id: &'static str,
     pub inputs: &'static [(&'static str, i32)],
     pub output: (&'static str, i32),
-    /// "hand" (craft anywhere), "furnace", "refinery"
+    /// "hand", "galley", "furnace", "assembler" or "refinery"
     pub station: &'static str,
     pub time: f32,
     pub tech: Option<&'static str>,
@@ -1283,6 +2003,21 @@ macro_rules! recipe {
 }
 
 pub const RECIPES: &[Recipe] = &[
+    // Field induction cooker consumes carbon. Furnace automation uses its fuel slot.
+    recipe!("cook_ration", [("greens", 1), ("carbon", 1)], "ration" => 1, "galley", 2.0, None),
+    recipe!("heat_ration", [("greens", 1)], "ration" => 1, "furnace", 3.0, None),
+    recipe!("cook_roast", [("venison", 1), ("carbon", 1)], "roast" => 1, "galley", 2.0, None),
+    recipe!("heat_roast", [("venison", 1)], "roast" => 1, "furnace", 3.0, None),
+    recipe!("cook_smoked", [("poultry", 1), ("carbon", 1)], "smoked" => 1, "galley", 2.0, None),
+    recipe!("heat_smoked", [("poultry", 1)], "smoked" => 1, "furnace", 3.0, None),
+    recipe!("cook_chowder", [("reef_flesh", 1), ("carbon", 1)], "chowder" => 1, "galley", 2.0, None),
+    recipe!("heat_chowder", [("reef_flesh", 1)], "chowder" => 1, "furnace", 3.0, None),
+    recipe!("cook_jelly", [("gel", 1), ("carbon", 1)], "jelly" => 1, "galley", 2.0, None),
+    recipe!("heat_jelly", [("gel", 1)], "jelly" => 1, "furnace", 3.0, None),
+    recipe!("cook_broth", [("salt_gland", 1), ("greens", 2), ("carbon", 1)], "broth" => 1, "galley", 2.0, None),
+    recipe!("cook_banquet", [("roast", 1), ("smoked", 1), ("greens", 1), ("carbon", 1)], "banquet" => 1, "galley", 2.0, None),
+    recipe!("weave_plume", [("plume",1),("horn_fiber",1)], "biofiber" => 1,"hand",2.,None),
+    recipe!("etch_volt", [("volt_sac",1),("copper",1)], "circuit" => 1,"hand",2.,None),
     // furnace smelting
     recipe!("iron", [("iron_ore", 1)], "iron" => 1, "furnace", 2.4, None),
     recipe!("copper", [("copper_ore", 1)], "copper" => 1, "furnace", 2.4, None),
@@ -1759,7 +2494,7 @@ pub struct Biome {
     pub crystals: f32,
     pub mushroom: bool,
     pub sub: &'static [(&'static str, f32, f32)], // (ground_override, t, f) — ground "" = none
-    pub animal: Option<(&'static str, u32, u32, u32, i32)>, // (name, body, legs, eye, count)
+    pub herd_candidates: Option<i32>,
 }
 
 macro_rules! biome {
@@ -1771,7 +2506,7 @@ macro_rules! biome {
             haz: $haz, haz_name: $hazname, haz_rate: $hazrate, trees: $trees, flowers: $flowers,
             ore_mul: $oremul, tint: $tint, terrain: $terrain, caves: $caves, water_tint: $watertint,
             dry: $dry, lava: $lava, sea_lift: $sealift, crystals: $crystals, mushroom: $mushroom,
-            sub: $sub, animal: $animal,
+            sub: $sub, herd_candidates: $animal,
         }
     };
 }
@@ -1801,7 +2536,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 1.0, 1.0), ("", 0.25, 2.2), ("murk", 0.6, 1.2)],
-        Some(("草原跳羚", 0x8a9e56, 0x5e7038, 0x2a2a2a, 10))
+        Some(10)
     ),
     biome!(
         "desert",
@@ -1827,7 +2562,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 1.0, 1.0), ("stone", 0.05, 1.6)],
-        Some(("沙壳甲虫", 0xd8b878, 0xa8895a, 0x442200, 7))
+        None
     ),
     biome!(
         "frozen",
@@ -1853,7 +2588,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 1.0, 1.0), ("ice", 0.1, 0.5)],
-        Some(("霜绒兽", 0xdce8f0, 0xb8c8d4, 0x3399ff, 6))
+        None
     ),
     biome!(
         "volcanic",
@@ -1879,7 +2614,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 0.0, 1.0), ("basalt", 0.0, 0.3)],
-        Some(("熔壳蟹", 0x5a4038, 0xc94f1e, 0xff6600, 5))
+        None
     ),
     biome!(
         "alien",
@@ -1905,7 +2640,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 1.0, 1.0), ("alien", 0.15, 2.5)],
-        Some(("孢子爬行者", 0x9a6fd8, 0x7c4fba, 0xffd14d, 8))
+        None
     ),
     biome!(
         "ocean",
@@ -1931,7 +2666,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 1.0, 1.0), ("sand", 0.8, 1.5)],
-        Some(("碧波滑行兽", 0x4da6c8, 0x2e7893, 0xffffff, 8))
+        Some(8)
     ),
     biome!(
         "crystal",
@@ -1957,7 +2692,7 @@ pub const BIOMES: &[Biome] = &[
         0.02,
         false,
         &[("", 0.0, 1.0), ("ice", 0.0, 0.5)],
-        Some(("晶背蟹", 0xaef0ea, 0x5ec8c0, 0x0a4f6e, 5))
+        None
     ),
     biome!(
         "fungal",
@@ -1983,7 +2718,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         true,
         &[("", 1.0, 1.0), ("murk", 0.5, 1.8)],
-        Some(("菌帽跳虫", 0xd8a8e8, 0x9a5fd0, 0xff5a4e, 9))
+        None
     ),
     biome!(
         "ashen",
@@ -2009,7 +2744,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 0.0, 1.0), ("basalt", 0.0, 0.2)],
-        Some(("灰烬潜行者", 0x6e6a66, 0x3a3a3a, 0x7dff56, 4))
+        None
     ),
     biome!(
         "amber",
@@ -2035,7 +2770,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 1.0, 1.0), ("amber", 0.3, 1.2)],
-        Some(("珀壳掘虫", 0xe8c060, 0xa87828, 0x5e3808, 6))
+        None
     ),
     biome!(
         "ferrous",
@@ -2061,7 +2796,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 0.0, 1.0), ("rust", 0.0, 0.4)],
-        Some(("磁尘甲兽", 0x8a5a3a, 0x4a4a52, 0x35e0e8, 5))
+        None
     ),
     biome!(
         "murk",
@@ -2087,7 +2822,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         true,
         &[("", 1.0, 1.0), ("murk", 0.3, 2.2)],
-        Some(("沼灯浮蜓", 0x2e8a72, 0x1a5244, 0x4ee8b8, 9))
+        None
     ),
     biome!(
         "salt",
@@ -2113,7 +2848,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 0.0, 1.0), ("sand", 0.0, 0.5)],
-        Some(("盐羽鹬", 0xf0f2f4, 0xc2c9ce, 0x222222, 7))
+        Some(7)
     ),
     biome!(
         "obsidian",
@@ -2139,7 +2874,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 0.0, 1.0), ("basalt", 0.0, 0.2)],
-        Some(("曜甲蟹", 0x2a2a35, 0x6a5a9a, 0xff6600, 4))
+        None
     ),
     biome!(
         "redmoss",
@@ -2165,7 +2900,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 1.0, 1.0), ("redmoss", 0.4, 1.6)],
-        Some(("藓原掠行者", 0xc25a48, 0x8a3a2c, 0xffe8a0, 8))
+        None
     ),
     biome!(
         "hive",
@@ -2191,7 +2926,7 @@ pub const BIOMES: &[Biome] = &[
         0.0,
         false,
         &[("", 0.0, 1.0), ("hive", 0.0, 0.5)],
-        Some(("蜂窝守卫", 0xd8862a, 0x8a5210, 0x1a1a1a, 10))
+        None
     ),
 ];
 
@@ -3090,7 +3825,23 @@ pub fn trade_sell_price(item: &str, market: &std::collections::HashMap<String, f
 /// Non-recipe sources that are produced by gameplay systems rather than a
 /// voxel drop table (starter kit, creatures and asteroid/ship salvage).
 pub const SYSTEM_ITEM_SOURCES: &[&str] = &[
-    "carbon", "oxygen", "sodium", "tritium", "gold_ore", "circuit", "plate", "nickel", "cobalt",
+    "venison",
+    "poultry",
+    "reef_flesh",
+    "gel",
+    "salt_gland",
+    "plume",
+    "horn_fiber",
+    "volt_sac",
+    "carbon",
+    "oxygen",
+    "sodium",
+    "tritium",
+    "gold_ore",
+    "circuit",
+    "plate",
+    "nickel",
+    "cobalt",
 ];
 
 /// Validated lookup registry. Numeric block ids remain the stable save/network
@@ -3196,7 +3947,7 @@ pub fn validate_content() -> Vec<String> {
         }
         if !matches!(
             recipe.station,
-            "hand" | "furnace" | "assembler" | "refinery"
+            "hand" | "galley" | "furnace" | "assembler" | "refinery"
         ) {
             errors.push(format!("recipe {} uses unknown station", recipe.id));
         }

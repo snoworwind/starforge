@@ -198,6 +198,11 @@ fn roughness_override(key: &str) -> Option<f32> {
         "water" => Some(0.10),
         "glass" => Some(0.06),
         "ice" => Some(0.24),
+        "blue_ice" => Some(0.16),
+        "tidal_mud" | "silt" => Some(0.76),
+        "gneiss" | "karst" => Some(0.65),
+        "chalk" | "redbed" => Some(0.92),
+        "redwood_log" | "cedar_log" => Some(0.79),
         "crystal" => Some(0.22),
         "lamp_on" => Some(0.38),
         "furnace_on" => Some(0.42),
@@ -217,6 +222,7 @@ fn alpha_for(material: &SurfaceMaterial) -> PbrAlpha {
         "leaves" | "sodium_plant" | "oxygen_plant" | "carbon_fern" | "glow_shroom" => {
             PbrAlpha::Cutout
         }
+        _ if material.family == MaterialFamily::Foliage => PbrAlpha::Cutout,
         _ => PbrAlpha::Opaque,
     }
 }
@@ -230,7 +236,13 @@ pub fn surface_pbr(material: &SurfaceMaterial) -> SurfacePbr {
         family: material.family,
         roughness,
         metallic: profile.metallic,
-        normal_strength: profile.normal_strength,
+        normal_strength: match material.family {
+            MaterialFamily::Wood => 0.62,
+            MaterialFamily::Rock => 0.64,
+            MaterialFamily::Grass => 0.46,
+            MaterialFamily::Soil => 0.48,
+            _ => profile.normal_strength,
+        },
         alpha: alpha_for(material),
         emission: material.emission,
     }
@@ -282,9 +294,26 @@ fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Compress the luminance range for height only. Dark stone and timber
+/// otherwise lose most of their relief after sRGB decoding.
+fn relief(tile: &[Pixel; 256]) -> [f32; 256] {
+    tile.map(|pixel| luma(pixel).sqrt())
+}
+
 /// Tangent-space normal map for one 16×16 tile, derived from albedo relief.
 pub fn build_normal_map(tile: &[Pixel; 256], strength: f32) -> Vec<u8> {
-    let heights = tile.map(luma);
+    bake_normal(tile, strength, relief(tile))
+}
+
+pub fn surface_normal(tile: &[Pixel; 256], pbr: SurfacePbr) -> Vec<u8> {
+    let mut heights = relief(tile);
+    for (i, h) in heights.iter_mut().enumerate() {
+        *h += crate::textures::nature::height(pbr.key, (i % 16) as i32, (i / 16) as i32);
+    }
+    bake_normal(tile, pbr.normal_strength, heights)
+}
+
+fn bake_normal(tile: &[Pixel; 256], strength: f32, heights: [f32; 256]) -> Vec<u8> {
     let index = |x: i32, y: i32| -> usize { (y.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize };
     let mut out = vec![0u8; 256 * 4];
     for y in 0..16 {
@@ -305,10 +334,13 @@ pub fn build_normal_map(tile: &[Pixel; 256], strength: f32) -> Vec<u8> {
             // painted edge so it cannot invert the apparent face lighting.
             let dx = (h(1, -1) - h(-1, -1)) + 2.0 * (h(1, 0) - h(-1, 0)) + (h(1, 1) - h(-1, 1));
             let dy = (h(-1, 1) - h(-1, -1)) + 2.0 * (h(0, 1) - h(0, -1)) + (h(1, 1) - h(1, -1));
+            // A wider gradient rounds the edges of larger raised features
+            // without amplifying isolated one-pixel noise.
+            let broad = Vec2::new(h(-2, 0) - h(2, 0), h(0, -2) - h(0, 2));
             let slope = if tile[center][3] == 0 {
                 Vec2::ZERO
             } else {
-                (Vec2::new(-dx, -dy) * strength).clamp_length_max(0.65)
+                ((Vec2::new(-dx, -dy) + broad) * strength).clamp_length_max(0.65)
             };
             let normal = slope.extend(1.0).normalize();
             let i = center * 4;
@@ -325,12 +357,28 @@ pub fn build_normal_map(tile: &[Pixel; 256], strength: f32) -> Vec<u8> {
 /// B=metallic.
 pub fn build_orm_map(tile: &[Pixel; 256], pbr: &SurfacePbr) -> Vec<u8> {
     let profile = profile(pbr.family);
-    let heights = tile.map(luma);
-    let mean = heights.iter().sum::<f32>() / 256.0;
+    let heights = relief(tile);
+    let mut sum = 0.0;
+    let mut count = 0;
+    for (height, pixel) in heights.iter().zip(tile) {
+        if pixel[3] != 0 {
+            sum += height;
+            count += 1;
+        }
+    }
+    let mean = sum / count.max(1) as f32;
+    // Polished ridges catch highlights and recessed grain stays matte.
+    // Keep the dielectric and metallic responses within the catalog bounds.
+    let response = match pbr.family {
+        MaterialFamily::BareMetal | MaterialFamily::Crystal | MaterialFamily::Ice => 5.0,
+        MaterialFamily::Rock | MaterialFamily::Wood | MaterialFamily::Painted => 3.6,
+        MaterialFamily::Glass | MaterialFamily::Water => 1.0,
+        _ => 2.0,
+    };
     let (min, max) = pbr.family.roughness_range();
     let mut out = vec![0u8; 256 * 4];
     for (index, height) in heights.into_iter().enumerate() {
-        let detail = (height - mean) * 2.0;
+        let detail = ((mean - height) * response).clamp(-0.5, 0.5);
         let roughness = (pbr.roughness + detail * profile.roughness_variance).clamp(min, max);
         let i = index * 4;
         out[i] = 255;
@@ -398,7 +446,7 @@ pub fn build_orm_atlas(atlas: &Atlas) -> Vec<u8> {
 
 pub fn build_normal_atlas(atlas: &Atlas) -> Vec<u8> {
     build_atlas_with(atlas, |material, tile| {
-        build_normal_map(tile, surface_pbr(material).normal_strength)
+        surface_normal(tile, surface_pbr(material))
     })
 }
 
@@ -623,6 +671,20 @@ mod tests {
     }
 
     #[test]
+    fn bedding_and_bark_have_distinct_relief_even_at_equal_albedo() {
+        let tile = [[118, 118, 118, 255]; 256];
+        let bake = |name| surface_normal(&tile, surface_pbr(material_by_key(name).unwrap()));
+        let energy = |pixels: Vec<u8>, channel: usize| {
+            pixels
+                .chunks_exact(4)
+                .map(|p| p[channel].abs_diff(128) as usize)
+                .sum::<usize>()
+        };
+        assert!(energy(bake("redbed"), 1) > energy(bake("redbed"), 0));
+        assert!(energy(bake("redwood_log"), 0) > energy(bake("redwood_log"), 1));
+    }
+
+    #[test]
     fn normal_maps_are_unit_and_neutral_for_flat_tiles() {
         let flat = [[128u8, 128, 128, 255]; 256];
         let map = build_normal_map(&flat, 0.5);
@@ -659,6 +721,19 @@ mod tests {
                 .iter()
                 .all(|pixel| *pixel == [128, 128, 255, 255])
         );
+    }
+
+    #[test]
+    fn dark_stone_has_relief_and_smoother_high_points() {
+        let tile = std::array::from_fn(|i| {
+            let v = if i % 16 < 8 { 36 } else { 68 };
+            [v, v, v, 255]
+        });
+        let stone = surface_pbr(material_by_key("stone").unwrap());
+        let normal = build_normal_map(&tile, stone.normal_strength);
+        let orm = build_orm_map(&tile, &stone);
+        assert!(normal[7 * 4] < 110);
+        assert!(orm[7 * 4 + 1] > orm[8 * 4 + 1]);
     }
 
     #[test]

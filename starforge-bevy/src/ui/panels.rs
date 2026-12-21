@@ -111,6 +111,16 @@ pub(super) fn bag(
     cursor: Option<&Slot>,
     actions: &mut Vec<InvAction>,
 ) {
+    ui.horizontal(|ui| {
+        ui.colored_label(MINT, RichText::new("CARGO   /   货舱").strong());
+
+        ui.add(
+            egui::ProgressBar::new(p.stats.satiety / 100.)
+                .desired_width(130.)
+                .fill(MINT.gamma_multiply(0.42))
+                .text(format!("饱食  {:.0}%", p.stats.satiety)),
+        );
+    });
     let size = grid_size(ui.available_width(), HOTBAR, 42.0);
     for (id, range, title) in [
         ("inv_hotbar", 0..HOTBAR, "快捷栏   1–9  /  0 采矿激光"),
@@ -131,7 +141,14 @@ pub(super) fn bag(
                         tile = tile.digit(i + 1).selected(p.hot_slot() == Some(i));
                     }
                     let response = tile.button(ui, cache, size);
-                    if response.secondary_clicked() {
+                    if response.middle_clicked()
+                        && cursor.is_none()
+                        && stack
+                            .as_ref()
+                            .is_some_and(|slot| data::nutrition(&slot.item).is_some())
+                    {
+                        actions.push(InvAction::ConsumeHot(i));
+                    } else if response.secondary_clicked() {
                         actions.push(InvAction::Right(i));
                     } else if response.clicked() {
                         actions.push(if ui.input(|input| input.modifiers.shift) {
@@ -157,13 +174,13 @@ pub(super) fn bag(
             actions.push(InvAction::Trash);
         }
         ui.label(
-            RichText::new("左键取放 · 右键拆半 / 放 1 · Shift + 左键快移")
+            RichText::new("左键取放 · 右键拆分 · 中键进食 · Shift 快移")
                 .size(12.0)
                 .color(DIM),
         );
     });
     ui.separator();
-    ui.colored_label(MINT, "外骨骼充能");
+    ui.colored_label(MINT, "ENERGY   /   外骨骼充能");
     for &(sys, item, cost, gain) in data::CHARGE_DEFS {
         let label = match sys {
             "laser" => "激光",
@@ -225,7 +242,8 @@ pub(super) fn bag(
         if item.equipment.is_some() && ui.button(format!("装备：{}", item.name)).clicked() {
             actions.push(InvAction::EquipHot(index));
         }
-        if matches!(item.key, "medkit" | "oxygen_cell" | "hazard_cell")
+        if (data::nutrition(item.key).is_some()
+            || matches!(item.key, "medkit" | "oxygen_cell" | "hazard_cell"))
             && ui.button(format!("使用：{}", item.name)).clicked()
         {
             actions.push(InvAction::ConsumeHot(index));
@@ -280,7 +298,7 @@ pub(super) fn crafting(
     let mut request = None;
     let RecipesUi { tab, search } = state;
     ui.horizontal_wrapped(|ui| {
-        ui.colored_label(MINT, "便携合成");
+        ui.colored_label(MINT, "FAB   /   合成");
         let width = (ui.available_width() - 58.0).clamp(90.0, 240.0);
         ui.add(
             egui::TextEdit::singleline(search)
@@ -301,6 +319,7 @@ pub(super) fn crafting(
     );
     let tabs = [
         ("全部", ""),
+        ("烹饪", "galley"),
         ("材料", "mat"),
         ("机器", "mach"),
         ("方块", "blk"),
@@ -312,6 +331,10 @@ pub(super) fn crafting(
         }
     });
     let category = tabs.get(*tab).map_or("", |&(_, cat)| cat);
+    if category == "galley" {
+        ui.colored_label(MINT, "THERMAL  /  便携热厨");
+        ui.small("每份消耗 1 碳 · 熔炉可用燃料自动加工基础食材");
+    }
     let height = (ui.ctx().content_rect().height() - 262.0).clamp(180.0, 486.0);
     egui::ScrollArea::vertical()
         .id_salt(("hand_recipes", *tab))
@@ -319,13 +342,21 @@ pub(super) fn crafting(
         .show(ui, |ui| {
             let mut empty = true;
             for (index, r) in data::RECIPES.iter().enumerate() {
-                if r.station != "hand" || !data::recipe_unlocked(&research.techs, r) {
+                if !matches!(r.station, "hand" | "galley")
+                    || !data::recipe_unlocked(&research.techs, r)
+                {
                     continue;
                 }
                 let Some(out) = data::item_by_key(r.output.0) else {
                     continue;
                 };
-                if !matches!(category, "" | "ready") && out.cat != category {
+                if !matches!(category, "" | "ready")
+                    && (if r.station == "galley" {
+                        "galley"
+                    } else {
+                        out.cat
+                    }) != category
+                {
                     continue;
                 }
                 if !query.is_empty()
@@ -346,11 +377,17 @@ pub(super) fn crafting(
                 }
                 empty = false;
                 ui.separator();
-                let out_n = (r.output.1 as f32 * p.difficulty.drop_mult()).round() as i32;
+                let out_n = if r.station == "galley" {
+                    r.output.1
+                } else {
+                    (r.output.1 as f32 * p.difficulty.drop_mult()).round() as i32
+                };
                 ui.horizontal_wrapped(|ui| {
                     Tile::item(r.output.0).preview(ui, cache, 32.0);
                     ui.label(format!("{} ×{}", out.name, out_n * amount));
-                    let label = if amount > 1 {
+                    let label = if r.station == "galley" {
+                        format!("烹饪 ×{amount}")
+                    } else if amount > 1 {
                         format!("合成 {amount} 次")
                     } else {
                         "合成".to_owned()

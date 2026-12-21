@@ -179,6 +179,8 @@ pub struct Atlas {
 /// (name, painter) in the exact `textures.js` registration order. This list
 /// owns the legacy atlas layout only; stable IDs live in `art::catalog`, so
 /// reordering it may move UVs but must never move a business key.
+pub(crate) mod nature;
+
 fn painters() -> &'static [(&'static str, Painter)] {
     const PAINTERS: &[(&str, Painter)] = &[
         ("grass_top", |b, r| {
@@ -392,7 +394,9 @@ fn painters() -> &'static [(&'static str, Painter)] {
             )
         }),
         ("snow_side", |b, r| {
-            speckle(b, r, &[hex("#8a5f3c"), hex("#7d5535"), hex("#95683f")]);
+            // Deep snow on successive risers has a compacted blue-grey
+            // core. A repeated brown dirt strip read as contour lines.
+            speckle(b, r, &[hex("#dbe4ee"), hex("#d6e1ef"), hex("#e5ebf3")]);
             for x in 0..16 {
                 for y in 0..4 {
                     set(
@@ -1113,6 +1117,208 @@ fn painters() -> &'static [(&'static str, Painter)] {
                 set(b, x, y, hex("#7a828a"));
             }
         }),
+        ("meadow", |b, r| nature::earth(b, r, "meadow", "85ae4b")),
+        ("meadow_side", |b, r| {
+            nature::earth(b, r, "meadow_side", "85ae4b")
+        }),
+        ("prairie", |b, r| nature::earth(b, r, "prairie", "b3a54d")),
+        ("prairie_side", |b, r| {
+            nature::earth(b, r, "prairie_side", "b3a54d")
+        }),
+        ("podzol", |b, r| nature::earth(b, r, "podzol", "705436")),
+        ("peat", |b, r| nature::earth(b, r, "peat", "514332")),
+        ("loam", |b, r| nature::earth(b, r, "loam", "533821")),
+        ("clay", |b, r| nature::earth(b, r, "clay", "af6144")),
+        ("granite", |b, r| nature::earth(b, r, "granite", "96827b")),
+        ("limestone", |b, r| {
+            nature::earth(b, r, "limestone", "c2b99a")
+        }),
+        ("slate", |b, r| nature::earth(b, r, "slate", "535869")),
+        ("pine_log", |b, r| nature::earth(b, r, "pine_log", "573c2e")),
+        ("birch_log", |b, r| {
+            nature::earth(b, r, "birch_log", "e1dcc0")
+        }),
+        ("needles", |b, r| nature::canopy(b, r, "needles", "245344")),
+        ("birch_leaf", |b, r| {
+            nature::canopy(b, r, "birch_leaf", "86aa42")
+        }),
+        ("acacia_leaf", |b, r| {
+            nature::canopy(b, r, "acacia_leaf", "a39b35")
+        }),
+        ("jungle_leaf", |b, r| {
+            nature::canopy(b, r, "jungle_leaf", "267238")
+        }),
+        ("wildgrass", |b, r| {
+            nature::flower(b, r, "wildgrass", "91ae46")
+        }),
+        ("poppy", |b, r| nature::flower(b, r, "poppy", "ed412a")),
+        ("daisy", |b, r| nature::flower(b, r, "daisy", "fff1bd")),
+        ("lavender", |b, r| {
+            nature::flower(b, r, "lavender", "a687dc")
+        }),
+        ("reeds", |b, r| nature::flower(b, r, "reeds", "ccb370")),
+        ("cattail", |b, r| nature::flower(b, r, "cattail", "8f4c20")),
+        ("sage", |b, r| nature::flower(b, r, "sage", "a6ac7e")),
+        ("cactus", |b, r| nature::flower(b, r, "cactus", "57933e")),
+        ("bluebell", |b, r| {
+            nature::flower(b, r, "bluebell", "6085de")
+        }),
+        ("cotton_grass", |b, r| {
+            nature::flower(b, r, "cotton_grass", "f6eee4")
+        }),
+        ("shingles", |b, r| nature::earth(b, r, "shingles", "974c34")),
+        ("fieldstone", |b, r| {
+            nature::earth(b, r, "fieldstone", "79756b")
+        }),
+        ("gneiss", |b, r| {
+            nature::relief(b, r, "rock", "595f61", "gneiss")
+        }),
+        ("shell_sand", |b, r| {
+            nature::relief(b, r, "sand", "d7c698", "shell_sand")
+        }),
+        ("coralstone", |b, r| {
+            nature::relief(b, r, "rock", "b48674", "coralstone")
+        }),
+        ("tidal_mud", |b, r| {
+            nature::relief(b, r, "soil", "565731", "tidal_mud")
+        }),
+        ("silt", |b, r| {
+            nature::relief(b, r, "soil", "807448", "silt")
+        }),
+        ("dune_sand", |b, r| {
+            nature::relief(b, r, "sand", "dcad65", "dune_sand")
+        }),
+        ("redbed", |b, r| {
+            nature::relief(b, r, "rock", "b05a38", "redbed")
+        }),
+        ("steppe", |b, r| {
+            nature::relief(b, r, "turf", "b49d52", "steppe")
+        }),
+        ("steppe_side", |b, r| {
+            nature::relief(b, r, "fringe", "b49d52", "steppe_side")
+        }),
+        ("scrub", |b, r| {
+            nature::relief(b, r, "turf", "878341", "scrub")
+        }),
+        ("scrub_side", |b, r| {
+            nature::relief(b, r, "fringe", "878341", "scrub_side")
+        }),
+        ("heath", |b, r| {
+            nature::relief(b, r, "turf", "717335", "heath")
+        }),
+        ("heath_side", |b, r| {
+            nature::relief(b, r, "fringe", "717335", "heath_side")
+        }),
+        ("cedar_duff", |b, r| {
+            nature::relief(b, r, "soil", "615234", "cedar_duff")
+        }),
+        ("moss", |b, r| {
+            nature::relief(b, r, "turf", "517732", "moss")
+        }),
+        ("moss_side", |b, r| {
+            nature::relief(b, r, "fringe", "517732", "moss_side")
+        }),
+        ("humus", |b, r| {
+            nature::relief(b, r, "soil", "563d2b", "humus")
+        }),
+        ("karst", |b, r| {
+            nature::relief(b, r, "rock", "87916b", "karst")
+        }),
+        ("fell", |b, r| {
+            nature::relief(b, r, "turf", "94ab53", "fell")
+        }),
+        ("fell_side", |b, r| {
+            nature::relief(b, r, "fringe", "94ab53", "fell_side")
+        }),
+        ("till", |b, r| {
+            nature::relief(b, r, "rock", "777579", "till")
+        }),
+        ("blue_ice", |b, r| {
+            nature::relief(b, r, "ice", "91c5da", "blue_ice")
+        }),
+        ("larch_duff", |b, r| {
+            nature::relief(b, r, "soil", "86703d", "larch_duff")
+        }),
+        ("beach_sand", |b, r| {
+            nature::relief(b, r, "sand", "e7ce97", "beach_sand")
+        }),
+        ("chalk", |b, r| {
+            nature::relief(b, r, "rock", "d9d1b8", "chalk")
+        }),
+        ("palm_log", |b, r| {
+            nature::relief(b, r, "bark", "94714a", "palm_log")
+        }),
+        ("willow_log", |b, r| {
+            nature::relief(b, r, "bark", "665438", "willow_log")
+        }),
+        ("cedar_log", |b, r| {
+            nature::relief(b, r, "bark", "584339", "cedar_log")
+        }),
+        ("redwood_log", |b, r| {
+            nature::relief(b, r, "bark", "87462f", "redwood_log")
+        }),
+        ("larch_log", |b, r| {
+            nature::relief(b, r, "bark", "795135", "larch_log")
+        }),
+        ("mangrove_log", |b, r| {
+            nature::relief(b, r, "bark", "644233", "mangrove_log")
+        }),
+        ("palm_leaf", |b, r| {
+            nature::relief(b, r, "leaf", "629735", "palm_leaf")
+        }),
+        ("willow_leaf", |b, r| {
+            nature::relief(b, r, "leaf", "86a644", "willow_leaf")
+        }),
+        ("cedar_leaf", |b, r| {
+            nature::relief(b, r, "leaf", "275640", "cedar_leaf")
+        }),
+        ("redwood_leaf", |b, r| {
+            nature::relief(b, r, "leaf", "285532", "redwood_leaf")
+        }),
+        ("larch_leaf", |b, r| {
+            nature::relief(b, r, "leaf", "b8a137", "larch_leaf")
+        }),
+        ("mangrove_leaf", |b, r| {
+            nature::relief(b, r, "leaf", "48792b", "mangrove_leaf")
+        }),
+        ("sea_lavender", |b, r| {
+            nature::specimen(b, r, "spray", "ab8edd")
+        }),
+        ("sea_oats", |b, r| nature::specimen(b, r, "ear", "e1c079")),
+        ("marsh_iris", |b, r| {
+            nature::specimen(b, r, "bloom", "ffc535")
+        }),
+        ("rush", |b, r| nature::specimen(b, r, "rush", "8d992e")),
+        ("lotus", |b, r| nature::specimen(b, r, "bloom", "ff9cad")),
+        ("agave", |b, r| nature::specimen(b, r, "rosette", "75a898")),
+        ("yucca", |b, r| nature::specimen(b, r, "spire", "ece2bc")),
+        ("prickly", |b, r| nature::specimen(b, r, "pad", "eb574b")),
+        ("sagebrush", |b, r| nature::specimen(b, r, "bush", "99a976")),
+        ("feather", |b, r| nature::specimen(b, r, "ear", "e6d296")),
+        ("rosemary", |b, r| nature::specimen(b, r, "spray", "828be1")),
+        ("heather", |b, r| nature::specimen(b, r, "spire", "d579ac")),
+        ("bilberry", |b, r| nature::specimen(b, r, "bush", "6360ba")),
+        ("foxglove", |b, r| nature::specimen(b, r, "spire", "eb799e")),
+        ("sorrel", |b, r| nature::specimen(b, r, "bloom", "e5caeb")),
+        ("bracken", |b, r| nature::specimen(b, r, "frond", "6a9b36")),
+        ("orchid", |b, r| nature::specimen(b, r, "spray", "ef8fc4")),
+        ("banana", |b, r| nature::specimen(b, r, "frond", "6fa93b")),
+        ("bromeliad", |b, r| {
+            nature::specimen(b, r, "rosette", "ff6846")
+        }),
+        ("edelweiss", |b, r| {
+            nature::specimen(b, r, "bloom", "f7edd1")
+        }),
+        ("gentian", |b, r| nature::specimen(b, r, "bloom", "4364eb")),
+        ("saxifrage", |b, r| {
+            nature::specimen(b, r, "spray", "fff4db")
+        }),
+        ("lichen", |b, r| nature::specimen(b, r, "mat", "a9b67e")),
+        ("juniper", |b, r| nature::specimen(b, r, "bush", "466952")),
+        ("beargrass", |b, r| {
+            nature::specimen(b, r, "spire", "efeac2")
+        }),
+        ("anemone", |b, r| nature::specimen(b, r, "bloom", "f8f5ea")),
     ];
     PAINTERS
 }
@@ -1273,6 +1479,79 @@ impl Atlas {
 
 // ================= Item icons (32×32) =================
 
+fn provision(key: &str) -> Option<IconBuf> {
+    let (color, id, meal) = match key {
+        "greens" => ("7dd984", 0, false),
+        "venison" => ("db5861", 1, false),
+        "poultry" => ("f0956b", 2, false),
+        "reef_flesh" => ("ef87ae", 3, false),
+        "gel" => ("92a7ff", 4, false),
+        "salt_gland" => ("d8bcfc", 5, false),
+        "plume" => ("7cdbff", 6, false),
+        "horn_fiber" => ("ffcf8f", 7, false),
+        "volt_sac" => ("58f7ef", 8, false),
+        "ration" => ("93db73", 0, true),
+        "roast" => ("ff8853", 1, true),
+        "smoked" => ("ffd563", 2, true),
+        "chowder" => ("61dcfc", 3, true),
+        "jelly" => ("b1a4ff", 4, true),
+        "broth" => ("ef91db", 5, true),
+        "banquet" => ("fff4ae", 6, true),
+        _ => return None,
+    };
+    let mut b = [[[0; 4]; 32]; 32];
+    let accent = hex(color);
+    let rim = hex("182738");
+    let steel = hex("95beca");
+    if meal {
+        // Vacuum meal pouch with a heat seal, inspection window and lot marks.
+        for (x, y, w, h, c) in [
+            (5, 4, 22, 24, rim),
+            (7, 6, 18, 19, steel),
+            (8, 8, 16, 16, hex("284052")),
+            (9, 10, 14, 11, accent),
+            (7, 5, 18, 2, accent),
+            (8, 25, 16, 1, accent),
+            (10, 11, 2, 8, hex("edfeff")),
+        ] {
+            icon_set(&mut b, x, y, w, h, c);
+        }
+        for j in 0..=id {
+            icon_set(&mut b, 10 + j * 2, 22, 1, 2, steel);
+        }
+        for j in 0..3 {
+            icon_set(&mut b, 14 + j * 3, 13 + j % 2, 2, 5, rim);
+        }
+    } else {
+        for y in 3i32..29 {
+            let t = y - 16;
+            let w = if matches!(id, 0 | 6 | 7) {
+                (14 - t.abs()) / 2 + 1
+            } else {
+                (162. - (t * t) as f32).max(0.).sqrt() as i32
+            };
+            let x = 16 - t / 3;
+            icon_set(&mut b, x - w, y, w * 2 + 1, 1, rim);
+            if w >= 2 {
+                icon_set(
+                    &mut b,
+                    x - w + 1,
+                    y,
+                    w * 2 - 1,
+                    1,
+                    mul_p(accent, if y < 18 { 1. } else { 0.7 }),
+                );
+            }
+            if w >= 4 {
+                icon_set(&mut b, x - w + 2, y, 2, 1, mul_p(accent, 1.48));
+            }
+            if y % 5 == 0 {
+                icon_set(&mut b, x, y, w, 1, rim);
+            }
+        }
+    }
+    Some(b)
+}
 pub type IconBuf = [[Pixel; 32]; 32];
 
 fn icon_set(buf: &mut IconBuf, x: i32, y: i32, w: i32, h: i32, c: Pixel) {
@@ -1602,6 +1881,9 @@ pub fn item_icon(atlas: &Atlas, item_key: &str) -> IconBuf {
     {
         return icon;
     }
+    if let Some(icon) = provision(item_key) {
+        return icon;
+    }
     match def.icon_fn {
         Some("carbon") => crystal_icon("#3a3a3a", "#6e6e6e"),
         Some("iron_ore") => chunk_icon("#d8af93"),
@@ -1676,20 +1958,20 @@ mod tests {
             paint(&mut reference, &mut Rng::new(cell as u32 * 7919 + 13));
             assert_eq!(classic.tile(key), &reference, "original {key} changed");
             assert_eq!(classic.uv_rect(key), modern.uv_rect(key));
-            assert_ne!(
-                modern.tile(key),
-                &reference,
-                "missing default art for {key}"
-            );
-            if !matches!(
-                key,
-                "glass"
-                    | "leaves"
-                    | "sodium_plant"
-                    | "oxygen_plant"
-                    | "carbon_fern"
-                    | "glow_shroom"
-            ) {
+            if cell < 62 {
+                assert_ne!(
+                    modern.tile(key),
+                    &reference,
+                    "missing default art for {key}"
+                );
+            } else {
+                // New materials have a single painter shared by both packs.
+                assert!(modern.tile(key).iter().any(|p| p[3] > 0), "empty {key}");
+            }
+            let cutout = crate::data::BLOCKS.iter().any(|b| {
+                (b.cross || b.fancy) && catalog::material_key(catalog::cross_material(b.id)) == key
+            });
+            if key != "glass" && !cutout {
                 assert!(
                     modern.tile(key).iter().all(|p| p[3] == 255),
                     "hole in {key}"
@@ -1802,7 +2084,7 @@ mod tests {
             }
         }
         let stats = crate::art::coverage_stats(&mips);
-        assert_eq!(stats.len(), 5);
+        assert_eq!(stats.len(), 51);
         for stat in stats {
             assert!(stat.worst_step <= 0.15, "cutout coverage drift {stat:?}");
         }

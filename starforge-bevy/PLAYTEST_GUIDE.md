@@ -147,7 +147,58 @@ python3 tools/run_visual_1080p.py --full-gfx --no-fast --out target/playtest_vis
 
 # Direct Rust binary invocation for specific scenes
 cargo run --locked -- --visual-1080p target/vis_out --visual-scenes lush_day_1p,factory_machines
+
+# Check water depth, wave continuity and cloud reflections from above the coast
+cargo run --locked -- --visual-1080p target/ocean --sim-biome ocean --sim-seed 11 --visual-scenes ocean_overlook,sunlit_coast --climate-on
+cargo run --locked -- --visual-1080p target/terrain --sim-biome lush --sim-seed 11 --visual-scenes terrain_overlook,forest_ridge --climate-on
+
+# Capture each remaining biome in a fresh world at a lower viewing angle
+for biome in desert frozen volcanic alien crystal fungal ashen amber ferrous murk salt obsidian redmoss hive; do
+    cargo run --locked -- --visual-1080p "target/planet-$biome" --sim-biome "$biome" --sim-seed 11 --visual-scenes planet_panorama --climate-on
+done
 ```
+
+These five opt-in landscape scenes hide the HUD, wait 16 frames for terrain
+and weather streaming, and use the same daytime lighting. Leave `--sim-fast`
+off to preserve shadow maps and the normal view distance. Use a fresh output
+directory per biome. The scene name sets the camera, while `--sim-biome`
+selects the world at startup. Check the PNG as well as the capture status.
+
+### Origin ecology and settlements
+
+Use a fresh world for the revised terrain generator. From the Bevy crate run
+
+```sh
+cargo run --locked -- --visual-1080p target/origin --sim-seed 11 --sim-biome lush --visual-scenes origin_village,origin_ranges,origin_wetlands,origin_market --climate-on
+```
+
+Inspect the settlement around X 144, Z 120 for continuous paths and rooflines,
+the river bend for consistent water and terrain detail, and the wetland margin
+for the transition between reeds, broadleaf trees and dry scrub.
+
+### Expedition gameplay and model checks
+
+Start a new character and world for save version 6. In the Bevy directory run
+
+```sh
+python3 tools/forge_fauna.py --check
+cargo run --locked -- --visual-1080p target/expedition --sim-seed 11 --sim-biome lush --visual-scenes origin_market,cargo,fauna,littoral,rift --climate-on
+```
+
+- The colony and rift use generated terrain. The rift camera looks up from
+  X -81, Z 169. Check that the shaft reaches daylight and keeps its bedrock.
+- The cargo scene supplies test ingredients. The two animal scenes place
+  posed rigs on test platforms for inspection. They bypass natural encounters.
+- At normal difficulty, harvest wild grass, reeds or ferns. In the inventory
+  select 烹饪 to combine greens and carbon. Middle-click a meal in the bag
+  or right-click a selected food stack in the hotbar. Full stats should
+  prevent consumption. Save and reload to check the satiety meter.
+- A fuelled furnace can process greens, venison, poultry, reef flesh and
+  gel individually. The two advanced meals require the portable cooker.
+- Wild herds are restricted to lush, ocean and salt worlds. Check skiffs
+  above ocean water, and try taking cover from salt shard attacks. Machines
+  guarding ruins remain active on hazard worlds. Creative players should
+  trigger neither wildlife attacks nor sentinel pursuit.
 
 ### Automated Pixel-Level Checks (`tools/playtest_lib.py`)
 - Exact resolution verification (`1920x1080`, flags `RES_MISMATCH`)
@@ -155,3 +206,18 @@ cargo run --locked -- --visual-1080p target/vis_out --visual-scenes lush_day_1p,
 - Pure-black / flat-frame / overexposed-highlight detection (`PURE_BLACK_FRAME`, `FLAT_SINGLE_COLOR`, `OVEREXPOSED_CLIPPED`)
 - Viewport letterboxing / black-border clipping detector (`BLACK_BORDER_LETTERBOX`)
 - Generates `visual_1080p_contact_sheet.png`, `visual_1080p_report.md`, and `visual_1080p_report.json`
+
+
+## 起源星山系与生态回归
+
+使用版本 7 新世界。在游戏目录运行以下命令，或将场景名拆开分别运行。
+
+```sh
+cargo run --release -- --visual-1080p target/earth --sim-seed 11 --sim-biome lush --visual-scenes foothill,summit,divide,massif,karst,larches,redbeds --climate-on
+```
+
+- 从山脚和空中查看同一山系。陡坡应露出片麻岩，背风的雪沟与缓坡应有更多积雪。检查轮廓是否有相连的山肩，以及近景和远景交界处是否有裂缝。种子 11 的主峰位于 X −869、Z 376 附近，仰视时检查雪层侧面有无反复出现的泥土色带，俯视时检查雪岩交界是否有零散浅色岩石和暗色薄雪。
+- 在 X 779、Z 361 朝西北观察原孤峰所在区域，检查坡面光照以及地形细节切换。切到近处时应保留单格棱角。
+- 检查落叶松、红层和峰林的地表种类，跨区块检查树冠是否截断。用创造模式在 Y 255 放灯，保存重进后移除，核对天光和碰撞。
+- 执行 `--art-audit` 和 `--texture-audit` 检查材质绑定、透明覆盖率、法线、粗糙度及图集渗色。
+- 运行 `cargo test --bin starforge-bevy benchmark_alpine -- --ignored --nocapture`，单独测量种子 11 的雪山、低地和分水岭。每个位置取 3×3 个区块，分别统计生成和构建网格的 9 轮中位数。保持相同构建配置，关闭实机截图进程再测。此项不包含 GPU 上传或渲染。

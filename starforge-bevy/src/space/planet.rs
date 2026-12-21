@@ -119,14 +119,40 @@ fn texture(key: &str, seed: u32, terrain: Option<&WorldGen>, w: usize) -> Image 
             let mut cover = land;
             if let Some(g) = terrain {
                 let wx = (lon * PLANET_SCALE.local_planet_radius).floor();
-                let local = (g.height_at(wx, wz) - g.sea()) as f32;
+                let (h, sub) = g.column(wx, wz);
+                let local = (h - g.sea()) as f32;
                 // Keep a coherent continental silhouette. Sample voxel
                 // relief and substrate for inland shading and coastal detail.
                 let weight = smoothstep(0., 0.13, PI - lon.abs()) * smoothstep(0., 0.12, c);
                 level += weight * (local / 600.).clamp(-0.016, 0.016);
-                if let Some((kind, _, _)) = g.sub_at(wx, wz) {
+                if let Some((kind, _, _)) = sub {
                     let soil = match kind {
                         "sand" => 0xd6b978,
+                        "clay" | "prairie" => 0xbc924d,
+                        "meadow" => 0x91ac49,
+                        "gneiss" => 0x595f61,
+                        "shell_sand" => 0xd7c698,
+                        "coralstone" => 0xb48674,
+                        "tidal_mud" => 0x565731,
+                        "silt" => 0x807448,
+                        "dune_sand" => 0xdcad65,
+                        "redbed" => 0xb05a38,
+                        "steppe" => 0xb49d52,
+                        "scrub" => 0x878341,
+                        "heath" => 0x717335,
+                        "cedar_duff" => 0x615234,
+                        "moss" => 0x517732,
+                        "humus" => 0x563d2b,
+                        "karst" => 0x87916b,
+                        "fell" => 0x94ab53,
+                        "till" => 0x777579,
+                        "blue_ice" => 0x91c5da,
+                        "larch_duff" => 0x86703d,
+                        "beach_sand" => 0xe7ce97,
+                        "chalk" => 0xd9d1b8,
+
+                        "peat" | "podzol" | "loam" => 0x235b46,
+                        "gravel" | "granite" => 0x938a80,
                         "snow" | "ice" => 0xc2deee,
                         "basalt" | "ash" | "stone" => 0x746e72,
                         "obsidian" => 0x453f5a,

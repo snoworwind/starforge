@@ -232,7 +232,7 @@ pub const VISUAL_SETTING_SPECS: &[SettingSpec] = &[
         kind: SettingValueKind::Float,
         min: 0.0,
         max: 8.0,
-        default: 0.12,
+        default: 0.07,
     },
     SettingSpec {
         key: "bloom_threshold",
@@ -921,7 +921,7 @@ mod tests {
         reset_visual_settings(&mut settings);
         assert_eq!(settings.view_dist, 10);
         assert!(settings.clouds);
-        assert_eq!(settings.lighting.bloom_intensity, 0.12);
+        assert_eq!(settings.lighting.bloom_intensity, 0.07);
         assert_eq!(settings.visual.warn_asset_total, 12000);
         assert_eq!(settings.volume, 0.25);
         assert_eq!(settings.mouse_sens, 2.5);

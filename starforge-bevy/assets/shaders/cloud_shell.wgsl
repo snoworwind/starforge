@@ -257,15 +257,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                     0.0,
                     1.0
                 );
-                let height_ao = mix(0.54, 1.12, smoothstep(0.06, 0.75, h_norm));
+                let height_ao = mix(0.32, 1.26, smoothstep(0.11, 0.39, h_norm));
                 // Beer-powder term carves sculpted puffy volume along cumulus billows.
-                let powder = mix(0.72, 1.18, 1.0 - exp(-ext * 2.4));
+                // Use the deck thickness for local scattering. Using
+                // the march interval changes brightness with quality and angle.
+                let local_depth = density * params.ambient.w * shell_span;
+                let powder = mix(0.76, 1.18, 1.0 - exp(-local_depth));
                 let lit_energy = light_trans * powder;
-                let indirect = bounce_light * (sqrt(light_trans) - light_trans * 0.65) * height_ao;
-                let belly_tint = vec3<f32>(0.40, 0.49, 0.67);
-                let crown_tint = vec3<f32>(1.04, 1.03, 1.01);
+                // Secondary scattering penetrates farther into shaded billows.
+                let bounce = sqrt(light_trans);
+                let indirect = bounce_light * (0.28 * sqrt(bounce) + 0.72 * bounce - 0.58 * light_trans) * height_ao;
+                let belly_tint = vec3<f32>(0.32, 0.36, 0.51);
+                let crown_tint = vec3<f32>(1.16, 1.06, 0.98);
                 let ambient = diffuse_light * mix(belly_tint, crown_tint, clamp(light_trans * height_ao, 0.0, 1.0));
-                let incoming = direct_light * lit_energy * height_ao + ambient + indirect;
+                let rim = (1.0 - density / max(params.quality.y, 0.001)) * light_trans;
+                let incoming = direct_light * lit_energy * height_ao + ambient + indirect
+                    + bounce_light * vec3<f32>(1.0,0.90,0.76) * rim * 0.36;
                 radiance += transmittance * incoming * sample_alpha;
             }
             transmittance *= sample_transmittance;
@@ -277,11 +284,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     // Subtle high-altitude wispy cirrus streaks above the cumulus deck (shipping path only)
     if debug_mode == 0u && transmittance > 0.06 && ray_direction.y > 0.05 {
-        let cirrus_uv = ray_direction.xz / (ray_direction.y + 0.14) * vec2<f32>(1.15, 2.6)
-            + vec2<f32>(params.wind.x * 1.6, params.wind.y * 0.9);
-        let c1 = sin(cirrus_uv.x * 1.9 + sin(cirrus_uv.y * 1.3)) * 0.5 + 0.5;
-        let c2 = cos(cirrus_uv.y * 2.7 - sin(cirrus_uv.x * 2.4)) * 0.5 + 0.5;
-        let cirrus = smoothstep(0.68, 0.96, c1 * c2)
+        let cirrus_uv = ray_direction.xz / (ray_direction.y + 0.14) * vec2<f32>(0.062, 0.29)
+            + params.wind.xy;
+        // Stretch a slice of the periodic volume into high wisps.
+        let streak = textureSampleLevel(density_texture, density_sampler,
+            vec3<f32>(cirrus_uv.x, 0.38, cirrus_uv.y), 0.0).r;
+        let cirrus = smoothstep(0.18, 0.85, streak) * min(1.0, params.quality.y * 12.0)
             * smoothstep(0.05, 0.28, ray_direction.y)
             * (0.14 + 0.16 * clamp(params.quality.x, 0.0, 1.0));
         let cirrus_col = (params.sun_color.rgb * params.sun.w * INV_FOUR_PI * 0.55 + params.ambient.rgb * params.sun_color.w * 0.9) * view.exposure;
@@ -291,10 +299,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     // Gentle horizon aerial fade so distant clouds melt naturally into the sky
     if debug_mode == 0u {
-        let horizon_fade = 1.0 - smoothstep(5500.0, 15500.0, interval.x);
+        let air = 1.0 - smoothstep(params.shell.x, params.shell.y, length(ray_origin - params.center_radius.xyz));
+        let horizon_fade = 1.0 - 0.58 * air * smoothstep(1650.0, 4750.0, interval.x);
         let alpha = (1.0 - transmittance) * horizon_fade;
         radiance *= horizon_fade;
         transmittance = 1.0 - alpha;
+        // Match the sky to the aerial perspective on distant geometry.
+        // Limit the veil to empty sky so hills and rocks keep local contrast.
+        if scene_depth == 0.0 {
+            let veil = air * (1.0 - smoothstep(-0.13, 0.22, ray_direction.y)) * 0.50;
+            let air_color = (params.ambient.rgb * params.sun_color.w * 0.82
+                + params.sun_color.rgb * params.sun.w * 0.042) * view.exposure;
+            radiance = mix(radiance, air_color, veil);
+            transmittance *= 1.0 - veil;
+        }
     }
 
     // E01 diagnostic views. All of them write opaque colors so a capture can

@@ -1260,8 +1260,11 @@ mod tests {
         let chains = build_catalog_chains(&atlas).unwrap();
         let padded = build_padded_atlas(&chains, BASE_GUTTER).unwrap();
         assert!(padded.uv_stable, "inner UV rect moved across levels");
-        assert_eq!(padded.columns, 8);
-        assert_eq!(padded.rows, 8);
+        assert_eq!(padded.columns, 16);
+        assert_eq!(
+            padded.rows as usize,
+            crate::art::catalog::MATERIAL_COUNT.div_ceil(16)
+        );
         assert_eq!(padded.max_padded_level, 2);
         let bleed = verify_bleed(&padded);
         assert_eq!(bleed.len(), 3);
@@ -1272,7 +1275,7 @@ mod tests {
         );
         assert_eq!(
             (padded.levels[0].info.width, padded.levels[1].info.width),
-            (8 * (16 + 8), 8 * (8 + 4))
+            (16 * (16 + 8), 16 * (8 + 4))
         );
     }
 

@@ -36,7 +36,7 @@ use crate::world::World;
 
 const CLOUD_BOTTOM: f32 = crate::planet_scale::PLANET_SCALE.cloud_bottom;
 const CLOUD_TOP: f32 = crate::planet_scale::PLANET_SCALE.cloud_top;
-const CLOUD_WIDTH: f32 = 16_384.0;
+const CLOUD_WIDTH: f32 = 12_288.0;
 
 /// Resolution of the periodic 3D cloud density texture. Horizontal coordinates
 /// are mapped from canonical tangent-space distance around the spherical shell;
@@ -217,6 +217,10 @@ pub struct ClimateRuntime {
 }
 
 impl ClimateRuntime {
+    pub(crate) fn active_clouds(&self) -> Option<&Handle<CloudShellMaterial>> {
+        self.material.as_ref().filter(|_| self.cloud_active)
+    }
+
     pub(crate) fn lifecycle_owned_handles(&self) -> usize {
         usize::from(self.density.is_some()) + usize::from(self.material.is_some())
     }
@@ -488,7 +492,7 @@ fn cloud_uniform(
         ),
         sun: light.to_sun_direction.extend(sunlight),
         sun_color: Vec4::new(color.red, color.green, color.blue, fill),
-        ambient: sky_light.extend(0.018),
+        ambient: sky_light.extend(0.069),
         quality: Vec4::new(
             coverage + (1.0 - coverage) * coverage * overcast,
             density,
@@ -822,6 +826,20 @@ fn repeat_sampler() -> ImageSampler {
     ImageSampler::Descriptor(descriptor)
 }
 
+// Warp an elongated weather front with two toroidally repeating fields.
+// All frequencies are integral so advection crosses the texture seam smoothly.
+fn bank_profile(p: Vec2, seed: u32, threshold: f32) -> (f32, f32) {
+    let bank = worley_fbm2_periodic(p * 6.0, 6.0, seed ^ 0xb4a9);
+    let curl = worley_fbm2_periodic(p * 11.0, 11.0, seed ^ 0x7273);
+    let q = (Vec2::new(p.x, p.y * 2.0 - p.x) + Vec2::new(curl - 0.7, bank - 0.7) * 0.24)
+        .rem_euclid(Vec2::ONE);
+    let cell = worley_fbm2_periodic(q * 10.0, 10.0, seed ^ 0x51a7);
+    let moisture = cell + 0.75 * (bank - 0.72) + 0.30 * (curl - 0.70);
+    let cover = smoothstep(threshold + 0.015, threshold + 0.26, moisture);
+    let top = 0.24 + 0.18 * cover + 0.21 * smoothstep(0.60, 0.91, curl);
+    (cover, top)
+}
+
 /// Builds the 3D cloud density texture for a biome/seed.
 ///
 /// The texture maps exactly once over the fog box, so every octave is
@@ -843,37 +861,39 @@ fn make_cloud_density_texture(seed: u32, biome: &str) -> (Image, DensityStats) {
     let threshold = deck_threshold(biome);
     let mut bytes = vec![0u8; (DENSITY_W * DENSITY_H * DENSITY_D) as usize];
     let erosion = cellular::CloudErosion::new(biome_seed ^ 0xC011);
-    let mut coverage = [0.0; DENSITY_W as usize];
+    let mut columns = [(0.0, 0.0); DENSITY_W as usize];
     for z in 0..DENSITY_D {
         let pz = z as f32 / DENSITY_D as f32;
         // One coverage lookup per column, not one per voxel. Larger connected
         // groups drive silhouette; the 3D field only carves their edges.
         for x in 0..DENSITY_W {
             let p = Vec2::new(x as f32 / DENSITY_W as f32, pz);
-            let cover = worley_fbm2_periodic(p * 22.0, 22.0, biome_seed ^ 0x51A7);
-            coverage[x as usize] = smoothstep(threshold, (threshold + 0.22).min(0.95), cover);
+            // Cluster small cells into banks and clearings. Both frequencies
+            // wrap at the volume boundary and are baked once per world.
+            let (cover, top) = bank_profile(p, biome_seed, threshold);
+            columns[x as usize] = (cover, top);
         }
         for y in 0..DENSITY_H {
             let py = y as f32 / (DENSITY_H - 1) as f32;
             // vertical profile: soft bottom/top, densest mid band
-            let bottom = smoothstep(0.04, 0.18, py);
+            let bottom = smoothstep(0.09, 0.15, py);
             if bottom == 0.0 || py >= 0.96 {
                 continue;
             }
             for x in 0..DENSITY_W {
                 let px = x as f32 / DENSITY_W as f32;
-                let cover = coverage[x as usize];
-                // Flatter cumulus bases with taller sculpted billowing domes.
-                let top = 0.42 + 0.54 * cover;
+                let (cover, top) = columns[x as usize];
                 if cover == 0.0 || py >= top {
                     continue;
                 }
                 // A 360 m deck cannot resolve ninety cells vertically. Keep
                 // erosion coherent between layers rather than aliasing noise.
-                let profile = bottom * (1.0 - smoothstep(top - 0.32, top, py));
+                let profile = bottom * (1.0 - smoothstep(top - 0.15, top, py));
                 let detail = erosion.sample(Vec3::new(px, py, pz));
-                let detail = smoothstep(0.42, 0.78, detail);
-                let density = (cover * (0.30 + 0.70 * detail) * profile).clamp(0.0, 1.0);
+                let detail = smoothstep(0.54, 0.83, detail);
+                // Preserve a solid core while letting erosion break up the rim.
+                let core = cover * profile;
+                let density = core * (1.0 - (1.0 - detail) * (0.92 - 0.32 * core));
                 let at = ((z * DENSITY_H + y) * DENSITY_W + x) as usize;
                 bytes[at] = (density * 255.0) as u8;
             }
@@ -1330,6 +1350,18 @@ mod tests {
             assert!(weather.count >= 100);
             assert!(weather.speed > 0.0);
             assert!((0.0..=1.0).contains(&cloud_threshold(biome.key)));
+        }
+    }
+
+    #[test]
+    fn bank_profile_wraps_in_both_directions() {
+        for k in 0..32 {
+            let p = Vec2::new(k as f32 / 32.0, 0.0);
+            for (a, b) in [(p, p + Vec2::Y), (p.yx(), p.yx() + Vec2::X)] {
+                let (ca, ha) = bank_profile(a, 123, 0.58);
+                let (cb, hb) = bank_profile(b, 123, 0.58);
+                assert!((ca - cb).abs() + (ha - hb).abs() < 0.0001);
+            }
         }
     }
 

@@ -1,12 +1,7 @@
 //! G01 structures: stable plans, labeled random streams, real AABB queries and
 //! a bounded plan cache.
 //!
-//! The legacy cell generator is frozen as `generator_version = 1`:
-//! `world.rs` still produces the identical layouts, but every plan now carries
-//! a stable id, its true footprint, module/anchor lists and one seed per
-//! responsibility stream. `stamp_structure` is intentionally unchanged.
-//!
-//! See `docs/art-overhaul/03-WORLD-AND-PROCEDURAL-BUILDINGS.md` (3.7).
+//! Layouts share the seeded cell streams. Plans include roads and eaves.
 
 mod plan;
 mod query;

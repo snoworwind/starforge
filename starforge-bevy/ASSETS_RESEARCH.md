@@ -6,14 +6,14 @@
 
 | 内容 | 制作与加载方式 | 修改入口 |
 | --- | --- | --- |
-| 6 种野生生物与哨兵 | 7 个独立 GLB，各自包含几何、骨架和 Idle / Walk / React / Strike 动画。运行时按物种加载，复用动画图 | [生成器](tools/forge_fauna.py) · [生物与动画](src/creatures.rs) |
-| 村民、站员与联机角色 | 依据职业和外观数据创建方块风角色。头部、服装、四肢分别建模，眼神与步态实时驱动 | [骨架](src/char.rs) · [造型](src/char/) |
+| 12 种野生生物与哨兵 | 13 个独立 GLB，各自包含几何、骨架和 Idle / Walk / React / Strike 动画。运行时按物种加载，复用动画图 | [生成器](tools/forge_fauna.py) · [生物与动画](src/creatures.rs) |
+| 殖民地联络官、站员与联机角色 | 依据职业和外观数据创建方块风角色。头部、服装、四肢分别建模，眼神与步态实时驱动 | [骨架](src/char.rs) · [造型](src/char/) |
 | 玩家及访客飞船 | 按机型和等级组合船体，复用网格并按喷口位置放置尾焰 | [飞船](src/space/ship_mesh.rs) |
 | 空间站、小行星、起源星 | 种子决定站体和岩体形态，轨道行星表面由后台任务绘制 | [空间站](src/space/station_mesh.rs) · [岩体](src/space/rocks.rs) · [星球](src/space/planet.rs) |
 | 33 个音效 | 32 kHz、16 位 PCM。30 个单声道事件音支持空间定位，雨声、喷气背包与飞船引擎使用立体声循环。由振荡器、滤波噪声和短时共振合成 | [合成器](tools/synthesize_audio.py) · [加载清单](src/audio.rs) · [混音](src/audio/mix.rs) |
 | 地表接触音、配乐和环境音 | 启动时生成 8 类材质各两种接触声，按脚步和工具事件选取。配乐与环境音随场景实时合成 | [接触音](src/audio/foley.rs) · [音乐](src/music/mod.rs) |
 
-[运行时清单](src/art/manifest.rs) 由生物映射、`SFX_PATHS` 和 4 个 WGSL 文件组成。磁盘资源共 44 项。角色和轨道物体由代码构建，字体与菜单主视觉由程序内嵌。清单只统计运行时从磁盘读取的模型、音效及着色器。
+[运行时清单](src/art/manifest.rs) 由生物映射、`SFX_PATHS` 和 5 个 WGSL 文件组成。磁盘资源共 51 项。角色和轨道物体由代码构建，字体与菜单主视觉由程序内嵌。清单只统计运行时从磁盘读取的模型、音效及着色器。
 
 ## 2. 复现和验收
 
@@ -56,7 +56,7 @@ cargo run --locked -- --texture-audit
 |---|---|---|---|---|---|---|
 | B1 | **Quaternius Ultimate Animated Animal Pack** | https://quaternius.com/packs/ultimateanimatedanimals.html | **CC0** | ✅ 骨骼动画（Idle/Walk/Gallop/Jump/Death 等） | glTF/FBX/Blend/OBJ | 12 种动物，旧版曾接入 Alpaca、Deer、Fox、Wolf 四个 glTF |
 | B2 | **Kenney Animal Pack Remastered** | https://kenney.nl/assets/animal-pack-remastered | **CC0** | ❌ 静态 | 多格式含 glTF | **方块风格**（鹿/牛/羊/熊等 10+），与 16×16 体素风最契合；当时考虑用呼吸或浮动表现静态模型 |
-| B3 | **KayKit Character Pack: Adventurers** | https://github.com/KayKit-Game-Assets/KayKit-Character-Pack-Adventures-1.0 | **CC0** | ✅ 基础动画 | **GLB** + FBX | 4 个低多边形人形角色 → 村民/NPC 位 |
+| B3 | **KayKit Character Pack: Adventurers** | https://github.com/KayKit-Game-Assets/KayKit-Character-Pack-Adventures-1.0 | **CC0** | ✅ 基础动画 | **GLB** + FBX | 4 个低多边形人形角色 → 殖民地联络官/NPC 位 |
 | B4 | **KayKit Character Pack: Skeletons** | https://github.com/KayKit-Game-Assets/KayKit-Character-Pack-Skeletons-1.0 | **CC0** | ✅ | GLB + FBX | 4 个骷髅 → 敌对怪物位 |
 | B5 | **KayKit Character Animations**（动画库） | https://kaylousberg.itch.io/kaykit-character-animations | **CC0** | ✅ | FBX/glTF | 配合 KayKit 角色用 |
 | B6 | **Quaternius Animated LowPoly Dinosaurs** | https://quaternius.itch.io/animated-lowpoly-dinosaurs | **CC0** | ✅ 骨骼动画 | FBX/glTF | 10+ 恐龙 → 外星/巨型生物 |

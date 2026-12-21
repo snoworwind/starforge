@@ -72,7 +72,7 @@ pub fn parked_y_at(world: &VoxelWorld, x: f32, z: f32) -> f32 {
             let mut y = world.top_at(wx, wz);
             while y > 0 {
                 let d = data::block_by_id(world.get(wx, y, wz));
-                if d.solid && !d.liquid && !d.cross && !matches!(d.key, "log" | "leaves") {
+                if d.solid && !d.liquid && !d.cross && !crate::data::is_tree(d.id) {
                     break;
                 }
                 y -= 1;
@@ -2066,7 +2066,7 @@ fn ship_voxel_collision(ship: &mut ShipState, world: &VoxelWorld, _dt: f32) -> b
         for bz in z0..=z1 {
             for bx in x0..=x1 {
                 let d = data::block_by_id(world.get(bx, by, bz));
-                if !d.solid || d.liquid || d.cross || d.key == "leaves" {
+                if !d.solid || d.liquid || d.cross || d.fancy {
                     continue;
                 }
                 let top = match d.lowbox {

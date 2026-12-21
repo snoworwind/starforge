@@ -124,12 +124,12 @@ pub const SCALE_REFERENCES: &[ScaleReference] = &[
     ScaleReference {
         key: "door_clearance",
         meters: 2.0,
-        source: "world.rs stamp_hut door cells f..=f+1",
+        source: "world/settlement.rs doorway 1..=2",
     },
     ScaleReference {
         key: "hut_wall_height",
-        meters: 3.0,
-        source: "world.rs stamp_hut walls f..=f+2",
+        meters: 4.0,
+        source: "world/settlement.rs cottage eaves",
     },
     ScaleReference {
         key: "ship_parked_envelope_y",

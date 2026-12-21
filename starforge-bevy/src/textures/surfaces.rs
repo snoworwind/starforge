@@ -199,6 +199,22 @@ fn ground_cover(key: &str, tile: &mut Tile, rng: &mut Rng) {
         _ => ([0x35643a, 0x43793d, 0x548845, 0x679b4a, 0x90b95e], SOIL),
     };
     let snow = kind == "snow";
+    // A cross-section of the snowpack shows compressed blue-grey firn.
+    // Exposing brown dirt on each step striped an entire alpine face.
+    if snow && face == "side" {
+        clumps(
+            tile,
+            rng,
+            [0x9eb4ce, 0xafc4db, 0xc6d6e8, 0xd6e3ef, 0xe4ecf5],
+        );
+        for (x, bend) in DRIFT.into_iter().enumerate() {
+            for y in 0..=2 + bend {
+                dot(tile, x, y, cover[2]);
+            }
+            dot(tile, x, 10 + bend, 0xb4c7db);
+        }
+        return;
+    }
     clumps(tile, rng, cover);
     if face == "side" {
         let mut soil = [[0; 4]; TS * TS];
@@ -206,13 +222,13 @@ fn ground_cover(key: &str, tile: &mut Tile, rng: &mut Rng) {
         for (x, bend) in DRIFT.into_iter().enumerate() {
             // Scalloped cap, thin root mat, occasional longer roots. Only
             // the side gets the section cut, never a frame on the top face.
-            let base = 3 + bend + usize::from(!snow && rng.range(4) == 0);
+            let base = 3 + bend + usize::from(rng.range(4) == 0);
             for y in base..TS {
                 tile[y * TS + x] = soil[y * TS + x];
             }
-            dot(tile, x, base - 1, cover[if snow { 1 } else { 0 }]);
+            dot(tile, x, base - 1, cover[0]);
             dot(tile, x, base, earth[0]);
-            if !snow && rng.range(4) == 0 {
+            if rng.range(4) == 0 {
                 dot(tile, x, base, cover[1]);
                 dot(tile, x, base + 1, earth[4]);
                 dot(tile, x + 1, 1, cover[3]);

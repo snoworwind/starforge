@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the seven original Starforge rigs. Python 3.10+, standard library only.
+"""Build the original Starforge rigs. Python 3.10+, standard library only.
 
 Coordinates are in metres. +Z points along travel, +Y is up. Bone pivots
 and geometry are specified in rest-space. Rigid skinning keeps every facet
@@ -86,6 +86,8 @@ def gesture(name, path, value, t, clip, kind):
     if not idle:
         look = sniff = twitch = 0
     if path == 'rotation':
+        if name == 'Jaw':
+            return tilt(.58*hit+.17*sniff+.09*recoil)
         if name == 'Crown':
             return tilt(.51*sniff-.29*recoil+.26*hit, .73*look+.09*sin(tau*t), .18*twitch-.1*recoil)
         if name == 'Spine':
@@ -967,12 +969,133 @@ def sentinel():
     return r
 
 
+
+def frontier(kind):
+    """Articulated fauna of the three habitable worlds, dimensions in metres."""
+    coat, dark, pale, signal, pace = {
+        'aurora': ('558c80','203f50','ffdfae','7fffe0',.81),
+        'embercat': ('cb6542','402e44','ffdaa5','ffcf70',.59),
+        'ram': ('697591','283043','ede3db','8cd3ff',.71),
+        'ibis': ('d4f5f5','234064','ffe1aa','ff836d',.95),
+        'skiff': ('276287','142a52','86daef','69ffff',.87),
+        'halite': ('aa85b3','443467','fff1d1','ffb063',.68),
+    }[kind]
+    bird, ray, bug = kind == 'ibis', kind == 'skiff', kind == 'halite'
+    cat, buck, ram = kind == 'embercat', kind == 'aurora', kind == 'ram'
+    r = Rig(kind, signal, pace, .17 if bug else .035)
+    f = r.facet
+    y = 1.14 if bird or buck else .63 if bug or cat else .94
+    width = .55 if bug or ray else .42 if ram else .31
+    spine = r.bone('Mantle' if ray else 'Spine', (0,y,0))
+    r.swing(spine,(1,0,.2),.03,.08)
+    r.track(spine,'translation',lambda a,w:(0,(.09 if ray else .024)*sin(a*(2 if w else 3)),0))
+    r.loft(spine,[(0,y+.06,-.72,.09,.1,dark),(0,y,-.46,width*.89,.25,coat),
+                  (0,y,0,width,.19 if ray else .32,coat),(0,y+.05,.4,width*.82,.29,coat),
+                  (0,y+.08,.56,.16,.15,pale)],n=12,underside=pale)
+    lift = .69 if bird else .45 if buck else .13 if ray or bug else .24
+    neck = r.bone('Neck',(0,y+.12,.32),spine)
+    r.swing(neck,(1,0,0),.047,-.12)
+    h = y+lift
+    f(neck,coat,(0,y+.05,.32),(0,h,.65),.3 if bird else .42,taper=.44 if bird else .82)
+    head = r.bone('Crown',(0,h,.61),neck)
+    r.swing(head,(1,.3,0),.04,.08)
+    r.loft(head,[(0,h,.51,.14,.13,dark),(0,h+.05,.67,.26,.225,coat),
+                 (0,h+.02,.86,.226,.16,pale),(0,h-.05,.99,.116,.09,dark)],underside=pale)
+    eyes = r.eyes((0,h+.078,.943),head)
+    jaw = r.bone('Jaw',(0,h-.06,.8),head)
+    r.swing(jaw,(1,0,0),.04,.075)
+    f(head,dark,(0,h,.91),(0,h-.065,1.48 if bird else 1.05),.204,.11,.13 if bird else .74)
+    f(jaw,signal if bird else pale,(0,h-.11,.8),(0,h-.12,1.44 if bird else 1.01),.167,.066,.2 if bird else .8)
+    for s in SIDES:
+        # Keep the orbital rim clear of the tapered cheek even at blink extremes.
+        r.eye(eyes,(s*.147,h+.078,.943),s,.157,signal)
+        f(head,dark,(s*.055,h+.139,.915),(s*.224,h+.167,.823),.053,.056,.61)
+        f(head,coat,(s*.18,h-.009,.87),(s*.28,h-.055,.685),.085,.13,.35)
+        if cat:
+            for j in range(3):
+                f(head,pale,(s*.096,h-.032-j*.022,.98),(s*(.32-.014*j),h-.06*j,.915),.015,taper=.16,bevel=0)
+        ear = r.bone(f'Frond{s}',(s*.152,h+.179,.64),head)
+        r.swing(ear,(1,0,s*.5),.12,.21)
+        tip = (s*(.26 if cat else .38),h+(.42 if cat else .27),.4 if bird or ray else .57)
+        f(ear,dark,(s*.13,h+.14,.68),tip,.172,.122,.19)
+        f(ear,signal,(s*.15,h+.16,.727),add(tip,(0,0,.023)),.081,.037,.2,material=1)
+        if buck or ram:
+            # Branched antlers or a segmented horn coiling around each cheek.
+            a = (s*.13,h+.21,.72)
+            for i in range(5):
+                t = (i+1)*1.04
+                b = (s*(.24+.052*i), h+.34+.098*i,.69-.099*i) if buck else (
+                    s*(.26+.044*i), h+.09+.27*cos(t), .61-.27*sin(t))
+                f(head,pale if i%2 else dark,a,b,.1 if buck else .204-.023*i,taper=.78)
+                if buck and i in (1,3):
+                    f(head,signal,b,add(b,(.046*s,.18,.119)),.063,taper=.07,material=1)
+                a=b
+        for i in range(4):
+            r.inlay(spine,signal if i==0 else dark,(s*width*(.93-.035*abs(i-2)),y+.11,.29-i*.19),
+                    .093,.13,(s,.4,0),material=int(i==0))
+        if bird or ray:
+            parent = spine
+            for i in range(3):
+                x = (.24+i*(.43 if ray else .24))*s
+                wing = r.bone(f'Ray{s}.{i}',(x,y+.11,-.08*i),parent)
+                r.swing(wing,(0,0,1),s*.11,s*(.45 if ray else .22),-.81*i)
+                end = (x+s*(.45 if ray else .26),y+.11-.023*i,-.08*(i+1))
+                f(wing,coat,(x,y+.11,-.08*i),end,.65-.09*i,.157,.88)
+                for j in range(3):
+                    base = add(end,(-s*.067*j,.026,0))
+                    f(wing,[dark,pale,coat][j],base,add(base,(s*.137,-.09,-.58-.052*j)),.14,.08,.13,bevel=0)
+                parent = wing
+        if bug:
+            arm = r.bone(f'Pincer{s}',(s*.33,y,.26),spine)
+            r.swing(arm,(1,0,0),.05,.24,s)
+            claw = r.bone(f'Mandible{s}',(s*.59,y,.86),arm)
+            r.swing(claw,(0,1,0),.13,.17)
+            f(arm,dark,(s*.33,y,.26),(s*.59,y,.86),.16,.21)
+            for j in SIDES:
+                f(claw if j<0 else arm,coat,(s*.59,y,.79),(s*(.59+j*.117),y+.1,1.09),.196,taper=.43)
+        # Alternating tripods, diagonal quadruped gait, or opposite wading steps.
+        for i,z in enumerate([] if ray else [0] if bird else [-.39,0,.39] if bug else [-.38,.34]):
+            phase = pi*(i+(s>0))
+            x = s*width*.66
+            a = (x,y-.065,z)
+            b = (x*(2.13 if bug else 1.08),y*(1.07 if bug else .53),z+(.128 if z>0 else -.146))
+            c = (x*(2.56 if bug else 1.08),.105,z)
+            hip = r.bone(f'Hip{s}.{i}',a)
+            knee = r.bone(f'Knee{s}.{i}',b,hip)
+            foot = r.bone(f'Paw{s}.{i}',c,knee)
+            stride=.29 if bird else .39
+            r.track(hip,'rotation',lambda a,w,p=phase:tilt(w*stride*sin(a+p)))
+            r.track(knee,'rotation',lambda a,w,p=phase:tilt(w*.48*max(0,cos(a+p))))
+            r.track(foot,'rotation',lambda a,w,p=phase:tilt(-w*(stride*sin(a+p)+.48*max(0,cos(a+p)))))
+            r.track(hip,'translation',lambda a,w,p=phase:(0,w*.102*max(0,cos(a+p)),0))
+            f(hip,coat,a,b,.082 if bird else .233,taper=.6)
+            f(knee,dark,b,c,.068 if bird else .145,taper=.64)
+            f(knee,signal,c,add(c,(0,.044,0)),.111,bevel=0)
+            r.plate(foot,dark,(c[0],.059,z+.04),(.173,.118,.259))
+            for j in SIDES:
+                r.plate(foot,pale,(c[0]+j*.041,.035,z+.172),(.06,.05,.083))
+    if ram or bug:
+        for i in range(5):
+            base=(0,y+.23,.31-i*.18)
+            f(spine,dark if i%2 else coat,base,add(base,(0,.18+.059*(i%3),-.135)),.48,.143,.3)
+    parent, a = spine,(0,y,-.56)
+    for i in range(5 if cat or ray else 3):
+        b=add(a,(0,.072 if cat else -.035,-.218 if cat or ray else -.12))
+        tail=r.bone('Rudder' if not i else f'Tail{i}',a,parent)
+        r.swing(tail,(0,1,.33),.18,.223,-.67*i)
+        f(tail,coat if i%2 else dark,a,b,.142 if not bird else .24,.134,.81)
+        a,parent=b,tail
+    f(parent,signal,a,add(a,(0,.054,-.142)),.185,.14,.08,material=1)
+    return r
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='Test files without overwriting')
     args = parser.parse_args()
     for rig in (grazers(False), grazers(True), arthropods(False), arthropods(True),
-                manta(), blob(), sentinel()):
+                manta(), blob(), sentinel(),
+                *(frontier(k) for k in ('aurora','embercat','ram','ibis','skiff','halite'))):
         assert len({n['name'] for n in rig.nodes}) == len(rig.nodes)
         assert len({(j, path) for j, path, _ in rig.motion}) == len(rig.motion)
         triangles = sum(len(indices)//3 for indices in rig.indices.values())

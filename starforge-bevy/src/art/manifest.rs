@@ -56,7 +56,8 @@ fn asset(category: ArtCategory, path: &str, notes: &str) -> ArtAsset {
 pub fn builtin_manifest() -> Vec<ArtAsset> {
     let mut out = Vec::new();
     for kind in [
-        "strider", "hopper", "crab", "beetle", "manta", "blob", "sentinel",
+        "aurora", "embercat", "ram", "ibis", "skiff", "halite", "strider", "hopper", "crab",
+        "beetle", "manta", "blob", "sentinel",
     ] {
         let (path, _, _) = crate::creatures::creature_model(kind);
         out.push(asset(
@@ -82,6 +83,11 @@ pub fn builtin_manifest() -> Vec<ArtAsset> {
             "shader.planet_curvature_prepass",
             "shaders/planet_curvature_prepass.wgsl",
             "prepass counterpart",
+        ),
+        (
+            "shader.water_reflection",
+            "shaders/water_reflection.wgsl",
+            "shared voxel and curved ocean shading",
         ),
         (
             "shader.cloud_shell",
@@ -338,7 +344,10 @@ mod tests {
 
     #[test]
     fn code_referenced_models_are_catalogued() {
-        for kind in ["strider", "hopper", "crab", "beetle", "manta", "blob"] {
+        for kind in [
+            "aurora", "embercat", "ram", "ibis", "skiff", "halite", "strider", "hopper", "crab",
+            "beetle", "manta", "blob",
+        ] {
             let (path, _, _) = crate::creatures::creature_model(kind);
             assert!(
                 manifest_by_path(path).is_some(),
@@ -359,7 +368,7 @@ mod tests {
                 .iter()
                 .filter(|a| a.category == ArtCategory::Creature)
                 .count(),
-            7
+            13
         );
         assert_eq!(
             assets

@@ -46,14 +46,13 @@ fn column(world: &World, pos: IVec2, revision: Option<u64>) -> Sample {
     } else {
         // Distant land is estimated without generating chunks. Sea level and
         // lava must agree with WorldGen::gen_chunk_data at the streaming edge.
-        let h = world.g.height_at(pos.x as f32, pos.y as f32);
+        let (h, sub) = world.g.column(pos.x as f32, pos.y as f32);
         let sea = world.g.sea();
         if h < sea && (!biome.dry || biome.lava) {
             (sea, if biome.lava { "lava" } else { "water" })
-        } else if biome.key == "lush" && h > sea + 27 {
-            (h, "snow")
         } else {
-            (h, biome.grass)
+            let block = world.g.surface_block(h, sub.map(|s| s.0));
+            (h, crate::data::block_by_id(block).key)
         }
     };
     Sample {
@@ -195,6 +194,23 @@ impl Survey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unloaded_uplands_match_the_generated_surface() {
+        let world = World::new(11, "lush", 3);
+        let mut checked = 0;
+        for x in (300..640).step_by(13) {
+            let pos = IVec2::new(x, 125);
+            let (h, region) = world.g.origin(x as f32, 125.);
+            if h > world.g.sea() + 27 && region != crate::world::ecology::Region::Alpine {
+                let sample = column(&world, pos, None);
+                let key = world.g.sub_at(x as f32, 125.).unwrap().0;
+                assert_eq!(sample.color, crate::minimap::surface_color(key, h));
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    }
 
     #[test]
     fn terrain_moves_one_strip_and_tracks_voxel_edits() {

@@ -1,0 +1,195 @@
+//! Planet-specific surface processes and a connected underground drainage network.
+use super::*;
+use crate::planet_scale::smoothstep as ramp;
+use ids::*;
+
+impl WorldGen {
+    // One short noise field shared by all local erosion/deposition features.
+    pub(super) fn relief(&self, x: f32, z: f32, h: f32) -> f32 {
+        let key = self.biome.key;
+        let d = h - self.sea() as f32;
+        let a = self
+            .noise
+            .fbm2(x * 0.014 + 61., z * 0.014 - 23., 2, 2.07, 0.46);
+        let ridge = (1. - a.abs() * 4.).max(0.);
+        let shore = ramp(-6., 4., d);
+        let offset = match key {
+            // Transverse dunes with a short, steep slip face.
+            "desert" => {
+                let t = (x * 0.021 + z * 0.007 + a * 0.32).rem_euclid(1.);
+                9. * (t / 0.77).min((1. - t) / 0.23) - 3.
+            }
+            // Outwash channels and valley glaciers.
+            "frozen" => -ridge.powi(3) * 14. * shore + 2.3 * (z * 0.13 + x * 0.04 + a * 3.).sin(),
+            // A sinuous chain of low vents feeds the lava sea.
+            "volcanic" => -ridge.powi(2) * (d + 3.).clamp(0., 24.) + a.max(0.) * 9.,
+            "alien" => self.hex_dome(x + a * 12., z - a * 9., 23.) * ramp(-0.1, 0.32, a) + 6. * a,
+            // Reef lip, shallow lagoon and submerged outer shelf.
+            "ocean" => {
+                (1. - ((d + 3.4) / 2.7).abs()).max(0.) * (1.4 + 0.75 * a)
+                    - 2.7 * (1. - ((d + 10.) / 4.).abs()).max(0.)
+            }
+            "crystal" => 24. * ramp(0.23, 0.51, a) + 7. * ridge.powi(4) - 4.,
+            "fungal" => 6. * a + 11. * ramp(0.14, 0.28, a) - 6. * ridge,
+            "ashen" => self.crater_field(x, z, 73, 0.61, 0.09, 0.24, 4., 7.) + a * 4.,
+            "amber" => 5. * ((d + 8. * a) / 5.).floor() - d + 4. * ridge,
+            // Parallel iron seams with weathered flanks.
+            "ferrous" => (x * 0.127 - z * 0.054 + 2.4 * a).cos().max(0.).powi(3) * 10. + a * 6.,
+            "murk" => -5. * ridge + 5. * ramp(0.13, 0.36, a),
+            "salt" => (1. - ramp(1., 7., d.abs())) * (-0.68 * d + 1.75 * ridge) + a * 2.,
+            "obsidian" => 14. * ridge.powi(3) - 11. * ramp(0.15, 0.32, a),
+            "redmoss" => -ridge.powi(2) * (d + 2.).clamp(0., 19.) + 3. * a,
+            "hive" => self.hex_dome(x + 21., z - 9., 12.) * 0.41 - 4. * ridge,
+            _ => 0.,
+        };
+        // Expose a small landing shelf even in continuous brine and lava.
+        // Keep it submerged beyond the touchdown zone and leave high ground alone.
+        let rise = h + offset;
+        if key == "ocean" {
+            return rise;
+        }
+        let r2 = (x - 96.).powi(2) + (z - 96.).powi(2);
+        if r2 < 64. * 64. {
+            rise.max(self.sea() as f32 + 5. + a * 2. - r2 * 0.014)
+        } else {
+            rise
+        }
+    }
+
+    /// Shared by both strata and the surface sinkholes. Two warped families
+    /// of galleries meet in tall chambers, with a lower route down the fault.
+    pub(super) fn galleries(&self, x: i32, z: i32, h: i32) -> Gallery {
+        let (x, z) = (x as f32, z as f32);
+        let phase = (self.seed % 997) as f32;
+        let a = self
+            .noise
+            .fbm2(x * 0.016 + 23., z * 0.016 - 17., 2, 2., 0.5);
+        let b = self
+            .noise
+            .fbm2(x * 0.013 - 61., z * 0.013 + 38., 2, 2., 0.5);
+        let u = ((x + phase + 20. * a + 11. * b + 0.17 * z).rem_euclid(91.) - 45.5).abs();
+        let v = ((z - phase + 19. * b - 12. * a - 0.09 * x).rem_euclid(113.) - 56.5).abs();
+        let node = (1. - (u * u + v * v) / 144.).max(0.);
+        let spine = (1. - u / 4.6).max(0.);
+        let cross = (1. - v / 3.8).max(0.);
+        let fault = spine * ramp(0.08, 0.28, b);
+        let middle = 17. + 8. * a + 4. * b;
+        let radius = (spine.max(cross) * 10.).sqrt() + node * 5.;
+        let protected = (x - 119.).powi(2) + (z - 109.).powi(2) < 59. * 59.;
+        let ceiling = if h > self.sea() + 5 && !protected && fault > 0.55 {
+            h
+        } else {
+            h - 4
+        };
+        let roof = (middle + radius + fault * 75.).floor() as i32;
+        Gallery {
+            floor: (middle - radius - 8. * fault).ceil() as i32,
+            roof: if radius > 0. { roof.min(ceiling) } else { -1 },
+            deep: if v < 3. && a < 0.09 && h >= 16 {
+                (8. + b * 4.) as i32
+            } else {
+                -20
+            },
+            opening: roof >= h && ceiling == h,
+        }
+    }
+}
+pub(super) struct Gallery {
+    floor: i32,
+    roof: i32,
+    deep: i32,
+    pub opening: bool,
+}
+impl Gallery {
+    pub(super) fn contains(&self, y: i32) -> bool {
+        (self.floor..=self.roof).contains(&y) || (y - self.deep).abs() <= 2
+    }
+    // Anchored minerals and stalactites, with headroom in the main passage.
+    pub(super) fn decorate(
+        &self,
+        blocks: &mut [u8; CHUNK_CELLS],
+        x: i32,
+        z: i32,
+        planet: &str,
+        mut rng: Rng,
+    ) {
+        let floor = self.floor.max(3);
+        if self.roof - floor < 5 {
+            return;
+        }
+        if blocks[lidx(x, floor - 1, z)] != AIR {
+            let roll = rng.next();
+            if roll < 0.036 {
+                blocks[lidx(x, floor, z)] = match planet {
+                    "frozen" => ICE,
+                    "fungal" | "murk" => GLOW_SHROOM,
+                    "hive" => HIVE,
+                    "amber" => AMBER,
+                    "ferrous" => IRON_ORE,
+                    "volcanic" => OBSIDIAN,
+                    "salt" => SALT,
+                    _ => CRYSTAL,
+                };
+            } else if roll < 0.073 && floor > 4 {
+                blocks[lidx(x, floor - 1, z)] = if floor < 12 { TITANIUM_ORE } else { COPPER_ORE };
+            }
+        }
+        if !self.opening && rng.next() < 0.055 && blocks[lidx(x, self.roof + 1, z)] != AIR {
+            let tooth = match planet {
+                "frozen" => ICE,
+                "volcanic" | "obsidian" => BASALT,
+                "crystal" => CRYSTAL,
+                _ => LIMESTONE,
+            };
+            for i in 0..=rng.range(3) as i32 {
+                blocks[lidx(x, self.roof - i, z)] = tooth;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fissures_reach_open_air_and_bedrock_survives() {
+        let g = WorldGen::new(11, data::biome_by_key("lush"));
+        let mut openings = 0;
+        for z in -200..200 {
+            for x in -200..200 {
+                let h = g.height_at(x as f32, z as f32);
+                let section = g.galleries(x, z, h);
+                if section.opening {
+                    assert!(h > g.sea() + 5);
+                    openings += 1;
+                    if openings <= 5 {
+                        let blocks = g.gen_chunk_data(x.div_euclid(CHUNK), z.div_euclid(CHUNK));
+                        let read = |y| blocks[lidx(x.rem_euclid(CHUNK), y, z.rem_euclid(CHUNK))];
+                        assert_eq!(read(0), BARRIER);
+                        assert_eq!(read(h), AIR);
+                        assert_eq!(read(h - 3), AIR);
+                    }
+                }
+            }
+        }
+        assert!(openings > 20 && openings < 4000, "{openings}");
+    }
+    #[test]
+    fn distinct_planet_profiles_have_safe_landing_terrain() {
+        let mut traces = std::collections::HashSet::new();
+        for b in data::BIOMES {
+            let g = WorldGen::new(11, b);
+            let trace: Vec<_> = (-30..30)
+                .map(|i| g.height_at((i * 13) as f32, (i * 19) as f32))
+                .collect();
+            assert!(trace.iter().all(|&h| (3..=88).contains(&h)));
+            assert!(traces.insert(trace), "{}", b.key);
+            assert!(
+                (-10..=10).any(|x| (-10..=10)
+                    .any(|z| g.height_at(96. + x as f32 * 4., 96. + z as f32 * 4.) > g.sea() + 1)),
+                "{}",
+                b.key
+            );
+        }
+    }
+}

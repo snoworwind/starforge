@@ -104,6 +104,30 @@ impl Noise2 {
         )
     }
 
+    /// Value and analytic first derivatives of n2, sharing four lattice taps.
+    pub fn value_gradient(&self, x: f32, y: f32) -> (f32, f32, f32) {
+        let (ix, iy) = (x.floor() as i32 & 255, y.floor() as i32 & 255);
+        let (x, y) = (x - x.floor(), y - y.floor());
+        let corner = |i: usize, j: usize| {
+            let row = self.perm[ix as usize + i] as usize + iy as usize;
+            let h = self.perm[row + j] as usize;
+            (
+                Self::grad2(h, x - i as f32, y - j as f32),
+                Self::grad2(h, 1., 0.),
+                Self::grad2(h, 0., 1.),
+            )
+        };
+        let (a, b, c, d) = (corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1));
+        let (u, v) = (Self::fade(x), Self::fade(y));
+        let derivative = |t: f32| 30. * t * t * (t - 1.) * (t - 1.);
+        let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let (lo, hi) = (mix(a.0, b.0, u), mix(c.0, d.0, u));
+        let dx = mix(mix(a.1, b.1, u), mix(c.1, d.1, u), v)
+            + derivative(x) * mix(b.0 - a.0, d.0 - c.0, v);
+        let dy = mix(mix(a.2, b.2, u), mix(c.2, d.2, u), v) + derivative(y) * (hi - lo);
+        (mix(lo, hi, v), dx, dy)
+    }
+
     /// Fractal Brownian motion, normalized to roughly [-1, 1].
     pub fn fbm2(&self, x: f32, y: f32, octaves: usize, lacunarity: f32, gain: f32) -> f32 {
         let mut amp = 1.0f32;
@@ -212,6 +236,19 @@ impl bevy::prelude::Plugin for RngPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gradient_tracks_noise_across_lattice_edges() {
+        let noise = Noise2::new(11);
+        let eps = 0.001;
+        for (x, z) in [(2., -4.25), (-0.0001, 1.5), (5.37, 2.73), (-2.9, -3.)] {
+            let (f, dx, dz) = noise.value_gradient(x, z);
+            assert_eq!(f, noise.n2(x, z));
+            let a = (noise.n2(x + eps, z) - noise.n2(x - eps, z)) / (2. * eps);
+            let b = (noise.n2(x, z + eps) - noise.n2(x, z - eps)) / (2. * eps);
+            assert!((dx - a).abs() < 0.002 && (dz - b).abs() < 0.002);
+        }
+    }
 
     /// Golden values generated from the original JavaScript (world.js/textures.js).
     #[test]

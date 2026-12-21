@@ -168,6 +168,10 @@ fn vitals(ui: &mut egui::Ui, p: &Player, ground: bool, runtime: &HudRuntime) {
                         Stroke::new(1.0, accent),
                     );
                 }
+                "satiety" => {
+                    paint.circle_stroke(center, 4.6, Stroke::new(1.2, accent));
+                    paint.circle_filled(center, 2.3, accent);
+                }
                 "o2" => {
                     paint.circle_stroke(center - vec2(1.0, -1.0), 4.0, Stroke::new(1.7, accent));
                     paint.circle_filled(center + vec2(4.0, -4.0), 1.5, accent);
@@ -224,6 +228,12 @@ fn vitals(ui: &mut egui::Ui, p: &Player, ground: bool, runtime: &HudRuntime) {
     stat("shield", "护盾", MINT, true);
     stat("hp", "生命", ALERT, true);
     stat("o2", "氧气", SKY, p.in_liquid);
+    stat(
+        "satiety",
+        "饱食",
+        MINT,
+        !p.creative() && p.stats.satiety < 99.,
+    );
     stat("haz", "防护", AMBER, false);
     if ground && !p.on_ground {
         stat("jet", "喷气", SKY, false);
@@ -307,7 +317,7 @@ fn objectives(ui: &mut egui::Ui, p: &Player, qs: &Quests, research: &Research, c
         ui.colored_label(
             AMBER,
             format!(
-                "村庄委托 · {} {}/{} · Cr {}",
+                "殖民地委托 · {} {}/{} · Cr {}",
                 item_name(&sq.item),
                 p.inv.count_item(&sq.item).min(sq.need),
                 sq.need,
@@ -893,7 +903,12 @@ pub fn hud_system(
             if !compact {
                 ui.horizontal(|ui| {
                     if let Some(w) = world.as_deref().filter(|_| ground) {
-                        ui.colored_label(MINT, w.biome().name);
+                        if w.biome().key == "lush" {
+                            let region = w.g.origin(p.pos.x.floor(), p.pos.z.floor()).1;
+                            ui.colored_label(MINT, format!("起源星 · {}", region.name()));
+                        } else {
+                            ui.colored_label(MINT, w.biome().name);
+                        }
                     } else if let Some(g) = game.as_deref() {
                         ui.colored_label(MINT, &g.galaxy.name);
                     }
@@ -1157,7 +1172,7 @@ mod tests {
         );
         assert_eq!(
             super::super::nearby_prompt(Vec3::ZERO, None, villager),
-            Some("[E] 与村民交谈")
+            Some("[E] 与殖民地联络官交谈")
         );
         assert_eq!(
             super::super::nearby_prompt(Vec3::NEG_Y, ship, villager),

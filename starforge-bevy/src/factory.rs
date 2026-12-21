@@ -1778,7 +1778,7 @@ fn lumberbot_tick(
                 return;
             };
             // 目标已被挖走 → 重新找
-            if world.get(t[0], t[1], t[2]) != ids::LOG {
+            if !crate::data::is_log(world.get(t[0], t[1], t[2])) {
                 let Some(replacement) = find_log_segment(world, t[0], t[2]) else {
                     lb.phase = BotPhase::Scan;
                     return;
@@ -1805,7 +1805,7 @@ fn lumberbot_tick(
                                 let lx = t[0] + ox;
                                 let ly = t[1] + dy;
                                 let lz = t[2] + oz;
-                                if world.get(lx, ly, lz) == ids::LEAVES {
+                                if crate::data::block_by_id(world.get(lx, ly, lz)).fancy {
                                     world_writes.push(([lx, ly, lz], ids::AIR));
                                     if crate::rng::Rng::new(
                                         (lx as u32).wrapping_mul(31) ^ (lz as u32).wrapping_mul(57),
@@ -1915,7 +1915,7 @@ fn find_log_segment_except(
             break;
         }
         let pos = [x, y, z];
-        if Some(pos) != skip && world.get(x, y, z) == ids::LOG {
+        if Some(pos) != skip && crate::data::is_log(world.get(x, y, z)) {
             return Some(pos);
         }
     }

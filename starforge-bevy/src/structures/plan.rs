@@ -242,18 +242,18 @@ impl PlanAabb {
     }
 
     /// Real footprint of a legacy layout. Villages cover every hut plus its
-    /// 5x5 wall ring; ruins cover the full +-10 stamp range.
+    /// 9x9 eaves and central street; ruins cover the full +-10 stamp range.
     pub fn from_legacy(layout: &LegacyLayout) -> Self {
         let mut aabb = match layout {
-            LegacyLayout::Village { x, z, .. } => Self::new(*x, *z, *x, *z),
+            LegacyLayout::Village { x, z, .. } => Self::new(x - 12, z - 4, x + 12, z + 4),
             LegacyLayout::Ruin { x, z, .. } => Self::new(x - 10, z - 10, x + 10, z + 10),
         };
         if let LegacyLayout::Village { huts, .. } = layout {
             for &(hx, hz, _) in huts {
-                aabb.min_x = aabb.min_x.min(hx - 2);
-                aabb.max_x = aabb.max_x.max(hx + 2);
-                aabb.min_z = aabb.min_z.min(hz - 2);
-                aabb.max_z = aabb.max_z.max(hz + 2);
+                aabb.min_x = aabb.min_x.min(hx - 4);
+                aabb.max_x = aabb.max_x.max(hx + 4);
+                aabb.min_z = aabb.min_z.min(hz - 4);
+                aabb.max_z = aabb.max_z.max(hz + 4);
             }
         }
         aabb
@@ -325,7 +325,7 @@ pub const LEGACY_LIMITS: PlanLimits = PlanLimits {
     max_footprint_radius: LEGACY_QUERY_MARGIN,
     max_vertical_extent: 32,
     max_modules: 16,
-    max_voxel_writes: 6_000,
+    max_voxel_writes: 24_000,
     max_recursion_depth: 2,
     max_site_candidates: 70,
 };
@@ -365,11 +365,11 @@ pub fn ruin_module_kind(kind: u32) -> &'static str {
 
 pub fn estimate_voxel_writes(layout: &LegacyLayout) -> u32 {
     match layout {
-        LegacyLayout::Village { huts, .. } => 3 + huts.len() as u32 * 260,
+        LegacyLayout::Village { huts, .. } => 3_000 + huts.len() as u32 * 3_000,
         // Tower footprint is small but up to 13 blocks tall; ring and walled
         // court are broad and low.
-        LegacyLayout::Ruin { kind: 1, .. } => 64,
-        LegacyLayout::Ruin { .. } => 420,
+        LegacyLayout::Ruin { kind: 1, .. } => 640,
+        LegacyLayout::Ruin { .. } => 720,
     }
 }
 
@@ -377,8 +377,15 @@ fn modules_for(layout: &LegacyLayout) -> Vec<PlanModule> {
     match layout {
         LegacyLayout::Village { huts, .. } => huts
             .iter()
-            .map(|&(x, z, h)| PlanModule {
-                kind: "hut",
+            .enumerate()
+            .map(|(index, &(x, z, h))| PlanModule {
+                kind: match index {
+                    0 => "relay_tower",
+                    1 => "fabricator",
+                    2 => "exchange",
+                    4 => "hydroponics",
+                    _ => "habitat",
+                },
                 x,
                 z,
                 h,
@@ -842,7 +849,10 @@ mod tests {
     fn module_and_anchor_lists_describe_the_layout() {
         let village = sample_plan(sample_village());
         assert_eq!(village.modules.len(), 3);
-        assert!(village.modules.iter().all(|module| module.kind == "hut"));
+        assert_eq!(
+            village.modules.iter().map(|m| m.kind).collect::<Vec<_>>(),
+            ["relay_tower", "fabricator", "exchange"]
+        );
         assert_eq!(village.anchors.len(), 1);
         assert_eq!(village.anchors[0].kind, "beacon");
         assert_eq!(village.anchors[0].y, 40 + 3);

@@ -11,7 +11,7 @@ use bevy::light::{
     NotShadowCaster, SunDisk, VolumetricLight, atmosphere::ScatteringMedium, light_consts::lux,
 };
 use bevy::mesh::{Indices, PrimitiveTopology};
-use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::pbr::{ContactShadows, DistanceFog, FogFalloff};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -63,7 +63,7 @@ fn shelter_coverage(world: Option<&World>, position: Vec3) -> f32 {
             };
             let (lx, lz) = (x.rem_euclid(CHUNK), z.rem_euclid(CHUNK));
             for y in first_y..=last_y {
-                let block = block_by_id(chunk.data[crate::world::lidx(lx, y, lz)]);
+                let block = block_by_id(chunk.cell(crate::world::lidx(lx, y, lz)));
                 if block.solid && !block.transparent && !block.liquid {
                     coverage += wx * wz;
                     break;
@@ -95,7 +95,7 @@ fn underground_enclosure(world: Option<&World>, position: Vec3) -> f32 {
             let top = (py + 48).min(WORLD_H - 1);
             for y in (py + 1)..=top {
                 let b = block_by_id(world.get(px + dx, y, pz + dz));
-                if b.solid && !b.transparent && !b.liquid && !matches!(b.key, "log" | "leaves") {
+                if b.solid && !b.transparent && !b.liquid && !crate::data::is_tree(b.id) {
                     rock += 1;
                     if rock >= 4 {
                         break;
@@ -116,7 +116,7 @@ fn underground_enclosure(world: Option<&World>, position: Vec3) -> f32 {
     for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
         for step in 1..=14 {
             let b = block_by_id(world.get(px + dx * step, py, pz + dz * step));
-            if b.solid && !b.transparent && !b.liquid && !matches!(b.key, "log" | "leaves") {
+            if b.solid && !b.transparent && !b.liquid && !crate::data::is_tree(b.id) {
                 blocked_dirs += 1;
                 break;
             }
@@ -172,7 +172,7 @@ impl Default for LightingTuning {
             atmosphere_fill: 1.0,
             ambient_multiplier: 1.0,
             space_atmosphere_fill: 1.0,
-            bloom_intensity: 0.12,
+            bloom_intensity: 0.07,
             bloom_threshold: 1.5,
             bloom_threshold_softness: 0.2,
             bloom_low_frequency_boost: 0.35,
@@ -311,8 +311,8 @@ fn fog_range(altitude: f32, space_scene: bool, overcast: f32) -> (f32, f32) {
         altitude,
     );
     (
-        420.0 * (1.0 - overcast * 0.72) + thin * 1_600.0,
-        9_600.0 * (1.0 - overcast * 0.65) + thin * 6_400.0,
+        96.0 * (1.0 - overcast * 0.72) + thin * 1_600.0,
+        1_760.0 * (1.0 - overcast * 0.65) + thin * 6_400.0,
     )
 }
 
@@ -384,6 +384,7 @@ pub fn daynight_system(
             Option<&mut Bloom>,
             Option<&mut DistanceFog>,
             Option<&mut Exposure>,
+            Option<&mut ContactShadows>,
         ),
         (With<Camera3d>, Without<Player>),
     >,
@@ -402,6 +403,7 @@ pub fn daynight_system(
     }
     let f = day_factor(day.0);
     let cam_y = frame.eye.y;
+    let home = mode.ground_scene() && world.as_deref().is_some_and(|w| w.biome().key == "lush");
     let sf = if mode.space_scene() {
         1.0
     } else {
@@ -427,6 +429,15 @@ pub fn daynight_system(
     let sky_vis = 1.0 - underground;
     let sunlight_boost = tuning.sunlight_boost.max(0.0);
     let power = solar_power(f) * (1.0 - 0.52 * overcast) * sky_vis;
+    // Broad diffuse return from sunlit rock and snow. Exchange a fraction
+    // of the direct key for cool skylight to soften repeated riser shadows.
+    // A continuous elevation envelope avoids probing terrain every frame.
+    let alpine_fill = if home {
+        smoothstep(51., 102., cam_y) * (1. - sf) * 0.15
+    } else {
+        0.
+    };
+    let key_lux = lux::RAW_SUNLIGHT * power * sunlight_boost * 0.64;
     celestial.daylight = f;
     celestial.ground_sun_visible = false;
     for (mut tf, mut light, mut disk, ground_sun) in &mut sun_q {
@@ -451,7 +462,13 @@ pub fn daynight_system(
             // The maximum elevation stays below vertical, so world up gives
             // a stable cascade basis even as the sun passes through +Z.
             tf.look_to(sun_direction, Vec3::Y);
-            light.illuminance = lux::RAW_SUNLIGHT * power * sunlight_boost * sun_scale;
+            // Bias scales with cascade texel size. Reduce self-shadow on
+            // distant steps without altering the other planets or orbital sun.
+            light.shadow_normal_bias = if home { 1.35 + 16. * alpine_fill } else { 0.25 };
+            light.shadow_depth_bias = 0.005 + 1.6 * alpine_fill;
+            // Leave highlight headroom on sand and snow without changing the
+            // orbital light, night exposure or indirect light in the shade.
+            light.illuminance = key_lux * sun_scale * (1. - alpine_fill);
             light.color = lerp_color(
                 Color::srgb(1.0, 0.55, 0.28),
                 Color::srgb(1.0, 0.97, 0.9),
@@ -518,7 +535,21 @@ pub fn daynight_system(
     let target_exposure = outdoor_exposure + (cave_exposure - outdoor_exposure) * underground;
     let mut effective_fill = 0.0;
     let mut has_environment = false;
-    for (fill, bloom, fog, exposure) in &mut cameras {
+    for (fill, bloom, fog, exposure, contacts) in &mut cameras {
+        // A long screen-space trace double-counts cast shadows between
+        // successive steps. Trace less than one voxel on the home planet.
+        if let Some(mut trace) = contacts {
+            let (steps, thickness, length) = if home {
+                (8, 0.045, 0.22)
+            } else {
+                (24, 0.15, 2.5)
+            };
+            if (trace.linear_steps, trace.thickness, trace.length) != (steps, thickness, length) {
+                trace.linear_steps = steps;
+                trace.thickness = thickness;
+                trace.length = length;
+            }
+        }
         if let Some(mut fog) = fog {
             fog.falloff = FogFalloff::Linear { start, end };
             fog.color = lerp_color(fog_color, cave_dark, underground);
@@ -556,7 +587,7 @@ pub fn daynight_system(
     ambient.color = lerp_color(outdoor_amb_color, cave_amb_color, underground);
     // 夜间保留暗部层次，并为阴影中的地形留出可辨识的亮度；
     // 深入封闭地下洞穴时与地表昼夜脱钩，收敛至恒定微弱洞穴底光，避免日光穿墙和昼夜漂移。
-    let outdoor_amb_lux = ambient_reference_lux(f, sf, has_environment);
+    let outdoor_amb_lux = ambient_reference_lux(f, sf, has_environment) + alpine_fill * key_lux;
     let cave_amb_lux = 0.045
         / (Exposure {
             ev100: cave_exposure,
@@ -977,7 +1008,7 @@ mod tests {
         );
         assert!(
             matches!(&app.world().get::<DistanceFog>(camera).unwrap().falloff,
-            FogFalloff::Linear { start, end } if *start == 420.0 && *end == 9_600.0)
+            FogFalloff::Linear { start, end } if *start == 96.0 && *end == 1_760.0)
         );
 
         *app.world_mut().resource_mut::<FlightMode>() = FlightMode::Space;

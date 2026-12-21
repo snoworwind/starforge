@@ -37,6 +37,7 @@ pub const DEFAULT_SCENES: &[&str] = &[
 #[derive(Resource, Default)]
 pub struct VisualQaDriver {
     pub initialized: bool,
+    pub landscape: bool,
     pub queue: Vec<String>,
     pub cursor: usize,
     pub settle_ticks: u32,
@@ -49,6 +50,9 @@ pub struct VisualQaDriver {
 #[derive(SystemParam)]
 pub struct VisualQaWorld<'w, 's> {
     world: ResMut<'w, World>,
+    assets: Res<'w, AssetServer>,
+    graphs: ResMut<'w, Assets<AnimationGraph>>,
+    library: ResMut<'w, crate::creatures::CreatureAnimationLibrary>,
     ui: ResMut<'w, UiState>,
     cam_mode: ResMut<'w, PlayerCameraMode>,
     day: ResMut<'w, DayTime>,
@@ -123,13 +127,39 @@ pub fn visual_1080p_step_system(
     let scene = drv.queue[drv.cursor].clone();
     if drv.settle_ticks == 0 {
         rec.set_phase(format!("scene_{scene}"));
+        drv.landscape = matches!(
+            scene.as_str(),
+            "terrain_overlook"
+                | "ocean_overlook"
+                | "planet_panorama"
+                | "sunlit_coast"
+                | "forest_ridge"
+                | "origin_village"
+                | "massif"
+                | "summit"
+                | "foothill"
+                | "divide"
+                | "karst"
+                | "estuary"
+                | "larches"
+                | "redbeds"
+                | "origin_market"
+                | "fauna"
+                | "littoral"
+                | "rift"
+                | "origin_ranges"
+                | "origin_wetlands"
+        );
         setup_scene(&scene, &mut drv, &mut p, &mut vw, &mut commands);
         drv.settle_ticks = 1;
         return;
     }
 
     // Give 2 rendered frames after scene transition so lighting, chunks, egui & camera settle.
-    let wait_frames = if scene.starts_with("cave_") {
+    let wait_frames = if drv.landscape {
+        // Give the first LOD tiles and the asynchronous weather volume time to arrive.
+        16
+    } else if scene.starts_with("cave_") {
         4
     } else if rec.config.fast {
         2
@@ -291,6 +321,138 @@ fn setup_scene(
     commands: &mut Commands,
 ) {
     match scene {
+        "ocean_overlook" | "terrain_overlook" | "planet_panorama" => {
+            reset_to_ground(drv, p, vw);
+            vw.day.0 = 0.36;
+            p.pos.y = p.pos.y.max(68.0) + 36.0;
+            p.yaw = -2.35;
+            p.pitch = -0.50;
+            if scene == "planet_panorama" {
+                p.pos.y -= 20.0;
+                p.pitch = -0.31;
+            }
+        }
+        "rift" => {
+            reset_to_ground(drv, p, vw);
+            vw.day.0 = 0.44;
+            p.pos = Vec3::new(-80.5, 8., 169.5);
+            p.yaw = std::f32::consts::PI;
+            p.pitch = 0.62;
+        }
+        "fauna" | "littoral" => {
+            reset_to_ground(drv, p, vw);
+            vw.day.0 = 0.39;
+            let x = if scene == "fauna" { 116 } else { 96 };
+            p.pos = Vec3::new(x as f32 + 0.5, 50., 135.3);
+            p.yaw = 0.;
+            p.pitch = -0.128;
+            for dx in -8..=8 {
+                for z in 125..139 {
+                    vw.world.set(
+                        x + dx,
+                        49,
+                        z,
+                        if z == 126 || dx % 4 == 2 {
+                            data::ids::GRATING
+                        } else {
+                            data::ids::HABITAT_FLOOR
+                        },
+                    );
+                }
+            }
+            let kinds = if scene == "fauna" {
+                ["aurora", "embercat", "ram"]
+            } else {
+                ["ibis", "skiff", "halite"]
+            };
+            for (i, kind) in kinds.into_iter().enumerate() {
+                let pos = Vec3::new(x as f32 + 0.5 + (i as f32 - 1.) * 2.85, 50., 130.5);
+                crate::creatures::showcase(
+                    commands,
+                    &vw.assets,
+                    &mut vw.graphs,
+                    &mut vw.library,
+                    kind,
+                    pos,
+                );
+            }
+        }
+        "cargo" => {
+            reset_to_ground(drv, p, vw);
+            p.stats.satiety = 63.;
+            for k in [
+                "greens",
+                "venison",
+                "poultry",
+                "reef_flesh",
+                "gel",
+                "plume",
+                "horn_fiber",
+                "volt_sac",
+                "salt_gland",
+                "roast",
+                "smoked",
+                "chowder",
+                "jelly",
+                "broth",
+                "banquet",
+                "habitat_floor_b",
+                "reinforced_glass_b",
+                "white_panel_b",
+                "circuit",
+            ] {
+                p.inv.add_item(k, 3);
+            }
+            vw.ui.panel = Panel::Inventory;
+        }
+        "massif" | "summit" | "foothill" | "divide" | "karst" | "estuary" | "larches"
+        | "redbeds" => {
+            reset_to_ground(drv, p, vw);
+            vw.day.0 = 0.37;
+            let (eye, target) = match scene {
+                "summit" => (Vec3::new(-733., 215., 491.), Vec3::new(-880., 148., 346.)),
+                "foothill" => (Vec3::new(-817., 86., 573.), Vec3::new(-884., 112., 362.)),
+                "divide" => (Vec3::new(542., 143., 231.), Vec3::new(460., 96., 93.)),
+                "massif" => (Vec3::new(779., 153., 361.), Vec3::new(709., 132., 222.)),
+                "karst" => (Vec3::new(-108., 96., 387.), Vec3::new(-52., 55., 325.)),
+                "estuary" => (Vec3::new(-109., 73., 16.), Vec3::new(-122., 37., -64.)),
+                "larches" => (Vec3::new(-13., 49., -286.), Vec3::new(9., 44., -303.)),
+                _ => (Vec3::new(235., 92., 1220.), Vec3::new(169., 56., 1300.)),
+            };
+            let d = target - eye;
+            p.pos = eye;
+            p.yaw = (-d.x).atan2(-d.z);
+            p.pitch = d.normalize().y.asin();
+        }
+        "origin_village" | "origin_market" | "origin_ranges" | "origin_wetlands" => {
+            reset_to_ground(drv, p, vw);
+            vw.day.0 = 0.39;
+            let (eye, yaw, pitch) = match scene {
+                "origin_village" => (Vec3::new(116., 62., 101.), -2.16, -0.46),
+                "origin_market" => (Vec3::new(160., 65., 152.), 0.46, -0.49),
+                "origin_ranges" => (Vec3::new(130., 97., 104.), -0.86, -0.35),
+                _ => (Vec3::new(6., 61., 139.), 0.53, -0.36),
+            };
+            p.pos = eye;
+            p.yaw = yaw;
+            p.pitch = pitch;
+        }
+        "sunlit_coast" | "forest_ridge" => {
+            reset_to_ground(drv, p, vw);
+            vw.day.0 = 0.36;
+            if scene == "sunlit_coast" {
+                // Look towards the sun from just off the beach to expose
+                // glint aliasing and reflected clouds across the mesh seam.
+                p.pos += Vec3::new(76.0, 0.0, 83.0);
+                p.pos.y = 126.0;
+                p.yaw = -0.88;
+                p.pitch = -0.59;
+            } else {
+                p.pos.y += 24.0;
+                p.yaw = -1.67;
+                p.pitch = -0.14;
+            }
+        }
         "lush_day_1p" | "frozen_biome" | "volcanic_biome" | "desert_biome" => {
             reset_to_ground(drv, p, vw);
             vw.day.0 = 0.36;

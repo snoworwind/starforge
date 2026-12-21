@@ -34,6 +34,12 @@ pub fn rests_at(night: f32, distance: f32) -> bool {
 /// Vocal pitch per species: gives each animal a recognizable voice.
 pub fn species_voice(kind: &str) -> (f32, f32) {
     match kind {
+        "ibis" => (1.51, 1.79),
+        "embercat" => (0.55, 0.77),
+        "aurora" => (1.08, 1.22),
+        "ram" => (0.63, 0.8),
+        "halite" => (1.03, 1.12),
+        "skiff" => (0.84, 0.98),
         "strider" => (0.72, 0.9),
         "hopper" => (1.25, 1.5),
         "crab" => (0.83, 1.04),
@@ -107,11 +113,18 @@ pub fn wildlife_system(
             continue;
         }
         let is_sentinel = creature.kind == "sentinel";
-        let aggressive_species = matches!(creature.kind, "crab" | "beetle" | "hopper");
+        let aggressive_species = matches!(
+            creature.kind,
+            "crab" | "beetle" | "hopper" | "skiff" | "halite" | "embercat" | "ram"
+        );
         let threatened = creature.aggro_t > 0.0 && creature.hp < 3.0;
 
         // ---------- Startle ----------
-        if !is_sentinel && distance < STARTLE_RADIUS && player.vel.length_squared() > 5.5 * 5.5 {
+        if !is_sentinel
+            && creature.aggro_t <= 0.
+            && distance < STARTLE_RADIUS
+            && player.vel.length_squared() > 5.5 * 5.5
+        {
             creature.walking = true;
             let away = transform.translation - player.pos;
             if let Some(dir) = away.try_normalize() {
@@ -166,7 +179,11 @@ pub fn wildlife_system(
 
         // ---------- Footstep dust ----------
         let horizontal_speed = Vec2::new(creature.vel.x, creature.vel.z).length();
-        if creature.grounded && creature.walking && horizontal_speed > 0.25 {
+        if creature.grounded
+            && creature.walking
+            && horizontal_speed > 0.25
+            && !matches!(creature.kind, "skiff" | "manta")
+        {
             // anim_t is distance travelled. Faster creatures leave more
             // frequent tracks, with a longer pace for the tall strider.
             let stride = match creature.kind {

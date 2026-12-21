@@ -538,6 +538,7 @@ fn spawn_scene(
             o2: finite_clamp(cd.stats[2], 100.0, 0.0, max_o2),
             haz: finite_clamp(cd.stats[3], 100.0, 0.0, 100.0),
             jet: finite_clamp(cd.stats[4], 100.0, 0.0, 100.0),
+            satiety: finite_clamp(cd.stats[6], 100., 0., 100.),
             laser: finite_clamp(cd.stats[5], 100.0, 0.0, 100.0),
         };
         p.inv = crate::inventory::Inventory::from_slots(cd.inv.clone());
@@ -557,6 +558,7 @@ fn spawn_scene(
         p.inv.add_item("carbon", 20);
         p.inv.add_item("oxygen", 5);
         p.inv.add_item("sodium", 5);
+        p.inv.add_item("ration", 3);
         game = SpaceGame::new(load_galaxy(&world_data));
         game.garage = Vec::new();
     }

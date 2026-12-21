@@ -1,14 +1,11 @@
 // Depth-aware volumetric clouds constrained to a true spherical shell.
-#import bevy_pbr::{
-    mesh_bindings::mesh,
-    mesh_functions,
+import bevy_pbr::render::{
     mesh_view_bindings::view,
-    forward_io::{Vertex, VertexOutput, FragmentOutput},
-    view_transformations::{position_world_to_clip, position_ndc_to_world},
-}
-#ifdef DEPTH_PREPASS
-#import bevy_pbr::mesh_view_bindings::depth_prepass_texture
-#endif
+    forward_io::{VertexOutput, FragmentOutput},
+    view_transformations::position_ndc_to_world,
+};
+@if(DEPTH_PREPASS)
+import bevy_pbr::render::mesh_view_bindings::depth_prepass_texture;
 
 struct CloudShellUniform {
     center_radius: vec4<f32>,
@@ -22,28 +19,15 @@ struct CloudShellUniform {
     debug: vec4<f32>,
 };
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(0)
+@group(constants::MATERIAL_BIND_GROUP) @binding(0)
 var<uniform> params: CloudShellUniform;
-@group(#{MATERIAL_BIND_GROUP}) @binding(1)
+@group(constants::MATERIAL_BIND_GROUP) @binding(1)
 var density_texture: texture_3d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(2)
+@group(constants::MATERIAL_BIND_GROUP) @binding(2)
 var density_sampler: sampler;
 
 const INV_FOUR_PI: f32 = 0.07957747155;
 const MAX_STEPS: u32 = 64u;
-
-@vertex
-fn vertex(vertex_in: Vertex) -> VertexOutput {
-    var out: VertexOutput;
-    let world_from_local = mesh_functions::get_world_from_local(vertex_in.instance_index);
-    out.world_position = mesh_functions::mesh_position_local_to_world(
-        world_from_local,
-        vec4<f32>(vertex_in.position, 1.0)
-    );
-    out.position = position_world_to_clip(out.world_position.xyz);
-    out.world_normal = normalize(out.world_position.xyz - params.center_radius.xyz);
-    return out;
-}
 
 fn ray_sphere(origin: vec3<f32>, direction: vec3<f32>, radius: f32) -> vec2<f32> {
     let local_origin = origin - params.center_radius.xyz;
@@ -141,14 +125,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let debug_mode = u32(params.debug.x);
     // With sampled depth, always use the exit face. The entry face can slip
     // behind the near clip plane as we cross an inscribed proxy facet.
-#ifdef DEPTH_PREPASS
+    @if(DEPTH_PREPASS)
     let kept_face = !is_front;
-#else
-    // With hardware depth only, use the nearer face for outside views.
-    let camera_radius = length(view.world_position - params.center_radius.xyz);
-    let camera_inside_outer = camera_radius < params.shell.y + 16.0;
-    let kept_face = (camera_inside_outer && !is_front) || (!camera_inside_outer && is_front);
-#endif
+    @else
+    let kept_face = select(is_front, !is_front, length(view.world_position - params.center_radius.xyz) < params.shell.y + 16.0);
     // E01 mode 8: visualize the face filter itself (green = kept, red = culled)
     // before any early return, so the culling rule can be verified on screen.
     if (debug_mode == 8u) {
@@ -171,19 +151,19 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let ray_direction = normalize(far_world - ray_origin);
     var scene_depth = 0.0;
     var scene_limit = 1e20;
-#ifdef DEPTH_PREPASS
-    scene_depth = textureLoad(depth_prepass_texture, vec2<i32>(in.position.xy), 0);
-    if scene_depth > 0.0 {
-        let scene_world = position_ndc_to_world(vec3<f32>(ndc, scene_depth));
-        scene_limit = distance(scene_world, ray_origin);
-        // Most ground pixels terminate well below cloud base. Reject before
-        // sphere intersections and the noise hash, retaining diagnostic views.
-        if debug_mode == 0u && length(ray_origin - params.center_radius.xyz) + scene_limit <= params.shell.x {
-            out.color = vec4<f32>(0.0);
-            return out;
+    @if(DEPTH_PREPASS) {
+        scene_depth = textureLoad(depth_prepass_texture, vec2<i32>(in.position.xy), 0);
+        if scene_depth > 0.0 {
+            let scene_world = position_ndc_to_world(vec3<f32>(ndc, scene_depth));
+            scene_limit = distance(scene_world, ray_origin);
+            // Most ground pixels terminate well below cloud base. Reject before
+            // sphere intersections and the noise hash, retaining diagnostic views.
+            if debug_mode == 0u && length(ray_origin - params.center_radius.xyz) + scene_limit <= params.shell.x {
+                out.color = vec4<f32>(0.0);
+                return out;
+            }
         }
     }
-#endif
     let interval = shell_intervals(ray_origin, ray_direction, scene_limit);
     let near_length = interval.y - interval.x;
     let far_length = interval.w - interval.z;
@@ -211,7 +191,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Both banks share one budget. Skip the empty gap exactly rather than
     // spending samples in clear air or doubling the cost of grazing rays.
     let step_length = (near_length + far_length) / f32(steps);
-    // PCG3D hash absorbed from Horizon (`horizon-client-render/src/hdr.wgsl`) to eliminate banding
+    // PCG3D hash absorbed from Horizon (`horizon-client-render/src/hdr.wesl`) to eliminate banding
     var h = vec3<u32>(u32(in.position.x), u32(in.position.y), u32(params.quality.z));
     h = h * 1664525u + vec3<u32>(1013904223u);
     h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;

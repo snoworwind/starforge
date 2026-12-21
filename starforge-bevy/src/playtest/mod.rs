@@ -747,7 +747,7 @@ fn invariant_watchdog_system(
             ),
         );
     }
-    // Bevy 0.19 len() reports allocated indices. Its geometric growth
+    // `Entities::len()` reports allocated indices. Its geometric growth
     // triggered false leak alerts during normal chunk streaming.
     let ent_count = entities.count_spawned();
     rec.peak_entities = rec.peak_entities.max(ent_count);

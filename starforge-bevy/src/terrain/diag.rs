@@ -202,7 +202,7 @@ pub fn coverage_bands(view_dist: i32) -> Vec<CoverageBand> {
             owner: "curvature",
             min_meters: PLANET_SCALE.curvature_flat_radius,
             max_meters: PLANET_SCALE.curvature_full_radius,
-            source: "planet_scale::update_visual_frame + planet_curvature.wgsl",
+            source: "planet_scale::update_visual_frame + geometry.wesl",
             surface_only: false,
         },
     ]

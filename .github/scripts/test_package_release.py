@@ -18,7 +18,7 @@ class PackageReleaseTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         self.files = {
             "assets/models/creatures/test.gltf": b"model",
-            "assets/shaders/test.wgsl": b"shader",
+            "assets/shaders/test.wesl": b"shader",
             "assets/licenses/test.txt": b"asset license",
             "assets/fonts/test.ttf": b"font",
             "assets/audio/test.wav": b"audio",

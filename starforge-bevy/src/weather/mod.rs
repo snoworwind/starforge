@@ -131,12 +131,8 @@ pub struct CloudShellMaterial {
 }
 
 impl Material for CloudShellMaterial {
-    fn vertex_shader() -> ShaderRef {
-        "shaders/cloud_shell.wgsl".into()
-    }
-
     fn fragment_shader() -> ShaderRef {
-        "shaders/cloud_shell.wgsl".into()
+        "shaders/cloud_shell.wesl".into()
     }
 
     fn alpha_mode(&self) -> AlphaMode {
@@ -164,6 +160,7 @@ impl Material for CloudShellMaterial {
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
         descriptor.primitive.cull_mode = None;
+        descriptor.vertex.shader_defs.push("CLOUD_SHELL".into());
         // Opaque geometry can be *inside* the volume. Compare against the
         // prepass along the ray instead of rejecting the distant proxy sphere.
         // Without depth prepass retain the conservative hardware depth test.

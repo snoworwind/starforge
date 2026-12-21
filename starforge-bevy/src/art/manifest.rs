@@ -74,29 +74,20 @@ pub fn builtin_manifest() -> Vec<ArtAsset> {
         ));
     }
     for (key, path, note) in [
-        (
-            "shader.planet_curvature",
-            "shaders/planet_curvature.wgsl",
-            "shared main-pass curvature",
-        ),
-        (
-            "shader.planet_curvature_prepass",
-            "shaders/planet_curvature_prepass.wgsl",
-            "prepass counterpart",
-        ),
+        ("shader.mesh", "shaders/geometry.wesl", "3D mesh stage"),
         (
             "shader.water_reflection",
-            "shaders/water_reflection.wgsl",
+            "shaders/water_reflection.wesl",
             "shared voxel and curved ocean shading",
         ),
         (
             "shader.cloud_shell",
-            "shaders/cloud_shell.wgsl",
+            "shaders/cloud_shell.wesl",
             "volumetric cloud shell",
         ),
         (
             "shader.exposure_probe",
-            "shaders/visual/exposure_probe.wgsl",
+            "shaders/visual/exposure_probe.wesl",
             "D01 exposure/clipping fullscreen probe",
         ),
     ] {
@@ -159,9 +150,11 @@ fn exact_case_file(root: &Path, relative: &str) -> bool {
 
 fn runtime_source_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    [".glb", ".gltf", ".wgsl", ".wav", ".ogg", ".mp3", ".flac"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    [
+        ".glb", ".gltf", ".wgsl", ".wesl", ".wav", ".ogg", ".mp3", ".flac",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
 fn collect_unreferenced(

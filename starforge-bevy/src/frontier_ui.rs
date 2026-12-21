@@ -826,7 +826,7 @@ mod tests {
         let frame = |f: &Frontier, events| {
             let mut action = None;
             let circuit = station.circuit(f.relays.first().copied().unwrap_or_default());
-            let _ = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 RawInput {
                     events,
                     ..Default::default()
@@ -835,6 +835,8 @@ mod tests {
                     relay_board(ui, 0, &circuit, 300.0, &mut action);
                 },
             );
+            // This input-only test has no renderer to consume texture updates.
+            output.textures_delta.clear();
             action
         };
         // First pass registers hit rectangles. Three 100-point tiles per row.

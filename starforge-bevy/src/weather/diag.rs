@@ -1,7 +1,7 @@
 //! E01 cloud-shell diagnostics: the ray/sphere boundary model, the settings
 //! truth check and the runtime debug-view switch.
 //!
-//! The shipping volume shader (`assets/shaders/cloud_shell.wgsl`) divides one
+//! The shipping volume shader (`assets/shaders/cloud_shell.wesl`) divides one
 //! step budget across both visible banks. Separate analytic shell intervals
 //! from planet/depth clipping so both can be asserted independently on CPU.
 //!
@@ -183,7 +183,7 @@ impl Default for ShellIntervals {
 }
 
 /// Ray/sphere roots in `center`-local space. Mirrors `ray_sphere` in
-/// `cloud_shell.wgsl`; `None` when the ray misses or is tangent in a way that
+/// `cloud_shell.wesl`; `None` when the ray misses or is tangent in a way that
 /// would produce NaN downstream.
 pub fn ray_sphere(origin_local: Vec3, direction: Vec3, radius: f32) -> Option<(f32, f32)> {
     let b = origin_local.dot(direction);

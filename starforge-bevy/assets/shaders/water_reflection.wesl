@@ -1,10 +1,10 @@
 // Shared by exact voxel water and the curved ocean.
-#import bevy_pbr::{
+import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
     mesh_view_bindings::view,
     forward_io::{VertexOutput, FragmentOutput},
-}
+};
 
 struct WaterReflectionUniform {
     // xyz = normalized sun direction, w = elapsed time in seconds
@@ -19,12 +19,12 @@ struct WaterReflectionUniform {
     surface: vec4<f32>, // exact radius, cloud base, thickness, reserved
 };
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(101)
+@group(constants::MATERIAL_BIND_GROUP) @binding(101)
 var<uniform> water_params: WaterReflectionUniform;
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(102)
+@group(constants::MATERIAL_BIND_GROUP) @binding(102)
 var cloud_density: texture_3d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(103)
+@group(constants::MATERIAL_BIND_GROUP) @binding(103)
 var cloud_sampler: sampler;
 
 fn hash21(p: vec2<f32>) -> f32 {
@@ -82,13 +82,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Vertex alpha stores column depth, not opacity. Restore the material's
     // alpha before Bevy samples the atlas (also used by volcanic lava).
     var surface = in;
-#ifdef VERTEX_UVS_A
+    @if(VERTEX_UVS_A)
     surface.color.a = 0.72;
-#else
+    @else
     surface.color.a = 1.0;
-#endif
     var pbr_input = pbr_input_from_standard_material(surface, is_front);
-    pbr_input.material.base_color = alpha_discard(pbr_input.material, pbr_input.material.base_color);
+    pbr_input.material.base_color = alpha_discard(
+        pbr_input.material.flags, pbr_input.material.alpha_cutoff, pbr_input.material.base_color
+    );
     var out: FragmentOutput;
     let world_pos = in.world_position.xyz;
     let pixel = fwidth(world_pos.xz);
@@ -107,12 +108,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let geom_n = normalize(in.world_normal);
     let slope = wave_slope(world_pos.xz, time, footprint);
     var wave = vec3<f32>(slope.x, 0.0, slope.y);
-#ifdef VERTEX_UVS_A
     // Fade the atlas and bottom transmission before the square LOD cutout.
+    @if(VERTEX_UVS_A)
     let edge = max(8.0, water_params.surface.x - 8.0);
+    @if(VERTEX_UVS_A)
     let detail = 1.0 - smoothstep(edge * 0.35, edge, length(to_eye));
+    @if(VERTEX_UVS_A)
     wave += (pbr_input.N - geom_n) * select(0.0, 0.25 * detail, is_front);
-#endif
     let N = normalize(geom_n + wave * smoothstep(0.4, 0.9, geom_n.y));
     let ndotv = clamp(dot(N, V), 0.0, 1.0);
     let fresnel = 0.065 + 0.87 * pow(1.0 - ndotv, 3.35);
@@ -126,13 +128,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Local shadows and lamps recede before the shadow-casting chunk
     // boundary. The distant ocean does not need a second PBR specular lobe.
     var lit = body * mix(0.055, 0.90, daylight);
-#ifdef VERTEX_UVS_A
-    let albedo = mix(body, pbr_input.material.base_color.rgb, 0.16 * detail);
-    opacity -= detail * mix(0.62, 0.10, smoothstep(1.0, 12.0, depth)) * (1.0 - fresnel);
-    pbr_input.material.base_color = vec4<f32>(albedo, 1.0);
-    pbr_input.N = select(-N, N, is_front);
-    lit = mix(lit, apply_pbr_lighting(pbr_input).rgb, detail);
-#endif
+    @if(VERTEX_UVS_A) {
+        let albedo = mix(body, pbr_input.material.base_color.rgb, 0.16 * detail);
+        opacity -= detail * mix(0.62, 0.10, smoothstep(1.0, 12.0, depth)) * (1.0 - fresnel);
+        pbr_input.material.base_color = vec4<f32>(albedo, 1.0);
+        pbr_input.N = select(-N, N, is_front);
+        lit = mix(lit, apply_pbr_lighting(pbr_input).rgb, detail);
+    }
 
     let R = reflect(-V, N);
     let ry = max(R.y, 0.0);

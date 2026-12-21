@@ -17,7 +17,7 @@
 //!   2. **Ocean/Lake mesh** (`materials.lod_water`): greedy-merged water surface
 //!      with shallow turquoise-aqua coastal reefs transitioning to deep sapphire
 //!      ocean, shaded by the curved Fresnel sky + volumetric cloud + sun-path
-//!      reflection shader (`assets/shaders/water_reflection.wgsl`).
+//!      reflection shader (`assets/shaders/water_reflection.wesl`).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -1593,7 +1593,8 @@ mod tests {
         let eye = Vec3::new(103.5, 104.0, 89.5);
         let rotation = Quat::from_euler(EulerRot::YXZ, -2.35, -0.50, 0.0);
         let view = Mat4::from_rotation_translation(rotation, eye).inverse();
-        let proj = Mat4::perspective_infinite_reverse_rh(75f32.to_radians(), 16.0 / 9.0, 0.1);
+        let proj =
+            bevy::math::proj::perspective_infinite_reverse(75f32.to_radians(), 16.0 / 9.0, 0.1);
         let frustum =
             starforge_cull::ViewFrustum::from_view_proj_cols((proj * view).to_cols_array_2d());
         let selection = build_selection(eye.xz(), 10, 152.0);

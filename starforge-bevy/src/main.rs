@@ -31,6 +31,7 @@ mod lod;
 mod machine_fx;
 mod materials;
 mod menu;
+mod mesh_shader;
 mod minimap;
 mod music;
 mod network;

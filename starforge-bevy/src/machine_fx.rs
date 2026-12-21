@@ -156,7 +156,7 @@ impl MachineFx {
     }
 }
 
-fn track(add: On<Add, Machine>, machines: Query<&Machine>, mut fx: ResMut<MachineFx>) {
+fn track(add: On<Add<Machine>>, machines: Query<&Machine>, mut fx: ResMut<MachineFx>) {
     let Ok(m) = machines.get(add.entity) else {
         return;
     };
@@ -166,7 +166,7 @@ fn track(add: On<Add, Machine>, machines: Query<&Machine>, mut fx: ResMut<Machin
 }
 
 fn untrack(
-    remove: On<Remove, Machine>,
+    remove: On<Remove<Machine>>,
     machines: Query<&Machine>,
     mut fx: ResMut<MachineFx>,
     mut commands: Commands,
@@ -185,7 +185,7 @@ fn untrack(
     }
 }
 
-fn chunk_ready(add: On<Add, ChunkMesh>, chunks: Query<&ChunkMesh>, mut fx: ResMut<MachineFx>) {
+fn chunk_ready(add: On<Add<ChunkMesh>>, chunks: Query<&ChunkMesh>, mut fx: ResMut<MachineFx>) {
     if let Ok(c) = chunks.get(add.entity) {
         let cell = (c.cx, c.cz);
         if fx.cells.contains_key(&cell) {
@@ -194,7 +194,7 @@ fn chunk_ready(add: On<Add, ChunkMesh>, chunks: Query<&ChunkMesh>, mut fx: ResMu
     }
 }
 
-fn forget_body(remove: On<Remove, Body>, bodies: Query<&Body>, mut fx: ResMut<MachineFx>) {
+fn forget_body(remove: On<Remove<Body>>, bodies: Query<&Body>, mut fx: ResMut<MachineFx>) {
     let Ok(body) = bodies.get(remove.entity) else {
         return;
     };

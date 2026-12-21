@@ -1,7 +1,9 @@
 //! 太空 · 大气层飞行 · 曲速跃迁 — port of js/space.js + js/main.js flight code.
 //! 空间站停靠/站内行走在 station.rs。
 
-use bevy::input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel};
+use bevy::input::mouse::{
+    AccumulatedMouseMotion, MouseScrollPixelsPerLine, MouseScrollUnit, MouseWheel,
+};
 use bevy::light::{Atmosphere, SunDisk, atmosphere::ScatteringMedium, light_consts::lux};
 use bevy::prelude::*;
 use std::collections::HashMap;
@@ -353,6 +355,7 @@ pub fn ship_cam_input_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut wheel: MessageReader<MouseWheel>,
+    pixels_per_line: Res<MouseScrollPixelsPerLine>,
     motion: Res<AccumulatedMouseMotion>,
     mut cam: ResMut<ShipCam>,
     ui: Res<UiState>,
@@ -387,7 +390,7 @@ pub fn ship_cam_input_system(
         for ev in wheel.read() {
             let lines = match ev.unit {
                 MouseScrollUnit::Line => ev.y,
-                MouseScrollUnit::Pixel => ev.y / MouseScrollUnit::SCROLL_UNIT_CONVERSION_FACTOR,
+                MouseScrollUnit::Pixel => ev.y / *pixels_per_line,
             };
             if lines.is_finite() {
                 cam.dist = (cam.dist - lines * 2.5).clamp(6.0, 60.0);

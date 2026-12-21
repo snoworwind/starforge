@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 
 use bevy::camera::{Exposure, Hdr, ImageRenderTarget, RenderTarget};
 use bevy::core_pipeline::prepass::DepthPrepass;
-use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::{AtmosphereEnvironmentMapLight, DirectionalLightShadowMap};
 use bevy::pbr::{
     AtmosphereMode, AtmosphereSettings, ContactShadows, DistanceFog, FogFalloff,
@@ -22,6 +21,7 @@ use bevy::pbr::{
 };
 use bevy::post_process::bloom::{Bloom, BloomPrefilter};
 use bevy::prelude::*;
+use bevy::render::view::Tonemapping;
 use bevy::window::PresentMode;
 use bevy_egui::EguiPlugin;
 
@@ -396,6 +396,10 @@ pub fn run() {
         .insert_resource(DirectionalLightShadowMap { size: 4096 })
         .add_plugins(
             DefaultPlugins
+                .set(bevy::pbr::PbrPlugin {
+                    use_gpu_instance_buffer_builder: false,
+                    ..default()
+                })
                 .set(bevy::render::RenderPlugin {
                     // Never photograph a placeholder while compiling the first terrain pipeline.
                     synchronous_pipeline_compilation: options.capture_tour.is_some()
@@ -429,6 +433,7 @@ pub fn run() {
                     ..default()
                 }),
         );
+    app.add_plugins(crate::mesh_shader::MeshShaderPlugin);
     // AssetPlugin's root is read during plugin build, but the summary must be
     // logged after DefaultPlugins installed the tracing subscriber.
     if asset_root.source == AssetRootSource::Override {
@@ -826,10 +831,10 @@ mod tests {
         assert!(!bootstrap_assets(&dst, Some(&src)).copied_from_source);
         let clip = crate::audio::SFX_PATHS[0];
         std::fs::write(src.join(clip), b"new wave").unwrap();
-        std::fs::remove_file(dst.join("shaders/cloud_shell.wgsl")).unwrap();
+        std::fs::remove_file(dst.join("shaders/cloud_shell.wesl")).unwrap();
         assert_eq!(
             bootstrap_assets(&dst, None).missing_required,
-            ["shaders/cloud_shell.wgsl"]
+            ["shaders/cloud_shell.wesl"]
         );
         assert_eq!(std::fs::read(dst.join(clip)).unwrap(), b"original");
         let update = bootstrap_assets(&dst, Some(&src));

@@ -2,6 +2,7 @@
 *.bat text eol=crlf
 *.rs text eol=lf
 *.wgsl text eol=lf
+*.wesl text eol=lf
 Cargo.lock text eol=lf
 
 # The legacy JavaScript implementation is retained for reference/tests but

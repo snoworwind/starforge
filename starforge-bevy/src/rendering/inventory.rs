@@ -12,13 +12,13 @@
 
 use bevy::camera::{Exposure, Hdr, RenderTarget};
 use bevy::core_pipeline::prepass::DepthPrepass;
-use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::{AtmosphereEnvironmentMapLight, DirectionalLightShadowMap};
 use bevy::pbr::{
     AtmosphereMode, AtmosphereSettings, ContactShadows, DistanceFog, ScreenSpaceAmbientOcclusion,
 };
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
+use bevy::render::view::Tonemapping;
 use serde::Serialize;
 
 use crate::visual::RenderCapabilities;
@@ -166,7 +166,7 @@ pub const COLOR_CHAIN: &[ColorStage] = &[
     ColorStage {
         name: "albedo_texture",
         space: "sRGB",
-        operation: "hardware sRGB decode on sample into linear (no manual pow in WGSL)",
+        operation: "hardware sRGB decode on sample into linear (no manual pow in WESL)",
     },
     ColorStage {
         name: "material_and_vertex_color",

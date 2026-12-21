@@ -8,7 +8,7 @@
 //! the existing UV rects keep working:
 //!
 //! - **normal**: height from albedo luma → Sobel → unit tangent-space vector,
-//!   scaled by the family strength (Bevy 0.19 has no normal-strength scalar).
+//!   scaled by the family strength (Bevy 0.20 has no normal-strength scalar).
 //! - **ORM**: `R = 255` (no baked occlusion on purpose, so vertex AO is not
 //!   doubled, R040), `G = roughness`, `B = metallic`.
 //! - **emission**: bright texels only, with catalog tint and tier packed into

@@ -6,7 +6,7 @@
 //! automatically when the mesh layout contains it), and the remaining effects
 //! (far-mesh fade ring, altitude haze) are handled by CPU vertex alpha and
 //! Bevy's native `DistanceFog` respectively. Distant LOD and fallback meshes
-//! share a vertex extension so their planet curvature can follow continuously.
+//! select the same curvature function in the mesh shader.
 
 use crate::art::{ChannelClass, pbr};
 use bevy::mesh::MeshVertexBufferLayoutRef;
@@ -15,17 +15,8 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType, SpecializedMeshPipelineError};
 use bevy::shader::ShaderRef;
 
-#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
-pub struct PlanetCurveUniform {
-    pub center_radius: Vec4,
-    pub profile: Vec4,
-}
-
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
-pub struct PlanetCurveExtension {
-    #[uniform(100)]
-    pub curve: PlanetCurveUniform,
-}
+pub struct PlanetCurveExtension {}
 
 // Use the offset only for transparent sorting, never for depth testing.
 fn clear_sort_bias(descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor) {
@@ -35,20 +26,13 @@ fn clear_sort_bias(descriptor: &mut bevy::render::render_resource::RenderPipelin
 }
 
 impl MaterialExtension for PlanetCurveExtension {
-    fn vertex_shader() -> ShaderRef {
-        "shaders/planet_curvature.wgsl".into()
-    }
-
-    fn prepass_vertex_shader() -> ShaderRef {
-        "shaders/planet_curvature_prepass.wgsl".into()
-    }
-
     fn specialize(
         _pipeline: &bevy::pbr::MaterialExtensionPipeline,
         descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
         _layout: &MeshVertexBufferLayoutRef,
         _key: bevy::pbr::MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.vertex.shader_defs.push("CURVED_LAND".into());
         clear_sort_bias(descriptor);
         Ok(())
     }
@@ -77,7 +61,7 @@ pub struct WaterReflectionExtension {
 
 impl MaterialExtension for WaterReflectionExtension {
     fn fragment_shader() -> ShaderRef {
-        "shaders/water_reflection.wgsl".into()
+        "shaders/water_reflection.wesl".into()
     }
 
     fn specialize(
@@ -94,8 +78,6 @@ pub type WaterMaterial = ExtendedMaterial<StandardMaterial, WaterReflectionExten
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
 pub struct CurvedWaterReflectionExtension {
-    #[uniform(100)]
-    pub curve: PlanetCurveUniform,
     #[uniform(101)]
     pub water: WaterReflectionUniform,
     #[texture(102, dimension = "3d")]
@@ -104,16 +86,8 @@ pub struct CurvedWaterReflectionExtension {
 }
 
 impl MaterialExtension for CurvedWaterReflectionExtension {
-    fn vertex_shader() -> ShaderRef {
-        PlanetCurveExtension::vertex_shader()
-    }
-
-    fn prepass_vertex_shader() -> ShaderRef {
-        PlanetCurveExtension::prepass_vertex_shader()
-    }
-
     fn fragment_shader() -> ShaderRef {
-        "shaders/water_reflection.wgsl".into()
+        "shaders/water_reflection.wesl".into()
     }
 
     fn specialize(
@@ -122,6 +96,7 @@ impl MaterialExtension for CurvedWaterReflectionExtension {
         _layout: &MeshVertexBufferLayoutRef,
         _key: bevy::pbr::MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.vertex.shader_defs.push("CURVED_WATER".into());
         clear_sort_bias(descriptor);
         Ok(())
     }
@@ -289,7 +264,6 @@ impl TerrainMaterials {
                 ..default()
             },
             extension: CurvedWaterReflectionExtension {
-                curve: PlanetCurveUniform::default(),
                 water: default_water_uniform,
                 cloud_density: None,
             },
@@ -309,40 +283,6 @@ impl TerrainMaterials {
             orm_atlas,
             normal_atlas,
         }
-    }
-}
-
-fn sync_planet_curve_materials(
-    frame: Res<crate::planet_scale::PlanetVisualFrame>,
-    handles: Option<Res<TerrainMaterials>>,
-    mut materials: ResMut<Assets<CurvedTerrainMaterial>>,
-    mut lod_water_mats: Option<ResMut<Assets<CurvedWaterMaterial>>>,
-) {
-    let Some(handles) = handles else { return };
-    let uniform = PlanetCurveUniform {
-        center_radius: frame.center.extend(frame.radius),
-        profile: Vec4::new(frame.datum_y, frame.flat_radius, frame.full_radius, 0.0),
-    };
-    for handle in [&handles.far, &handles.lod, &handles.lod_detail] {
-        let mut uniform = uniform;
-        if handle != &handles.far {
-            uniform.profile.w = frame.flat_radius;
-        }
-        if materials
-            .get(handle)
-            .is_some_and(|m| m.extension.curve != uniform)
-            && let Some(mut material) = materials.get_mut(handle)
-        {
-            material.extension.curve = uniform;
-        }
-    }
-    if let Some(lw) = lod_water_mats.as_deref_mut()
-        && lw
-            .get(&handles.lod_water)
-            .is_some_and(|m| m.extension.curve != uniform)
-        && let Some(mut material) = lw.get_mut(&handles.lod_water)
-    {
-        material.extension.curve = uniform;
     }
 }
 
@@ -575,7 +515,7 @@ impl Plugin for MaterialsPlugin {
         )
         .add_systems(
             PostUpdate,
-            (sync_planet_curve_materials, sync_liquid_material)
+            sync_liquid_material
                 .after(crate::planet_scale::update_visual_frame)
                 .before(bevy::transform::TransformSystems::Propagate),
         );

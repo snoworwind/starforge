@@ -22,7 +22,7 @@ use serde::Serialize;
 
 use crate::visual::RenderCapabilities;
 
-pub const PROBE_SHADER_PATH: &str = "shaders/visual/exposure_probe.wgsl";
+pub const PROBE_SHADER_PATH: &str = "shaders/visual/exposure_probe.wesl";
 
 /// Shader build exposed to the CLI and the QA variant matrix.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -118,6 +118,7 @@ impl ProbeRequest {
 /// pass runs on that camera; `mode == 0` still returns the unmodified source,
 /// which is how the pipeline can be validated without changing the image.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, ExtractComponent, ShaderType)]
+#[extract_app(bevy::render::RenderApp)]
 pub struct ExposureProbe {
     pub mode: u32,
     pub middle_gray: f32,

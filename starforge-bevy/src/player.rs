@@ -10,7 +10,9 @@ use crate::space::FlightMode;
 use crate::ui::{Ghost, UiState};
 use crate::world::World;
 use bevy::ecs::schedule::common_conditions::not;
-use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::input::mouse::{
+    AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollPixelsPerLine, MouseScrollUnit,
+};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 
@@ -1633,6 +1635,7 @@ fn hotbar_selection(
     current: i32,
     keys: &ButtonInput<KeyCode>,
     wheel: &AccumulatedMouseScroll,
+    pixels_per_line: MouseScrollPixelsPerLine,
     input: Option<&mut crate::horizon_bridge::HorizonInputState>,
     fallback_scroll: &mut starforge_input::ScrollWheelHandler,
 ) -> Option<(i32, f32)> {
@@ -1676,9 +1679,7 @@ fn hotbar_selection(
     }
     let lines = match wheel.unit {
         MouseScrollUnit::Line => f64::from(y),
-        MouseScrollUnit::Pixel => {
-            f64::from(y) / f64::from(MouseScrollUnit::SCROLL_UNIT_CONVERSION_FACTOR)
-        }
+        MouseScrollUnit::Pixel => f64::from(y) / f64::from(*pixels_per_line),
     };
     let steps = scroll.on_mouse_scroll(0.0, lines).1.rem_euclid(10);
     (steps != 0).then(|| ((current + 1 + steps).rem_euclid(10) - 1, 0.3))
@@ -1687,6 +1688,7 @@ fn hotbar_selection(
 pub fn hotbar_system(
     keys: Res<ButtonInput<KeyCode>>,
     wheel: Res<AccumulatedMouseScroll>,
+    pixels_per_line: Res<MouseScrollPixelsPerLine>,
     mut q: Query<&mut Player>,
     mut commands: Commands,
     world: Res<World>,
@@ -1708,6 +1710,7 @@ pub fn hotbar_system(
             p.hot_idx,
             &keys,
             &wheel,
+            *pixels_per_line,
             horizon_input.as_deref_mut(),
             &mut fallback_scroll,
         ) {
@@ -2310,16 +2313,18 @@ mod control_tests {
     fn wheel_handles_idle_frames_pixel_units_and_multiple_notches() {
         let keys = ButtonInput::default();
         let mut scroll = default();
+        let mut pixels_per_line = MouseScrollPixelsPerLine::default();
+        *pixels_per_line = 50.0;
         let mut select = |unit, y| {
             let wheel = AccumulatedMouseScroll {
                 unit,
                 delta: Vec2::new(0.0, y),
             };
-            hotbar_selection(-1, &keys, &wheel, None, &mut scroll).map(|s| s.0)
+            hotbar_selection(-1, &keys, &wheel, pixels_per_line, None, &mut scroll).map(|s| s.0)
         };
         assert_eq!(select(MouseScrollUnit::Pixel, 40.0), None);
         assert_eq!(select(MouseScrollUnit::Line, 0.0), None);
-        assert_eq!(select(MouseScrollUnit::Pixel, 60.0), Some(0));
+        assert_eq!(select(MouseScrollUnit::Pixel, 10.0), Some(0));
         assert_eq!(select(MouseScrollUnit::Line, -2.0), Some(7));
         assert_eq!(select(MouseScrollUnit::Line, 3.0), Some(2));
         assert_eq!(select(MouseScrollUnit::Line, f32::NAN), None);
@@ -2337,7 +2342,7 @@ mod control_tests {
             ..default()
         };
         assert_eq!(
-            hotbar_selection(3, &keys, &wheel, Some(&mut hi), &mut default()),
+            hotbar_selection(3, &keys, &wheel, default(), Some(&mut hi), &mut default()),
             Some((-1, 0.35))
         );
         assert!(hi.hotbar.is_empty());

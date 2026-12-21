@@ -1,10 +1,12 @@
 # STARFORGE 星穹熔炉 · Bevy (Rust) 移植版
 
-这是 STARFORGE 的原生 Rust / Bevy 0.19 主工程。采矿、建设、生产、探险与星际航行共用同一套世界存档。旧 Web 版位于 `../legacy-web/`，仅供历史参考。
+这是 STARFORGE 的原生 Rust / Bevy 0.20.1 主工程。采矿、建设、生产、探险与星际航行共用同一套世界存档。旧 Web 版位于 `../legacy-web/`，仅供历史参考。
 
 ## 运行
 
-使用 Rust 1.95 或更新的稳定版本和仓库的 `Cargo.lock`。Windows 使用 MSVC 工具链，Linux 需要 ALSA、udev、X11、Wayland 和 xkbcommon 的开发包。请在本目录运行。首次编译会构建 Bevy 及其依赖。
+3D 渲染要求驱动和后端支持 wgpu 的 `EXPERIMENTAL_MESH_SHADER` 与 `IMMEDIATES`，每次绘制需要 48 字节即时参数。已在 Vulkan 上验证。缺少必要能力时启动会报错，没有传统顶点绘制回退。更新已有安装时请同步替换整个 `assets/shaders/` 目录。
+
+使用 Rust 1.97.1 或更新的稳定版本和仓库的 `Cargo.lock`。Windows 使用 MSVC 工具链，Linux 需要 ALSA、udev、X11、Wayland 和 xkbcommon 的开发包。请在本目录运行。首次编译会构建 Bevy 及其依赖。
 
 ```powershell
 cargo run --locked --release
@@ -180,7 +182,7 @@ Windows x64 版本由 GitHub Actions 在推送 `v*` 版本标签后自动构建�
 ### 原有主线系统
 
 - **球面体素星球**：16×16×256 区块流式加载；16 种生态的全部地形公式、洞穴（5 种）、矿脉（6 种）、树木/巨菌、殖民地与遗迹（3 种）、浮空岛；
-- **星球连续曲率**：`assets/shaders/planet_curvature.wgsl`（主通道与 prepass 共享）按 `planet_scale` 的局部星球半径 16384、曲率平坦半径 256 → 完全弯曲半径 1500 渐变弯曲远景地形，与球面轨道视角衔接；水面波浪、发光方块与 NMS 式扫描脉冲由地形扩展材质（TerrainExtension）提供；
+- **星球连续曲率**：`assets/shaders/geometry.wesl`（主通道与 prepass 共享）按 `planet_scale` 的局部星球半径 16384、曲率平坦半径 256 → 完全弯曲半径 1500 渐变弯曲远景地形，与球面轨道视角衔接。
 - **像素美术**：默认 62 张 16×16 方块贴图均采用新版美术，保留原编号，逐材质缩小至 1×1，经典像素模式仍使用原图集；物品图标使用最近邻采样。地形按表面生成法线、粗糙度、金属度与发光遮罩；
 - **工厂反馈**：25 种机器使用共享近远景模型；近处可观察运动部件、传送带货物、路由和状态灯。地面灯具与天然发光体共用 6 个局部光源，低、中、高档分别最多为 0、1、2 个附近灯具开启阴影；
 - **玩家控制与生存**：六维状态、无条件氧气消耗、生态危险、危险低值警报、熔岩灼烧、充能、死亡重生、摔落伤害；
@@ -213,10 +215,11 @@ Windows x64 版本由 GitHub Actions 在推送 `v*` 版本标签后自动构建�
 
 ## 技术栈
 
-- [Bevy 0.19](https://bevy.org)（MIT/Apache-2.0）—— ECS、PBR、窗口、音频、GLB 场景；
-- [bevy_egui 0.41](https://crates.io/crates/bevy_egui)（MIT/Apache-2.0）—— UI；
+- [Bevy 0.20.1](https://bevy.org)（MIT/Apache-2.0）—— ECS、PBR、窗口、音频、GLB 场景；
+- [bevy_egui 0.43](https://crates.io/crates/bevy_egui)（MIT/Apache-2.0）—— UI；
 - [rodio](https://crates.io/crates/rodio)（MIT/Apache-2.0）—— 自定义 `Decodable` 音频源，程序化音乐/氛围直接流式合成进 Bevy 音频混音器；
-- 自定义 `ExtendedMaterial<StandardMaterial, TerrainExtension>` 顶点着色器：曲率弯曲/水面波浪/发光/扫描脉冲；
+- `src/mesh_shader.rs` 使用 Bevy 材质管线描述符生成 Mesh Shader 管线，复用 PBR 片元阶段。地形、水面、云层、角色和轨道模型共享 `geometry.wesl`，阴影和预通道也走网格着色器。每个工作组处理同一实例的最多 32 个三角形。
+- 区块建网、LOD 与实例分批在 CPU 上运行。绘制直接读取 Bevy 网格缓冲区，关闭基于索引间接绘制的 GPU 实例预处理。UI 和全屏后处理独立执行。
 - 程序化噪声（复刻原版 mulberry32 / 2D Perlin / 3D 值噪声，含 JS 黄金值回归测试）；
 - 体素网格逐顶点环境光遮蔽与 PolyBLEP/Freeverb 等实时音频算法；
 - 字体：Starforge UI SC，基于 [Noto Sans SC](https://github.com/google/fonts) 的字重 460 静态实例（SIL OFL 1.1）。
@@ -292,12 +295,12 @@ assets/
 ├── models/         # 七个原创生物及守卫骨骼模型
 ├── licenses/       # 字体许可原文
 ├── fonts/NotoSansSC.ttf
-└── shaders/        # cloud_shell.wgsl、planet_curvature{,_prepass}.wgsl、visual/exposure_probe.wgsl（D01）
+└── shaders/        # cloud_shell.wesl、geometry.wesl、water_reflection.wesl、visual/exposure_probe.wesl（D01）
 ```
 
 ## 许可
 
 原作采用 [MIT](LICENSE)，合入组件与二进制的许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。素材和字体许可见 [CREDITS.md](CREDITS.md)。
 
-体积云为仓库内自研实现：`assets/shaders/cloud_shell.wgsl` + `weather/mod.rs::CloudShellMaterial`（192×32×192 密度场、HG 相函数、深度截断、预乘 alpha；`--cloud-debug` 可查看密度/区间/透射/散射等诊断视图），不依赖外部 vendored 云库；
+体积云为仓库内自研实现：`assets/shaders/cloud_shell.wesl` + `weather/mod.rs::CloudShellMaterial`（192×32×192 密度场、HG 相函数、深度截断、预乘 alpha；`--cloud-debug` 可查看密度/区间/透射/散射等诊断视图），不依赖外部 vendored 云库；
 Noto Sans SC 字体按 [SIL Open Font License 1.1](https://scripts.sil.org/OFL) 分发。

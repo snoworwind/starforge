@@ -68,7 +68,7 @@
 
 1. `src/art/pbr.rs` 把 01 §1.4 的家族表变成数据：`PbrFamilyProfile` 13 条（roughness 基准/变化、metallic、法线强度、必做细节），每条自动校验落在 `MaterialFamily::roughness_range()` 内；`SurfacePbr` 给出 62 个材质的最终 roughness/metallic/描述与 `Opaque/Cutout/Blend` 分类。非金属家族 metallic 必须为 0，只有 `BareMetal` 为 0.85；发光只允许 catalog 标记 `emission` 的材质（普通表面不泛光）。
 2. 程序化地图与 albedo 共用同一 16×16 网格与 UV：
-   - `normal`：由 albedo 线性亮度求高度 → Sobel → 单位切空间向量，强度由家族参数烘焙（Bevy 0.19 无法线强度标量）；使用法线贴图的网格必须 `generate_tangents()`（地形网格归 C02）。
+   - `normal`：由 albedo 线性亮度求高度 → Sobel → 单位切空间向量，强度由家族参数烘焙（Bevy 0.20 无法线强度标量）；使用法线贴图的网格必须 `generate_tangents()`（地形网格归 C02）。
    - `ORM`：R 恒为 255，**不烘焙 AO**（顶点 AO 是唯一 AO 源，防止 R040 叠黑）；G=roughness（家族基准 ± 局部细节，clamp 在家族范围内）；B=metallic。
    - `emission`：只对 emission 材质生成亮度 mask；HDR 颜色与档位倍率放在 `StandardMaterial.emissive`（`marker 0.6 / lamp 1.6 / source 4.0`），因此普通方块不会错误发亮。
 3. 发布路径：地形 `TerrainMaterials.solid` 绑定 ORM 图集（`metallic=1.0`、`perceptual_roughness=1.0` 作为乘数因子，值全部来自纹理）。`--texture-audit` 同时输出 `target/art-audit/pbr-families.json` 与 `TEXTURE_AUDIT_PBR` 行。

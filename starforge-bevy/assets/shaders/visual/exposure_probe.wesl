@@ -5,7 +5,7 @@
 // modes: 1 false-color EV bands, 2 clipping zebra, 3 log-luminance view.
 // Mode 0 (or no ExposureProbe component) returns the source unchanged.
 
-#import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput
+import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 
 struct ExposureProbeSettings {
     mode: u32,

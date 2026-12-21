@@ -633,7 +633,7 @@ fn startup(
                 },
                 ..Bloom::NATURAL
             },
-            Tonemapping::AcesFitted,
+            Tonemapping::AgX,
             // Fixed physical daylight exposure (matches Bevy's atmosphere
             // example: RAW_SUNLIGHT at EV100 13). Auto exposure was removed:
             // it normalized the metered region back to middle gray every
@@ -664,6 +664,19 @@ fn startup(
             },
         ))
         .id();
+    let mut grade = bevy::render::view::ColorGrading::default();
+    grade.global.post_saturation = 1.18;
+    grade.midtones.contrast = 1.055;
+    commands.entity(cam).insert((
+        grade,
+        crate::rendering::reflections::SceneColor::default(),
+        bevy::light::VolumetricFog {
+            step_count: 20,
+            ambient_intensity: 0.,
+            jitter: 0.16,
+            ..default()
+        },
+    ));
     // 像素风低分辨率渲染：3D 相机渲染到 640×360 目标，UI 相机全屏最近邻放大
     if settings.pixelated {
         let mut lowres = Image::new(

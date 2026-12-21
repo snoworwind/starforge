@@ -74,6 +74,11 @@ pub fn builtin_manifest() -> Vec<ArtAsset> {
         ));
     }
     for (key, path, note) in [
+        (
+            "shader.block_surface",
+            "shaders/block_surface.wesl",
+            "voxel relief and weather",
+        ),
         ("shader.mesh", "shaders/geometry.wesl", "3D mesh stage"),
         (
             "shader.water_reflection",

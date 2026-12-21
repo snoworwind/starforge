@@ -114,6 +114,12 @@ pub(crate) fn height(key: &str, x: i32, y: i32) -> f32 {
     let bed = [-0.25, -0.04, 0.07, 0.09, 0.08, 0.03, -0.06, 0.04];
     let groove = [-0.24, -0.03, 0.14, 0.07, -0.1, 0.01, 0.07, 0.09];
     match key {
+        "sandstone" | "basalt_brick" | "obsidian_brick" | "ash_brick" | "fieldstone"
+            if y % 4 == 0 || (x + y / 4 * 4) % 8 == 0 =>
+        {
+            -0.26
+        }
+        "planks" if y % 4 == 3 || x == [3, 11, 6, 14][y as usize / 4] => -0.15,
         "redbed" | "slate" | "chalk" | "limestone" | "palm_log" => bed[strata],
         "gneiss" | "blue_ice" => bed[(strata + x as usize) % 8] * 0.7,
         "karst" | "granite" | "till" | "coralstone" => {

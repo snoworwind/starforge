@@ -714,7 +714,7 @@ fn build_horizon_tile_meshes(
     let mut land_col = vec![[1.0f32; 4]; grid * grid];
     let mut groves = Vec::new();
     let mut is_water = vec![false; grid * grid];
-    let mut water_col = vec![[0.02f32, 0.12, 0.24, 1.0]; grid * grid];
+    let mut water_depth = vec![0u8; grid * grid];
 
     // Cache each tile's linear averages once, not once per column.
     let mut palette = HashMap::new();
@@ -745,11 +745,7 @@ fn build_horizon_tile_meshes(
             if has_water_level && h < world.g.sea() {
                 is_water[idx] = true;
                 let depth = sea_y - h as f32;
-                water_col[idx] = if biome.lava {
-                    [0.92, 0.26, 0.03, 1.0]
-                } else {
-                    [1.0, 1.0, 1.0, depth.min(15.0) / 15.0]
-                };
+                water_depth[idx] = depth.min(15.0) as u8;
                 land_h[idx] = h as f32 + 0.99;
                 continue;
             }
@@ -1257,16 +1253,27 @@ fn build_horizon_tile_meshes(
                 cx += 1;
                 continue;
             }
-            let col = water_col[gz * grid + gx];
-            let mut end = cx + 1;
-            while end < cols {
-                let ngx = end + 1;
-                if w_at(ngx, gz) && water_col[gz * grid + ngx] == col {
-                    end += 1;
-                } else {
-                    break;
+            // A row may merge only while both endpoint depths stay flat.
+            // Keep sloping shelves split so interpolation follows the sea floor.
+            let edge = |x: usize| {
+                if biome.lava {
+                    return [1.0; 2];
                 }
+                [cz, cz + 1]
+                    .map(|z| world::water_vertex_depth(&water_depth[z * grid + x..], grid) / 15.0)
+            };
+            let left = edge(cx);
+            let mut end = cx + 1;
+            let right = edge(end);
+            while end < cols && left == right && w_at(end + 1, gz) && edge(end + 1) == right {
+                end += 1;
             }
+            let col = if biome.lava {
+                [0.92, 0.26, 0.03, 1.0]
+            } else {
+                [1.0; 4]
+            };
+            let first = w_col.len();
             let x0 = origin_x + cx as f32 * stride;
             let x1 = origin_x + end as f32 * stride;
             push_quad(
@@ -1281,6 +1288,12 @@ fn build_horizon_tile_meshes(
                 [0.0, 1.0, 0.0],
                 col,
             );
+            for (vertex, alpha) in w_col[first..]
+                .iter_mut()
+                .zip([left[0], left[1], right[1], right[0]])
+            {
+                vertex[3] = alpha;
+            }
             cx = end;
         }
     }

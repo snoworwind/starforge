@@ -26,7 +26,7 @@ use serde::Serialize;
 
 /// Bumped when a change alters the meaning of a material ID, family or the
 /// face-role mapping. Consumers compare it before mixing cached artifacts.
-pub const MATERIAL_CATALOG_VERSION: u32 = 2;
+pub const MATERIAL_CATALOG_VERSION: u32 = 3;
 
 /// Fallback used by the legacy code path when a tile key is not registered.
 /// The catalog audit turns any real occurrence into a hard failure.
@@ -436,6 +436,10 @@ pub const SURFACE_MATERIALS: &[SurfaceMaterial] = &[
     surface!(152, "juniper", Foliage, Plant, None),
     surface!(153, "beargrass", Foliage, Plant, None),
     surface!(154, "anemone", Foliage, Plant, None),
+    surface!(155, "sandstone", Rock, Stone, None),
+    surface!(156, "basalt_brick", Rock, Stone, None),
+    surface!(157, "obsidian_brick", Rock, Stone, None),
+    surface!(158, "ash_brick", Rock, Stone, None),
 ];
 
 pub const MATERIAL_COUNT: usize = SURFACE_MATERIALS.len();
@@ -838,16 +842,49 @@ mod tests {
         assert_eq!(material_by_id(SurfaceMaterialId::new(9999)), None);
     }
 
+    // ADR in docs/art-overhaul/ADR-masonry.md. In addition to freezing
+    // v3, prove that undoing only the four brick substitutions restores v2.
+    #[test]
+    fn v3_preserves_v2_ids_and_non_masonry_bindings() {
+        let mut ids = FNV_OFFSET;
+        for material in &SURFACE_MATERIALS[..154] {
+            ids = hash_field(ids, material.key);
+            ids = hash_field(ids, &material.id.raw().to_string());
+        }
+        assert_eq!(ids, GOLDEN_ID_FINGERPRINT);
+        let mut faces = FNV_OFFSET;
+        for b in crate::data::BLOCKS {
+            if b.id == crate::data::ids::AIR {
+                continue;
+            }
+            faces = hash_field(faces, b.key);
+            let bindings = (0..FACE_COUNT)
+                .map(|face| face_material(b.id, face))
+                .chain(std::iter::once(cross_material(b.id)));
+            for id in bindings {
+                let key = match material_key(id) {
+                    "sandstone" => "sand",
+                    "basalt_brick" => "basalt",
+                    "obsidian_brick" => "obsidian",
+                    "ash_brick" => "ash",
+                    other => other,
+                };
+                faces = hash_field(faces, key);
+            }
+        }
+        assert_eq!(faces, GOLDEN_FACE_FINGERPRINT);
+    }
+
     #[test]
     fn catalog_fingerprints_are_frozen() {
         assert_eq!(
             id_fingerprint(),
-            GOLDEN_ID_FINGERPRINT,
+            0xa60c_9a4b_0e99_c583,
             "material ID mapping moved"
         );
         assert_eq!(
             face_fingerprint(),
-            GOLDEN_FACE_FINGERPRINT,
+            0xd4d3_ec3c_3522_7b09,
             "block face mapping moved"
         );
     }

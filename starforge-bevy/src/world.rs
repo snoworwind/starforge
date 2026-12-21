@@ -1920,7 +1920,7 @@ fn mesh_bucket(def: &data::Block) -> MeshBucket {
         MeshBucket::Cutout
     } else if def.transparent {
         MeshBucket::Transparent
-    } else if def.glow {
+    } else if def.glow || def.id == ids::URANIUM_ORE {
         MeshBucket::Emissive
     } else if def.machine.is_some() || def.lowbox.is_some() {
         MeshBucket::Special
@@ -2143,23 +2143,19 @@ impl<'a> ChunkMeshBuilder<'a> {
                         // UV mapping: u across horizontal, v follows y (v0 = tile top, v1 = tile bottom)
                         let uv = face_uvs(f, [u0, v0, u1, v1]);
                         if def.liquid {
-                            // Pack optical depth in vertex alpha. Only exposed tops
-                            // need a column scan, bounded by the deep-water cutoff.
-                            let mut depth = 1;
-                            if dir[1] > 0 {
-                                while depth < 15
-                                    && depth <= y
-                                    && hood.cells[index - depth as usize * LAYER as usize] == id
-                                {
-                                    depth += 1;
-                                }
-                            }
-                            let cols = [[
-                                tint[0] * shade,
-                                tint[1] * shade,
-                                tint[2] * shade,
-                                depth as f32 / 15.0,
-                            ]; 4];
+                            let depths = if dir[1] > 0 && id == ids::WATER {
+                                hood.water_corner_depths(index, y as usize)
+                            } else {
+                                [1.0; 4]
+                            };
+                            let cols = depths.map(|depth| {
+                                [
+                                    tint[0] * shade,
+                                    tint[1] * shade,
+                                    tint[2] * shade,
+                                    depth / 15.0,
+                                ]
+                            });
                             emit_quad_col(
                                 &mut self.liquid,
                                 corners,
@@ -2200,7 +2196,11 @@ impl<'a> ChunkMeshBuilder<'a> {
                                 MeshBucket::Special => &mut self.special,
                                 MeshBucket::Liquid => unreachable!("liquids handled above"),
                             };
-                            emit_quad_col(target, corners, uv, cols, aos, normal, material);
+                            if matches!(id, ids::LAMP | ids::CRYSTAL_LAMP) {
+                                emit_lamp_face(target, corners, normal, material, atlas, shade);
+                            } else {
+                                emit_quad_col(target, corners, uv, cols, aos, normal, material);
+                            }
                         }
                     }
                 }
@@ -2435,6 +2435,13 @@ fn upland_surface(id: u8) -> bool {
     )
 }
 
+/// Mean optical depth of the four columns meeting at a water vertex.
+/// Dry columns count as zero. Keep at least one block for shoreline opacity.
+pub(crate) fn water_vertex_depth(depths: &[u8], row: usize) -> f32 {
+    let sum = depths[0] + depths[1] + depths[row] + depths[row + 1];
+    f32::from(sum.max(4)) * 0.25
+}
+
 impl ChunkNeighborhood {
     const W: usize = 18;
 
@@ -2443,6 +2450,23 @@ impl ChunkNeighborhood {
     #[inline]
     fn idx(px: usize, py: usize, pz: usize) -> usize {
         py * Self::LAYER + pz * Self::W + px
+    }
+
+    // Sample the four columns touching each +Y vertex in face_corners order.
+    // The halo gives both chunks identical values at a shared edge. Dry cells
+    // contribute zero depth, with a one-block minimum for shoreline opacity.
+    fn water_corner_depths(&self, index: usize, y: usize) -> [f32; 4] {
+        let mut depths = [0u8; 9];
+        for (i, depth) in depths.iter_mut().enumerate() {
+            let column = index - Self::W - 1 + (i / 3) * Self::W + i % 3;
+            for offset in 0..=y.min(14) {
+                if self.cells[column - offset * Self::LAYER] != ids::WATER {
+                    break;
+                }
+                *depth += 1;
+            }
+        }
+        [0, 1, 3, 4].map(|i| water_vertex_depth(&depths[i..], 3))
     }
 
     // The one-cell halo is already resident. Read only the top natural
@@ -2610,6 +2634,47 @@ impl ChunkNeighborhood {
             level(right, top, u + v),
         ]
     }
+}
+
+// Keep the housing within the original collision cube. Only exposed faces
+// receive a bezel, four inward-facing walls and a recessed luminous panel.
+fn emit_lamp_face(
+    m: &mut VoxelMesh,
+    corners: [(f32, f32, f32); 4],
+    normal: [f32; 3],
+    panel: SurfaceMaterialId,
+    atlas: &crate::textures::Atlas,
+    shade: f32,
+) {
+    let metal = catalog::material_by_key("metal_dark").unwrap().id;
+    let n = Vec3::from(normal);
+    let outer = [0, 1, 3, 2].map(|i| Vec3::from(corners[i]));
+    let center = (outer[0] + outer[2]) * 0.5;
+    let inner = outer.map(|v| v.lerp(center, 0.22));
+    let back = inner.map(|v| v - n * 0.075);
+    let mut face = |q: [Vec3; 4], dir: Vec3, id, brightness| {
+        let [u, v, s, t] = surface_uv(atlas, id);
+        emit_quad(
+            m,
+            q.map(|p| p.into()),
+            [[u, v], [s, v], [u, t], [s, t]],
+            brightness,
+            dir.into(),
+            id,
+        );
+    };
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        face([outer[i], outer[j], inner[i], inner[j]], n, metal, shade);
+        let inward = (center - (inner[i] + inner[j]) * 0.5).normalize();
+        face(
+            [inner[i], inner[j], back[i], back[j]],
+            inward,
+            metal,
+            shade * 0.76,
+        );
+    }
+    face([back[0], back[1], back[3], back[2]], n, panel, 1.);
 }
 
 fn emit_quad(
@@ -3025,6 +3090,46 @@ pub fn update_far_hole_alpha(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lamp_faces_are_recessed_and_wound_outwards() {
+        let atlas = crate::textures::Atlas::build();
+        for (face, dir) in FACE_DIRS.iter().enumerate() {
+            let mut mesh = VoxelMesh::new();
+            let normal = dir.map(|c| c as f32);
+            let panel = catalog::face_material(ids::LAMP, face);
+            emit_lamp_face(
+                &mut mesh,
+                face_corners(0., 0., 0., 1., face),
+                normal,
+                panel,
+                &atlas,
+                1.,
+            );
+            assert_eq!(mesh.indices.len(), 54);
+            assert_eq!(
+                mesh.material_ids
+                    .iter()
+                    .filter(|&&id| id == u32::from(panel.raw()))
+                    .count(),
+                4
+            );
+            assert!(
+                mesh.positions
+                    .iter()
+                    .flatten()
+                    .all(|v| (0.0..=1.0).contains(v))
+            );
+            for triangle in mesh.indices.as_chunks::<3>().0 {
+                let [a, b, c] = triangle.map(|i| Vec3::from(mesh.positions[i as usize]));
+                let n = Vec3::from(mesh.normals[triangle[0] as usize]);
+                assert!((b - a).cross(c - a).dot(n) > 0.);
+            }
+            let depth = (Vec3::from(mesh.positions[0]) - Vec3::from(mesh.positions[32]))
+                .dot(Vec3::from(normal));
+            assert!((depth - 0.075).abs() < 1e-5);
+        }
+    }
+
     #[test]
     #[ignore = "timing only, run alone"]
     fn benchmark_alpine() {
@@ -3953,14 +4058,37 @@ mod tests {
             water_sig,
             water_verts,
         );
-        // Seed 11, updated continental relief.
-        assert_eq!(solid.signature(), 0x6378_3933_a4b2_4660);
+        // Seed 11. Uranium now follows opaque geometry in the emissive bucket.
+        assert_eq!(solid.signature(), 0xfed8_8156_9bc5_bca0);
         assert_eq!(solid.positions.len(), 7912);
         assert_eq!(water_sig, 0);
     }
 
     /// C01 golden regression for the water bucket (separate mesh/material
     /// path) so C02's bucket split cannot silently change the liquid output.
+    #[test]
+    fn adjacent_water_faces_share_depth_across_a_shelf() {
+        let mut hood = ChunkNeighborhood {
+            x0: 0,
+            z0: 0,
+            layers: 20,
+            highland: false,
+            cells: vec![ids::AIR; 22 * ChunkNeighborhood::LAYER].into_boxed_slice(),
+        };
+        for z in 0..3 {
+            for x in 1..=3 {
+                let depth = if x == 1 { 2 } else { 20 };
+                for y in 0..depth {
+                    hood.cells[ChunkNeighborhood::idx(x, 20 - y, z)] = ids::WATER;
+                }
+            }
+        }
+        let shallow = hood.water_corner_depths(ChunkNeighborhood::idx(1, 20, 1), 19);
+        let deep = hood.water_corner_depths(ChunkNeighborhood::idx(2, 20, 1), 19);
+        assert_eq!(shallow, [1., 8.5, 1., 8.5]);
+        assert_eq!(deep, [8.5, 15., 8.5, 15.]);
+    }
+
     #[test]
     fn ocean_water_mesh_signature_is_stable() {
         let atlas = crate::textures::Atlas::build();
@@ -3979,7 +4107,7 @@ mod tests {
             water.signature(),
             water.positions.len(),
         );
-        assert_eq!(water.signature(), 0x46e0_d3e5_5524_f85d);
+        assert_eq!(water.signature(), 0x7834_3401_88a6_7289);
         assert_eq!(water.positions.len(), 16 * 16 * 4);
         assert!(
             water

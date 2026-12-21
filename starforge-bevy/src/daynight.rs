@@ -291,9 +291,9 @@ fn sky_palette(
     let black = Color::srgb(0.005, 0.008, 0.02);
     let mut sky = lerp_color(night, Color::srgb(sky.0, sky.1, sky.2), day);
     sky = lerp_color(sky, Color::srgb(0.38, 0.45, 0.55), day * overcast * 0.65);
-    sky = lerp_color(sky, zenith, dusk * 0.48);
+    sky = lerp_color(sky, zenith, dusk * 0.60);
     let haze = lerp_color(sky, Color::srgb(haze.0, haze.1, haze.2), day * 0.55);
-    let haze = lerp_color(haze, horizon, dusk * 0.50);
+    let haze = lerp_color(haze, horizon, dusk * 0.70);
     (
         lerp_color(sky, black, space),
         lerp_color(haze, black, space),
@@ -513,6 +513,10 @@ pub fn daynight_system(
     );
     let cave_dark = Color::srgb(0.012, 0.015, 0.022);
     clear.0 = lerp_color(sky, cave_dark, underground);
+    celestial.zenith = clear.0.to_linear();
+    let horizon = lerp_color(fog_color, cave_dark, underground);
+    celestial.horizon = horizon.to_linear();
+    let grazing = (1.0 - smoothstep(0.50, 0.76, f)) * (1.0 - overcast) * (1.0 - sf);
     let (start, end) = fog_range(cam_y, mode.space_scene(), overcast);
 
     // Keep these as scene-wide artist controls. Occlusion must be evaluated by
@@ -552,14 +556,20 @@ pub fn daynight_system(
         }
         if let Some(mut fog) = fog {
             fog.falloff = FogFalloff::Linear { start, end };
-            fog.color = lerp_color(fog_color, cave_dark, underground);
+            fog.color = horizon;
             // Bevy multiplies this by the exposed light energy. A white alpha
             // of 1 wipes out the horizon and samples shadows even in orbit.
             // Zero out solar fog scatter inside sealed underground caves.
             let scatter =
                 0.035 * (1.0 - sf) * (1.0 - overcast) * smoothstep(0.38, 0.52, f) * sky_vis;
-            fog.directional_light_color = Color::linear_rgba(1.0, 0.92, 0.8, scatter);
-            fog.directional_light_exponent = 8.0;
+            // Broaden the forward lobe through the longer optical path at dusk.
+            fog.directional_light_color = Color::linear_rgba(
+                1.0,
+                0.94 - 0.10 * grazing,
+                0.87 - 0.20 * grazing,
+                scatter * (1.0 + 0.65 * grazing),
+            );
+            fog.directional_light_exponent = 12.0 - 7.0 * grazing;
         }
         if let Some(mut fill) = fill {
             has_environment = true;
@@ -582,12 +592,16 @@ pub fn daynight_system(
     let night_amb = Color::srgb(0.40, 0.48, 0.68);
     let fill_day = f + (1.0 - f) * sf;
     let bounce = lerp_color(day_amb, sky, 0.28 * (1.0 - sf));
+    let bounce = lerp_color(bounce, Color::srgb(0.55, 0.69, 0.98), 0.42 * grazing);
     let outdoor_amb_color = lerp_color(night_amb, bounce, fill_day);
     let cave_amb_color = Color::srgb(0.32, 0.38, 0.50);
     ambient.color = lerp_color(outdoor_amb_color, cave_amb_color, underground);
     // 夜间保留暗部层次，并为阴影中的地形留出可辨识的亮度；
     // 深入封闭地下洞穴时与地表昼夜脱钩，收敛至恒定微弱洞穴底光，避免日光穿墙和昼夜漂移。
-    let outdoor_amb_lux = ambient_reference_lux(f, sf, has_environment) + alpine_fill * key_lux;
+    // Reserve part of the daylight fill for directional voxel bounce.
+    let sky_budget = 1.0 - 0.32 * (1.0 - sf) * smoothstep(0.28, 0.76, f);
+    let outdoor_amb_lux =
+        ambient_reference_lux(f, sf, has_environment) * sky_budget + alpine_fill * key_lux;
     let cave_amb_lux = 0.045
         / (Exposure {
             ev100: cave_exposure,
@@ -956,6 +970,12 @@ mod tests {
         let sky = |day, space, pm| sky_palette(None, day, space, 0.0, pm);
         assert_ne!(sky(0.5, 0.0, false), sky(0.5, 0.0, true));
         assert_eq!(sky(1.0, 0.0, false), sky(1.0, 0.0, true));
+        let (upper, haze) = sky(0.5, 0.0, true);
+        let upper = upper.to_linear();
+        let haze = haze.to_linear();
+        assert!(haze.red > haze.blue && upper.blue > upper.red);
+        let (_, storm) = sky_palette(None, 0.5, 0.0, 1.0, true);
+        assert!(storm.to_linear().red < haze.red);
         let (morning, _) = sky(0.5, 1.0, false);
         let (evening, _) = sky(0.5, 1.0, true);
         assert!((morning.to_linear().red - evening.to_linear().red).abs() < 1e-6);
@@ -993,6 +1013,18 @@ mod tests {
         assert!((7.5..13.0).contains(&night_ev));
         let light = app.world().resource::<crate::visual::CelestialLighting>();
         assert_eq!(light.exposure_ev100, night_ev);
+        assert_eq!(
+            light.zenith,
+            app.world().resource::<ClearColor>().0.to_linear()
+        );
+        assert_eq!(
+            light.horizon,
+            app.world()
+                .get::<DistanceFog>(camera)
+                .unwrap()
+                .color
+                .to_linear()
+        );
         assert_eq!(light.environment_fill, 0.0);
         assert_eq!(
             *app.world().get::<Visibility>(moon).unwrap(),

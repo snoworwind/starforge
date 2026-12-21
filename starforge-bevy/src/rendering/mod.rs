@@ -1,19 +1,11 @@
-//! D01 rendering groundwork: the pass/format inventory, the lighting probe
-//! used by the QA variant matrix and the minimal HDR post-process prototype.
-//!
-//! The module is deliberately small. It records what the locked renderer
-//! actually draws (`inventory`), gives the visual QA runner a way to switch
-//! individual lighting/post steps (`LightingProbe`), and ships one real
-//! fullscreen-material shader (`probe`) that runs on the HDR view target
-//! before tonemapping. When the probe is off the scene renders exactly as
-//! before; when a probe is requested on an unsupported device it stays off
-//! with a recorded reason instead of drawing a black screen.
-//!
-//! See `docs/art-overhaul/02-RENDERING-LIGHTING-CLOUDS.md` (2.1/2.2) and
-//! `docs/art-overhaul/05-EXECUTION-BACKLOG.md` (D01).
+//! Ground rendering adds local voxel irradiance, volumetric sunlight and
+//! a copy of opaque HDR colour for water reflections. The lighting probe
+//! and pass inventory support isolated QA captures.
 
+mod indirect;
 mod inventory;
 mod probe;
+pub(crate) mod reflections;
 
 #[allow(unused_imports)]
 pub use inventory::{
@@ -78,6 +70,13 @@ pub struct RenderingPlugin;
 
 impl Plugin for RenderingPlugin {
     fn build(&self, app: &mut App) {
+        reflections::install(app);
+        app.add_systems(
+            Update,
+            indirect::update
+                .after(GameSet::CommonDaynight)
+                .run_if(in_state(crate::GameState::Playing)),
+        );
         app.init_resource::<ProbeRequest>()
             .init_resource::<ProbeStatus>()
             .init_resource::<LightingProbe>()

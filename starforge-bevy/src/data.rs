@@ -901,7 +901,7 @@ pub const BLOCKS: &[Block] = &[
         "sandstone",
         "砂岩砖",
         1.1,
-        Tiles::new("sand"),
+        Tiles::new("sandstone"),
         &[DropEntry {
             item: "sandstone_b",
             n: 1,
@@ -913,7 +913,7 @@ pub const BLOCKS: &[Block] = &[
         "basalt_brick",
         "玄武岩砖",
         2.2,
-        Tiles::new("basalt"),
+        Tiles::new("basalt_brick"),
         &[DropEntry {
             item: "basalt_brick_b",
             n: 1,
@@ -925,7 +925,7 @@ pub const BLOCKS: &[Block] = &[
         "obsidian_brick",
         "黑曜岩砖",
         2.8,
-        Tiles::new("obsidian"),
+        Tiles::new("obsidian_brick"),
         &[DropEntry {
             item: "obsidian_brick_b",
             n: 1,
@@ -1075,7 +1075,7 @@ pub const BLOCKS: &[Block] = &[
         "ash_brick",
         "灰烬耐火砖",
         1.8,
-        Tiles::new("ash"),
+        Tiles::new("ash_brick"),
         &[DropEntry {
             item: "ash_brick_b",
             n: 1,

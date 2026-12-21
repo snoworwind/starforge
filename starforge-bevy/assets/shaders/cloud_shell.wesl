@@ -119,6 +119,26 @@ fn light_transmittance(world_position: vec3<f32>) -> f32 {
     return exp(-optical_depth);
 }
 
+// Project two slices of the moving cloud field onto opaque depth. This
+// premultiplied approximation cannot isolate the direct PBR contribution,
+// so cap attenuation and fade it off nearby objects and distant haze.
+fn ground_shadow(point: vec3<f32>, distance_to_eye: f32) -> vec4<f32> {
+    let radius = length(point - params.center_radius.xyz);
+    let reach = smoothstep(5.0, 28.0, distance_to_eye)
+        * (1.0 - smoothstep(480.0, 1350.0, distance_to_eye));
+    let energy = smoothstep(0.04, 0.28, params.sun.y) * smoothstep(0.0, 42000.0, params.sun.w);
+    if radius >= params.shell.x || params.quality.z < 16.0 || energy * reach <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let entry = ray_sphere(point, params.sun.xyz, params.shell.x).y;
+    let exit = ray_sphere(point, params.sun.xyz, params.shell.y).y;
+    let low = density_at(point + params.sun.xyz * mix(entry, exit, 0.22));
+    let high = density_at(point + params.sun.xyz * mix(entry, exit, 0.52));
+    let optical_depth = (low + high) * 0.5 * params.ambient.w * (exit - entry);
+    let shade = 0.24 * energy * reach * (1.0 - exp(-optical_depth));
+    return vec4<f32>(0.0, 0.0, 0.0, shade);
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var out: FragmentOutput;
@@ -151,6 +171,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let ray_direction = normalize(far_world - ray_origin);
     var scene_depth = 0.0;
     var scene_limit = 1e20;
+    var shadow = vec4<f32>(0.0);
     @if(DEPTH_PREPASS) {
         scene_depth = textureLoad(depth_prepass_texture, vec2<i32>(in.position.xy), 0);
         if scene_depth > 0.0 {
@@ -158,9 +179,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             scene_limit = distance(scene_world, ray_origin);
             // Most ground pixels terminate well below cloud base. Reject before
             // sphere intersections and the noise hash, retaining diagnostic views.
-            if debug_mode == 0u && length(ray_origin - params.center_radius.xyz) + scene_limit <= params.shell.x {
-                out.color = vec4<f32>(0.0);
-                return out;
+            if debug_mode == 0u {
+                shadow = ground_shadow(scene_world, scene_limit);
+                if length(ray_origin - params.center_radius.xyz) + scene_limit <= params.shell.x {
+                    out.color = shadow;
+                    return out;
+                }
             }
         }
     }
@@ -178,7 +202,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         return out;
     }
     if near_length <= 0.0 {
-        out.color = vec4<f32>(0.0);
+        out.color = shadow;
         return out;
     }
     if debug_mode == 7u {
@@ -211,6 +235,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let diffuse_light = params.ambient.rgb * params.sun_color.w * view.exposure;
     // Multi-scattering isotropic bounce brightens sunlit cumulus domes and edges.
     let bounce_light = params.sun_color.rgb * (params.sun.w * view.exposure * INV_FOUR_PI * 0.72);
+    // Thin cloud edges concentrate forward scattering. Evaluate the angular
+    // terms once per ray and use the existing shadow march for penetration.
+    let forward = pow(max(mu, 0.0), 18.0);
+    let silver = bounce_light * (0.28 + 2.4 * forward);
     let shade = debug_mode == 0u || debug_mode == 4u;
     let shell_span = max(params.shell.y - params.shell.x, 1.0);
 
@@ -250,9 +278,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 let belly_tint = vec3<f32>(0.32, 0.36, 0.51);
                 let crown_tint = vec3<f32>(1.16, 1.06, 0.98);
                 let ambient = diffuse_light * mix(belly_tint, crown_tint, clamp(light_trans * height_ao, 0.0, 1.0));
-                let rim = (1.0 - density / max(params.quality.y, 0.001)) * light_trans;
+                let edge = 1.0 - clamp(density / max(params.quality.y, 0.001), 0.0, 1.0);
+                let rim = edge * edge * light_trans;
+                // The second scatter has a broader lobe and penetrates farther
+                // than direct sunlight. It vanishes in transparent air.
+                let multiple = bounce_light * (bounce - light_trans) * (0.5 + forward);
                 let incoming = direct_light * lit_energy * height_ao + ambient + indirect
-                    + bounce_light * vec3<f32>(1.0,0.90,0.76) * rim * 0.36;
+                    + silver * rim + multiple;
                 radiance += transmittance * incoming * sample_alpha;
             }
             transmittance *= sample_transmittance;
@@ -288,8 +320,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // Limit the veil to empty sky so hills and rocks keep local contrast.
         if scene_depth == 0.0 {
             let veil = air * (1.0 - smoothstep(-0.13, 0.22, ray_direction.y)) * 0.50;
-            let air_color = (params.ambient.rgb * params.sun_color.w * 0.82
-                + params.sun_color.rgb * params.sun.w * 0.042) * view.exposure;
+            let air_color = diffuse_light * 0.82
+                + params.sun_color.rgb * params.sun.w * view.exposure * (0.022 + 0.078 * forward);
             radiance = mix(radiance, air_color, veil);
             transmittance *= 1.0 - veil;
         }
@@ -311,7 +343,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             1.0,
         );
     } else {
-        out.color = vec4<f32>(radiance, 1.0 - transmittance);
+        out.color = vec4<f32>(radiance, 1.0 - transmittance * (1.0 - shadow.a));
     }
     return out;
 }

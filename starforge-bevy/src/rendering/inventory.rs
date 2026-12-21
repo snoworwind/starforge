@@ -134,7 +134,7 @@ pub const PASS_ORDER: &[PassStage] = &[
         name: "tonemapping",
         schedule: "Core3dSystems::PostProcess (after bloom/probe)",
         reads: "scene-linear HDR",
-        writes: "display-referred ACES fitted (Tonemapping::AcesFitted)",
+        writes: "display-referred AgX (Tonemapping::AgX)",
         fallback: "no Tonemapping component leaves HDR values clipped by the target",
     },
     PassStage {
@@ -186,7 +186,7 @@ pub const COLOR_CHAIN: &[ColorStage] = &[
     ColorStage {
         name: "tonemapping",
         space: "display-referred",
-        operation: "ACES fitted applied once after Bloom and before the target encode",
+        operation: "AgX applied once after Bloom and before the target encode",
     },
     ColorStage {
         name: "presentation",
@@ -440,7 +440,7 @@ mod tests {
             order: 0,
             hdr,
             msaa: msaa.to_string(),
-            tonemapping: "AcesFitted".to_string(),
+            tonemapping: "AgX".to_string(),
             exposure_ev100: Some(13.0),
             clear_color: "Global".to_string(),
             depth_prepass: prepass,
@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(last.space, "bgra8unorm-srgb");
         let tonemaps = COLOR_CHAIN
             .iter()
-            .filter(|stage| stage.operation.contains("ACES fitted applied once"))
+            .filter(|stage| stage.operation.contains("AgX applied once"))
             .count();
         assert_eq!(tonemaps, 1, "display transform must be documented once");
     }

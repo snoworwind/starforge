@@ -383,7 +383,9 @@ pub fn build_orm_map(tile: &[Pixel; 256], pbr: &SurfacePbr) -> Vec<u8> {
         let i = index * 4;
         out[i] = 255;
         out[i + 1] = (roughness * 255.0).round() as u8;
-        out[i + 2] = (pbr.metallic * 255.0).round() as u8;
+        // Oxide in a dark recess reflects less like exposed metal.
+        let metal = pbr.metallic * (1.0 - 0.5 * detail.max(0.0));
+        out[i + 2] = (metal * 255.0).round() as u8;
         out[i + 3] = 255;
     }
     out
@@ -436,6 +438,52 @@ where
         }
     }
     out
+}
+
+/// R: recessed depth in units of 1/12 block. G: local cavity visibility.
+/// B: porosity, A: thin-surface transmission. No contribution to mesh AO.
+fn detail_tile(tile: &[Pixel; 256], material: &SurfaceMaterial) -> Vec<u8> {
+    use MaterialFamily::*;
+    let (amplitude, porosity, transmission) = match material.family {
+        Rock => (1.0, 0.70, 0.),
+        Wood => (0.83, 0.78, 0.),
+        Soil | Grass => (0.48, 0.95, 0.),
+        Painted | BareMetal => (0.55, 0.06, 0.),
+        Snow => (0.34, 0.43, 0.22),
+        Ice => (0.25, 0.02, 0.60),
+        Crystal => (0.48, 0.01, 0.28),
+        Foliage => (0., 0.24, 1.),
+        _ => (0., 0., 0.),
+    };
+    let mut heights = relief(tile);
+    for (i, h) in heights.iter_mut().enumerate() {
+        *h += crate::textures::nature::height(material.key, (i % 16) as i32, (i / 16) as i32);
+    }
+    let peak = heights.iter().copied().fold(0., f32::max);
+    let mut out = Vec::with_capacity(1024);
+    let byte = |v: f32| (255. * v.clamp(0., 1.)).round() as u8;
+    for (i, &h) in heights.iter().enumerate() {
+        let x = i % 16;
+        let y = i / 16;
+        let mut bowl = 0.;
+        for j in [
+            i - x + x.saturating_sub(1),
+            i - x + (x + 1).min(15),
+            y.saturating_sub(1) * 16 + x,
+            (y + 1).min(15) * 16 + x,
+        ] {
+            bowl += (heights[j] - h).max(0.);
+        }
+        let depth = amplitude * smoothstep(0.015, 0.40, peak - h);
+        let ao = 1. - (bowl * 0.42 * amplitude).min(0.36);
+        let pores = porosity * (0.82 + 0.25 * depth);
+        out.extend([byte(depth), byte(ao), byte(pores), byte(transmission)]);
+    }
+    out
+}
+
+pub fn build_detail_atlas(atlas: &Atlas) -> Vec<u8> {
+    build_atlas_with(atlas, |material, tile| detail_tile(tile, material))
 }
 
 pub fn build_orm_atlas(atlas: &Atlas) -> Vec<u8> {
@@ -610,6 +658,36 @@ mod tests {
     use crate::art::catalog::material_by_id;
 
     #[test]
+    fn masonry_mortar_sits_below_each_brick_face() {
+        let atlas = Atlas::build();
+        for key in ["sandstone", "basalt_brick", "obsidian_brick", "ash_brick"] {
+            let material = material_by_key(key).unwrap();
+            let tile = atlas.tile_material(material.id).unwrap();
+            let map = detail_tile(tile, material);
+            assert!(map[0] > map[17 * 4], "{key}");
+            assert!(map[16 * 4] > map[17 * 4], "{key}");
+        }
+    }
+
+    #[test]
+    fn detail_recesses_dark_cracks_but_keeps_leaf_silhouettes_flat() {
+        let mut tile = [[225, 225, 225, 255]; 256];
+        let i = 8 * 16 + 8;
+        tile[i] = [8, 8, 8, 255];
+        let bake = |key| detail_tile(&tile, material_by_key(key).unwrap());
+        let rock = bake("stone");
+        assert_eq!(rock.len(), 1024);
+        assert!(rock[i * 4] > rock[i * 4 - 4]);
+        assert!(rock[i * 4 + 1] < rock[i * 4 - 3]);
+        assert!(rock[2] > bake("metal_dark")[2]);
+        assert!(
+            bake("leaves")
+                .chunks_exact(4)
+                .all(|p| p[0] == 0 && p[1] == 255 && p[3] == 255)
+        );
+    }
+
+    #[test]
     fn every_family_has_exactly_one_profile_inside_its_range() {
         assert_eq!(PBR_FAMILIES.len(), MaterialFamily::ALL.len());
         let mut seen: Vec<MaterialFamily> = Vec::new();
@@ -736,6 +814,15 @@ mod tests {
         let orm = build_orm_map(&tile, &stone);
         assert!(normal[7 * 4] < 110);
         assert!(orm[7 * 4 + 1] > orm[8 * 4 + 1]);
+    }
+
+    #[test]
+    fn bare_metal_recesses_are_rougher_and_less_reflective() {
+        let mut tile = [[185, 185, 185, 255]; 256];
+        tile[0] = [30, 30, 30, 255];
+        let bytes = build_orm_map(&tile, &surface_pbr(material_by_key("metal").unwrap()));
+        assert!(bytes[1] > bytes[5]);
+        assert!(bytes[2] < bytes[6]);
     }
 
     #[test]

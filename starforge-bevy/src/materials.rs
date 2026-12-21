@@ -1,6 +1,7 @@
 //! Terrain materials and the shared GPU curvature extension for distant land.
 //!
-//! The near terrain uses Bevy's built-in PBR pipeline: face shading and
+//! Near terrain extends Bevy PBR with voxel relief, micro AO, rain and
+//! backlighting in block_surface.wesl. Face shading and
 //! glow-block brightness are carried per-vertex through the mesh `COLOR`
 //! attribute (which Bevy's `StandardMaterial` multiplies into the base color
 //! automatically when the mesh layout contains it), and the remaining effects
@@ -40,6 +41,55 @@ impl MaterialExtension for PlanetCurveExtension {
 
 pub type CurvedTerrainMaterial = ExtendedMaterial<StandardMaterial, PlanetCurveExtension>;
 
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+pub struct Relief {
+    #[texture(101)]
+    detail: Handle<Image>,
+    #[uniform(102)]
+    sun_wet: Vec4,
+    #[uniform(103)]
+    tint_strength: Vec4,
+}
+impl MaterialExtension for Relief {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/block_surface.wesl".into()
+    }
+}
+pub type BlockMaterial = ExtendedMaterial<StandardMaterial, Relief>;
+
+fn update_surfaces(
+    terrain: Option<Res<TerrainMaterials>>,
+    mut materials: ResMut<Assets<BlockMaterial>>,
+    sky: Res<crate::visual::CelestialLighting>,
+    storm: Option<Res<crate::storms::StormState>>,
+    quality: Res<crate::visual::ResolvedQuality>,
+    frame: Res<crate::visual::VisualFrame>,
+    time: Res<Time>,
+    mut wet: Local<f32>,
+    mut epoch: Local<u64>,
+) {
+    let Some(t) = terrain else { return };
+    if *epoch != frame.world_epoch {
+        *epoch = frame.world_epoch;
+        *wet = 0.;
+    }
+    let rain = storm.as_deref().filter(|s| {
+        quality.weather.effective && matches!(s.kind, crate::storms::StormKind::Lightning)
+    });
+    let target = crate::weather::storm_cover(rain, frame.eye.y);
+    let rate = if target > *wet { 1.6 } else { 0.08 };
+    *wet += (target - *wet) * (1. - (-time.delta_secs() * rate).exp());
+    let c = sky.sun_color;
+    let sun = sky.to_sun_direction.extend(*wet);
+    let tint = Vec3::new(c.red, c.green, c.blue).extend(sky.cloud_energy());
+    for h in [&t.solid, &t.special, &t.cutout, &t.transparent, &t.emissive] {
+        if let Some(mut m) = materials.get_mut(h) {
+            m.extension.sun_wet = sun;
+            m.extension.tint_strength = tint;
+        }
+    }
+}
+
 #[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
 pub struct WaterReflectionUniform {
     pub sun_dir_time: Vec4,
@@ -57,6 +107,8 @@ pub struct WaterReflectionExtension {
     #[texture(102, dimension = "3d")]
     #[sampler(103)]
     pub cloud_density: Option<Handle<Image>>,
+    #[texture(104)]
+    pub scene_color: Option<Handle<Image>>,
 }
 
 impl MaterialExtension for WaterReflectionExtension {
@@ -83,6 +135,8 @@ pub struct CurvedWaterReflectionExtension {
     #[texture(102, dimension = "3d")]
     #[sampler(103)]
     pub cloud_density: Option<Handle<Image>>,
+    #[texture(104)]
+    pub scene_color: Option<Handle<Image>>,
 }
 
 impl MaterialExtension for CurvedWaterReflectionExtension {
@@ -108,11 +162,11 @@ pub type CurvedWaterMaterial = ExtendedMaterial<StandardMaterial, CurvedWaterRef
 /// upload is shared by every chunk mesh).
 #[derive(Resource, Clone)]
 pub struct TerrainMaterials {
-    pub solid: Handle<StandardMaterial>,
-    pub cutout: Handle<StandardMaterial>,
-    pub transparent: Handle<StandardMaterial>,
-    pub emissive: Handle<StandardMaterial>,
-    pub special: Handle<StandardMaterial>,
+    pub solid: Handle<BlockMaterial>,
+    pub cutout: Handle<BlockMaterial>,
+    pub transparent: Handle<BlockMaterial>,
+    pub emissive: Handle<BlockMaterial>,
+    pub special: Handle<BlockMaterial>,
     pub water: Handle<WaterMaterial>,
     /// 远景模拟地形（顶点色直接作为地表色，无图集纹理——JS farMesh 同口径）。
     /// Vertex alpha is rewritten on the CPU every frame for the far-hole ring.
@@ -133,7 +187,7 @@ pub struct TerrainMaterials {
 
 impl TerrainMaterials {
     pub fn build(
-        materials: &mut Assets<StandardMaterial>,
+        materials: &mut Assets<BlockMaterial>,
         curved_materials: &mut Assets<CurvedTerrainMaterial>,
         water_materials: &mut Assets<WaterMaterial>,
         lod_water_materials: &mut Assets<CurvedWaterMaterial>,
@@ -162,8 +216,20 @@ impl TerrainMaterials {
             cull_mode: Some(bevy::render::render_resource::Face::Back),
             ..default()
         };
-        let solid = materials.add(opaque_material.clone());
-        let cutout = materials.add(StandardMaterial {
+        let detail = images
+            .add(atlas.terrain_image(ChannelClass::LinearData, pbr::build_detail_atlas(atlas)));
+        let mut add = |base| {
+            materials.add(ExtendedMaterial {
+                base,
+                extension: Relief {
+                    detail: detail.clone(),
+                    sun_wet: Vec4::ZERO,
+                    tint_strength: Vec4::ZERO,
+                },
+            })
+        };
+        let solid = add(opaque_material.clone());
+        let cutout = add(StandardMaterial {
             emissive_texture: Some(emission.clone()),
             emissive: glow_scale,
             alpha_mode: AlphaMode::Mask(0.4),
@@ -171,7 +237,7 @@ impl TerrainMaterials {
             cull_mode: None,
             ..opaque_material.clone()
         });
-        let transparent = materials.add(StandardMaterial {
+        let transparent = add(StandardMaterial {
             emissive_texture: Some(emission.clone()),
             emissive: glow_scale,
             alpha_mode: AlphaMode::Blend,
@@ -180,12 +246,12 @@ impl TerrainMaterials {
             ..opaque_material.clone()
         });
         // The common opaque bucket incurs no extra texture fetch.
-        let emissive = materials.add(StandardMaterial {
+        let emissive = add(StandardMaterial {
             emissive_texture: Some(emission),
             emissive: glow_scale,
             ..opaque_material.clone()
         });
-        let special = materials.add(opaque_material);
+        let special = add(opaque_material);
         let default_water_uniform = WaterReflectionUniform {
             sun_dir_time: Vec4::new(0.45, 0.72, 0.52, 0.0),
             sky_zenith: Vec4::new(0.14, 0.34, 0.72, 1.0),
@@ -210,6 +276,7 @@ impl TerrainMaterials {
             extension: WaterReflectionExtension {
                 water: default_water_uniform,
                 cloud_density: None,
+                scene_color: None,
             },
         });
         let far = curved_materials.add(ExtendedMaterial {
@@ -266,6 +333,7 @@ impl TerrainMaterials {
             extension: CurvedWaterReflectionExtension {
                 water: default_water_uniform,
                 cloud_density: None,
+                scene_color: None,
             },
         });
         Self {
@@ -290,6 +358,7 @@ impl TerrainMaterials {
 /// even after switching worlds with the same material handles.
 #[allow(clippy::too_many_arguments)]
 fn sync_liquid_material(
+    buffers: Query<&crate::rendering::reflections::SceneColor>,
     world: Option<Res<crate::world::World>>,
     handles: Option<Res<TerrainMaterials>>,
     time: Option<Res<Time>>,
@@ -303,48 +372,27 @@ fn sync_liquid_material(
         return;
     };
     let molten = world.biome().lava;
+    let scene_color = buffers.single().ok().and_then(|b| b.image.clone());
     let t = time.as_deref().map(Time::elapsed_secs).unwrap_or(0.0);
-    let (sun_dir, daylight, sun_col) = if let Some(c) = celestial.as_deref() {
-        let dir = c.to_sun_direction.normalize_or_zero();
-        let dir = if dir.length_squared() > 0.1 {
-            dir
-        } else {
-            Vec3::new(0.45, 0.72, 0.52).normalize()
-        };
-        let dl = (dir.y * 2.4 + 0.18).clamp(0.0, 1.0);
-        let sc = c.sun_color;
-        (dir, dl, Vec3::new(sc.red, sc.green, sc.blue))
-    } else {
-        (
-            Vec3::new(0.45, 0.72, 0.52).normalize(),
-            1.0,
-            Vec3::new(1.0, 0.96, 0.88),
-        )
-    };
+    let fallback = crate::visual::CelestialLighting::default();
+    let light = celestial.as_deref().unwrap_or(&fallback);
+    let sun_dir = light
+        .to_sun_direction
+        .try_normalize()
+        .unwrap_or(fallback.to_sun_direction);
+    let daylight = (sun_dir.y * 2.4 + 0.18).clamp(0.0, 1.0);
+    let rgb = |c: LinearRgba| Vec3::new(c.red, c.green, c.blue);
     let cloud = climate
         .as_deref()
         .and_then(|runtime| clouds.as_deref()?.get(runtime.active_clouds()?));
     let params = cloud.map(|m| m.params).unwrap_or_default();
     let cloud_density = cloud.map(|m| m.density.clone());
 
-    // Calibrate zenith & horizon reflection colors to daylight phase.
-    let dusk = (1.0_f32 - (daylight - 0.25_f32).abs() * 3.5_f32).clamp(0.0, 1.0);
-    let day_zenith = Vec3::new(0.12, 0.32, 0.72);
-    let night_zenith = Vec3::new(0.012, 0.022, 0.055);
-    let zenith = night_zenith.lerp(day_zenith, daylight);
-
-    let day_horizon = Vec3::new(0.58, 0.75, 0.92);
-    let dusk_horizon = Vec3::new(0.88, 0.48, 0.24);
-    let night_horizon = Vec3::new(0.025, 0.042, 0.085);
-    let horizon = night_horizon
-        .lerp(day_horizon, daylight)
-        .lerp(dusk_horizon, dusk * 0.55);
-
     let uniform = WaterReflectionUniform {
         sun_dir_time: sun_dir.extend(t),
-        sky_zenith: zenith.extend(daylight),
-        sky_horizon: horizon.extend(if molten { 1.0 } else { 0.0 }),
-        sun_color_cloud: sun_col.extend(params.quality.x),
+        sky_zenith: rgb(light.zenith).extend(daylight),
+        sky_horizon: rgb(light.horizon).extend(if molten { 1.0 } else { 0.0 }),
+        sun_color_cloud: rgb(light.sun_color).extend(params.quality.x),
         cloud_layer: Vec4::new(
             params.wind.x,
             params.wind.y,
@@ -355,7 +403,7 @@ fn sync_liquid_material(
             (world.covered_radius.max(0) * crate::data::CHUNK) as f32,
             params.center_radius.y + params.shell.x,
             params.shell.y - params.shell.x,
-            0.0,
+            light.cloud_energy(),
         ),
     };
 
@@ -371,6 +419,7 @@ fn sync_liquid_material(
                 liquid.base.perceptual_roughness = 0.14;
             }
         }
+        liquid.extension.scene_color = scene_color.clone();
         liquid.extension.water = uniform;
         liquid.extension.cloud_density = cloud_density.clone();
     }
@@ -382,6 +431,7 @@ fn sync_liquid_material(
         } else {
             lw.base.emissive = LinearRgba::BLACK;
         }
+        lw.extension.scene_color = scene_color;
         lw.extension.water = uniform;
         lw.extension.cloud_density = cloud_density;
     }
@@ -503,10 +553,17 @@ pub struct MaterialsPlugin;
 impl Plugin for MaterialsPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins((
+            MaterialPlugin::<BlockMaterial>::default(),
             MaterialPlugin::<CurvedTerrainMaterial>::default(),
             MaterialPlugin::<WaterMaterial>::default(),
             MaterialPlugin::<CurvedWaterMaterial>::default(),
         ))
+        .add_systems(
+            Update,
+            update_surfaces
+                .after(crate::schedule::GameSet::CommonDaynight)
+                .run_if(in_state(crate::GameState::Playing)),
+        )
         .add_systems(
             Update,
             lamp_pool_system
@@ -529,7 +586,7 @@ mod tests {
     #[test]
     fn liquid_emission_changes_planets_without_allocating_new_maps() {
         let mut app = App::new();
-        let mut materials = Assets::<StandardMaterial>::default();
+        let mut materials = Assets::<BlockMaterial>::default();
         let mut water_materials = Assets::<WaterMaterial>::default();
         let mut lod_water_materials = Assets::<CurvedWaterMaterial>::default();
         let mut images = Assets::<Image>::default();
@@ -542,6 +599,13 @@ mod tests {
             &crate::textures::Atlas::build(),
         );
         let water = handles.water.clone();
+        let ocean = handles.lod_water.clone();
+        app.insert_resource(crate::visual::CelestialLighting {
+            zenith: LinearRgba::rgb(0.1, 0.2, 0.4),
+            horizon: LinearRgba::rgb(0.7, 0.3, 0.1),
+            sun_illuminance_lux: 0.0,
+            ..default()
+        });
         let atlas = handles.atlas_image.clone();
         app.insert_resource(handles)
             .insert_resource(water_materials)
@@ -556,6 +620,13 @@ mod tests {
                 liquid.base.emissive_texture.as_ref(),
                 molten.then_some(&atlas)
             );
+            let params = liquid.extension.water;
+            let distant = app.world().resource::<Assets<CurvedWaterMaterial>>();
+            assert_eq!(params, distant.get(&ocean).unwrap().extension.water);
+            assert_eq!(params.sky_zenith.truncate(), Vec3::new(0.1, 0.2, 0.4));
+            assert_eq!(params.sky_horizon.truncate(), Vec3::new(0.7, 0.3, 0.1));
+            assert_eq!(params.sky_horizon.w > 0.5, molten);
+            assert_eq!(params.surface.w, 0.0);
             assert_eq!(liquid.base.emissive.red > 0.0, molten);
             assert_eq!(liquid.base.metallic, 0.0);
             assert!(liquid.base.normal_map_texture.is_some());

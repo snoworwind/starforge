@@ -139,6 +139,9 @@ pub struct CelestialLighting {
     pub travel_direction: Vec3,
     /// Normalized direction from the scene toward the sun.
     pub to_sun_direction: Vec3,
+    /// Linear sky and haze from the active biome, including weather and enclosure.
+    pub zenith: LinearRgba,
+    pub horizon: LinearRgba,
     /// Linear sunlight color.
     pub sun_color: LinearRgba,
     /// Direct sunlight illuminance in lux.
@@ -164,6 +167,8 @@ impl Default for CelestialLighting {
             daylight: 1.0,
             travel_direction: travel,
             to_sun_direction: -travel,
+            zenith: LinearRgba::rgb(0.14, 0.34, 0.72),
+            horizon: LinearRgba::rgb(0.56, 0.72, 0.88),
             sun_color: LinearRgba::new(1.0, 0.97, 0.9, 1.0),
             sun_illuminance_lux: 120_000.0,
             sun_disk_intensity: 1.0,

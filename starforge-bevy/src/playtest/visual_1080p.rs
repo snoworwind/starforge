@@ -130,6 +130,8 @@ pub fn visual_1080p_step_system(
         drv.landscape = matches!(
             scene.as_str(),
             "terrain_overlook"
+                | "relief_pool"
+                | "relief_detail"
                 | "ocean_overlook"
                 | "planet_panorama"
                 | "sunlit_coast"
@@ -321,6 +323,59 @@ fn setup_scene(
     commands: &mut Commands,
 ) {
     match scene {
+        "relief_pool" | "relief_detail" => {
+            use crate::data::ids;
+            reset_to_ground(drv, p, vw);
+            vw.day.0 = 0.36;
+            p.pos = Vec3::new(96.5, 65.01, 100.5);
+            p.yaw = 0.;
+            p.pitch = -0.21;
+            for dx in -9i32..=9 {
+                for z in 89..=103 {
+                    let pool = dx.abs() < 5 && (92..100).contains(&z);
+                    for y in 61..=70 {
+                        let id = if y == 61 {
+                            ids::SANDSTONE
+                        } else if y <= 64 && pool {
+                            ids::WATER
+                        } else if y <= 64 {
+                            if z >= 100 {
+                                ids::PLANKS
+                            } else {
+                                ids::SANDSTONE
+                            }
+                        } else if z == 91 && dx.abs() <= 7 && y <= 68 {
+                            match (dx.abs() % 4, y) {
+                                (0, 66) if dx < 0 => ids::CRYSTAL_LAMP,
+                                (0, 66) => ids::LAMP,
+                                (0, _) => ids::LOG,
+                                (_, 68) => ids::PLANKS,
+                                (1, _) => ids::BASALT_BRICK,
+                                (2, _) => ids::SANDSTONE,
+                                _ => ids::COPPER_ORE,
+                            }
+                        } else if dx.abs() == 5 && (92..100).contains(&z) && z % 3 == 0 && y <= 68 {
+                            if y == 67 {
+                                ids::LAMP
+                            } else {
+                                ids::BASALT_BRICK
+                            }
+                        } else if dx.abs() <= 5 && z % 3 == 0 && (92..100).contains(&z) && y == 69 {
+                            ids::LOG
+                        } else {
+                            ids::AIR
+                        };
+                        vw.world.set(96 + dx, y, z, id);
+                    }
+                }
+            }
+            if scene == "relief_detail" {
+                vw.world.set(97, 65, 93, ids::PLANKS);
+                p.pos = Vec3::new(97.55, 66.01, 93.7);
+                p.pitch = -0.49;
+                p.yaw = 0.38;
+            }
+        }
         "ocean_overlook" | "terrain_overlook" | "planet_panorama" => {
             reset_to_ground(drv, p, vw);
             vw.day.0 = 0.36;

@@ -1319,6 +1319,18 @@ fn painters() -> &'static [(&'static str, Painter)] {
             nature::specimen(b, r, "spire", "efeac2")
         }),
         ("anemone", |b, r| nature::specimen(b, r, "bloom", "f8f5ea")),
+        ("sandstone", |b, r| {
+            nature::earth(b, r, "fieldstone", "d1a66c")
+        }),
+        ("basalt_brick", |b, r| {
+            nature::earth(b, r, "fieldstone", "515565")
+        }),
+        ("obsidian_brick", |b, r| {
+            nature::earth(b, r, "fieldstone", "392e4d")
+        }),
+        ("ash_brick", |b, r| {
+            nature::earth(b, r, "fieldstone", "926758")
+        }),
     ];
     PAINTERS
 }

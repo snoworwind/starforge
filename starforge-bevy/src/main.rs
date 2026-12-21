@@ -314,6 +314,7 @@ fn loading_system(
     loading: Option<ResMut<LoadingState>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut stdmats: ResMut<Assets<StandardMaterial>>,
+    mut blocks: ResMut<Assets<materials::BlockMaterial>>,
     mut curved_mats: ResMut<Assets<materials::CurvedTerrainMaterial>>,
     mut water_mats: ResMut<Assets<materials::WaterMaterial>>,
     mut lod_water_mats: ResMut<Assets<materials::CurvedWaterMaterial>>,
@@ -330,7 +331,7 @@ fn loading_system(
     // build terrain materials once
     if ls.mats.is_none() {
         let mats = TerrainMaterials::build(
-            &mut stdmats,
+            &mut blocks,
             &mut curved_mats,
             &mut water_mats,
             &mut lod_water_mats,

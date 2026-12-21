@@ -16,7 +16,7 @@ pub(super) fn lots(g: &WorldGen, x: i32, z: i32, rotation: usize) -> Vec<(i32, i
         (11, -11),
         (-11, 11),
     ] {
-        let (dx, dz) = if rotation % 2 == 0 {
+        let (dx, dz) = if rotation.is_multiple_of(2) {
             (dx, dz)
         } else {
             (-dx, -dz)

@@ -77,10 +77,11 @@ impl PlaytestConfig {
             (PlaytestMode::Sandbox, PathBuf::from(dir))
         } else if let Some(dir) = value_of("--playthrough-test") {
             (PlaytestMode::Playthrough, PathBuf::from(dir))
-        } else if let Some(dir) = value_of("--visual-1080p") {
-            (PlaytestMode::Visual1080p, PathBuf::from(dir))
         } else {
-            return None;
+            (
+                PlaytestMode::Visual1080p,
+                PathBuf::from(value_of("--visual-1080p")?),
+            )
         };
 
         let seed = value_of("--sim-seed")
@@ -839,7 +840,7 @@ fn invariant_watchdog_system(
 
     // 6. Periodic structured telemetry emission (every 10 frames or on first frame)
     let telem_stride = if rec.config.fast { 5 } else { 10 };
-    if rec.frame == 1 || rec.frame % telem_stride == 0 {
+    if rec.frame == 1 || rec.frame.is_multiple_of(telem_stride) {
         let inv_used = p.inv.slots.iter().filter(|s| s.is_some()).count();
         let sample = TelemetryFrame {
             frame: rec.frame,
@@ -1082,21 +1083,19 @@ pub fn audit_progression_graph() -> Vec<(String, bool, String)> {
                         }
                     }
                 }
-                crate::frontier::Goal::Build(blk, n) => {
-                    if n <= 0 || data::block_by_key(blk).key != blk {
-                        bad_exp.push(format!(
-                            "expedition `{}` step {si}: bad build `{blk}` x{n}",
-                            exp.id
-                        ));
-                    }
+                crate::frontier::Goal::Build(blk, n)
+                    if n == 0 || data::block_by_key(blk).key != blk =>
+                {
+                    bad_exp.push(format!(
+                        "expedition `{}` step {si}: bad build `{blk}` x{n}",
+                        exp.id
+                    ));
                 }
-                crate::frontier::Goal::Research(t) => {
-                    if !tech_map.contains_key(t) {
-                        bad_exp.push(format!(
-                            "expedition `{}` step {si}: unknown tech `{t}`",
-                            exp.id
-                        ));
-                    }
+                crate::frontier::Goal::Research(t) if !tech_map.contains_key(t) => {
+                    bad_exp.push(format!(
+                        "expedition `{}` step {si}: unknown tech `{t}`",
+                        exp.id
+                    ));
                 }
                 _ => {}
             }

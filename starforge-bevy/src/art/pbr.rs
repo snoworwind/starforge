@@ -676,7 +676,9 @@ mod tests {
         let bake = |name| surface_normal(&tile, surface_pbr(material_by_key(name).unwrap()));
         let energy = |pixels: Vec<u8>, channel: usize| {
             pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| p[channel].abs_diff(128) as usize)
                 .sum::<usize>()
         };

@@ -83,7 +83,7 @@ fn underground_enclosure(world: Option<&World>, position: Vec3) -> f32 {
     let px = position.x.floor() as i32;
     let py = position.y.floor() as i32;
     let pz = position.z.floor() as i32;
-    if py < 0 || py >= WORLD_H - 3 {
+    if !(0..WORLD_H - 3).contains(&py) {
         return 0.0;
     }
     // Count solid non-tree rock overhead across a 3x3 column above the camera

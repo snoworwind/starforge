@@ -229,7 +229,7 @@ pub fn playthrough_step_system(
     // ---------------- Stage 1: Main Questline 0..34 Driver ----------------
     if drv.stage == 1 {
         let stride = if rec.config.fast { 1 } else { 2 };
-        if drv.stage_ticks % stride != 0 {
+        if !drv.stage_ticks.is_multiple_of(stride) {
             return;
         }
         let Some(q) = pw.quests.current_quest() else {

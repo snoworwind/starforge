@@ -318,12 +318,9 @@ impl WorldGen {
                 // continental
                 let (q0, q1) = self.warp_xz(wx, wz, 72.0);
                 let b = n.fbm2(q0 * 0.005, q1 * 0.005, 5, 2.0, 0.5);
-                {
-                    let continental = SEA as f32 - 5.0
-                        + (b * 0.5 + 0.5) * 30.0 * rugged
-                        + n.fbm2(wx * 0.05, wz * 0.05, 3, 2.0, 0.5) * 3.5;
-                    continental
-                }
+                SEA as f32 - 5.0
+                    + (b * 0.5 + 0.5) * 30.0 * rugged
+                    + n.fbm2(wx * 0.05, wz * 0.05, 3, 2.0, 0.5) * 3.5
             }
         };
         let amp: f32 = match t {
@@ -2517,7 +2514,6 @@ impl ChunkNeighborhood {
         let layers = center.layers();
         // Include the tallest neighbour so even diagnostic edge reads match.
         let height = chunk_neighbours(center.cx, center.cz)
-            .into_iter()
             .filter_map(|(x, z)| world.get_chunk(x, z))
             .map(Chunk::layers)
             .max()

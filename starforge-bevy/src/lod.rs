@@ -1615,8 +1615,10 @@ mod tests {
     fn culling_encloses_curved_water_skirts_and_trees() {
         use crate::planet_scale::{PlanetVisualFrame, curved_surface_position};
         for focus in [Vec2::new(-398.0, 500.0), Vec2::new(16.0, -0.5)] {
-            let mut frame = PlanetVisualFrame::default();
-            frame.focus = focus;
+            let mut frame = PlanetVisualFrame {
+                focus,
+                ..Default::default()
+            };
             frame.center.x = focus.x;
             frame.center.z = focus.y;
             for key in build_selection(focus, 32, 504.0).active {

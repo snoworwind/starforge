@@ -1812,6 +1812,33 @@ impl Plugin for CreaturesPlugin {
     }
 }
 
+/// Posed lineup for the opt-in visual regression scene, using gameplay clips.
+pub(crate) fn showcase(
+    commands: &mut Commands,
+    assets: &AssetServer,
+    graphs: &mut Assets<AnimationGraph>,
+    library: &mut CreatureAnimationLibrary,
+    kind: &'static str,
+    pos: Vec3,
+) {
+    let (model, _, _) = creature_model(kind);
+    let mut animal = Creature::new(pos);
+    animal.ai_t = 120.;
+    animal.speed = 0.;
+    animal.kind = kind;
+    animal.dir = Vec3::new(0.36, 0., 0.93);
+    commands
+        .spawn((
+            WorldAssetRoot(assets.load(GltfAssetLabel::Scene(0).from_asset(model))),
+            Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(0.36)),
+            Visibility::default(),
+            animal,
+            crate::InGame,
+            creature_animation_setup(model, assets, graphs, library),
+        ))
+        .observe(creature_animation_ready);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2242,31 +2269,4 @@ mod tests {
         assert!(spawner.herds.is_empty());
         assert_eq!(spawner.cells[&(0, 0)].mask & 0b110, 0b110);
     }
-}
-
-/// Posed lineup for the opt-in visual regression scene, using gameplay clips.
-pub(crate) fn showcase(
-    commands: &mut Commands,
-    assets: &AssetServer,
-    graphs: &mut Assets<AnimationGraph>,
-    library: &mut CreatureAnimationLibrary,
-    kind: &'static str,
-    pos: Vec3,
-) {
-    let (model, _, _) = creature_model(kind);
-    let mut animal = Creature::new(pos);
-    animal.ai_t = 120.;
-    animal.speed = 0.;
-    animal.kind = kind;
-    animal.dir = Vec3::new(0.36, 0., 0.93);
-    commands
-        .spawn((
-            WorldAssetRoot(assets.load(GltfAssetLabel::Scene(0).from_asset(model))),
-            Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(0.36)),
-            Visibility::default(),
-            animal,
-            crate::InGame,
-            creature_animation_setup(model, assets, graphs, library),
-        ))
-        .observe(creature_animation_ready);
 }

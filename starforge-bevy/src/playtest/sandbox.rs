@@ -245,7 +245,6 @@ pub fn sandbox_step_system(
             format!("placed={placed_ok} cleared={cleared_ok} added={added}"),
         );
     }
-    if s == 15 {}
 
     // ---------------- Phase 05: Inventory, Crafting, Equipment & Suit Skills (186..=230) ----------------
     if s == 16 {

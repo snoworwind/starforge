@@ -32,25 +32,7 @@ pub(super) fn earth(b: &mut Tile, r: &mut Rng, key: &str, col: &str) {
 }
 
 pub(super) fn canopy(b: &mut Tile, r: &mut Rng, key: &str, col: &str) {
-    for y in 0..16 {
-        for x in 0..16 {
-            let v = r.next();
-            if v < 0.13 {
-                continue;
-            }
-            let vein = if key == "needles" {
-                (x + y) % 4 == 0
-            } else {
-                (x / 2 + y / 3) % 3 == 0
-            };
-            set(
-                b,
-                x,
-                y,
-                shade_p(col, 0.52 + v * 0.8 + if vein { 0.37 } else { 0. }),
-            );
-        }
-    }
+    sprays(b, r, col, key);
 }
 
 pub(super) fn flower(b: &mut Tile, r: &mut Rng, key: &str, col: &str) {
@@ -145,18 +127,28 @@ pub(crate) fn height(key: &str, x: i32, y: i32) -> f32 {
 // Layer small, independently oriented sprays over a porous shadow layer.
 // Wrap the strokes at tile edges so adjoining crowns have no rectangular frame.
 fn sprays(b: &mut Tile, r: &mut Rng, col: &str, key: &str) {
-    for pixel in b.iter_mut() {
-        if r.next() < 0.59 {
-            *pixel = shade_p(col, 0.49 + r.next() * 0.39);
+    for (index, pixel) in b.iter_mut().enumerate() {
+        let x = (index % 16) as f32 - 7.5;
+        let y = (index / 16) as f32 - 7.5;
+        if r.next() < (0.98 - 0.006 * (x * x + y * y)) {
+            *pixel = shade_p(col, 0.57 + r.next() * 0.34);
         }
     }
-    let conifer = matches!(key, "cedar_leaf" | "larch_leaf" | "redwood_leaf");
-    for _ in 0..23 {
+    let conifer = matches!(
+        key,
+        "needles" | "cedar_leaf" | "larch_leaf" | "redwood_leaf"
+    );
+    for _ in 0..if key == "needles" { 14 } else { 18 } {
         let x = r.range(16) as i32;
         let y = r.range(16) as i32;
         let dir = if r.next() < 0.5 { -1 } else { 1 };
-        let glow = 0.88 + 0.35 * r.next();
-        let length = if key == "willow_leaf" { 5 } else { 3 };
+        let glow = 0.85 + 0.24 * r.next();
+        let length = match key {
+            "willow_leaf" => 6,
+            "palm_leaf" => 7,
+            "birch_leaf" => 2,
+            _ => 3,
+        };
         for i in 0..length {
             let dx = if key == "willow_leaf" { i / 4 } else { i };
             let dy = if key == "willow_leaf" {
@@ -166,12 +158,15 @@ fn sprays(b: &mut Tile, r: &mut Rng, col: &str, key: &str) {
             } else {
                 i / 2
             };
-            let px = (x + dir * dx).rem_euclid(16);
-            let py = (y + dy).rem_euclid(16);
+            let px = x + dir * dx;
+            let py = y + dy;
+            if !(0..16).contains(&px) || !(0..16).contains(&py) {
+                continue;
+            }
             set(b, px, py, shade_p(col, glow * (0.85 + 0.11 * i as f32)));
-            if conifer && i == 1 {
+            if conifer && i == 1 && py > 0 {
                 set(b, px, (py + 15) % 16, shade_p(col, glow * 1.14));
-            } else if !conifer && i < 2 {
+            } else if !conifer && i < 2 && py < 15 {
                 set(b, px, (py + 1) % 16, shade_p(col, glow * 0.74));
             }
         }

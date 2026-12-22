@@ -230,6 +230,8 @@ impl TerrainMaterials {
         };
         let solid = add(opaque_material.clone());
         let cutout = add(StandardMaterial {
+            // Keep grazing highlights from turning whole sprays silver.
+            reflectance: 0.21,
             emissive_texture: Some(emission.clone()),
             emissive: glow_scale,
             alpha_mode: AlphaMode::Mask(0.4),
@@ -322,7 +324,7 @@ impl TerrainMaterials {
                 cull_mode: None,
                 // Use the same pass as exact water so opaque-only atmosphere
                 // and screen-space shading cannot reveal the LOD boundary.
-                // Output alpha stays one. Sort between fallback and local water.
+                // Fade into the fogged bed at the horizon. Sort before local water.
                 alpha_mode: AlphaMode::Blend,
                 depth_bias: -2048.0,
                 perceptual_roughness: 0.14,
@@ -474,7 +476,7 @@ pub fn lamp_pool_system(
                 };
                 for (cell, id) in chunk.lamps() {
                     let center = IVec3::from_array(cell).as_vec3() + Vec3::splat(0.5);
-                    let d2 = center.distance_squared(p.pos);
+                    let d2 = center.distance_squared(p.pos.as_vec3());
                     if d2 >= 3600.0 {
                         continue;
                     }

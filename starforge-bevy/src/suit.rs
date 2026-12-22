@@ -235,7 +235,7 @@ pub fn suit_input_system(
             audio::play(&mut commands, sfx.jump.clone(), 0.6, Some(0.72));
             fx.emit(
                 ParticleStyle::Thruster,
-                player.pos + Vec3::Y * 0.5,
+                player.pos.as_vec3() + Vec3::Y * 0.5,
                 EmitOptions::default()
                     .count(14)
                     .dir(-direction)
@@ -245,7 +245,7 @@ pub fn suit_input_system(
             );
             fx.emit(
                 ParticleStyle::Dust,
-                player.pos + Vec3::Y * 0.08,
+                player.pos.as_vec3() + Vec3::Y * 0.08,
                 EmitOptions::default()
                     .count(10)
                     .dir(-direction)
@@ -272,7 +272,7 @@ pub fn suit_input_system(
             if let Some(a) = attrs.as_deref_mut() {
                 a.apply_effect("starforge:overcharge", "激光超载", 120, 0, 0x38_BD_F8);
             }
-            let origin = player.pos + Vec3::Y * 0.9;
+            let origin = player.pos.as_vec3() + Vec3::Y * 0.9;
             let mut hits = 0;
             for (mut creature, transform) in &mut creatures {
                 if creature.hp <= 0.0 {

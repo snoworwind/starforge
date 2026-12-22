@@ -354,7 +354,7 @@ pub fn playthrough_step_system(
             "q_launch" => {
                 pw.save_ev.write(SaveEvent { quit_after: false });
                 sp.game.fuel_loaded = 2;
-                sp.ship.pos = sp.game.ship_pos + Vec3::Y * 50.0;
+                sp.ship.pos = sp.game.ship_pos + bevy::math::DVec3::Y * 50.0;
                 sp.ship.speed = 38.0;
                 *sp.mode = FlightMode::Atmo;
                 pw.flag_ev.write(FlagEvent {
@@ -370,7 +370,7 @@ pub fn playthrough_step_system(
                     format!("mid_ch1_world_saved={}", saved.is_some()),
                 );
                 let st_pos = Vec3::from(sp.game.galaxy.station);
-                let ship_pos = sp.ship.pos;
+                let ship_pos = sp.ship.pos.as_vec3();
                 let ship_yaw = sp.ship.yaw;
                 let seed = sp.game.galaxy.seed;
                 *sp.station_state =
@@ -427,7 +427,7 @@ pub fn playthrough_step_system(
                     name: format!("CH2-{target_seed}"),
                 });
                 let home = &sp.game.galaxy.planets[0];
-                sp.ship.pos = Vec3::from(home.pos) + Vec3::X * (home.radius + 450.0);
+                sp.ship.pos = (Vec3::from(home.pos) + Vec3::X * (home.radius + 450.0)).as_dvec3();
                 *sp.warp = WarpAnim {
                     active: true,
                     t: crate::space::WARP_LAUNCH + crate::space::WARP_RIDE - 0.12,

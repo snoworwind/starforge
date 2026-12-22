@@ -1,7 +1,7 @@
 //! Game data: blocks, items, recipes, tech tree, biomes — 1:1 port of js/data.js.
 
 pub const CHUNK: i32 = 16;
-pub const WORLD_H: i32 = 256;
+pub const WORLD_H: i32 = 512;
 pub const SEA: i32 = 32;
 pub const SEA_Y: f32 = 28.0; // neutral height / curvature grow anchor
 

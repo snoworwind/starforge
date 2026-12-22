@@ -729,7 +729,7 @@ pub fn exosuit_emote_pose_system(
                 art,
                 &mut npc_meshes,
                 &player.appearance,
-                player.pos,
+                player.pos.as_vec3(),
                 player.yaw + std::f32::consts::PI,
                 crate::char::NpcRole::Traveler,
             );
@@ -748,7 +748,7 @@ pub fn exosuit_emote_pose_system(
             Visibility::Hidden
         };
         if let Ok(mut root_tf) = transforms.get_mut(root_entity) {
-            root_tf.translation = player.pos;
+            root_tf.translation = player.pos.as_vec3();
             root_tf.rotation = Quat::from_rotation_y(player.yaw + std::f32::consts::PI);
         }
         if let Some(poses) = poses {

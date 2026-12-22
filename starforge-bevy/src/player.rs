@@ -13,13 +13,14 @@ use bevy::ecs::schedule::common_conditions::not;
 use bevy::input::mouse::{
     AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollPixelsPerLine, MouseScrollUnit,
 };
+use bevy::math::DVec3;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 
 pub const W: f32 = 0.3;
 pub const H: f32 = 1.8;
 pub const EYE: f32 = 1.62;
-pub const JETPACK_CEILING: f32 = data::WORLD_H as f32 + 32.0;
+pub const JETPACK_CEILING: f64 = data::WORLD_H as f64 + 32.0;
 const COYOTE_TIME: f32 = 0.12;
 const JUMP_BUFFER: f32 = 0.15;
 const MAX_PHYSICS_DT: f32 = 0.1;
@@ -155,7 +156,7 @@ impl Equipment {
 
 #[derive(Component)]
 pub struct Player {
-    pub pos: Vec3,
+    pub pos: DVec3,
     pub vel: Vec3,
     pub yaw: f32,
     pub pitch: f32,
@@ -202,7 +203,7 @@ pub struct Player {
 impl Player {
     pub fn new(difficulty: Difficulty) -> Self {
         Self {
-            pos: Vec3::new(96.5, 42.0, 96.5),
+            pos: DVec3::new(96.5, 42.0, 96.5),
             vel: Vec3::ZERO,
             yaw: 0.0,
             pitch: 0.0,
@@ -281,7 +282,11 @@ impl Player {
     }
 
     pub fn eye(&self) -> Vec3 {
-        self.pos + Vec3::Y * EYE
+        self.eye64().as_vec3()
+    }
+
+    pub fn eye64(&self) -> DVec3 {
+        self.pos + DVec3::Y * f64::from(EYE)
     }
 
     /// Auto placement direction from yaw: 0=E(+X),1=S(+Z),2=W(-X),3=N(-Z).
@@ -319,7 +324,7 @@ impl Player {
     }
 
     pub fn respawn_at(&mut self, pos: Vec3) {
-        self.pos = pos;
+        self.pos = pos.as_dvec3();
         self.vel = Vec3::ZERO;
         self.stats = Stats::full();
         self.stats.o2 = self.stat_max("o2");
@@ -547,7 +552,7 @@ fn jump_feedback(
     audio::play(commands, sfx.jump.clone(), 0.5, None);
     fx.emit(
         crate::particles::ParticleStyle::Dust,
-        p.pos + Vec3::Y * 0.08,
+        p.pos.as_vec3() + Vec3::Y * 0.08,
         crate::particles::EmitOptions::default()
             .count(5)
             .spread(1.6)
@@ -569,7 +574,7 @@ fn approaching_floor(p: &Player, voxel: impl Fn(i32, i32, i32) -> u8) -> bool {
         return false;
     }
     let down = (-p.vel.y * p.jump_buffer_t + 11.0 * p.jump_buffer_t.powi(2)).min(1.5);
-    contact(p.pos - Vec3::Y * down, &voxel).is_some()
+    contact(p.pos - DVec3::Y * f64::from(down), &voxel).is_some()
 }
 
 pub fn movement_system(
@@ -663,7 +668,7 @@ pub fn movement_system(
         let feet = data::block_by_id(feet_id);
         let eye = data::block_by_id(world.get(
             p.pos.x.floor() as i32,
-            (p.pos.y + EYE).floor() as i32,
+            (p.pos.y + f64::from(EYE)).floor() as i32,
             p.pos.z.floor() as i32,
         ));
         p.was_in_liquid = p.in_liquid;
@@ -674,7 +679,10 @@ pub fn movement_system(
         }
         if !p.was_in_liquid && p.in_liquid {
             let fall = (-p.vel.y).max(0.0);
-            fx.splash(p.pos + Vec3::Y * 0.2, 0.7 + (fall / 24.0).min(0.9));
+            fx.splash(
+                p.pos.as_vec3() + Vec3::Y * 0.2,
+                0.7 + (fall / 24.0).min(0.9),
+            );
             audio::play(&mut commands, sfx.pulse.clone(), 0.5, Some(0.72));
         }
 
@@ -694,7 +702,7 @@ pub fn movement_system(
             }
             p.on_ground = false;
             // 水下气泡
-            if p.pos.y + EYE > 0.0 {
+            if p.pos.y + f64::from(EYE) > 0.0 {
                 p.water_fx_t += dt;
                 if p.water_fx_t > 0.55 {
                     p.water_fx_t = 0.0;
@@ -736,7 +744,7 @@ pub fn movement_system(
                 if p.jet_fx_t >= 0.035 {
                     p.jet_fx_t = 0.0;
                     fx.jetpack(
-                        p.pos + Vec3::Y * 0.35,
+                        p.pos.as_vec3() + Vec3::Y * 0.35,
                         p.vel,
                         (p.stats.jet / 100.0).clamp(0.2, 1.0),
                     );
@@ -763,27 +771,28 @@ pub fn movement_system(
 
 // The player may touch a voxel face without overlapping its interior. Use the
 // same half-open bounds for walking, head clearance and placement previews.
-fn body_cells(pos: Vec3) -> (IVec3, IVec3) {
-    let half = Vec3::new(W, 0.0, W);
+fn body_cells(pos: DVec3) -> (IVec3, IVec3) {
+    let (width, height) = (f64::from(W), f64::from(H));
+    let half = DVec3::new(width, 0.0, width);
     // (face + W) - W can round just below the face. Without a skin that
     // false contact can kick a player standing alongside a wall onto its roof.
-    let skin = Vec3::splat(0.00001);
+    let skin = DVec3::splat(0.00001);
     let min = (pos - half + skin).floor().as_ivec3();
-    let max = (pos + half + Vec3::Y * H - skin).ceil().as_ivec3() - IVec3::ONE;
+    let max = (pos + half + DVec3::Y * height - skin).ceil().as_ivec3() - IVec3::ONE;
     (min, max)
 }
 
 struct Contact {
-    top: f32,
-    bottom: f32,
+    top: f64,
+    bottom: f64,
     id: u8,
 }
 
-fn contact(pos: Vec3, voxel: &impl Fn(i32, i32, i32) -> u8) -> Option<Contact> {
+fn contact(pos: DVec3, voxel: &impl Fn(i32, i32, i32) -> u8) -> Option<Contact> {
     let (min, max) = body_cells(pos);
     let mut hit = Contact {
-        top: f32::NEG_INFINITY,
-        bottom: f32::INFINITY,
+        top: f64::NEG_INFINITY,
+        bottom: f64::INFINITY,
         id: ids::AIR,
     };
     for x in min.x..=max.x {
@@ -793,7 +802,7 @@ fn contact(pos: Vec3, voxel: &impl Fn(i32, i32, i32) -> u8) -> Option<Contact> {
                 if !block.solid {
                     continue;
                 }
-                let top = y as f32 + block.lowbox.unwrap_or(1.0);
+                let top = y as f64 + f64::from(block.lowbox.unwrap_or(1.0));
                 if pos.y >= top {
                     continue;
                 }
@@ -801,7 +810,7 @@ fn contact(pos: Vec3, voxel: &impl Fn(i32, i32, i32) -> u8) -> Option<Contact> {
                     hit.top = top;
                     hit.id = block.id;
                 }
-                hit.bottom = hit.bottom.min(y as f32);
+                hit.bottom = hit.bottom.min(y as f64);
             }
         }
     }
@@ -829,12 +838,13 @@ fn move_body(
         p.pos.y = hit.top;
         p.vel.y = 0.0;
     }
+    let (width, height) = (f64::from(W), f64::from(H));
     let steps = ((p.vel.abs().max_element() * dt / 0.25).ceil() as usize).clamp(1, 32);
     let h = dt / steps as f32;
     let mut jumped = false;
     for _ in 0..steps {
         for axis in [0, 2] {
-            let travel = p.vel[axis] * h;
+            let travel = f64::from(p.vel[axis]) * f64::from(h);
             if travel == 0.0 {
                 continue;
             }
@@ -843,7 +853,7 @@ fn move_body(
             if let Some(hit) = contact(next, &voxel) {
                 // Low machinery, belts and half slabs are walkable only with
                 // headroom along BOTH parts of the step, never in mid-air.
-                let lift = Vec3::Y * (hit.top - p.pos.y);
+                let lift = DVec3::Y * (hit.top - p.pos.y);
                 if p.on_ground
                     && lift.y <= 0.51
                     && contact(p.pos + lift, &voxel).is_none()
@@ -852,9 +862,9 @@ fn move_body(
                     next.y = hit.top;
                 } else {
                     next[axis] = if travel > 0.0 {
-                        (next[axis] + W).floor() - W
+                        (next[axis] + width).floor() - width
                     } else {
-                        (next[axis] - W).ceil() + W
+                        (next[axis] - width).ceil() + width
                     };
                     p.vel[axis] = 0.0;
                 }
@@ -865,7 +875,7 @@ fn move_body(
                 && p.on_ground
                 && !p.in_liquid
                 && p.vel.y <= 0.0
-                && contact(next - Vec3::Y * 0.51, &voxel).is_none()
+                && contact(next - DVec3::Y * 0.51, &voxel).is_none()
             {
                 p.vel[axis] = 0.0;
                 continue;
@@ -875,7 +885,7 @@ fn move_body(
 
         let grounded = p.on_ground;
         p.on_ground = false;
-        let target_y = p.pos.y + p.vel.y * h;
+        let target_y = p.pos.y + f64::from(p.vel.y) * f64::from(h);
         let mut time_to_floor = h;
         // Recheck support even after an earlier substep zeroed velocity. A
         // dash can land, slide, then leave the edge all in one render frame.
@@ -884,13 +894,14 @@ fn move_body(
         } else {
             target_y
         };
-        let probe = Vec3::new(p.pos.x, probe_y, p.pos.z);
+        let probe = DVec3::new(p.pos.x, probe_y, p.pos.z);
         if let Some(hit) = contact(probe, &voxel) {
             if p.vel.y > 0.0 {
-                p.pos.y = hit.bottom - H;
+                p.pos.y = hit.bottom - height;
             } else {
                 if p.vel.y < 0.0 {
-                    time_to_floor = ((p.pos.y - hit.top) / -p.vel.y).clamp(0.0, h);
+                    time_to_floor =
+                        (((p.pos.y - hit.top) / f64::from(-p.vel.y)) as f32).clamp(0.0, h);
                 }
                 p.pos.y = hit.top;
                 p.on_ground = !p.in_liquid;
@@ -984,7 +995,13 @@ pub fn collision_system(
         }
         // Distance on the resolved path, not attempted speed. This also
         // prevents footsteps while pushing into a wall or feathering a stick.
-        let moved = p.pos.xz().distance(before.xz());
+        let moved = p.pos.xz().distance(before.xz()) as f32;
+        let turn = crate::cube::cross(&mut p.pos);
+        if turn != 0 {
+            let angle = crate::cube::yaw(turn);
+            p.yaw = crate::tween::wrap_angle(p.yaw + angle);
+            p.vel = Quat::from_rotation_y(angle) * p.vel;
+        }
         if p.on_ground && p.was_ground && moved > 0.0001 {
             let sprint = sprint && !p.precision_walk;
             p.step_t += moved / if sprint { 7.2 } else { 4.5 };
@@ -1004,9 +1021,9 @@ pub fn collision_system(
                         } else {
                             1.0
                         }),
-                    Some(p.surface.pitch() * jitter),
+                    Some(p.surface.pitch() * jitter as f32),
                 );
-                fx.footstep(p.pos, p.vel, p.surface, sprint);
+                fx.footstep(p.pos.as_vec3(), p.vel, p.surface, sprint);
             }
         } else {
             p.step_t = 0.0;
@@ -1346,7 +1363,7 @@ pub fn mining_system(
             if primary_held
                 && !laser_selected
                 && p.no_laser_t == 0.0
-                && let Some(([x, y, z], _, _)) = world.raycast(p.eye(), p.look_dir(), 6.0)
+                && let Some(([x, y, z], _, _)) = world.raycast(p.eye64(), p.look_dir(), 6.0)
                 && let hard = data::block_by_id(world.get(x, y, z)).hard
                 && hard.is_finite()
                 && hard > 0.0
@@ -1377,7 +1394,7 @@ pub fn mining_system(
         // Creature fire has a longer reach than block mining, but solid
         // terrain must still occlude it. Without this cap the creature pass
         // happened before the block raycast and allowed shots through walls.
-        let block_hit = world.raycast(origin, dir, 22.0);
+        let block_hit = world.raycast(p.eye64(), dir, 22.0);
         let terrain = block_hit.map_or(22.0, |(_, _, distance)| distance);
         let mut best = terrain;
         let mut hit_ent = None;
@@ -1497,10 +1514,10 @@ pub fn mining_system(
 
 // ---------- Placement ----------
 
-fn placement_clear(pos: Vec3, cell: [i32; 3], height: f32) -> bool {
+fn placement_clear(pos: DVec3, cell: [i32; 3], height: f32) -> bool {
     let (min, max) = body_cells(pos);
     let cell = IVec3::from_array(cell);
-    !cell.cmpge(min).all() || !cell.cmple(max).all() || pos.y >= cell.y as f32 + height
+    !cell.cmpge(min).all() || !cell.cmple(max).all() || pos.y >= cell.y as f64 + f64::from(height)
 }
 
 pub fn placement_system(
@@ -1565,7 +1582,7 @@ pub fn placement_system(
         }
         let b_def = data::block_by_key(block_key);
         let height = b_def.lowbox.unwrap_or(1.0);
-        let Some((cell, normal, _)) = world.raycast(p.eye(), p.look_dir(), 6.0) else {
+        let Some((cell, normal, _)) = world.raycast(p.eye64(), p.look_dir(), 6.0) else {
             continue;
         };
         let t = [
@@ -1617,7 +1634,7 @@ pub fn placement_system(
         });
         if b_def.machine.is_some() {
             // avoid duplicates
-            let exists = machines.iter().any(|(m, _)| m.pos == t);
+            let exists = machines.iter().any(|(m, _)| m.pos == crate::cube::block(t));
             if !exists {
                 crate::factory::spawn_machine(&mut commands, t, block_key, p.effective_dir());
             }
@@ -1726,7 +1743,7 @@ pub fn hotbar_system(
                 let n = if shift { s.n } else { 1 };
                 let dir = p.look_dir();
                 let reach = world
-                    .raycast(p.eye(), dir, 0.7)
+                    .raycast(p.eye64(), dir, 0.7)
                     .map_or(0.7, |(_, _, d)| (d - 0.18).max(0.0));
                 let drop_pos = p.eye() + dir * reach;
                 let vel = Vec3::new(dir.x * 6.0, dir.y * 6.0 + 2.2, dir.z * 6.0);
@@ -1776,7 +1793,10 @@ pub fn break_system(
                 ^ (cell[1] as u32),
         );
         // 拆机内容返还（JS Factory.remove 退款），实体由 machine_sync_system 兜底清理
-        if let Some((e, _m, st)) = machines.iter().find(|(_, m, _)| m.pos == cell) {
+        if let Some((e, _m, st)) = machines
+            .iter()
+            .find(|(_, m, _)| m.pos == crate::cube::block(cell))
+        {
             for (item, n) in crate::factory::machine_refund(st) {
                 spawn_drop(
                     &mut commands,
@@ -2020,14 +2040,17 @@ pub fn prompt_system(
         return;
     };
     // 飞船优先（与登船判定半径一致：JS 4.5）
-    if p.pos.distance(game.ship_pos) <= 4.5 {
+    if p.pos
+        .distance(crate::cube::relative(p.pos, game.ship_pos).0)
+        <= 4.5
+    {
         ui_state.prompt = Some("[E] 检查飞船 / 登船".into());
         return;
     }
     let mut prompt = None;
-    if let Some((cell, _n, dist)) = world.raycast(p.eye(), p.look_dir(), 5.0)
+    if let Some((cell, _n, dist)) = world.raycast(p.eye64(), p.look_dir(), 5.0)
         && dist <= 5.0
-        && let Some(m) = machines.iter().find(|m| m.pos == cell)
+        && let Some(m) = machines.iter().find(|m| m.pos == crate::cube::block(cell))
     {
         prompt = Some(format!("[E] 打开{}", m.kind.label()));
     }
@@ -2137,8 +2160,17 @@ mod control_tests {
 
     fn player(y: f32) -> Player {
         let mut p = Player::new(Difficulty::Normal);
-        p.pos = Vec3::new(0.5, y, 0.5);
+        p.pos = DVec3::new(0.5, y.into(), 0.5);
         p
+    }
+
+    #[test]
+    fn small_steps_survive_far_from_origin() {
+        let mut p = player(1.);
+        p.pos.x = 900_000.25;
+        p.vel.x = 0.125;
+        move_body(&mut p, 1. / 64., false, floor);
+        assert_eq!(p.pos.x, 900_000.25 + 1. / 512.);
     }
 
     fn floor(_: i32, y: i32, _: i32) -> u8 {
@@ -2257,7 +2289,7 @@ mod control_tests {
                     floor(x, y, z)
                 }
             });
-            assert_eq!(p.pos.y, height);
+            assert!((p.pos.y - height).abs() < f64::from(f32::EPSILON));
             assert_eq!(p.pos.x > 1.0, height > 1.0);
             assert!(p.on_ground);
         }
@@ -2265,7 +2297,7 @@ mod control_tests {
 
     #[test]
     fn placement_and_collision_share_face_and_slab_clearance() {
-        let pos = Vec3::new(1.0 - W, 1.45, 0.5);
+        let pos = DVec3::new(1.0 - f64::from(W), 1.45, 0.5);
         assert!(placement_clear(pos, [1, 1, 0], 1.0));
         assert!(placement_clear(pos, [0, 1, 0], 0.45));
         assert!(!placement_clear(pos, [0, 1, 0], 1.0));
@@ -2287,7 +2319,7 @@ mod control_tests {
         for _ in 0..5 {
             p.vel = Vec3::new(-7.2, -0.4, 1.0);
             move_body(&mut p, 0.1, true, wall);
-            assert!((p.pos.x - (1.0 + W)).abs() < 1e-5);
+            assert!((p.pos.x - (1.0 + f64::from(W))).abs() < 1e-5);
             assert_eq!(p.pos.y, 1.0);
             assert!(p.on_ground);
         }

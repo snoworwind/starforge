@@ -418,7 +418,7 @@ pub fn ship_switch_system(
             &mut commands,
             &mut meshes,
             &mut mats,
-            pos,
+            pos.as_vec3(),
             yaw,
             cls,
             &new_data.model,
@@ -484,15 +484,15 @@ pub fn station_system(
             st.t += dt / st.dur;
             let t = st.t.min(1.0);
             let ease = t * t * (3.0 - 2.0 * t);
-            ship.pos = catmull_rom(&st.curve, ease);
+            ship.pos = (catmull_rom(&st.curve, ease)).as_dvec3();
             ship.yaw = st.pad_yaw;
             ship.pitch = 0.0;
             ship.roll = 0.0;
             let q = crate::space::ship_quat(ship.yaw, ship.pitch, ship.roll);
             let cam_off = q * Vec3::new(0.0, 3.2, 11.0);
-            *flight_cam = FlightCamera::set(ship.pos + cam_off, q, 75.0);
+            *flight_cam = FlightCamera::set(ship.pos.as_vec3() + cam_off, q, 75.0);
             if t >= 1.0 {
-                ship.pos = st.pad;
+                ship.pos = (st.pad).as_dvec3();
                 st.phase = StationPhase::Parked;
                 flag_ev.write(FlagEvent {
                     flag: "docked".into(),
@@ -505,7 +505,7 @@ pub fn station_system(
             }
         }
         StationPhase::Parked => {
-            ship.pos = st.pad;
+            ship.pos = (st.pad).as_dvec3();
             ship.yaw = st.pad_yaw;
             ui_state.prompt = Some("[E] 空间站服务 · W 离站".into());
             if ui_state.locked() {
@@ -529,11 +529,11 @@ pub fn station_system(
             st.t += dt / st.dur;
             let t = st.t.min(1.0);
             let ease = t * t * (3.0 - 2.0 * t);
-            ship.pos = catmull_rom(&st.curve, ease);
+            ship.pos = (catmull_rom(&st.curve, ease)).as_dvec3();
             ship.yaw = st.pad_yaw;
             let q = crate::space::ship_quat(ship.yaw, ship.pitch, 0.0);
             let cam_off = q * Vec3::new(0.0, 3.2, 11.0);
-            *flight_cam = FlightCamera::set(ship.pos + cam_off, q, 75.0);
+            *flight_cam = FlightCamera::set(ship.pos.as_vec3() + cam_off, q, 75.0);
             if t >= 1.0 {
                 st.phase = StationPhase::Idle;
                 ship.speed = 30.0;

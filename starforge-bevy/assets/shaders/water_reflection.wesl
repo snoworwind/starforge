@@ -297,8 +297,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let world_pos = in.world_position.xyz;
     let pixel = fwidth(world_pos.xz);
     let footprint = max(pixel.x, pixel.y);
+    // Transparent distant water is composited after the atmospheric veil.
+    // Once fully fogged, reveal the same veiled bed as the adjoining shore.
+    // Restore water above the cloud deck as the atmospheric sight range grows.
+    let deck = water_params.surface.y;
+    let air = 1.0 - smoothstep(deck, deck + max(1.0, water_params.surface.z), view.world_position.y);
+    let visibility_far = 1.0 - air * smoothstep(3000.0, 3840.0, distance(view.world_position, world_pos));
     if water_params.sky_horizon.w > 0.5 {
         out.color = main_pass_post_lighting_processing(pbr_input, apply_pbr_lighting(pbr_input));
+        out.color.a *= visibility_far;
         return out;
     }
 
@@ -413,6 +420,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // the transmitted seabed and water body should share (1 - Fresnel).
     // Restore the full reflected fraction, including in clear shallows.
     let rgb = mix(lit, reflection, fresnel / max(opacity, 0.001));
-    out.color = main_pass_post_lighting_processing(pbr_input, vec4<f32>(rgb, opacity));
+    out.color = main_pass_post_lighting_processing(pbr_input, vec4<f32>(rgb, opacity * visibility_far));
     return out;
 }

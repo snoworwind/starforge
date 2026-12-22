@@ -84,7 +84,7 @@ fn curve_position(flat: vec3<f32>) -> vec3<f32> {
     let height = flat.y - draw.profile.x;
     let sphere = draw.center_radius.xyz + radial * (draw.center_radius.w + height);
     let blend = smoothstep(draw.profile.y, draw.profile.z, distance);
-    return mix(flat, sphere, blend);
+    return mix(flat, sphere, blend * draw.profile.w);
 }
 
 fn transform_vertex(id: u32, instance: u32) -> VertexOutput {

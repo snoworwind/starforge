@@ -393,6 +393,9 @@ impl MachineState {
 
 /// Spawn a machine entity for a placed machine block.
 pub fn spawn_machine(commands: &mut Commands, pos: [i32; 3], key: &str, dir: u8) -> Entity {
+    let (x, z, t) = crate::cube::cell(pos[0], pos[2]);
+    let pos = [x, pos[1], z];
+    let dir = dir.wrapping_add(t as u8) % 4;
     let kind = MachineKind::from_block_key(key);
     commands
         .spawn((
@@ -1982,8 +1985,8 @@ fn medbay_wants(m: &Machine, p: &Player) -> bool {
     if p.dead || p.stats.hp >= 8.0 {
         return false;
     }
-    let dx = p.pos.x - (m.pos[0] as f32 + 0.5);
-    let dz = p.pos.z - (m.pos[2] as f32 + 0.5);
+    let dx = p.pos.x - (m.pos[0] as f64 + 0.5);
+    let dz = p.pos.z - (m.pos[2] as f64 + 0.5);
     if dx * dx + dz * dz > 16.0 {
         return false;
     }

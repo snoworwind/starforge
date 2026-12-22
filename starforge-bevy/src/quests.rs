@@ -360,8 +360,8 @@ pub fn village_side_quest_system(
         .structures_in_rect(px - 32, pz - 32, px + 32, pz + 32)
     {
         if let crate::world::Structure::Village { x, z, h, .. } = s {
-            let dx = p.pos.x - (x as f32 + 0.5);
-            let dz = p.pos.z - (z as f32 + 0.5);
+            let dx = p.pos.as_vec3().x - (x as f32 + 0.5);
+            let dz = p.pos.as_vec3().z - (z as f32 + 0.5);
             let d = (dx * dx + dz * dz).sqrt();
             if d < 28.0 && best.map(|b| d < b.3).unwrap_or(true) {
                 best = Some((x, z, h, d));
@@ -408,7 +408,7 @@ pub fn village_side_quest_system(
     if quests.dialog.is_some() || quests.side_dialog.is_some() || ui.locked() {
         return;
     }
-    let d = p.pos.distance(villager_pos);
+    let d = p.pos.as_vec3().distance(villager_pos);
     if d > 3.5 {
         return;
     }

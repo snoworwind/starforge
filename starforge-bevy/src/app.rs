@@ -666,7 +666,7 @@ fn startup(
         .id();
     let mut grade = bevy::render::view::ColorGrading::default();
     grade.global.post_saturation = 1.18;
-    grade.midtones.contrast = 1.055;
+    grade.midtones.contrast = 1.105;
     commands.entity(cam).insert((
         grade,
         crate::rendering::reflections::SceneColor::default(),

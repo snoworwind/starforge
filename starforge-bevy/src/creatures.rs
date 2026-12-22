@@ -211,7 +211,7 @@ pub fn creature_animation_system(
             if p.creative() {
                 return false;
             }
-            let d2 = position.distance_squared(p.pos);
+            let d2 = position.distance_squared(p.pos.as_vec3());
             if creature.kind == "sentinel" {
                 d2 < 16.0 * 16.0
             } else {
@@ -849,8 +849,8 @@ pub fn creature_spawn_system(
     let mut spawned_this_tick = None;
     if spawner.timer <= 0.0 {
         spawner.timer = SPAWN_INTERVAL;
-        let pcx = (p.pos.x / CRE_CELL).floor() as i32;
-        let pcz = (p.pos.z / CRE_CELL).floor() as i32;
+        let pcx = (p.pos.x / f64::from(CRE_CELL)).floor() as i32;
+        let pcz = (p.pos.z / f64::from(CRE_CELL)).floor() as i32;
         for dx in -BUCKET_R..=BUCKET_R {
             for dz in -BUCKET_R..=BUCKET_R {
                 let (cx, cz) = (pcx + dx, pcz + dz);
@@ -869,7 +869,7 @@ pub fn creature_spawn_system(
                 if h.entity.is_some() {
                     continue;
                 }
-                let d = Vec2::new(h.x, h.z).distance_squared(p.pos.xz());
+                let d = Vec2::new(h.x, h.z).distance_squared(p.pos.as_vec3().xz());
                 if (SPAWN_MIN * SPAWN_MIN..=SPAWN_MAX * SPAWN_MAX).contains(&d)
                     && best.is_none_or(|b| (d, *nid) < b)
                 {
@@ -901,11 +901,11 @@ pub fn creature_spawn_system(
         if spawned_this_tick == Some(*nid) {
             continue;
         }
-        let d = Vec2::new(h.x, h.z).distance_squared(p.pos.xz());
+        let d = Vec2::new(h.x, h.z).distance_squared(p.pos.as_vec3().xz());
         if let Some(e) = h.entity {
             match creatures.get_mut(e) {
                 Ok((_, mut c, tf)) => {
-                    let d = tf.translation.xz().distance_squared(p.pos.xz());
+                    let d = tf.translation.xz().distance_squared(p.pos.as_vec3().xz());
                     if d < RELOAD_D * RELOAD_D && c.fading {
                         // 高速穿越时玩家可能在淡出完成前折返；取消卸载，
                         // 否则生物会在眼前消失且要等下一轮生成才能回来。
@@ -967,7 +967,7 @@ pub fn creature_system(
     let Ok(mut p) = player.single_mut() else {
         return;
     };
-    let player_pos = p.pos;
+    let player_pos = p.pos.as_vec3();
     for (mut c, mut tf) in &mut q {
         if c.hp <= 0.0 || world.biome().haz.is_some() || c.speed == 0. {
             continue;
@@ -1392,7 +1392,10 @@ pub fn sentinel_system(
     mut dmg_cd: Local<f32>,
 ) {
     let dt = time.delta_secs();
-    let ppos = player.single().map(|p| p.pos).unwrap_or(Vec3::ZERO);
+    let ppos = player
+        .single()
+        .map(|p| p.pos.as_vec3())
+        .unwrap_or(Vec3::ZERO);
     // 生成
     spawner.timer -= dt;
     if spawner.timer <= 0.0 {
@@ -1597,7 +1600,7 @@ pub fn drops_system(
     let Ok(mut p) = player.single_mut() else {
         return;
     };
-    let player_chest = p.pos - Vec3::Y * 1.0;
+    let player_chest = p.pos.as_vec3() - Vec3::Y * 1.0;
     let mut pickup_sound = false;
     let all: Vec<Entity> = drops.iter().map(|(e, _, _)| e).collect();
     let mut snap: Vec<(Entity, DropItem, Vec3)> = Vec::new();
@@ -1968,7 +1971,7 @@ mod tests {
                 .insert_resource(crate::space::FlightMode::Planet)
                 .add_systems(Update, creature_system);
             let mut p = Player::new(difficulty);
-            p.pos = Vec3::new(6.5, 88., 5.5);
+            p.pos = (Vec3::new(6.5, 88., 5.5)).as_dvec3();
             let player = app.world_mut().spawn(p).id();
             let pos = Vec3::new(2.5, 88., 5.5);
             let mut animal = Creature::new(pos);
@@ -2032,7 +2035,7 @@ mod tests {
     fn merged_drops_are_not_picked_up_twice_in_the_same_frame() {
         let mut app = drop_test_app();
         let mut player = Player::new(crate::data::Difficulty::Normal);
-        player.pos = Vec3::Y;
+        player.pos = (Vec3::Y).as_dvec3();
         let entity = app.world_mut().spawn(player).id();
         app.world_mut()
             .spawn((test_drop("iron", 3, 1.0), Transform::default()));

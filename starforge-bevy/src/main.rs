@@ -14,6 +14,7 @@ mod camera_fx;
 mod char;
 mod codex;
 mod creatures;
+mod cube;
 mod data;
 mod daynight;
 mod factory;
@@ -63,6 +64,7 @@ mod wildlife;
 mod world;
 
 use bevy::light::atmosphere::ScatteringMedium;
+use bevy::math::DVec3;
 use bevy::prelude::*;
 use bevy_egui::EguiContexts;
 use materials::TerrainMaterials;
@@ -85,13 +87,16 @@ fn finite_clamp(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-fn safe_player_position(pos: [f32; 3]) -> Option<Vec3> {
+fn safe_player_position(pos: [f64; 3]) -> Option<DVec3> {
     if !pos.iter().all(|value| value.is_finite()) {
         return None;
     }
-    Some(Vec3::new(
+    Some(DVec3::new(
         pos[0].clamp(-1_000_000.0, 1_000_000.0),
-        pos[1].clamp(-256.0, planet_scale::PLANET_SCALE.atmosphere_top + 256.0),
+        pos[1].clamp(
+            -256.0,
+            planet_scale::PLANET_SCALE.atmosphere_top as f64 + 256.0,
+        ),
         pos[2].clamp(-1_000_000.0, 1_000_000.0),
     ))
 }
@@ -117,7 +122,7 @@ struct LoadingState {
     char_data: Option<save::CharData>,
     world_data: Option<save::WorldData>,
     techs: Vec<String>,
-    spawn: Vec3,
+    spawn: DVec3,
     mats: Option<TerrainMaterials>,
     appearance: save::Appearance,
 }
@@ -175,7 +180,8 @@ fn smoke_exit(
         {
             let p0 = &g.galaxy.planets[0];
             let center = Vec3::from(p0.pos);
-            ship.pos = center + Vec3::new(0.9, 0.1, 0.4).normalize() * (p0.radius + 400.0);
+            ship.pos =
+                (center + Vec3::new(0.9, 0.1, 0.4).normalize() * (p0.radius + 400.0)).as_dvec3();
             ship.speed = 20.0;
             *mode = FlightMode::Space;
             println!("SMOKE_STAGE space");
@@ -245,13 +251,17 @@ fn on_enter_loading(
         return;
     };
     let (mut world_data, char_name, char_data) = if req.load {
-        let Some(saved) = save::load_world(&req.world_name) else {
+        let Some(mut saved) = save::load_world(&req.world_name) else {
             // Never turn a failed read into a fresh, overwritable world.
             commands.insert_resource(menu::LoadError(req.world_name.clone()));
             next.set(GameState::Menu);
             return;
         };
-        let (name, character) = save::character_for_world(&req.world_name);
+        let (name, character) = saved
+            .character
+            .take()
+            .map(|(name, ch)| (name, Some(ch)))
+            .unwrap_or_else(|| save::character_for_world(&req.world_name));
         (Some(saved), name, character)
     } else {
         (None, req.char_name.clone(), None)
@@ -286,7 +296,7 @@ fn on_enter_loading(
             world.ensure_chunk(cx, cz);
         }
     }
-    let spawn = saved_position.unwrap_or_else(|| world.find_spawn(anchor.0, anchor.1));
+    let spawn = saved_position.unwrap_or_else(|| world.find_spawn(anchor.0, anchor.1).as_dvec3());
     commands.insert_resource(LoadingState {
         world,
         world_name: req.world_name.clone(),
@@ -416,7 +426,7 @@ fn spawn_scene(
     scattering_mediums: &mut Assets<ScatteringMedium>,
     ship_library: &mut space::ShipLibrary,
     mut world: World,
-    spawn: Vec3,
+    spawn: DVec3,
     difficulty: data::Difficulty,
     appearance: save::Appearance,
     char_data: Option<save::CharData>,
@@ -433,7 +443,7 @@ fn spawn_scene(
     let spawn = if spawn.is_finite() {
         spawn
     } else {
-        world.find_spawn(96, 96)
+        world.find_spawn(96, 96).as_dvec3()
     };
     // Restore persisted machine state first. Old saves did not store active-
     // planet machine data, so loaded block cells remain a compatibility
@@ -582,7 +592,7 @@ fn spawn_scene(
         if let Some(sp) = wd.ship_pos
             && sp.iter().all(|v| v.is_finite())
         {
-            game.ship_pos = Vec3::new(sp[0], sp[1], sp[2]);
+            game.ship_pos = DVec3::from_array(sp);
         }
         // 地图标记 / 跃迁锁定 / 跨星系档案 / 放置计数（JS mapMarks/warpLock/galaxyArchives/placedCount）
         game.marks = wd.marks.clone();
@@ -610,8 +620,8 @@ fn spawn_scene(
                     ship_state.pos = if start_mode == FlightMode::Atmo {
                         safe_player_position(ss.pos).unwrap_or_default()
                     } else {
-                        Vec3::new(ss.pos[0], ss.pos[1], ss.pos[2])
-                            .clamp(Vec3::splat(-10_000_000.0), Vec3::splat(10_000_000.0))
+                        DVec3::from_array(ss.pos)
+                            .clamp(DVec3::splat(-10_000_000.0), DVec3::splat(10_000_000.0))
                     };
                 }
                 ship_state.yaw = if ss.yaw.is_finite() {
@@ -705,7 +715,7 @@ fn spawn_scene(
             .slots;
     // 船放在玩家出生点旁边（太空开局用占位点，船随即被同步到存档太空位置）
     let ship_anchor = if active_flight {
-        Vec3::new(96.0, 40.0, 96.0)
+        DVec3::new(96.0, 40.0, 96.0)
     } else {
         p.pos
     };
@@ -718,7 +728,7 @@ fn spawn_scene(
         ship_anchor,
         &ship_data,
     );
-    if game.ship_pos == Vec3::ZERO {
+    if game.ship_pos == DVec3::ZERO {
         game.ship_pos = ship_spawn_pos;
     }
     // A space save stores the active ship in ship_state, not in the
@@ -737,11 +747,15 @@ fn spawn_scene(
         entity: Some(ship_ent),
         data: ship_data.clone(),
     });
-    p.toast("欢迎来到星穹熔炉 · W A S D 移动 · Tab 背包");
+    if world_data.as_ref().is_some_and(|d| d.recovered) {
+        p.toast("主存档读取失败，已恢复上一份完整备份，请检查最近的建造进度");
+    } else {
+        p.toast("欢迎来到星穹熔炉 · W A S D 移动 · Tab 背包");
+    }
     let player_pos = p.pos;
     commands.spawn((
         p,
-        Transform::from_translation(player_pos),
+        Transform::from_translation(player_pos.as_vec3()),
         Visibility::default(),
         InGame,
     ));
@@ -925,13 +939,13 @@ fn planet_switch_system(
         if let Some(a) = archive_new {
             factory::deserialize_machines(&mut commands, &a.machines);
             spawner.restore(seed, &a.creatures, &a.creature_cells);
-            let pos = Vec3::from_array(a.ship_pos);
+            let pos = DVec3::from_array(a.ship_pos);
             let marks = a.marks.clone();
             game.ship_pos = pos;
             game.marks = marks;
         } else {
             // 新星球：占位停泊点（落地动画会写入真实位置）
-            game.ship_pos = Vec3::new(96.0, 40.0, 96.0);
+            game.ship_pos = DVec3::new(96.0, 40.0, 96.0);
             game.marks = Vec::new();
             spawner.restore(seed, &[], &[]);
         }
@@ -946,6 +960,7 @@ fn planet_switch_system(
 /// JS 原版太空态不渲染 planetScene（独立场景切换），Bevy 单相机下必须显式隐藏，
 /// 否则冲出大气后平面地形残影留在宇宙里，与太空星球球形外壳错位同屏。
 fn ground_scene_visibility_system(
+    ship: Res<space::ShipState>,
     mode: Res<FlightMode>,
     world: Res<World>,
     mut commands: Commands,
@@ -962,7 +977,7 @@ fn ground_scene_visibility_system(
         )>,
     >,
 ) {
-    let show = mode.ground_scene();
+    let show = mode.ground_scene() && !space::globe_only(*mode, ship.pos.y);
     for (e, v, chunk) in &mut q {
         // Keep the old, already-rendered terrain visible while the next
         // streaming ring is generated.  Hiding it immediately at a chunk
@@ -994,7 +1009,7 @@ fn ground_scene_visibility_system(
 fn save_settings_system(mut ev: MessageReader<ui::SaveEvent>, settings: Res<save::Settings>) {
     if ev.read().next().is_some() {
         // F5 / pause saves also persist display, cloud and F3 lighting
-        // settings; these are independent of the character/world JSON.
+        // settings; these are independent of the world snapshot.
         let _ = save::save_settings(&settings);
     }
 }
@@ -1082,7 +1097,7 @@ fn save_system(
             && let Some(st) = station.as_ref()
         {
             let exit = station::station_exit_pos(st.station_pos, st.seed);
-            ship_state.pos = [exit.x, exit.y, exit.z];
+            ship_state.pos = exit.as_dvec3().to_array();
         }
         let warp_anim = if *mode == FlightMode::Warping && warp_anim.active {
             Some(save::WarpAnimSave {
@@ -1123,6 +1138,7 @@ fn save_system(
                 &game.archives,
                 &creatures_save,
                 &creature_cells_save,
+                Some(&names.char),
             );
         let rollback_ok =
             !ok_char || ok_world || save::restore_char_file(&names.char, &char_snapshot);

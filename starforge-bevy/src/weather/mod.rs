@@ -27,7 +27,7 @@ use bevy::shader::ShaderRef;
 use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
 
 use crate::save::Settings;
-use crate::space::{FlightMode, SpaceScene};
+use crate::space::FlightMode;
 use crate::visual::{
     CelestialLighting, ResolvedQuality, VisualFrame, VisualLifecycle, VisualOwner, VisualRevision,
     VisualTaskTicket, WorldEpoch,
@@ -184,13 +184,6 @@ pub struct WeatherParticle {
     index: u32,
     generation: u32,
     floor: f32,
-}
-
-#[derive(Component)]
-pub struct SpaceCloud {
-    planet: Entity,
-    layer: u8,
-    speed: f32,
 }
 
 struct DensityJob {
@@ -978,7 +971,7 @@ fn worley_fbm2_periodic(p: Vec2, base_period: f32, seed: u32) -> f32 {
 
 /// A higher threshold means fewer clouds. Dry air keeps a broad sunlit
 /// sky, while swamps and cinder worlds have more connected cloud banks.
-fn cloud_threshold(key: &str) -> f32 {
+pub(crate) fn cloud_threshold(key: &str) -> f32 {
     match key {
         "desert" | "salt" => 0.62,
         "amber" | "crystal" => 0.57,
@@ -997,144 +990,11 @@ fn deck_threshold(key: &str) -> f32 {
     0.40 + 0.48 * cloud_threshold(key)
 }
 
-fn cloud_texture(images: &mut Assets<Image>, key: &str, seed: u32) -> Handle<Image> {
-    let (width, height) = (256usize, 128usize);
-    let noise = crate::rng::Noise2::new(seed);
-    let threshold = cloud_threshold(key) + 0.045;
-    let stormy = matches!(key, "ferrous" | "murk");
-    let mut bytes = vec![0u8; width * height * 4];
-    for y in 0..height {
-        for x in 0..width {
-            let seam = x as f32 / width as f32;
-            let sample = |x: f32, y: f32| {
-                let warp_x = noise.fbm2(x * 0.018 + 19.0, y * 0.024 - 7.0, 3, 2.0, 0.5) * 8.0;
-                let warp_y = noise.fbm2(x * 0.021 - 11.0, y * 0.017 + 5.0, 3, 2.0, 0.5) * 6.0;
-                noise.fbm2((x + warp_x) * 0.042, (y + warp_y) * 0.068, 5, 2.0, 0.5) * 0.5 + 0.5
-            };
-            let a = sample(x as f32, y as f32);
-            // Stitch only the final quarter, with zero blend slope at both
-            // ends. The other three quarters need a single warped FBM.
-            let mut value = if seam <= 0.75 {
-                a
-            } else {
-                let b = sample(x as f32 - width as f32, y as f32);
-                a + (b - a) * smoothstep(0.75, 1.0, seam)
-            };
-            let v = y as f32 / height as f32;
-            value *= 0.88 + (1.0 - (v * 2.0 - 1.0).abs()) * 0.12;
-            if stormy {
-                value += (seam * std::f32::consts::TAU * 3.0).sin() * 0.16;
-            }
-            // All longitudes meet at the poles. Suppress pinwheel streaks.
-            let polar_fade = smoothstep(0.0, 0.09, v.min(1.0 - v));
-            let opacity = polar_fade * smoothstep(threshold, threshold + 0.26, value);
-            let offset = (y * width + x) * 4;
-            bytes[offset..offset + 3].fill(255);
-            bytes[offset + 3] = (opacity * 220.0) as u8;
-        }
-    }
-    let mut image = Image::new(
-        bevy::render::render_resource::Extent3d {
-            width: width as u32,
-            height: height as u32,
-            depth_or_array_layers: 1,
-        },
-        bevy::render::render_resource::TextureDimension::D2,
-        bytes,
-        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
-        bevy::asset::RenderAssetUsages::RENDER_WORLD,
-    );
-    image.sampler = repeat_sampler();
-    images.add(image)
-}
-
 /// Clouds and the underlying map both need a duplicate vertex at U=0/1.
 /// A spherical projection of a regular icosphere interpolates across the
 /// entire texture on triangles that straddle the antimeridian.
-fn orbital_cloud_mesh(radius: f32) -> Mesh {
-    Sphere::new(radius).mesh().uv(96, 48)
-}
-
-/// Adds two translucent cloud shells to every space-scene planet and rotates
-/// them at slightly different speeds so the globe reads as layered, living
-/// clouds instead of a flat sticker. Low opacity lets the surface show through.
-#[allow(clippy::too_many_arguments)]
-pub fn space_cloud_system(
-    time: Res<Time>,
-    quality: Res<ResolvedQuality>,
-    scene: Option<Res<SpaceScene>>,
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    existing: Query<(Entity, &SpaceCloud)>,
-    mut clouds: Query<(&SpaceCloud, &mut Transform)>,
-) {
-    if !quality.clouds.effective {
-        for (entity, _) in &existing {
-            commands.entity(entity).despawn();
-        }
-        return;
-    }
-    let Some(scene) = scene else { return };
-    for planet in &scene.planets {
-        for layer in 0..2u8 {
-            if existing
-                .iter()
-                .any(|(_, cloud)| cloud.planet == planet.entity && cloud.layer == layer)
-            {
-                continue;
-            }
-            // 双层云壳：内层较密、外层稀薄，不同转速形成视差
-            let (radius_k, alpha, seed, speed) = if layer == 0 {
-                (
-                    1.013f32,
-                    0.34f32,
-                    90_210 + planet.def.id as u32 * 777,
-                    0.010,
-                )
-            } else {
-                (1.024, 0.17, 371_015 + planet.def.id as u32 * 913, -0.007)
-            };
-            let texture = cloud_texture(
-                &mut images,
-                planet.def.biome,
-                (seed + planet.def.biome.len() as u32 * 131) ^ scene.galaxy_seed,
-            );
-            let material = materials.add(StandardMaterial {
-                base_color_texture: Some(texture),
-                // Single-sided, cool cloud tops. Back faces used to add
-                // a second warm halo against the black beyond the limb.
-                base_color: Color::srgba(0.48, 0.59, 0.72, alpha),
-                alpha_mode: AlphaMode::Blend,
-                reflectance: 0.08,
-                perceptual_roughness: 1.0,
-                fog_enabled: false,
-                ..default()
-            });
-            let entity = commands
-                .spawn((
-                    Mesh3d(meshes.add(orbital_cloud_mesh(planet.def.radius * radius_k))),
-                    MeshMaterial3d(material),
-                    NotShadowCaster,
-                    Transform::from_rotation(Quat::from_rotation_z(
-                        planet.def.id as f32 * 1.7 + layer as f32 * 2.4,
-                    )),
-                    SpaceCloud {
-                        planet: planet.entity,
-                        layer,
-                        speed,
-                    },
-                    crate::InGame,
-                ))
-                .id();
-            commands.entity(planet.entity).add_child(entity);
-        }
-    }
-    for (cloud, mut transform) in &mut clouds {
-        // Parent planet maps local +Z onto world north.
-        transform.rotate_z(cloud.speed * time.delta_secs());
-    }
+pub(crate) fn orbital_cloud_mesh(radius: f32) -> Mesh {
+    Sphere::new(radius).mesh().uv(192, 96)
 }
 
 /// Weather/clouds plugin. Tuning is captured from settings in `main` and
@@ -1157,13 +1017,6 @@ impl Plugin for WeatherPlugin {
                     .chain()
                     .after(crate::storms::storm_director_system)
                     .in_set(crate::schedule::GameSet::CommonWeather)
-                    .run_if(in_state(crate::schedule::GameState::Playing)),
-            )
-            .add_systems(
-                Update,
-                // 与 JS 原版一致：云壳独立于地面天气链，逐一注册
-                space_cloud_system
-                    .after(crate::schedule::GameSet::LateSpaceScene)
                     .run_if(in_state(crate::schedule::GameState::Playing)),
             )
             .add_systems(

@@ -71,7 +71,7 @@ impl Metric {
 pub struct PlayerStats {
     pub values: HashMap<Metric, f64>,
     pub biomes: HashSet<String>,
-    pub last_pos: Option<Vec3>,
+    pub last_pos: Option<bevy::math::DVec3>,
     pub was_dead: bool,
 }
 
@@ -596,12 +596,12 @@ pub fn stats_tick_system(
     if let Some(last) = stats.last_pos {
         let delta = (player.pos - last).length();
         if delta < 30.0 {
-            let horizontal = Vec2::new(player.pos.x - last.x, player.pos.z - last.z).length();
+            let horizontal = player.pos.xz().distance(last.xz());
             if !mode.ship_cam() {
                 if player.in_liquid || !player.on_ground {
-                    stats.add(Metric::DistanceFlown, horizontal as f64);
+                    stats.add(Metric::DistanceFlown, horizontal);
                 } else {
-                    stats.add(Metric::DistanceWalked, horizontal as f64);
+                    stats.add(Metric::DistanceWalked, horizontal);
                 }
             }
         }

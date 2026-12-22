@@ -52,8 +52,63 @@ impl WorldGen {
         if r2 < 64. * 64. {
             rise.max(self.sea() as f32 + 5. + a * 2. - r2 * 0.014)
         } else {
-            rise
+            // A vent can rise from the sea floor. Multiplying by the local
+            // shoreline mask would cut the cone into stacks at every fissure.
+            let land = ramp(120., 400., r2.sqrt());
+            if land == 0. || !matches!(key, "desert" | "frozen" | "volcanic") {
+                return rise;
+            }
+            if key == "volcanic" {
+                return self.volcanic_cone(x, z, rise, a, land);
+            }
+            let range = self
+                .noise
+                .fbm2(x * 0.00165 + 17., z * 0.00165 - 8., 2, 2., 0.28);
+            let uplift = match key {
+                // Two erosion-resistant layers form stepped mesa walls.
+                "desert" => 42. * ramp(0.12, 0.26, range) + 30. * ramp(0.31, 0.41, range),
+                "frozen" => {
+                    140. * ramp(-0.02, 0.64, range) - 18. * ramp(0.08, 0.32, range) * ridge.powi(2)
+                }
+                _ => unreachable!(),
+            };
+            rise + land * uplift
         }
+    }
+
+    // A seeded vent per active province, with variable aspect, rim and
+    // breached caldera. Include adjacent provinces so the toes cross borders.
+    fn volcanic_cone(&self, x: f32, z: f32, terrain: f32, detail: f32, apron: f32) -> f32 {
+        const SPAN: f32 = 764.;
+        let (cx, cz) = ((x / SPAN).floor() as i32, (z / SPAN).floor() as i32);
+        let mut surface = terrain;
+        for iz in cz - 1..=cz + 1 {
+            for ix in cx - 1..=cx + 1 {
+                let mut rng = hash2(ix, iz, 0xBA5A, self.seed);
+                if rng.next() < 0.26 {
+                    continue;
+                }
+                let dx = x - (ix as f32 + 0.18 + rng.next() * 0.64) * SPAN;
+                let dz = z - (iz as f32 + 0.18 + rng.next() * 0.64) * SPAN;
+                let radius = 247. + 174. * rng.next();
+                let distance = (dx * dx + dz * dz * (0.72 + 0.62 * rng.next())).sqrt() / radius;
+                if distance >= 1. {
+                    continue;
+                }
+                let rim = 0.11 + 0.14 * rng.next();
+                let angle = dz.atan2(dx);
+                let channel = (7. * angle + distance * 3. + detail).sin();
+                let t = distance + (0.042 * channel + 0.11 * detail) * distance * (1. - distance);
+                let mantle = (1. - (t - rim).max(0.) / (1. - rim)).powi(2);
+                let bowl = (1. - ramp(0.35 * rim, rim, t)) * (0.22 + 0.32 * rng.next());
+                let height = radius * (0.30 + 0.19 * rng.next());
+                let cone = self.sea() as f32 - 9.
+                    + height * (mantle - bowl)
+                    + mantle * (detail * 16. + 5. * channel * ramp(0., rim, t));
+                surface = surface.max(cone);
+            }
+        }
+        terrain + apron * (surface - terrain)
     }
 
     /// Shared by both strata and the surface sinkholes. Two warped families
@@ -107,7 +162,7 @@ impl Gallery {
     // Anchored minerals and stalactites, with headroom in the main passage.
     pub(super) fn decorate(
         &self,
-        blocks: &mut [u8; CHUNK_CELLS],
+        blocks: &mut [u8; TERRAIN_CELLS],
         x: i32,
         z: i32,
         planet: &str,
@@ -152,6 +207,32 @@ impl Gallery {
 mod tests {
     use super::*;
     #[test]
+    fn calderas_are_broad_and_continuous_across_province_edges() {
+        let g = WorldGen::new(11, data::biome_by_key("volcanic"));
+        let cone = |x: f32, z: f32| g.volcanic_cone(x, z, 20., 0., 1.);
+        let mut peak = (0, 0, 0);
+        for i in -128..128 {
+            for j in -128..128 {
+                let (x, z) = (i * 10, j * 10);
+                peak = peak.max((cone(x as f32, z as f32) as i32, x, z));
+            }
+        }
+        let (height, x, z) = peak;
+        assert!(height > 150);
+        for (dx, dz) in [(-36, 0), (36, 0), (0, -36), (0, 36)] {
+            assert!(cone((x + dx) as f32, (z + dz) as f32) > height as f32 * 0.4);
+        }
+        for i in -3..=3 {
+            let edge = (i * 764) as f32;
+            for j in -128..128 {
+                let t = (j * 11) as f32;
+                assert!((cone(edge - 0.01, t) - cone(edge + 0.01, t)).abs() < 0.25);
+                assert!((cone(t, edge - 0.01) - cone(t, edge + 0.01)).abs() < 0.25);
+            }
+        }
+    }
+
+    #[test]
     fn fissures_reach_open_air_and_bedrock_survives() {
         let g = WorldGen::new(11, data::biome_by_key("lush"));
         let mut openings = 0;
@@ -182,7 +263,7 @@ mod tests {
             let trace: Vec<_> = (-30..30)
                 .map(|i| g.height_at((i * 13) as f32, (i * 19) as f32))
                 .collect();
-            assert!(trace.iter().all(|&h| (3..=88).contains(&h)));
+            assert!(trace.iter().all(|&h| (3..=TERRAIN_H - 9).contains(&h)));
             assert!(traces.insert(trace), "{}", b.key);
             assert!(
                 (-10..=10).any(|x| (-10..=10)

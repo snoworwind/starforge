@@ -843,7 +843,13 @@ fn build_cloud_diagnostics(_world: &World) -> BuiltScene {
     let look = |altitude: f32, dx: f32| Vec3::new(cx + dx, crate::data::SEA_Y + altitude, cz + 0.5);
     let pose =
         |name: &str, altitude: f32, target_altitude: f32, dx: f32, fov: f32, variant: &str| {
-            let mut pose = pose_from_look(name, eye(altitude), look(target_altitude, dx), fov);
+            let offset = crate::planet_scale::PLANET_SCALE.cloud_bottom - 420.;
+            let mut pose = pose_from_look(
+                name,
+                eye(altitude + offset),
+                look(target_altitude + offset, dx),
+                fov,
+            );
             pose.variant = Some(variant.to_string());
             pose
         };
@@ -1234,14 +1240,15 @@ mod tests {
         );
         // The altitude spread must cross both shell boundaries.
         let altitudes: Vec<f32> = built.poses.iter().map(|pose| pose.eye[1]).collect();
+        let scale = crate::planet_scale::PLANET_SCALE;
         let sea = crate::data::SEA_Y;
-        assert!(altitudes.iter().any(|y| y - sea < 420.0));
+        assert!(altitudes.iter().any(|y| y - sea < scale.cloud_bottom));
         assert!(
             altitudes
                 .iter()
-                .any(|y| (420.0..780.0).contains(&(y - sea)))
+                .any(|y| (scale.cloud_bottom..scale.cloud_top).contains(&(y - sea)))
         );
-        assert!(altitudes.iter().any(|y| y - sea > 780.0));
+        assert!(altitudes.iter().any(|y| y - sea > scale.cloud_top));
     }
 
     #[test]

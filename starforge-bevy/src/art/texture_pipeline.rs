@@ -256,12 +256,9 @@ pub fn threshold_coverage(pixels: &[u8], cutoff: u8) -> f32 {
 /// Ordered dither matrix for coverage-preserving alpha mips (4×4 Bayer).
 const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
-/// Remap a cutout level's alpha so its `Mask(0.4)` thresholded coverage stays
-/// close to `target`. A scale around the cutoff cannot change the predicate
-/// (any monotone map keeps the ordering), so this binarizes with an ordered
-/// dither pattern scaled to the target; without it a box-averaged leaf edge
-/// crosses the cutoff and the foliage either vanishes or turns solid at range
-/// (R016). Returns the resulting coverage error.
+/// Preserve the nearest representable number of covered texels at each
+/// cutout mip. Rank by area first and use Bayer order to split equal-alpha
+/// edges, so a small needle cluster cannot randomly thicken between mips.
 pub fn preserve_alpha_coverage(level: &mut SourceImage, target: f32) -> f32 {
     if target <= 0.0 || target >= 1.0 {
         return 0.0;
@@ -270,25 +267,18 @@ pub fn preserve_alpha_coverage(level: &mut SourceImage, target: f32) -> f32 {
     if count == 0 {
         return target;
     }
-    let mean: f32 = level
-        .pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|pixel| pixel[3] as f32 / 255.0)
-        .sum::<f32>()
-        / count as f32;
-    if mean <= 0.0 {
-        return target;
-    }
-    let scale = (target / mean).clamp(0.0, 4.0);
     let width = level.width.max(1) as usize;
-    for (index, pixel) in level.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let x = index % width;
-        let y = index / width;
-        let probability = (pixel[3] as f32 / 255.0 * scale).clamp(0.0, 1.0);
-        let threshold = (BAYER4[y % 4][x % 4] as f32 + 0.5) / 16.0;
-        pixel[3] = if probability > threshold { 255 } else { 0 };
+    let mut ranked: Vec<_> = level
+        .pixels
+        .chunks_exact(4)
+        .enumerate()
+        .filter(|(_, pixel)| pixel[3] > 0)
+        .map(|(i, pixel)| (255 - pixel[3], BAYER4[i / width % 4][i % 4], i))
+        .collect();
+    ranked.sort_unstable();
+    let wanted = (target * count as f32).round() as usize;
+    for (rank, (_, _, index)) in ranked.into_iter().enumerate() {
+        level.pixels[4 * index + 3] = if rank < wanted { 255 } else { 0 };
     }
     let after = threshold_coverage(&level.pixels, ALPHA_CUTOFF);
     (after - target).abs()

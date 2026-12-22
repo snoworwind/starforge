@@ -20,6 +20,10 @@ use crate::world::World;
 
 use super::{PlaytestRecorder, panel_label, place_block_and_machine};
 
+// Three and a half cells from the +Z/+Y edge. Starting at a cell centre
+// makes a one-block error observable even on a very short test flight.
+const RADIAL_TARGET: bevy::math::DVec2 = bevy::math::DVec2::new(70736.5, 12860.5);
+
 /// Ordered catalog of 1080p visual-QA scenes available within a single world session.
 pub const DEFAULT_SCENES: &[&str] = &[
     "lush_day_1p",
@@ -45,6 +49,7 @@ pub struct VisualQaDriver {
     pub cave_carved: bool,
     pub cave_center: [i32; 3],
     pub home_pos: Vec3,
+    landscape_eye: Option<bevy::math::DVec3>,
 }
 
 #[derive(SystemParam)]
@@ -93,7 +98,7 @@ pub fn visual_1080p_step_system(
 
     if !drv.initialized {
         drv.initialized = true;
-        drv.home_pos = p.pos;
+        drv.home_pos = p.pos.as_vec3();
         drv.queue = if rec.config.visual_scenes.is_empty() {
             DEFAULT_SCENES.iter().map(|s| (*s).to_string()).collect()
         } else {
@@ -127,38 +132,52 @@ pub fn visual_1080p_step_system(
     let scene = drv.queue[drv.cursor].clone();
     if drv.settle_ticks == 0 {
         rec.set_phase(format!("scene_{scene}"));
-        drv.landscape = matches!(
-            scene.as_str(),
-            "terrain_overlook"
-                | "relief_pool"
-                | "relief_detail"
-                | "ocean_overlook"
-                | "planet_panorama"
-                | "sunlit_coast"
-                | "forest_ridge"
-                | "origin_village"
-                | "massif"
-                | "summit"
-                | "foothill"
-                | "divide"
-                | "karst"
-                | "estuary"
-                | "larches"
-                | "redbeds"
-                | "origin_market"
-                | "fauna"
-                | "littoral"
-                | "rift"
-                | "origin_ranges"
-                | "origin_wetlands"
-        );
+        drv.landscape = scene.starts_with("photo_")
+            || matches!(
+                scene.as_str(),
+                "terrain_overlook"
+                    | "relief_pool"
+                    | "relief_detail"
+                    | "ocean_overlook"
+                    | "planet_panorama"
+                    | "sunlit_coast"
+                    | "forest_ridge"
+                    | "origin_village"
+                    | "massif"
+                    | "summit"
+                    | "caldera"
+                    | "range_view"
+                    | "build_ceiling"
+                    | "foothill"
+                    | "divide"
+                    | "karst"
+                    | "estuary"
+                    | "larches"
+                    | "redbeds"
+                    | "origin_market"
+                    | "fauna"
+                    | "littoral"
+                    | "rift"
+                    | "origin_ranges"
+                    | "origin_wetlands"
+            );
+        drv.landscape_eye = None;
         setup_scene(&scene, &mut drv, &mut p, &mut vw, &mut commands);
         drv.settle_ticks = 1;
         return;
     }
 
+    // Keep aerial comparison shots independent of gravity during streaming.
+    if let Some(eye) = drv.landscape_eye {
+        p.pos = eye;
+        p.vel = Vec3::ZERO;
+    }
     // Give 2 rendered frames after scene transition so lighting, chunks, egui & camera settle.
-    let wait_frames = if drv.landscape {
+    let wait_frames = if scene == "photo_home" {
+        14
+    } else if scene.starts_with("photo_") {
+        5
+    } else if drv.landscape {
         // Give the first LOD tiles and the asynchronous weather volume time to arrive.
         16
     } else if scene.starts_with("cave_") {
@@ -173,10 +192,26 @@ pub fn visual_1080p_step_system(
         return;
     }
 
+    if scene == "photo_radial" {
+        let drift = vw.ship.pos.xz().distance(RADIAL_TARGET);
+        rec.record_check(
+            "radial_entry".to_string(),
+            *vw.mode == FlightMode::Atmo
+                && drift < 0.05
+                && vw.ship.pos.y < f64::from(crate::space::HANDOFF_Y) - 1.,
+            format!("drift={drift:.6} pos={:?}", vw.ship.pos),
+        );
+    }
     rec.capture(&mut commands, &scene, *vw.mode);
     rec.record_check(
         format!("scene_captured_{scene}"),
-        p.pos.is_finite() && vw.ship.pos.is_finite(),
+        p.pos.is_finite()
+            && vw.ship.pos.is_finite()
+            && match scene.as_str() {
+                "photo_inbound" => *vw.mode == FlightMode::Atmo,
+                "photo_outbound" => *vw.mode == FlightMode::Space,
+                _ => true,
+            },
         format!(
             "scene={scene} mode={:?} panel={} day_t={:.2}",
             *vw.mode,
@@ -198,7 +233,7 @@ fn reset_to_ground(drv: &VisualQaDriver, p: &mut Player, vw: &mut VisualQaWorld)
     vw.storm.kind = StormKind::None;
     vw.storm.remaining = 0.0;
     vw.storm.intensity = 0.0;
-    p.pos = drv.home_pos;
+    p.pos = (drv.home_pos).as_dvec3();
     p.vel = Vec3::ZERO;
     p.pitch = -0.10;
 }
@@ -327,7 +362,7 @@ fn setup_scene(
             use crate::data::ids;
             reset_to_ground(drv, p, vw);
             vw.day.0 = 0.36;
-            p.pos = Vec3::new(96.5, 65.01, 100.5);
+            p.pos = (Vec3::new(96.5, 65.01, 100.5)).as_dvec3();
             p.yaw = 0.;
             p.pitch = -0.21;
             for dx in -9i32..=9 {
@@ -371,7 +406,7 @@ fn setup_scene(
             }
             if scene == "relief_detail" {
                 vw.world.set(97, 65, 93, ids::PLANKS);
-                p.pos = Vec3::new(97.55, 66.01, 93.7);
+                p.pos = (Vec3::new(97.55, 66.01, 93.7)).as_dvec3();
                 p.pitch = -0.49;
                 p.yaw = 0.38;
             }
@@ -390,7 +425,7 @@ fn setup_scene(
         "rift" => {
             reset_to_ground(drv, p, vw);
             vw.day.0 = 0.44;
-            p.pos = Vec3::new(-80.5, 8., 169.5);
+            p.pos = (Vec3::new(-80.5, 8., 169.5)).as_dvec3();
             p.yaw = std::f32::consts::PI;
             p.pitch = 0.62;
         }
@@ -398,7 +433,7 @@ fn setup_scene(
             reset_to_ground(drv, p, vw);
             vw.day.0 = 0.39;
             let x = if scene == "fauna" { 116 } else { 96 };
-            p.pos = Vec3::new(x as f32 + 0.5, 50., 135.3);
+            p.pos = (Vec3::new(x as f32 + 0.5, 50., 135.3)).as_dvec3();
             p.yaw = 0.;
             p.pitch = -0.128;
             for dx in -8..=8 {
@@ -460,11 +495,25 @@ fn setup_scene(
             }
             vw.ui.panel = Panel::Inventory;
         }
-        "massif" | "summit" | "foothill" | "divide" | "karst" | "estuary" | "larches"
-        | "redbeds" => {
+        "build_ceiling" | "massif" | "summit" | "caldera" | "range_view" | "foothill"
+        | "divide" | "karst" | "estuary" | "larches" | "redbeds" => {
             reset_to_ground(drv, p, vw);
             vw.day.0 = 0.37;
             let (eye, target) = match scene {
+                "build_ceiling" => (
+                    Vec3::new(-478., crate::data::WORLD_H as f32, 655.),
+                    Vec3::new(-1350., 146., -125.),
+                ),
+                "range_view" => (Vec3::new(-478., 219., 655.), Vec3::new(-879., 126., 335.)),
+                "caldera" => {
+                    let (h, x, z) = (-90..90)
+                        .flat_map(|x| (-90..90).map(move |z| (x * 11, z * 11)))
+                        .map(|(x, z)| (vw.world.g.height_at(x as f32, z as f32), x, z))
+                        .max()
+                        .unwrap();
+                    let peak = Vec3::new(x as f32, h as f32, z as f32);
+                    (peak + Vec3::new(130., 116., 200.), peak - Vec3::Y * 46.)
+                }
                 "summit" => (Vec3::new(-733., 215., 491.), Vec3::new(-880., 148., 346.)),
                 "foothill" => (Vec3::new(-817., 86., 573.), Vec3::new(-884., 112., 362.)),
                 "divide" => (Vec3::new(542., 143., 231.), Vec3::new(460., 96., 93.)),
@@ -475,7 +524,8 @@ fn setup_scene(
                 _ => (Vec3::new(235., 92., 1220.), Vec3::new(169., 56., 1300.)),
             };
             let d = target - eye;
-            p.pos = eye;
+            p.pos = eye.as_dvec3();
+            drv.landscape_eye = Some(p.pos);
             p.yaw = (-d.x).atan2(-d.z);
             p.pitch = d.normalize().y.asin();
         }
@@ -488,7 +538,8 @@ fn setup_scene(
                 "origin_ranges" => (Vec3::new(130., 97., 104.), -0.86, -0.35),
                 _ => (Vec3::new(6., 61., 139.), 0.53, -0.36),
             };
-            p.pos = eye;
+            p.pos = eye.as_dvec3();
+            drv.landscape_eye = Some(p.pos);
             p.yaw = yaw;
             p.pitch = pitch;
         }
@@ -498,7 +549,7 @@ fn setup_scene(
             if scene == "sunlit_coast" {
                 // Look towards the sun from just off the beach to expose
                 // glint aliasing and reflected clouds across the mesh seam.
-                p.pos += Vec3::new(76.0, 0.0, 83.0);
+                p.pos += (Vec3::new(76.0, 0.0, 83.0)).as_dvec3();
                 p.pos.y = 126.0;
                 p.yaw = -0.88;
                 p.pitch = -0.59;
@@ -507,6 +558,7 @@ fn setup_scene(
                 p.yaw = -1.67;
                 p.pitch = -0.14;
             }
+            drv.landscape_eye = Some(p.pos);
         }
         "lush_day_1p" | "frozen_biome" | "volcanic_biome" | "desert_biome" => {
             reset_to_ground(drv, p, vw);
@@ -527,7 +579,7 @@ fn setup_scene(
             ensure_factory_built(drv, p, vw, commands);
             vw.day.0 = 0.42;
             // Stand slightly elevated and look directly at the 14-machine industrial cluster.
-            p.pos = drv.home_pos + Vec3::new(-1.5, 3.5, -1.5);
+            p.pos = (drv.home_pos + Vec3::new(-1.5, 3.5, -1.5)).as_dvec3();
             p.yaw = -2.35;
             p.pitch = -0.38;
         }
@@ -564,16 +616,108 @@ fn setup_scene(
             vw.day.0 = 0.38;
             vw.storm.kind = StormKind::None;
             vw.game.fuel_loaded = 2;
-            vw.ship.pos = vw.game.ship_pos + Vec3::Y * 75.0;
+            vw.ship.pos = vw.game.ship_pos + bevy::math::DVec3::Y * 75.0;
             vw.ship.speed = 36.0;
             vw.ship.pitch = 0.12;
             *vw.mode = FlightMode::Atmo;
         }
+        "photo_radial" => {
+            commands.insert_resource(crate::space::FlightCameraFeel::default());
+            vw.ui.close_panel();
+            let pd = &vw.game.galaxy.planets[0];
+            let dir = crate::cube::direction(RADIAL_TARGET);
+            let radius = f64::from(pd.radius + crate::space::handoff_dist(pd));
+            vw.ship.pos = Vec3::from(pd.pos).as_dvec3()
+                + dir * (radius + 0.1 * f64::from(crate::space::voxel_scale(pd)));
+            let q = crate::cube::frame(RADIAL_TARGET)
+                * crate::space::ship_quat(0., -std::f32::consts::FRAC_PI_2, 0.);
+            let (yaw, pitch, roll) = q.to_euler(EulerRot::YXZ);
+            vw.ship.yaw = yaw;
+            vw.ship.pitch = pitch;
+            vw.ship.roll = roll;
+            vw.ship.cam_roll = 0.;
+            vw.ship.vis_bank = 0.;
+            vw.ship.speed = 90. * crate::space::voxel_scale(pd);
+            *vw.mode = FlightMode::Space;
+        }
+        "photo_entry" | "photo_climb" | "photo_exit" | "photo_above" | "photo_high"
+        | "photo_inbound" | "photo_outbound" => {
+            commands.insert_resource(crate::space::FlightCameraFeel::default());
+            vw.ui.close_panel();
+            let y = match scene {
+                "photo_climb" => crate::space::HANDOFF_Y - 500.,
+                "photo_entry" => crate::space::HANDOFF_Y - 1.,
+                "photo_exit" => crate::space::EXIT_Y - 1.,
+                "photo_inbound" => crate::space::HANDOFF_Y + 0.1,
+                "photo_outbound" => crate::space::EXIT_Y - 0.1,
+                "photo_above" => crate::space::EXIT_Y + 1.,
+                _ => 4500.,
+            };
+            vw.ship.speed = 0.;
+            vw.ship.pos = (Vec3::Y * y).as_dvec3();
+            vw.ship.yaw = 0.25;
+            vw.ship.pitch = -0.5;
+            vw.ship.cam_roll = 0.;
+            *vw.mode = FlightMode::Atmo;
+            vw.ship.roll = 0.;
+            vw.ship.vis_bank = 0.;
+            if scene == "photo_outbound" {
+                vw.ship.speed = 90.;
+                vw.ship.pitch = 0.35;
+            }
+            if y > crate::space::EXIT_Y || scene == "photo_inbound" {
+                let pd = &vw.game.galaxy.planets[0];
+                if scene == "photo_inbound" {
+                    vw.ship.speed = 90. * crate::space::voxel_scale(pd);
+                }
+                let frame = crate::space::tangent_frame(Vec2::ZERO);
+                vw.ship.pos = (Vec3::from(pd.pos)
+                    + frame
+                        * Vec3::Y
+                        * (pd.radius + (y - crate::data::SEA_Y) * crate::space::voxel_scale(pd)))
+                .as_dvec3();
+                let q = frame * crate::space::ship_quat(0.25, -0.5, 0.);
+                let (yaw, pitch, roll) = q.to_euler(EulerRot::YXZ);
+                vw.ship.yaw = yaw;
+                vw.ship.pitch = pitch;
+                vw.ship.roll = roll;
+                *vw.mode = FlightMode::Space;
+            }
+        }
+        name if name.starts_with("photo_") => {
+            commands.insert_resource(crate::space::FlightCameraFeel::default());
+            vw.ui.close_panel();
+            let (index, dir, dist, pan, tilt) = match name {
+                "photo_home" => (0, Vec3::new(1., 0.58, -0.35), 2.33, 0.32, -0.04),
+                "photo_limb" => (0, Vec3::new(0.54, 0.24, 1.), 1.33, -0.61, 0.34),
+                "photo_sunset" => (0, Vec3::new(-0.56, 0.27, 1.), 2.18, -0.34, 0.03),
+                "photo_sand" => (1, Vec3::new(0.86, 0.33, 1.), 2.08, -0.34, 0.03),
+                "photo_ice" => (2, Vec3::new(0.7, -0.32, -1.), 2.17, 0.35, 0.0),
+                "photo_lava" => (3, Vec3::new(1., 0.09, 0.84), 2.42, 0.31, 0.0),
+                _ => (4, Vec3::new(0.54, 0.3, 1.), 2.13, -0.36, 0.02),
+            };
+            let pd = vw
+                .game
+                .galaxy
+                .planets
+                .get(index)
+                .unwrap_or_else(|| vw.game.planet());
+            vw.ship.roll = 0.;
+            vw.ship.cam_roll = 0.;
+            vw.ship.vis_bank = 0.;
+            let v = dir.normalize();
+            vw.ship.pos = (Vec3::from(pd.pos) + v * (pd.radius * dist)).as_dvec3();
+            vw.ship.speed = 0.0;
+            vw.ship.yaw = v.x.atan2(v.z) + pan;
+            vw.ship.pitch = -v.y.asin() + tilt;
+            *vw.mode = FlightMode::Space;
+        }
         "space_orbit" => {
             vw.ui.close_panel();
             let home = &vw.game.galaxy.planets[0];
-            vw.ship.pos = Vec3::from(home.pos)
-                + Vec3::new(0.82, 0.20, 0.54).normalize() * (home.radius + 420.0);
+            vw.ship.pos = (Vec3::from(home.pos)
+                + Vec3::new(0.82, 0.20, 0.54).normalize() * (home.radius + 420.0))
+                .as_dvec3();
             vw.ship.speed = 42.0;
             vw.ship.pitch = 0.0;
             *vw.mode = FlightMode::Space;
@@ -584,7 +728,7 @@ fn setup_scene(
             set_cave_lights(drv, vw, false);
             let [cx, cy, cz] = drv.cave_center;
             vw.day.0 = 0.38;
-            p.pos = Vec3::new(cx as f32 + 0.5, cy as f32 + 0.1, cz as f32 - 3.5);
+            p.pos = (Vec3::new(cx as f32 + 0.5, cy as f32 + 0.1, cz as f32 - 3.5)).as_dvec3();
             p.vel = Vec3::ZERO;
             p.yaw = std::f32::consts::PI; // Look toward +Z (far ore wall & central pillar)
             p.pitch = -0.05;
@@ -595,7 +739,7 @@ fn setup_scene(
             set_cave_lights(drv, vw, true);
             let [cx, cy, cz] = drv.cave_center;
             vw.day.0 = 0.38;
-            p.pos = Vec3::new(cx as f32 + 0.5, cy as f32 + 0.1, cz as f32 - 3.5);
+            p.pos = (Vec3::new(cx as f32 + 0.5, cy as f32 + 0.1, cz as f32 - 3.5)).as_dvec3();
             p.vel = Vec3::ZERO;
             p.yaw = std::f32::consts::PI;
             p.pitch = -0.05;
@@ -606,7 +750,7 @@ fn setup_scene(
             set_cave_lights(drv, vw, true);
             let [cx, cy, cz] = drv.cave_center;
             vw.day.0 = 0.92;
-            p.pos = Vec3::new(cx as f32 + 0.5, cy as f32 + 0.1, cz as f32 - 3.5);
+            p.pos = (Vec3::new(cx as f32 + 0.5, cy as f32 + 0.1, cz as f32 - 3.5)).as_dvec3();
             p.vel = Vec3::ZERO;
             p.yaw = std::f32::consts::PI;
             p.pitch = -0.05;

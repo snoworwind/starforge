@@ -118,7 +118,7 @@ fn cargo_is_reused_and_body_lifetime_follows_its_chunk() {
     let copper = materials.add(StandardMaterial::default());
     app.insert_resource(time)
         .insert_resource(ShipState {
-            pos: origin(&m),
+            pos: origin(&m).as_dvec3(),
             ..default()
         })
         .insert_resource(FlightMode::Atmo)
@@ -215,7 +215,8 @@ fn cargo_is_reused_and_body_lifetime_follows_its_chunk() {
     );
     // Far away, the same root must carry only the cheaper silhouette.
     let eye = app.world().resource::<ShipState>().pos;
-    app.world_mut().resource_mut::<ShipState>().pos = eye + Vec3::X * (DETAIL_RADIUS + 2.);
+    app.world_mut().resource_mut::<ShipState>().pos =
+        eye + (Vec3::X * (DETAIL_RADIUS + 2.)).as_dvec3();
     app.update();
     let rig = &app.world().resource::<MachineFx>().rigs[&owner];
     assert_eq!(rig.root, old_body);

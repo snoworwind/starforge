@@ -213,7 +213,7 @@ fn bearings(
         return;
     }
     if let Some(seed) = seed {
-        if let Some(hint) = f.post_scan_hint(seed, p.pos.x, p.pos.z) {
+        if let Some(hint) = f.post_scan_hint(seed, p.pos.as_vec3().x, p.pos.as_vec3().z) {
             ui.colored_label(AMBER, hint);
         }
     } else {
@@ -229,7 +229,7 @@ fn bearings(
         );
         let rect = response.rect;
         let origin = egui::vec2(a.x, -a.z);
-        let player = egui::vec2(p.pos.x, -p.pos.z) - origin;
+        let player = egui::vec2(p.pos.as_vec3().x, -p.pos.as_vec3().z) - origin;
         let ab = points.get(1).map(|b| egui::vec2(b.x, -b.z) - origin);
         let center = ab.unwrap_or_default() * 0.5;
         let extent = center

@@ -1,5 +1,5 @@
-//! Save/load — Terraria-style separated character & world saves, JSON files under `saves/`.
-//! Mirrors the original's v4 JSON schema (adapted to native files instead of IndexedDB).
+//! World snapshots include their character and edited chunks across all planets.
+//! Character side files and settings are also written separately as JSON.
 
 use crate::inventory::Slot;
 use crate::player::Player;
@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-pub const SAVE_VERSION: u32 = 7;
+mod snapshot;
+pub const SAVE_VERSION: u32 = 9;
 
 /// 外观（捏人）— 与原始 char record appearance 字段一致。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -140,7 +141,7 @@ fn d_ship_name() -> String {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ShipStateSave {
     #[serde(default)]
-    pub pos: [f32; 3],
+    pub pos: [f64; 3],
     #[serde(default)]
     pub yaw: f32,
     #[serde(default)]
@@ -174,7 +175,7 @@ pub struct CharData {
     pub v: u32,
     pub kind: String,
     pub name: String,
-    pub pos: [f32; 3],
+    pub pos: [f64; 3],
     pub yaw: f32,
     pub pitch: f32,
     pub stats: [f32; 7], // hp, shield, o2, haz, jet, laser, satiety
@@ -212,6 +213,10 @@ pub struct WorldData {
     pub biome: String,
     pub day_t: f32,
     pub mods: HashMap<String, Vec<u16>>,
+    #[serde(default)]
+    pub character: Option<(String, CharData)>,
+    #[serde(skip)]
+    pub recovered: bool,
     /// "planet" | "atmo" | "space" | "warping"
     #[serde(default = "d_state")]
     pub state: String,
@@ -233,7 +238,7 @@ pub struct WorldData {
     pub flags: HashMap<String, bool>,
     /// 地面飞船停泊点
     #[serde(default)]
-    pub ship_pos: Option<[f32; 3]>,
+    pub ship_pos: Option<[f64; 3]>,
     /// 飞船位置/姿态/生命；飞行状态恢复时使用位置和姿态。
     #[serde(default)]
     pub ship_state: Option<ShipStateSave>,
@@ -367,14 +372,7 @@ pub fn char_path(name: &str) -> PathBuf {
 pub fn world_path(name: &str) -> PathBuf {
     saves_dir()
         .join("worlds")
-        .join(format!("{}.world.json", safe_name(name)))
-}
-
-/// Crash-safe Horizon `SectorStore` binary region directory for modified chunks.
-pub fn world_chunks_dir(name: &str) -> PathBuf {
-    saves_dir()
-        .join("worlds")
-        .join(format!("{}.chunks", safe_name(name)))
+        .join(format!("{}.world.sfw", safe_name(name)))
 }
 
 /// Reject lossy file names up front. Otherwise e.g. `alpha/1` can silently
@@ -396,7 +394,7 @@ pub fn validate_new_name(name: &str, character: bool) -> Result<(), &'static str
         if occupied(&char_path(name)) {
             return Err("该角色已有存档，请换一个名字");
         }
-    } else if occupied(&world_path(name)) || world_chunks_dir(name).exists() {
+    } else if occupied(&world_path(name)) {
         return Err("该世界已经存在，请换一个名字或读取已有世界");
     }
     Ok(())
@@ -451,7 +449,7 @@ pub fn save_char(
         v: SAVE_VERSION,
         kind: "char".into(),
         name: name.into(),
-        pos: [p.pos.x, p.pos.y, p.pos.z],
+        pos: p.pos.to_array(),
         yaw: p.yaw,
         pitch: p.pitch,
         stats: [
@@ -487,7 +485,9 @@ pub fn save_char(
 }
 
 pub fn load_char(name: &str) -> Option<CharData> {
-    let mut data: CharData = read_json(&char_path(name))?;
+    Some(sanitize_char(read_json(&char_path(name))?))
+}
+fn sanitize_char(mut data: CharData) -> CharData {
     data.name = data
         .name
         .chars()
@@ -541,7 +541,7 @@ pub fn load_char(name: &str) -> Option<CharData> {
     } else {
         0.0
     };
-    Some(data)
+    data
 }
 
 fn sanitize_ship_save(ship: &mut ShipSave) {
@@ -576,7 +576,7 @@ pub fn save_world_full(
     market: &HashMap<String, f32>,
     stock: &HashMap<String, i32>,
     flags: &HashMap<String, bool>,
-    ship_pos: Option<[f32; 3]>,
+    ship_pos: Option<[f64; 3]>,
     ship_state: Option<&ShipStateSave>,
     warp_anim: Option<&WarpAnimSave>,
     marks: &[crate::space::Mark],
@@ -589,7 +589,19 @@ pub fn save_world_full(
     archives: &HashMap<u32, crate::space::GalaxyArchive>,
     creatures: &[crate::creatures::HerdSave],
     creature_cells: &[crate::creatures::CellSave],
+    character_name: Option<&str>,
 ) -> bool {
+    let character = if let Some(id) = character_name {
+        let Some(ch) = read_bytes_bounded(&char_path(id))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        else {
+            return false;
+        };
+        Some((id.to_owned(), ch))
+    } else {
+        None
+    };
     let data = WorldData {
         v: SAVE_VERSION,
         kind: "world".into(),
@@ -597,28 +609,9 @@ pub fn save_world_full(
         seed: world.seed,
         biome: world.biome().key.into(),
         day_t,
-        mods: {
-            let serialized = world.serialize_mods();
-            let chunks_dir = world_chunks_dir(name);
-            if serialized.is_empty() && !chunks_dir.exists() {
-                serialized
-            } else {
-                // Persist modified chunks (and purge removed chunk keys) in Horizon's crash-safe
-                // SectorStore (LZ4 + XXH3). Keep JSON metadata lightweight; fall back to inline
-                // JSON if disk store fails.
-                match starforge_chunk_codec::ChunkSectorDb::open(&chunks_dir)
-                    .and_then(|db| db.save_mods_batch(&serialized))
-                {
-                    Ok(_) => HashMap::new(),
-                    Err(err) => {
-                        bevy::log::warn!(
-                            "ChunkSectorDb save failed for world '{name}' ({err}); falling back to inline JSON mods"
-                        );
-                        serialized
-                    }
-                }
-            }
-        },
+        mods: world.serialize_mods(),
+        character,
+        recovered: false,
         state: state.into(),
         current_planet,
         world_in_current_galaxy: Some(world_in_current_galaxy),
@@ -641,7 +634,7 @@ pub fn save_world_full(
         creatures: creatures.to_vec(),
         creature_cells: creature_cells.to_vec(),
     };
-    write_json(&world_path(name), &data)
+    snapshot::commit(&world_path(name), data)
 }
 
 pub fn save_world(world: &World, name: &str, day_t: f32) -> bool {
@@ -670,37 +663,13 @@ pub fn save_world(world: &World, name: &str, day_t: f32) -> bool {
         &HashMap::new(),
         &[],
         &[],
+        None,
     )
 }
 
 pub fn load_world(name: &str) -> Option<WorldData> {
-    let mut data: WorldData = read_json(&world_path(name))?;
-    // Merge crash-safe SectorStore region chunks if present (seamlessly preserves
-    // backwards compatibility with legacy inline JSON `mods`).
-    let chunks_dir = world_chunks_dir(name);
-    if chunks_dir.is_dir() {
-        match starforge_chunk_codec::ChunkSectorDb::open(&chunks_dir)
-            .and_then(|db| db.load_all_mods())
-        {
-            Ok(sector_mods) => {
-                for (k, v) in sector_mods {
-                    data.mods.insert(k, v);
-                }
-            }
-            Err(err) => {
-                bevy::log::warn!(
-                    "ChunkSectorDb load failed for world '{name}' ({err}); using JSON mods only"
-                );
-            }
-        }
-    }
-    // A valid chunk RLE contains at most two entries per voxel. Rejecting
-    // malformed entries here prevents a corrupt save from being retained and
-    // re-parsed forever during streaming.
-    if data.mods.len() > 200_000 {
-        return None;
-    }
-    sanitize_mods(&mut data.mods);
+    let mut data = snapshot::load(&world_path(name), name)?;
+    data.character = data.character.map(|(id, ch)| (id, sanitize_char(ch)));
     data.day_t = if data.day_t.is_finite() {
         data.day_t.rem_euclid(1.0)
     } else {
@@ -714,7 +683,7 @@ pub fn load_world(name: &str) -> Option<WorldData> {
         pos[0] = pos[0].clamp(-1_000_000.0, 1_000_000.0);
         pos[1] = pos[1].clamp(
             -256.0,
-            crate::planet_scale::PLANET_SCALE.atmosphere_top + 256.0,
+            crate::planet_scale::PLANET_SCALE.atmosphere_top as f64 + 256.0,
         );
         pos[2] = pos[2].clamp(-1_000_000.0, 1_000_000.0);
         Some(pos)
@@ -911,7 +880,7 @@ fn sanitize_planet_map(planets: &mut HashMap<usize, crate::space::PlanetArchive>
 }
 
 pub fn list_worlds() -> Vec<String> {
-    list_files(&saves_dir().join("worlds"), "world.json")
+    list_files(&saves_dir().join("worlds"), "world.sfw")
 }
 
 pub fn list_chars() -> Vec<String> {
@@ -939,8 +908,7 @@ fn list_files(dir: &PathBuf, suffix: &str) -> Vec<String> {
 
 const MAX_SAVE_BYTES: u64 = 64 * 1024 * 1024;
 
-fn read_bytes_bounded(path: &PathBuf) -> Result<Vec<u8>, std::io::Error> {
-    use std::io::Read;
+fn bounded_file(path: &PathBuf, limit: u64) -> std::io::Result<std::fs::File> {
     if let Ok(sm) = std::fs::symlink_metadata(path)
         && sm.file_type().is_symlink()
     {
@@ -976,13 +944,18 @@ fn read_bytes_bounded(path: &PathBuf) -> Result<Vec<u8>, std::io::Error> {
     }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_SAVE_BYTES {
+    if !meta.is_file() || meta.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "save file is not a regular file or exceeds 64 MiB cap",
+            "save file is not a regular file or exceeds size limit",
         ));
     }
-    let mut buf = Vec::with_capacity(meta.len().min(MAX_SAVE_BYTES) as usize);
+    Ok(file)
+}
+fn read_bytes_bounded(path: &PathBuf) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::Read;
+    let file = bounded_file(path, MAX_SAVE_BYTES)?;
+    let mut buf = Vec::new();
     file.take(MAX_SAVE_BYTES + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_SAVE_BYTES {
         return Err(std::io::Error::new(
@@ -1082,7 +1055,7 @@ struct WorldHeader {
 pub fn world_summaries() -> Vec<(String, u32, String)> {
     let mut out = Vec::new();
     for name in list_worlds() {
-        if let Some(w) = read_json::<WorldHeader>(&world_path(&name)) {
+        if let Some(w) = snapshot::summary(&world_path(&name)) {
             out.push((name, w.seed, w.biome));
         }
     }
@@ -1280,6 +1253,7 @@ mod tests {
             "biome": "lush", "day_t": 0.3, "mods": {}
         }))
         .unwrap();
+        saved.ship_pos = Some([900_000.25 + 1. / 512., 1023.75, -900_000.125]);
         saved.frontier.accept(0, 42, &[]).unwrap();
         saved
             .frontier
@@ -1290,6 +1264,7 @@ mod tests {
         saved.frontier.record_event("pirateDefeated");
         let restored: WorldData =
             serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(restored.ship_pos, saved.ship_pos);
         assert_eq!(
             serde_json::to_value(&restored.frontier).unwrap(),
             serde_json::to_value(&saved.frontier).unwrap()
@@ -1357,7 +1332,7 @@ mod tests {
             crate::space::PlanetArchive {
                 seed: 7,
                 biome: "not-a-biome".into(),
-                ship_pos: [f32::NAN, 0.0, 0.0],
+                ship_pos: [f64::NAN, 0.0, 0.0],
                 machines: Vec::new(),
                 mods: HashMap::from([("0,0".into(), vec![1, 1]), ("0,0,extra".into(), vec![1, 1])]),
                 marks: vec![crate::space::Mark {

@@ -64,7 +64,7 @@ pub fn terrain_overlay_system(
     }
     let focus = player
         .single()
-        .map(|player| player.pos)
+        .map(|player| player.pos.as_vec3())
         .unwrap_or(Vec3::new(planet.focus.x, planet.datum_y, planet.focus.y));
     let ground_y = focus.y + 0.6;
 

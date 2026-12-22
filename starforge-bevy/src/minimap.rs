@@ -197,7 +197,7 @@ pub fn minimap_system(
     );
     let view = Projection {
         frame,
-        center: Vec2::new(player.pos.x, player.pos.z),
+        center: Vec2::new(player.pos.as_vec3().x, player.pos.as_vec3().z),
         blocks_per_point: MAP_PIXELS as f32 * 3.0 / size,
     };
     minimap.refresh_timer -= time.delta_secs();
@@ -315,7 +315,7 @@ pub fn minimap_system(
             }
         }
         // The home beacon becomes a bearing arrow beyond the survey area.
-        let p = world_to_map(game.ship_pos);
+        let p = world_to_map(game.ship_pos.as_vec3());
         let bounds = frame.shrink(8.0);
         if bounds.contains(p) {
             painter.circle(p, 5.0, dark, Stroke::new(1.5, teal));

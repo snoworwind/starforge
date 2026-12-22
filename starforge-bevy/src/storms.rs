@@ -207,7 +207,7 @@ pub fn storm_director_system(
                 &mut meshes,
                 &mut materials,
                 &mut state,
-                player.pos,
+                player.pos.as_vec3(),
             );
         }
         _ => {}
@@ -303,9 +303,9 @@ pub fn lightning_system(
     let angle = rng.next() * std::f32::consts::TAU;
     let distance = 6.0 + rng.next() * 26.0;
     let strike = Vec3::new(
-        player.pos.x + angle.cos() * distance,
-        player.pos.y + 26.0,
-        player.pos.z + angle.sin() * distance,
+        player.pos.as_vec3().x + angle.cos() * distance,
+        player.pos.as_vec3().y + 26.0,
+        player.pos.as_vec3().z + angle.sin() * distance,
     );
     commands.spawn((
         PointLight {
@@ -326,7 +326,10 @@ pub fn lightning_system(
     if let Some(screen) = screen.as_deref_mut() {
         screen.lightning = 0.32;
     }
-    let near = player.pos.distance(Vec3::new(strike.x, ground, strike.z));
+    let near = player
+        .pos
+        .as_vec3()
+        .distance(Vec3::new(strike.x, ground, strike.z));
     if near < 3.5 {
         feel.add_trauma(crate::camera_fx::shake::THUNDER);
     }
@@ -366,12 +369,12 @@ pub fn aurora_system(
         let drift = (phase * 0.7 + base * 1.7).cos() * 14.0;
         let yaw = base * 1.35 + phase * 0.05;
         transform.translation = Vec3::new(
-            player.pos.x + yaw.cos() * 420.0 + drift,
-            player.pos.y + 210.0 + bob + base * 24.0,
-            player.pos.z + yaw.sin() * 420.0,
+            player.pos.as_vec3().x + yaw.cos() * 420.0 + drift,
+            player.pos.as_vec3().y + 210.0 + bob + base * 24.0,
+            player.pos.as_vec3().z + yaw.sin() * 420.0,
         );
         // Face the player horizontally so the ribbons are always broadside.
-        transform.look_at(player.pos, Vec3::Y);
+        transform.look_at(player.pos.as_vec3(), Vec3::Y);
         if let Some(mut material) = materials.get_mut(&ribbon.material) {
             let hue = (phase * 0.06 + base * 0.21).fract();
             let (r, g, b) = aurora_color(hue);
@@ -475,9 +478,9 @@ pub fn sandstorm_system(
         let angle = rng.next() * std::f32::consts::TAU;
         let radius = 4.0 + rng.next() * 20.0;
         let pos = Vec3::new(
-            player.pos.x + angle.cos() * radius,
-            player.pos.y + rng.next() * 4.0 - 1.0,
-            player.pos.z + angle.sin() * radius,
+            player.pos.as_vec3().x + angle.cos() * radius,
+            player.pos.as_vec3().y + rng.next() * 4.0 - 1.0,
+            player.pos.as_vec3().z + angle.sin() * radius,
         );
         fx.emit(
             ParticleStyle::Sand,
@@ -528,9 +531,9 @@ pub fn meteor_system(
             let angle = rng.next() * std::f32::consts::TAU;
             let radius = 12.0 + rng.next() * 26.0;
             let spawn = Vec3::new(
-                player.pos.x + angle.cos() * radius,
-                player.pos.y + 80.0,
-                player.pos.z + angle.sin() * radius,
+                player.pos.as_vec3().x + angle.cos() * radius,
+                player.pos.as_vec3().y + 80.0,
+                player.pos.as_vec3().z + angle.sin() * radius,
             );
             let velocity = Vec3::new(
                 -angle.cos() * (6.0 + rng.next() * 8.0),
@@ -612,7 +615,7 @@ pub fn meteor_system(
                 transform.translation.z,
             );
             fx.explosion(impact, 1.1);
-            let distance = impact.distance(player.pos);
+            let distance = impact.distance(player.pos.as_vec3());
             if distance < 26.0 {
                 feel.add_trauma(crate::camera_fx::shake::METEOR * (1.0 - distance / 26.0));
             }

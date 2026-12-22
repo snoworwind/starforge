@@ -126,7 +126,7 @@ pub fn drop_cursor(
                 commands,
                 world,
                 icons,
-                player.pos + Vec3::Y * 0.6,
+                player.pos.as_vec3() + Vec3::Y * 0.6,
                 Vec3::ZERO,
                 c.item,
                 left,
@@ -456,7 +456,7 @@ pub fn ship_label_system(
         return;
     }
     let Some(game) = game else { return };
-    if game.ship_pos == Vec3::ZERO {
+    if game.ship_pos == bevy::math::DVec3::ZERO {
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else { return };
@@ -476,7 +476,7 @@ pub fn ship_label_system(
                 .ok()
                 .or_else(|| tf_q.get(e).ok().map(|t| t.translation))
         })
-        .unwrap_or(game.ship_pos);
+        .unwrap_or(game.ship_pos.as_vec3());
     // A nearby ship is identifiable by its hull. Reserve the top centre for
     // short-lived HUD messages instead of drawing two badges through each other.
     let nearby = player.single().ok();
@@ -846,7 +846,7 @@ pub fn inventory_panel_system(
                                     &mut commands,
                                     &world,
                                     &icons,
-                                    p.pos + Vec3::Y * 0.5,
+                                    p.pos.as_vec3() + Vec3::Y * 0.5,
                                     Vec3::ZERO,
                                     previous,
                                     1,
@@ -871,7 +871,7 @@ pub fn inventory_panel_system(
                             &mut commands,
                             &world,
                             &icons,
-                            p.pos + Vec3::Y * 0.5,
+                            p.pos.as_vec3() + Vec3::Y * 0.5,
                             Vec3::ZERO,
                             item,
                             1,
@@ -945,7 +945,7 @@ pub fn inventory_panel_system(
                     &mut commands,
                     &world,
                     &icons,
-                    p.pos + Vec3::Y * 0.6,
+                    p.pos.as_vec3() + Vec3::Y * 0.6,
                     Vec3::ZERO,
                     r.output.0.to_string(),
                     left,
@@ -2408,8 +2408,8 @@ pub fn panel_hotkeys_system(
         // A visible machine prompt must never consume a recharge material.
         if p.dead
             || nearby_prompt(
-                p.pos,
-                game.as_deref().map(|g| g.ship_pos),
+                p.pos.as_vec3(),
+                game.as_deref().map(|g| g.ship_pos.as_vec3()),
                 quests.as_deref().and_then(|q| q.villager_pos),
             )
             .is_some()
@@ -2419,7 +2419,7 @@ pub fn panel_hotkeys_system(
         {
             return;
         }
-        if let Some((cell, _, dist)) = world.raycast(p.eye(), p.look_dir(), 5.0)
+        if let Some((cell, _, dist)) = world.raycast(p.eye64(), p.look_dir(), 5.0)
             && dist <= 5.0
             && let Some((e, _)) = machines.iter().find(|(_, m)| m.pos == cell)
         {
@@ -2516,7 +2516,7 @@ pub fn scan_system(
     // 标记过期 / 靠近 3.5m / 方块被挖 → 消散（JS doScan 标记生命周期）
     for (e, mut m, tf) in &mut markers {
         m.expire -= dt;
-        let dist = tf.translation.distance(p.pos);
+        let dist = tf.translation.distance(p.pos.as_vec3());
         let mined = world.get(m.cell[0], m.cell[1], m.cell[2]) != m.block_id;
         if m.expire <= 0.0 || dist < 3.5 || mined {
             commands.entity(e).despawn();
@@ -2531,15 +2531,19 @@ pub fn scan_system(
         if !p.creative() && !p.dead {
             let sample = crate::frontier::Sample {
                 seed: world.seed,
-                x: p.pos.x,
-                z: p.pos.z,
+                x: p.pos.as_vec3().x,
+                z: p.pos.as_vec3().z,
             };
             let biome = world.biome();
             if quests.frontier.scan(biome.key, sample) {
                 let count = quests.frontier.samples[biome.key].len();
                 p.toast(format!("{} · 调查 {count}/3 · L 打开生态图鉴", biome.name));
             }
-            if let Some(text) = quests.frontier.post_scan_hint(world.seed, p.pos.x, p.pos.z) {
+            if let Some(text) =
+                quests
+                    .frontier
+                    .post_scan_hint(world.seed, p.pos.as_vec3().x, p.pos.as_vec3().z)
+            {
                 p.toast(text);
             }
         }
@@ -2667,7 +2671,7 @@ pub fn scan_system(
             commands.spawn((
                 Mesh3d(ring_mesh),
                 MeshMaterial3d(ring_mat.clone()),
-                Transform::from_translation(Vec3::new(p.pos.x, gy, p.pos.z))
+                Transform::from_translation(Vec3::new(p.pos.as_vec3().x, gy, p.pos.as_vec3().z))
                     .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
                 ScanRing {
                     t: 0.0,
@@ -3297,7 +3301,8 @@ pub fn planet_map_system(
         return;
     }
     let Ok(p) = player.single() else { return };
-    map.center.get_or_insert(Vec2::new(p.pos.x, p.pos.z));
+    map.center
+        .get_or_insert(Vec2::new(p.pos.as_vec3().x, p.pos.as_vec3().z));
     let mut add_req = false;
     let mut del_req: Option<usize> = None;
     let mut toggle_req: Option<usize> = None;
@@ -3306,7 +3311,7 @@ pub fn planet_map_system(
         .open(&mut open)
         .show(ctx, |ui| {
             panels::style(ui);
-            let here = Vec2::new(p.pos.x, p.pos.z);
+            let here = Vec2::new(p.pos.as_vec3().x, p.pos.as_vec3().z);
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(MINT, world.biome().name);
                 ui.monospace(format!("X {:.0}  Z {:.0}", p.pos.x, p.pos.z));
@@ -3316,7 +3321,10 @@ pub fn planet_map_system(
                 }
                 if ui.button("飞船").clicked() {
                     map.sel = None;
-                    map.center = Some(Vec2::new(game.ship_pos.x, game.ship_pos.z));
+                    map.center = Some(Vec2::new(
+                        game.ship_pos.as_vec3().x,
+                        game.ship_pos.as_vec3().z,
+                    ));
                 }
                 if ui.button("原点").clicked() {
                     map.sel = None;
@@ -3442,7 +3450,7 @@ pub fn planet_map_system(
                 );
             }
             pin(
-                view.at(game.ship_pos.x, game.ship_pos.z),
+                view.at(game.ship_pos.as_vec3().x, game.ship_pos.as_vec3().z),
                 MINT,
                 "飞船",
                 true,
@@ -3450,7 +3458,7 @@ pub fn planet_map_system(
             if let Some((mx, mz)) = map.pending {
                 pin(view.at(mx as f32, mz as f32), ALERT, "待标记", true);
             }
-            let pp = view.at(p.pos.x, p.pos.z);
+            let pp = view.at(p.pos.as_vec3().x, p.pos.as_vec3().z);
             if rect.contains(pp) {
                 let forward = p.forward();
                 let dir = egui::vec2(forward.x, forward.z);

@@ -116,7 +116,7 @@ pub fn blueprint_system(
 
     // ---------- Copy ----------
     if ctrl && keys.just_pressed(KeyCode::KeyC) {
-        let origin = player.eye();
+        let origin = player.eye64();
         let dir = player.look_dir();
         let hit = world.raycast(origin, dir, 8.0);
         let Some((cell, _, _)) = hit else {
@@ -152,7 +152,7 @@ pub fn blueprint_system(
             audio::play(&mut commands, sfx.error.clone(), 0.4, None);
             return;
         }
-        let origin = player.eye();
+        let origin = player.eye64();
         let dir = player.look_dir();
         let Some((cell, normal, _)) = world.raycast(origin, dir, 6.0) else {
             player.toast("蓝图粘贴：请对准地面或方块");
@@ -211,12 +211,12 @@ pub fn blueprint_system(
                 continue;
             }
             // Keep the player from being entombed by their own blueprint.
-            let bx0 = (player.pos.x - W).floor() as i32;
-            let bx1 = (player.pos.x + W).floor() as i32;
+            let bx0 = (player.pos.x - f64::from(W)).floor() as i32;
+            let bx1 = (player.pos.x + f64::from(W)).floor() as i32;
             let by0 = player.pos.y.floor() as i32;
-            let by1 = (player.pos.y + crate::player::H).floor() as i32;
-            let bz0 = (player.pos.z - W).floor() as i32;
-            let bz1 = (player.pos.z + W).floor() as i32;
+            let by1 = (player.pos.y + f64::from(crate::player::H)).floor() as i32;
+            let bz0 = (player.pos.z - f64::from(W)).floor() as i32;
+            let bz1 = (player.pos.z + f64::from(W)).floor() as i32;
             if target[0] >= bx0
                 && target[0] <= bx1
                 && target[1] >= by0

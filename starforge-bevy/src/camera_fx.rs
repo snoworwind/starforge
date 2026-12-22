@@ -245,7 +245,7 @@ pub fn ground_feel_system(
     // latched by collision for this frame even in that case.
     let impact = feel.landing(p.last_fall_speed, dt);
     if impact > 0.12 && !p.in_liquid {
-        fx.landing(p.pos, impact);
+        fx.landing(p.pos.as_vec3(), impact);
     }
     feel.was_grounded = p.on_ground;
     feel.last_vel_y = p.vel.y;

@@ -148,7 +148,7 @@ fn extract_curve(
             f.datum_y,
             f.flat_radius,
             f.full_radius,
-            0.,
+            f.curvature,
         ]
         .map(f32::to_bits);
     }

@@ -139,6 +139,19 @@ fn ground_shadow(point: vec3<f32>, distance_to_eye: f32) -> vec4<f32> {
     return vec4<f32>(0.0, 0.0, 0.0, shade);
 }
 
+// The opaque depth buffer also contains the outer terrain rings. Feather
+// the same premultiplied horizon light across them and the clear sky, even
+// when the viewing ray terminates before entering the cloud volume.
+fn horizon_veil(eye: vec3<f32>, ray: vec3<f32>, limit: f32) -> vec4<f32> {
+    let air = 1.0 - smoothstep(params.shell.x, params.shell.y, length(eye - params.center_radius.xyz));
+    let veil = air * (1.0 - smoothstep(-0.13, 0.22, ray.y)) * 0.50
+        * smoothstep(2300.0, 4300.0, limit);
+    let forward = pow(max(dot(params.sun.xyz, ray), 0.0), 18.0);
+    let color = params.ambient.rgb * params.sun_color.w * view.exposure * 0.82
+        + params.sun_color.rgb * params.sun.w * view.exposure * (0.022 + 0.078 * forward);
+    return vec4<f32>(color * veil, veil);
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var out: FragmentOutput;
@@ -203,6 +216,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
     if near_length <= 0.0 {
         out.color = shadow;
+        if debug_mode == 0u && scene_depth > 0.0 && scene_limit > 2300.0 {
+            out.color = horizon_veil(ray_origin, ray_direction, scene_limit);
+        }
         return out;
     }
     if debug_mode == 7u {
@@ -316,15 +332,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let alpha = (1.0 - transmittance) * horizon_fade;
         radiance *= horizon_fade;
         transmittance = 1.0 - alpha;
-        // Match the sky to the aerial perspective on distant geometry.
-        // Limit the veil to empty sky so hills and rocks keep local contrast.
-        if scene_depth == 0.0 {
-            let veil = air * (1.0 - smoothstep(-0.13, 0.22, ray_direction.y)) * 0.50;
-            let air_color = diffuse_light * 0.82
-                + params.sun_color.rgb * params.sun.w * view.exposure * (0.022 + 0.078 * forward);
-            radiance = mix(radiance, air_color, veil);
-            transmittance *= 1.0 - veil;
-        }
+        let veil = horizon_veil(ray_origin, ray_direction, scene_limit);
+        radiance = radiance * (1.0 - veil.a) + veil.rgb;
+        transmittance *= 1.0 - veil.a;
     }
 
     // E01 diagnostic views. All of them write opaque colors so a capture can

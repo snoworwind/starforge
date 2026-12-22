@@ -416,9 +416,9 @@ fn sync_models(
         return;
     }
     let eye = if mode.ship_cam() {
-        ship.pos
+        ship.pos.as_vec3()
     } else if let Ok(p) = player.single() {
-        p.pos
+        p.pos.as_vec3()
     } else {
         return;
     };

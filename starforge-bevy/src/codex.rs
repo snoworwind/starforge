@@ -302,7 +302,7 @@ pub fn codex_scan_system(
     }
     // Nearby wildlife.
     for (creature, transform) in &creatures {
-        if creature.hp > 0.0 && transform.translation.distance(player.pos) < 52.0 {
+        if creature.hp > 0.0 && transform.translation.distance(player.pos.as_vec3()) < 52.0 {
             candidates.push(format!("creature.{}", creature.kind));
         }
     }

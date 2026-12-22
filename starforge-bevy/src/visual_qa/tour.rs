@@ -96,7 +96,7 @@ fn frame_camera(
     game: Res<SpaceGame>,
     mut camera: Query<(&mut Transform, &mut Projection), With<Camera3d>>,
 ) {
-    let target = game.ship_pos;
+    let target = game.ship_pos.as_vec3();
     let (eye, focus, fov) = match tour.frame {
         0..=20 => (
             target + Vec3::new(11., 9., -15.),
@@ -141,7 +141,7 @@ fn capture(
     let mut f = tour.frame;
     if f == 1 {
         day.0 = 0.38;
-        tour.clearing = clearing(&world, game.ship_pos);
+        tour.clearing = clearing(&world, game.ship_pos.as_vec3());
         info!(
             "Tour at {:?}, field portrait {:?}",
             game.ship_pos, tour.clearing
@@ -168,7 +168,7 @@ fn capture(
             );
         }
         if let Ok(mut p) = player.single_mut() {
-            p.pos = c - Vec3::Z * 4.0 + Vec3::Y;
+            p.pos = (c - Vec3::Z * 4.0 + Vec3::Y).as_dvec3();
             p.vel = Vec3::ZERO;
             p.yaw = std::f32::consts::PI;
         }
@@ -225,8 +225,9 @@ fn capture(
         49 if tour.clearing.is_some() => "encounter",
         81 => {
             let home = &game.galaxy.planets[0];
-            ship.pos =
-                Vec3::from(home.pos) + Vec3::new(0.9, 0.1, 0.4).normalize() * (home.radius + 400.);
+            ship.pos = (Vec3::from(home.pos)
+                + Vec3::new(0.9, 0.1, 0.4).normalize() * (home.radius + 400.))
+                .as_dvec3();
             ship.yaw = 0.69;
             ship.pitch = -0.065;
             ship.speed = 20.;

@@ -16,7 +16,7 @@ pub(super) fn spawn(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     seed: u32,
-) {
+) -> Entity {
     let material = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         unlit: true,
@@ -26,13 +26,15 @@ pub(super) fn spawn(
         depth_bias: -50_000.0,
         ..default()
     });
-    commands.spawn((
-        SpaceStars,
-        Mesh3d(meshes.add(star_mesh(seed))),
-        MeshMaterial3d(material),
-        NotShadowCaster,
-        crate::InGame,
-    ));
+    commands
+        .spawn((
+            SpaceStars,
+            Mesh3d(meshes.add(star_mesh(seed))),
+            MeshMaterial3d(material),
+            NotShadowCaster,
+            crate::InGame,
+        ))
+        .id()
 }
 
 fn star_mesh(seed: u32) -> Mesh {
@@ -190,5 +192,53 @@ mod tests {
         };
         assert_eq!(vertices[0], first(777));
         assert_ne!(vertices[0], first(778));
+    }
+}
+
+// Use the same seeded sky in the tangent frame before entering orbit.
+#[derive(Component)]
+pub(super) struct UpperSky;
+
+pub(super) fn upper_sky(
+    mut commands: Commands,
+    mode: Res<super::FlightMode>,
+    game: Res<super::SpaceGame>,
+    ship: Res<super::ShipState>,
+    camera: Res<super::FlightCameraFeel>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut sky: Query<
+        (
+            Entity,
+            &mut Transform,
+            &mut Visibility,
+            &MeshMaterial3d<StandardMaterial>,
+        ),
+        With<UpperSky>,
+    >,
+) {
+    let show = *mode == super::FlightMode::Atmo
+        && ship.pos.as_vec3().y > crate::planet_scale::PLANET_SCALE.upper_sky_start();
+    if let Ok((e, mut tf, mut visibility, handle)) = sky.single_mut() {
+        if !show {
+            commands.entity(e).despawn();
+            return;
+        }
+        *visibility = Visibility::Inherited;
+        tf.translation = camera.pos.value;
+        tf.rotation = crate::cube::frame(ship.pos.xz()).inverse();
+        if let Some(mut mat) = materials.get_mut(&handle.0) {
+            mat.base_color.set_alpha(crate::planet_scale::smoothstep(
+                crate::planet_scale::PLANET_SCALE.upper_sky_start() + 50.,
+                super::HANDOFF_Y,
+                ship.pos.as_vec3().y,
+            ));
+        }
+    } else if show {
+        let e = spawn(&mut commands, &mut meshes, &mut materials, game.galaxy.seed);
+        commands
+            .entity(e)
+            .remove::<SpaceStars>()
+            .insert((UpperSky, Visibility::Hidden));
     }
 }

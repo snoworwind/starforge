@@ -84,7 +84,8 @@ pub fn wildlife_system(
             .filter(|(_, c, t)| {
                 c.hp > 0.0
                     && !c.fading
-                    && t.translation.distance_squared(player.pos) <= (56.0 + HERD_RADIUS).powi(2)
+                    && t.translation.distance_squared(player.pos.as_vec3())
+                        <= (56.0 + HERD_RADIUS).powi(2)
             })
             .map(|(e, c, t)| (e, t.translation, c.kind)),
     );
@@ -94,7 +95,7 @@ pub fn wildlife_system(
         state.scan_timer = 1.5;
         state.near_species.clear();
         for (_, position, kind) in positions.iter() {
-            if position.distance_squared(player.pos) < 40.0 * 40.0
+            if position.distance_squared(player.pos.as_vec3()) < 40.0 * 40.0
                 && !state.near_species.contains(kind)
             {
                 state.near_species.push(*kind);
@@ -106,7 +107,7 @@ pub fn wildlife_system(
         if creature.hp <= 0.0 || creature.fading {
             continue;
         }
-        let distance = transform.translation.distance(player.pos);
+        let distance = transform.translation.distance(player.pos.as_vec3());
         // Only simulate behaviours near the player; distant herds keep their
         // base wander without per-frame cost.
         if distance > 56.0 {
@@ -126,7 +127,7 @@ pub fn wildlife_system(
             && player.vel.length_squared() > 5.5 * 5.5
         {
             creature.walking = true;
-            let away = transform.translation - player.pos;
+            let away = transform.translation - player.pos.as_vec3();
             if let Some(dir) = away.try_normalize() {
                 creature.vel.x = creature.vel.x * 0.5 + dir.x * creature.speed * 1.6;
                 creature.vel.z = creature.vel.z * 0.5 + dir.z * creature.speed * 1.6;
@@ -211,7 +212,7 @@ pub fn wildlife_system(
 
         // Keep transforms finite even if steering pushed something odd.
         if !transform.translation.is_finite() {
-            transform.translation = player.pos;
+            transform.translation = player.pos.as_vec3();
         }
     }
 }
@@ -239,7 +240,7 @@ pub fn wildlife_audio_system(
         if creature.hp <= 0.0 || creature.fading {
             continue;
         }
-        let distance = transform.translation.distance(player.pos);
+        let distance = transform.translation.distance(player.pos.as_vec3());
         if distance > 42.0 {
             continue;
         }

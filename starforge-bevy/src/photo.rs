@@ -118,7 +118,7 @@ pub fn photo_camera_system(
     }
     let Ok(player) = player.single() else { return };
     photo.filter_blend = exp_approach(photo.filter_blend, 1.0, 5.0, time.delta_secs());
-    let focus = player.pos + Vec3::Y * 1.1;
+    let focus = player.pos.as_vec3() + Vec3::Y * 1.1;
     let target_distance = photo.distance;
     let distance = photo
         .distance_spring

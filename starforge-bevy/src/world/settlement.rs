@@ -5,7 +5,7 @@ use ids::*;
 pub(super) fn lots(g: &WorldGen, x: i32, z: i32, rotation: usize) -> Vec<(i32, i32, i32)> {
     let mut plots = Vec::new();
     let center = g.height_at(x as f32, z as f32);
-    if center > WORLD_H - 15 {
+    if center > TERRAIN_H - 15 {
         return plots;
     }
     for (dx, dz) in [
@@ -24,7 +24,7 @@ pub(super) fn lots(g: &WorldGen, x: i32, z: i32, rotation: usize) -> Vec<(i32, i
         let (hx, hz) = (x + dx, z + dz);
         let height = |u: i32, v: i32| g.height_at((hx + u) as f32, (hz + v) as f32);
         let h = height(0, 0);
-        if h <= g.sea() + 1 || h > WORLD_H - 14 || (h - center).abs() > 5 {
+        if h <= g.sea() + 1 || h > TERRAIN_H - 14 || (h - center).abs() > 5 {
             continue;
         }
         if [(-4, -4), (-4, 4), (4, -4), (4, 4), (0, -dz / 2)]
@@ -43,7 +43,7 @@ pub(super) fn lots(g: &WorldGen, x: i32, z: i32, rotation: usize) -> Vec<(i32, i
 // A single world column is owned by exactly one chunk. Build in local floor
 // coordinates so foundations, paths and doorways meet across chunk borders.
 struct Column<'a> {
-    blocks: &'a mut [u8; CHUNK_CELLS],
+    blocks: &'a mut [u8; TERRAIN_CELLS],
     x: i32,
     z: i32,
     floor: i32,
@@ -210,7 +210,7 @@ impl Column<'_> {
 
 pub(super) fn village(
     g: &WorldGen,
-    blocks: &mut [u8; CHUNK_CELLS],
+    blocks: &mut [u8; TERRAIN_CELLS],
     chunk: (i32, i32),
     center: (i32, i32, i32),
     plots: &[(i32, i32, i32)],

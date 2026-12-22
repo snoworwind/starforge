@@ -4,6 +4,28 @@ use super::*;
 use crate::planet_scale::smoothstep as ramp;
 use ids::*;
 
+// A low frequency mantle field on the unit sphere, shared by terrain,
+// chart borders, and both orbital resolutions. Keep the starting basin.
+fn continental_height(x: f32, z: f32, height: f32, sea: f32, seed: u32) -> f32 {
+    let r2 = x * x + z * z;
+    if r2 <= 3300. * 3300. {
+        return height;
+    }
+    let d =
+        crate::cube::direction(bevy::math::DVec2::new(x as f64 + 0.5, z as f64 + 0.5)).as_vec3();
+    let noise = |p: bevy::math::Vec3, k| crate::rng::vnoise3(p.x, p.y, p.z, k, seed) - 0.5;
+    let p = d * 3.45 + bevy::math::Vec3::new(6.7, -3.4, 2.1);
+    let mass = noise(p, 0x8041)
+        + 0.49 * noise(p * 2.26, 0x2754)
+        + 0.23 * noise(p * 5.41, 0x7511)
+        + 0.105 * noise(p * 12.71, 0x1163);
+    let ocean = 1. - ramp(-0.16, 0.11, mass);
+    let floor = sea - 20. + mass * 10. + (height - sea).clamp(-20., 40.) * 0.14;
+    let land = height + 8. * ramp(0.04, 0.21, mass) * (1. - ramp(sea + 10., sea + 65., height));
+    let target = land + (floor - land) * ocean;
+    height + (target - height) * ramp(3300., 6200., r2.sqrt())
+}
+
 pub(super) const MAX_TREE_MULTIPLIER: f32 = 1.85;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -121,7 +143,7 @@ impl Region {
             CloudForest => ("moss", 1.52, 6.0),
             Redwood => ("humus", 0.92, 4.0),
             Karst => ("karst", 0.48, 3.0),
-            AlpineMeadow => ("fell", 0.1, 6.0),
+            AlpineMeadow => ("fell", 0.48, 6.0),
             Moraine => ("till", 0.0, 1.0),
             Glacier => ("blue_ice", 0.0, 0.0),
             Larch => ("larch_duff", 1.05, 3.0),
@@ -320,7 +342,9 @@ impl WorldGen {
             let rise = y - 178.;
             y = 178. + rise / (1. + 0.007 * rise);
         }
-        let h = (y.floor() as i32).clamp(3, WORLD_H - 9);
+        let y = crate::cube::elevation(x, z, y, self.sea(), self.seed);
+        let h =
+            (continental_height(x, z, y, sea, self.seed).floor() as i32).clamp(3, TERRAIN_H - 9);
         let above = h - self.sea();
         let cool = temp - 0.006 * (above - 10).max(0) as f32;
         let wet = rain + 0.074 * local;
@@ -425,12 +449,80 @@ impl WorldGen {
     }
 
     pub(crate) fn column(&self, x: f32, z: f32) -> (i32, Option<(&'static str, f32, f32)>) {
+        let (x, z) = crate::cube::sample(x, z);
         if self.biome.key == "lush" {
             let (h, r) = self.origin(x, z);
             (h, Some(r.profile()))
         } else {
             (self.height_at(x, z), self.sub_at(x, z))
         }
+    }
+}
+
+// A continuous pigment field for the exact mesh and all horizon levels.
+// Interpolate in integer world cells so negative coordinates meet at seams.
+fn patch(x: i32, z: i32, width: i32) -> f32 {
+    let (u, v) = (x.div_euclid(width), z.div_euclid(width));
+    let weight = |n: i32| ramp(0., width as f32, n.rem_euclid(width) as f32);
+    let (dx, dz) = (weight(x), weight(z));
+    let row = |j| {
+        let sample = |i| hash2(i, j, 0x34a1, width as u32).next() * 2. - 1.;
+        sample(u) * (1. - dx) + sample(u + 1) * dx
+    };
+    row(v) * (1. - dz) + row(v + 1) * dz
+}
+
+pub(crate) fn turf(id: u8) -> bool {
+    matches!(
+        id,
+        GRASS | PRAIRIE | MEADOW | HEATH | STEPPE | FELL | MOSS | SCRUB
+    )
+}
+
+pub(crate) fn landscape_tint(id: u8, x: i32, y: i32, z: i32) -> [f32; 3] {
+    if id == REDBED {
+        return redbed_tint(x, y, z);
+    }
+    let leaf = matches!(
+        id,
+        LEAVES
+            | NEEDLES
+            | BIRCH_LEAF
+            | ACACIA_LEAF
+            | JUNGLE_LEAF
+            | PALM_LEAF
+            | WILLOW_LEAF
+            | CEDAR_LEAF
+            | REDWOOD_LEAF
+            | LARCH_LEAF
+            | MANGROVE_LEAF
+    );
+    if !leaf && !turf(id) && !matches!(id, PODZOL | HUMUS | LARCH_DUFF | CEDAR_DUFF | LOAM) {
+        return [1.; 3];
+    }
+    let wet = patch(x, z, 52);
+    let light = patch(x, z, if leaf { 8 } else { 13 });
+    // Damp patches are greener and darker. Smaller breaks in the canopy
+    // pick up warmer light. Keep variation correlated across all faces.
+    let gain = 0.94 + light * 0.18;
+    [
+        gain * (0.90 - 0.25 * wet),
+        gain * (1.01 - 0.055 * wet),
+        gain * (0.90 + 0.12 * wet),
+    ]
+}
+
+// Tilted sedimentary beds are continuous in world space across LOD boundaries.
+pub(crate) fn redbed_tint(x: i32, y: i32, z: i32) -> [f32; 3] {
+    let phase =
+        y as f32 + (x as f32 * 0.036 + z as f32 * 0.017).sin() * 2.2 + (z as f32 * 0.062).sin();
+    match (phase.floor() as i32).rem_euclid(27) {
+        0..=2 => [0.63, 0.41, 0.37],
+        3..=8 => [1.06, 0.82, 0.68],
+        9..=10 => [1.23, 1.47, 1.36],
+        11..=17 => [0.88, 0.55, 0.44],
+        18..=21 => [1.14, 1.18, 0.94],
+        _ => [0.76, 0.62, 0.64],
     }
 }
 
@@ -519,87 +611,165 @@ pub(crate) fn timber(surface: u8) -> (u8, u8) {
 }
 
 pub(super) fn tree(
-    data: &mut [u8; CHUNK_CELLS],
+    data: &mut [u8; TERRAIN_CELLS],
     x: i32,
     z: i32,
     h: i32,
     trunk: i32,
     surface: u8,
     r: &mut Rng,
+    turn: i32,
 ) {
     let (wood, leaf) = timber(surface);
+    // Sample all branch decisions before clipping. Adjacent chunks replay
+    // exactly the same crown, even for anchors outside their own borders.
+    let mut put = |dx: i32, dy: i32, dz: i32, id: u8| {
+        let (dx, dz) = match turn {
+            1 => (dz, -dx),
+            2 => (-dx, -dz),
+            3 => (-dz, dx),
+            _ => (dx, dz),
+        };
+        let (a, b, c) = (x + dx, h + trunk + dy, z + dz);
+        if !(0..CHUNK).contains(&a) || !(0..CHUNK).contains(&c) || !(0..TERRAIN_H).contains(&b) {
+            return;
+        }
+        let i = lidx(a, b, c);
+        let old = data::block_by_id(data[i]);
+        if data[i] == AIR || old.cross || (id == wood && old.fancy) {
+            data[i] = id;
+        }
+    };
     for y in 1..=trunk {
-        set_local(data, x, h + y, z, wood);
+        put(0, y - trunk, 0, wood)
+    }
+    let phase = r.next() * std::f32::consts::TAU;
+    let radial = |angle: f32, d: f32| {
+        (
+            (angle.cos() * d).round() as i32,
+            (angle.sin() * d).round() as i32,
+        )
+    };
+    let roots = matches!(leaf, MANGROVE_LEAF | REDWOOD_LEAF);
+    if roots {
+        for j in 0..4 {
+            let a = phase + j as f32 * std::f32::consts::FRAC_PI_2;
+            for level in 1..=3 {
+                let (dx, dz) = radial(
+                    a,
+                    if leaf == MANGROVE_LEAF && level == 1 {
+                        1.9
+                    } else {
+                        1.
+                    },
+                );
+                put(dx, level - trunk, dz, wood);
+            }
+        }
     }
     if leaf == PALM_LEAF {
-        for (dx, dz) in [
-            (1, 0),
-            (-1, 0),
-            (0, 1),
-            (0, -1),
-            (1, 1),
-            (-1, -1),
-            (-1, 1),
-            (1, -1),
-        ] {
-            for i in 1..=3 {
-                set_local_if_air(
-                    data,
-                    x + i * dx,
-                    h + trunk + 2 - i / 2 - (i == 3) as i32,
-                    z + i * dz,
-                    leaf,
-                );
-            }
-        }
-    }
-    if leaf == MANGROVE_LEAF || leaf == REDWOOD_LEAF {
-        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            for i in 1..=2 {
-                set_local_if_air(data, x + dx, h + i, z + dz, wood);
-            }
-        }
-    }
-    // Each layer's radius is also the maximum cross-chunk write distance.
-    let layers: &[(i32, i32)] = match leaf {
-        PALM_LEAF => &[(0, 1), (1, 1), (2, 0)],
-        CEDAR_LEAF => &[(-6, 3), (-5, 2), (-3, 3), (-2, 2), (0, 2), (1, 1), (2, 0)],
-        LARCH_LEAF => &[(-5, 2), (-3, 2), (-2, 1), (-1, 2), (0, 1), (1, 0), (2, 0)],
-        REDWOOD_LEAF => &[
-            (-8, 2),
-            (-7, 3),
-            (-6, 2),
-            (-4, 3),
-            (-3, 3),
-            (-2, 2),
-            (-1, 2),
-            (0, 2),
-            (1, 1),
-            (2, 0),
-        ],
-        WILLOW_LEAF => &[(-1, 3), (0, 3), (1, 2), (2, 1)],
-        MANGROVE_LEAF => &[(-1, 2), (0, 3), (1, 2)],
-        NEEDLES => &[(-4, 2), (-3, 1), (-2, 2), (-1, 1), (0, 1), (1, 0), (2, 0)],
-        ACACIA_LEAF => &[(-1, 2), (0, 3), (1, 2)],
-        BIRCH_LEAF => &[(-2, 1), (-1, 2), (0, 2), (1, 1), (2, 0)],
-        JUNGLE_LEAF => &[(-2, 2), (-1, 3), (0, 3), (1, 2), (2, 1)],
-        _ => &[(-1, 2), (0, 2), (1, 2), (2, 1)],
-    };
-    for &(dy, radius) in layers {
-        for dz in -radius..=radius {
-            for dx in -radius..=radius {
-                let d = dx * dx + dz * dz;
-                if d > radius * radius + 1 || (d > 1 && r.next() < 0.11) {
-                    continue;
+        put(0, 1, 0, leaf);
+        for j in 0..9 {
+            let a = phase + j as f32 * 0.69813;
+            let length = if j % 3 == 0 { 2 } else { 3 };
+            for i in 1..=length {
+                let (dx, dz) = radial(a + 0.09 * i as f32, i as f32);
+                put(dx, if i == length { -1 } else { 1 }, dz, leaf);
+                if i == length {
+                    put(dx, 0, dz, leaf);
                 }
-                if leaf == WILLOW_LEAF && dy == -1 && d >= 8 {
-                    for drop in 1..=1 + r.range(3) as i32 {
-                        set_local_if_air(data, x + dx, h + trunk + dy - drop, z + dz, leaf);
+            }
+        }
+    } else if matches!(leaf, NEEDLES | CEDAR_LEAF | REDWOOD_LEAF | LARCH_LEAF) {
+        // Spiral whorls with individual descending tips, not solid discs.
+        let (depth, radius, arms) = match leaf {
+            REDWOOD_LEAF => (9, 3., 7),
+            CEDAR_LEAF => (7, 3., 8),
+            LARCH_LEAF => (6, 2.4, 5),
+            _ => (5, 2.3, 7),
+        };
+        for dy in -depth..=2 {
+            let width = 0.46 + (radius - 0.46) * (2 - dy) as f32 / (depth + 2) as f32;
+            if dy > 0 {
+                put(0, dy, 0, leaf);
+            }
+            if dy < 0 && (depth + dy) % 2 == 1 {
+                continue;
+            }
+            for j in 0..arms {
+                let a = phase + dy as f32 * 1.27 + j as f32 * std::f32::consts::TAU / arms as f32;
+                let length = (width * (0.74 + r.next() * 0.44)).round().min(3.) as i32;
+                for i in 1..=length {
+                    let (dx, dz) = radial(a, i as f32);
+                    let drop = (i > 1 && i == length && r.next() < 0.73) as i32;
+                    put(dx, dy - drop, dz, leaf);
+                    if i == 1 && dy < 0 && r.next() < 0.68 {
+                        put(dx, dy + 1, dz, leaf);
                     }
                 }
-                set_local_if_air(data, x + dx, h + trunk + dy, z + dz, leaf);
             }
         }
+    } else {
+        let (arms, reach, spread, thickness) = match leaf {
+            BIRCH_LEAF => (5, 1.2, 1.28, 1.85),
+            ACACIA_LEAF => (6, 2.12, 1.77, 0.86),
+            WILLOW_LEAF => (7, 1.87, 1.61, 1.24),
+            JUNGLE_LEAF => (6, 1.84, 1.91, 1.73),
+            MANGROVE_LEAF => (5, 1.73, 1.71, 1.33),
+            _ => (5, 1.46, 1.76, 1.49),
+        };
+        for j in 0..=arms {
+            let a = phase + j as f32 * 2.399963;
+            let distance = if j == arms {
+                0.
+            } else {
+                reach * (0.74 + 0.31 * r.next())
+            };
+            let level = if j == arms {
+                1
+            } else if leaf == ACACIA_LEAF {
+                (j % 3 == 0) as i32
+            } else {
+                r.range(3) as i32 - 1
+            };
+            if j != arms && leaf != BIRCH_LEAF {
+                let (dx, dz) = radial(a, 1.);
+                put(dx, level - 2, dz, wood);
+                if distance > 1.65 {
+                    let (tx, tz) = radial(a, 1.8);
+                    put(tx, level - 1, tz, wood);
+                }
+            }
+            let size = spread * (0.86 + 0.24 * r.next());
+            for dz in -3..=3 {
+                for dx in -3..=3 {
+                    let dist = ((dx as f32 - distance * a.cos()).powi(2)
+                        + (dz as f32 - distance * a.sin()).powi(2))
+                        / (size * size);
+                    if dist > 1.18 {
+                        continue;
+                    }
+                    for dy in -1..=1 {
+                        if dist + (dy as f32 / thickness).powi(2) < 0.86 + 0.32 * r.next() {
+                            put(dx, level + dy, dz, leaf);
+                        }
+                    }
+                    if leaf == WILLOW_LEAF
+                        && dx * dx + dz * dz >= 6
+                        && dist < 0.88
+                        && r.next() < 0.49
+                    {
+                        for k in 1..=2 + r.range(3) as i32 {
+                            put(dx, level - k, dz, leaf);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Collar joins the branch tips to the leader.
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        put(dx, 0, dz, leaf);
     }
 }
 
@@ -607,14 +777,35 @@ pub(super) fn tree(
 mod tests {
     use super::*;
     #[test]
+    fn natural_color_is_continuous_across_negative_coordinates_and_chunk_edges() {
+        for id in [GRASS, PRAIRIE, LEAVES, NEEDLES] {
+            let mut range = (f32::MAX, f32::MIN);
+            for x in -128..128 {
+                let a = landscape_tint(id, x, 41, -16);
+                let b = landscape_tint(id, x + 1, 41, -16);
+                assert_eq!(a, landscape_tint(id, x, 167, -16));
+                for k in 0..3 {
+                    assert!((a[k] - b[k]).abs() < 0.11);
+                    assert!((0.4..1.4).contains(&a[k]));
+                }
+                range = (range.0.min(a[0]), range.1.max(a[0]));
+            }
+            assert!(range.1 - range.0 > 0.1);
+        }
+        for id in [SNOW, STONE, LAMP, WATER] {
+            assert_eq!(landscape_tint(id, -13, 28, 5), [1.; 3]);
+        }
+    }
+
+    #[test]
     fn canopy_matches_unclipped_tree_on_both_sides_of_chunk_edge() {
         for surface in [
             PODZOL, MEADOW, LOAM, CLAY, GRASS, BEACH_SAND, TIDAL_MUD, HUMUS, LARCH_DUFF,
             CEDAR_DUFF, SILT,
         ] {
             let stamp = |x| {
-                let mut blocks = Box::new([AIR; CHUNK_CELLS]);
-                tree(&mut blocks, x, 8, 40, 8, surface, &mut Rng::new(17));
+                let mut blocks = Box::new([AIR; TERRAIN_CELLS]);
+                tree(&mut blocks, x, 8, 40, 8, surface, &mut Rng::new(17), 0);
                 blocks
             };
             let full = stamp(8);
@@ -635,6 +826,33 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn folded_canopies_replay_the_same_branches_in_all_four_orientations() {
+        for soil in [MEADOW, SILT, CEDAR_DUFF, TIDAL_MUD, HUMUS, BEACH_SAND, LOAM] {
+            let stamp = |turn| {
+                let mut data = Box::new([AIR; TERRAIN_CELLS]);
+                tree(&mut data, 8, 8, 40, 10, soil, &mut Rng::new(928), turn);
+                data
+            };
+            let full = stamp(0);
+            for t in 1..=3 {
+                let other = stamp(t);
+                for x in -3..=3 {
+                    for z in -3..=3 {
+                        let (dx, dz) = match t {
+                            1 => (-z, x),
+                            2 => (-x, -z),
+                            _ => (z, -x),
+                        };
+                        for y in 40..=53 {
+                            assert_eq!(other[lidx(8 + x, y, 8 + z)], full[lidx(8 + dx, y, 8 + dz)]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // A tall column should be part of a broad highland, even when a
     // tributary or a steep face runs past it on one side.
     #[test]
@@ -659,6 +877,32 @@ mod tests {
             }
             println!("SHOULDERS {seed} {supported}/{samples}");
             assert!(samples > 20 && supported * 10 >= samples * 9);
+        }
+    }
+
+    #[test]
+    fn alpine_flanks_do_not_form_isolated_pillars() {
+        // Sample both axes over eight blocks, beyond individual voxel steps.
+        for seed in [11, 4242, 7777] {
+            let g = WorldGen::new(seed, data::biome_by_key("lush"));
+            let mut changes = Vec::new();
+            for x in -256..256 {
+                for z in -256..256 {
+                    let (x, z) = ((x * 7) as f32, (z * 7) as f32);
+                    let h = g.height_at(x, z);
+                    if h > 170 {
+                        changes.push(
+                            (g.height_at(x + 8., z) - h)
+                                .abs()
+                                .max((g.height_at(x, z + 8.) - h).abs()),
+                        );
+                    }
+                }
+            }
+            changes.sort_unstable();
+            assert!(changes.len() > 500);
+            assert!(changes[changes.len() * 95 / 100] <= 25);
+            assert!(changes.last().unwrap() <= &48);
         }
     }
 
@@ -717,15 +961,41 @@ mod tests {
     }
 
     #[test]
+    fn orbital_basins_preserve_spawn_and_form_connected_seas() {
+        let sea = 32.;
+        assert_eq!(continental_height(2400., -1000., 66., sea, 11), 66.);
+        for seed in [11, 7777, 4242] {
+            let mut water = 0;
+            let mut pairs = 0;
+            for i in 0..4096 {
+                let y = 1. - (i as f64 + 0.5) / 2048.;
+                let (s, c) = (i as f64 * 2.39996323).sin_cos();
+                let r = (1. - y * y).sqrt();
+                let p = crate::cube::coordinates(bevy::math::DVec3::new(r * c, y, r * s));
+                let wet = |x| continental_height(x, p.y as f32, 42., sea, seed) < sea;
+                if wet(p.x as f32) {
+                    water += 1;
+                    if wet(p.x as f32 + 128.) {
+                        pairs += 1;
+                    }
+                }
+            }
+            assert!((1024..3072).contains(&water));
+            assert!(pairs * 10 > water * 9);
+        }
+    }
+
+    #[test]
     fn climate_and_relief_span_the_home_world() {
+        // The longer ranges span several kilometres. Sample multiple ranges per seed.
         for seed in [11, 4242, 7777] {
             let g = WorldGen::new(seed, data::biome_by_key("lush"));
             let mut counts = HashMap::new();
 
-            let (mut low, mut high) = (WORLD_H, 0);
+            let (mut low, mut high) = (TERRAIN_H, 0);
             for x in -128..128 {
                 for z in -128..128 {
-                    let (x, z) = (x * 13, z * 13);
+                    let (x, z) = (x * 41, z * 41);
                     let (h, region) = g.origin(x as f32, z as f32);
                     *counts.entry(region).or_insert(0) += 1;
                     low = low.min(h);
@@ -733,7 +1003,7 @@ mod tests {
                 }
             }
             println!("FIELD {seed} {low}..{high} {counts:?}");
-            assert!(counts.len() == 36 && low < SEA - 7 && (200..WORLD_H - 8).contains(&high));
+            assert!(counts.len() == 36 && low < SEA - 7 && (200..248).contains(&high));
             assert!(counts[&Region::Sea] > 6000 && counts[&Region::Sea] < 35000);
             assert!(counts[&Region::River] > 200 && counts[&Region::Marsh] > 200);
         }

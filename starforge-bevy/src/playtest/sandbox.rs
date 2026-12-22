@@ -127,7 +127,7 @@ pub fn sandbox_step_system(
     // ---------------- Phase 01: Spawn & Terrain Grounding (1..=30) ----------------
     if s == 1 {
         rec.set_phase("01_spawn_grounding");
-        drv.start_pos = p.pos;
+        drv.start_pos = p.pos.as_vec3();
         drv.min_jet_seen = p.stats.jet;
         sw.day.0 = 0.35;
     }
@@ -135,7 +135,8 @@ pub fn sandbox_step_system(
         let ground_y = sw
             .world
             .top_at(p.pos.x.floor() as i32, p.pos.z.floor() as i32);
-        let grounded_ok = p.pos.y >= ground_y as f32 && p.pos.y < (ground_y as f32 + 12.0);
+        let grounded_ok =
+            p.pos.as_vec3().y >= ground_y as f32 && p.pos.as_vec3().y < (ground_y as f32 + 12.0);
         rec.record_check(
             "spawn_above_terrain",
             grounded_ok,
@@ -160,8 +161,8 @@ pub fn sandbox_step_system(
     // ---------------- Phase 02: Movement, Sprint, Edge-Walk, Jump & Jetpack (31..=120) ----------------
     if s == 3 {
         rec.set_phase("02_movement_jetpack");
-        drv.start_pos = p.pos;
-        drv.max_y_seen = p.pos.y;
+        drv.start_pos = p.pos.as_vec3();
+        drv.max_y_seen = p.pos.as_vec3().y;
         drv.min_jet_seen = p.stats.jet;
     }
     if (4..=5).contains(&s) {
@@ -175,13 +176,17 @@ pub fn sandbox_step_system(
         keys.release(KeyCode::ControlLeft);
         keys.release(KeyCode::KeyD);
         keys.press(KeyCode::Space);
-        drv.max_y_seen = drv.max_y_seen.max(p.pos.y);
+        drv.max_y_seen = drv.max_y_seen.max(p.pos.as_vec3().y);
         drv.min_jet_seen = drv.min_jet_seen.min(p.stats.jet);
     } else if s == 10 {
         release_all(&mut keys);
     }
     if s == 11 {
-        let horiz = Vec2::new(p.pos.x - drv.start_pos.x, p.pos.z - drv.start_pos.z).length();
+        let horiz = Vec2::new(
+            p.pos.as_vec3().x - drv.start_pos.x,
+            p.pos.as_vec3().z - drv.start_pos.z,
+        )
+        .length();
         let lifted = drv.max_y_seen > drv.start_pos.y + 0.8;
         let jet_used = drv.min_jet_seen < 99.5 || p.creative();
         rec.record_check(
@@ -553,7 +558,7 @@ pub fn sandbox_step_system(
         sw.quests.flags.insert("checkedShip".into(), true);
         sw.quests.flags.insert("shipRepaired".into(), true);
         sp.game.fuel_loaded = 2;
-        sp.ship.pos = sp.game.ship_pos + Vec3::Y * 45.0;
+        sp.ship.pos = sp.game.ship_pos + bevy::math::DVec3::Y * 45.0;
         sp.ship.speed = 32.0;
         sp.ship.pitch = 0.25;
         *sp.mode = FlightMode::Atmo;
@@ -582,8 +587,9 @@ pub fn sandbox_step_system(
         rec.set_phase("12_space_flight_combat");
         p.inv.add_item("tritium", 200);
         let home = &sp.game.galaxy.planets[0];
-        sp.ship.pos =
-            Vec3::from(home.pos) + Vec3::new(0.85, 0.15, 0.5).normalize() * (home.radius + 420.0);
+        sp.ship.pos = (Vec3::from(home.pos)
+            + Vec3::new(0.85, 0.15, 0.5).normalize() * (home.radius + 420.0))
+            .as_dvec3();
         sp.ship.speed = 40.0;
         sp.ship.pitch = 0.0;
         *sp.mode = FlightMode::Space;
@@ -608,7 +614,7 @@ pub fn sandbox_step_system(
     if s == 44 {
         rec.set_phase("13_station_dock_trade");
         let st_pos = Vec3::from(sp.game.galaxy.station);
-        let ship_pos = sp.ship.pos;
+        let ship_pos = sp.ship.pos.as_vec3();
         let ship_yaw = sp.ship.yaw;
         let seed = sp.game.galaxy.seed;
         *sp.station_state = station::begin_dock(&mut sp.mode, &ship_pos, ship_yaw, st_pos, seed);
@@ -651,7 +657,7 @@ pub fn sandbox_step_system(
         let exit =
             station::station_exit_pos(Vec3::from(sp.game.galaxy.station), sp.game.galaxy.seed);
         sp.station_state.phase = StationPhase::Idle;
-        sp.ship.pos = exit;
+        sp.ship.pos = (exit).as_dvec3();
         sp.ship.speed = 30.0;
         *sp.mode = FlightMode::Space;
     }

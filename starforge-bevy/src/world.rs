@@ -1,6 +1,8 @@
 //! Voxel world: chunk storage, deterministic terrain generation, meshing, raycasting.
 pub(crate) mod ecology;
+mod foliage;
 mod geology;
+pub(crate) mod lod_cache;
 mod settlement;
 
 use crate::art::catalog::{self, SurfaceMaterialId};
@@ -28,6 +30,9 @@ use horizon_world::world_ray::{RayBlockMode, RayFluidMode, RayResult, RayWorld, 
 use std::sync::Arc;
 
 pub const CHUNK_CELLS: usize = (CHUNK * CHUNK * WORLD_H) as usize;
+// Natural terrain and construction share the same vertical range.
+const TERRAIN_H: i32 = WORLD_H;
+const TERRAIN_CELLS: usize = (CHUNK * CHUNK * TERRAIN_H) as usize;
 pub const GEN_R: i32 = 17;
 pub const MESH_R: i32 = 16;
 pub const UNLOAD_R: i32 = 19;
@@ -41,11 +46,9 @@ pub const STRUCT_CELL_Z: i32 = 320;
 /// 每格含结构的概率（≈ 原版 ±1300×±440 内 3 个的密度，略密）。
 const STRUCT_P: f32 = 0.35;
 
-/// 浮点坐标 → 区块坐标。无限地表下坐标会持续增长：f32 在 |v| ≲ 1677 万
-/// （ULP=2，boost 全速约 42 小时飞行）内安全；更远需 f64 或原点重定。
-/// 区块键本身是 i64、区块数据按整数坐标生成，任意距离下都不会失真。
-pub fn cf(v: f32) -> i32 {
-    (v / CHUNK as f32).floor() as i32
+/// Local streaming coordinates include the unfolded halo of the current face.
+pub fn cf(v: impl Into<f64>) -> i32 {
+    (v.into() / f64::from(CHUNK)).floor() as i32
 }
 /// Collision-free 64-bit chunk key packing full i32 (cx, cz) coordinates.
 #[inline]
@@ -93,7 +96,7 @@ impl WithSimd for ClampHeightRowSimd {
     fn with_simd<S: Simd>(self, s: S) -> [i32; 16] {
         let mut out = [0.0f32; 16];
         let lo = s.splat_f32(3.0);
-        let hi = s.splat_f32((WORLD_H - 8) as f32);
+        let hi = s.splat_f32((TERRAIN_H - 8) as f32);
         let lanes = S::F32_LANES;
         let mut i = 0usize;
         while i + lanes <= 16 {
@@ -104,7 +107,7 @@ impl WithSimd for ClampHeightRowSimd {
             i += lanes;
         }
         while i < 16 {
-            out[i] = self.0[i].clamp(3.0, (WORLD_H - 8) as f32);
+            out[i] = self.0[i].clamp(3.0, (TERRAIN_H - 8) as f32);
             i += 1;
         }
         let mut res = [0i32; 16];
@@ -205,6 +208,7 @@ impl WorldGen {
     }
 
     pub(crate) fn float_island_at(&self, wx: f32, wz: f32) -> Option<(i32, i32)> {
+        let (wx, wz) = crate::cube::sample(wx, wz);
         let n = &self.noise;
         let mask = n.fbm2(wx * 0.0045, wz * 0.0045, 4, 2.0, 0.5) * 0.5 + 0.5;
         if !(0.62..=0.78).contains(&mask) {
@@ -217,6 +221,7 @@ impl WorldGen {
 
     /// Terrain height (blocks) at (wx, wz), with headroom for trees.
     pub fn height_at(&self, wx: f32, wz: f32) -> i32 {
+        let (wx, wz) = crate::cube::sample(wx, wz);
         if self.biome.key == "lush" {
             return self.origin(wx, wz).0;
         }
@@ -251,10 +256,10 @@ impl WorldGen {
                         .max(0.0);
                 let basin = n.fbm2(wx * 0.006 + 55.0, wz * 0.006 - 21.0, 2, 2.0, 0.5) * 0.5 + 0.5;
                 SEA as f32 - 10.0
-                    + ridge * 52.0 * rugged
+                    + ridge * 26.0 * rugged
                     + b * 10.0
                     + (basin - 0.5) * 20.0
-                    + self.spire_field(wx, wz, 0.008, 0.58, 160.0, 24.0) * rugged
+                    + self.spire_field(wx, wz, 0.008, 0.58, 37.0, 24.0) * rugged
                     + self.crater_field(wx, wz, 110, 0.3, 0.14, 0.34, 13.0, 16.0)
             }
             "archipelago" => {
@@ -338,13 +343,33 @@ impl WorldGen {
             _ => 12.0,
         };
         let h = h + n.fbm2(wx * 0.0028, wz * 0.0028, 2, 2.0, 0.5) * amp * rugged;
-        (self.relief(wx, wz, h) as i32).clamp(3, 88)
+        (crate::cube::elevation(wx, wz, self.relief(wx, wz, h), self.sea(), self.seed) as i32)
+            .clamp(3, TERRAIN_H - 9)
     }
 
     /// Sub-biome index + definition for a column.
     pub fn sub_at(&self, wx: f32, wz: f32) -> Option<(&'static str, f32, f32)> {
+        let (wx, wz) = crate::cube::sample(wx, wz);
         if self.biome.key == "lush" {
             return Some(self.origin(wx, wz).1.profile());
+        }
+        if self.biome.key == "volcanic" {
+            // Wind-stretched ash deposits broken by narrower cooled flows.
+            // Use the same world field for voxel, map and horizon samples.
+            let dust = self.noise.fbm2(
+                wx * 0.010 + wz * 0.004,
+                wz * 0.018 - wx * 0.008,
+                3,
+                2.02,
+                0.46,
+            );
+            return Some(if dust > 0.20 {
+                ("ash", 0., 0.22)
+            } else if dust < -0.29 {
+                ("obsidian", 0., 0.)
+            } else {
+                ("basalt", 0., 0.35)
+            });
         }
         let sub = self.biome.sub;
         if sub.is_empty() {
@@ -421,6 +446,20 @@ impl WorldGen {
         self.biome.trees * tree_mul * density_boost
     }
 
+    /// Secondary anchors in a two-cell LOD footprint must use their own
+    /// climate, including where the footprint straddles a biome boundary.
+    pub(crate) fn canopy_at(&self, x: i32, z: i32) -> Option<(i32, i32, u8)> {
+        if hash2(x, z, 0xABCD, self.seed).next()
+            >= self.tree_probability(ecology::MAX_TREE_MULTIPLIER)
+        {
+            return None;
+        }
+        let (h, sub) = self.column(x as f32, z as f32);
+        let soil = self.surface_block(h, sub.map(|s| s.0));
+        self.tree_sample(x, z, sub.map_or(1., |s| s.1), Some((h, soil)))
+            .map(|(ground, trunk, _)| (ground, trunk, soil))
+    }
+
     pub(crate) fn tree_sample(
         &self,
         wx: i32,
@@ -428,6 +467,7 @@ impl WorldGen {
         tree_mul: f32,
         known: Option<(i32, u8)>,
     ) -> Option<(i32, i32, Rng)> {
+        let (wx, wz, _) = crate::cube::cell(wx, wz);
         let mut r = hash2(wx, wz, 0xABCD, self.seed);
         if r.next() >= self.tree_probability(tree_mul) {
             return None;
@@ -452,7 +492,7 @@ impl WorldGen {
             ids::MOSS => 9,
             _ => 4,
         };
-        let th = (base + (r.next() * 3.0) as i32).min(WORLD_H - h - 3);
+        let th = (base + (r.next() * 3.0) as i32).min(TERRAIN_H - h - 3);
         Some((h, th, r))
     }
 
@@ -512,9 +552,17 @@ impl WorldGen {
     }
 
     /// Generate one chunk of block data (deterministic).
-    pub fn gen_chunk_data(&self, cx: i32, cz: i32) -> Box<[u8; CHUNK_CELLS]> {
-        let mut data: Box<[u8; CHUNK_CELLS]> =
-            vec![0; CHUNK_CELLS].into_boxed_slice().try_into().unwrap();
+    pub fn gen_chunk_data(&self, cx: i32, cz: i32) -> Box<[u8; TERRAIN_CELLS]> {
+        let (x, z, t) = crate::cube::tile(cx, cz);
+        let mut data = self.native_chunk(x, z);
+        crate::cube::orient(&mut data[..], t);
+        data
+    }
+    fn native_chunk(&self, cx: i32, cz: i32) -> Box<[u8; TERRAIN_CELLS]> {
+        let mut data: Box<[u8; TERRAIN_CELLS]> = vec![0; TERRAIN_CELLS]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
         let b = self.biome;
         let dirt_id = data::block_by_key(b.dirt).id;
         let deep_id = data::block_by_key(b.deep).id;
@@ -535,17 +583,18 @@ impl WorldGen {
         let mut columns = Vec::with_capacity((span * span) as usize);
         for z in -margin..CHUNK + margin {
             for x in -margin..CHUNK + margin {
+                let (ax, az, _) = crate::cube::cell(x0 + x, z0 + z);
                 // Border columns contribute only foliage. Reject impossible
                 // anchors using the same roll before evaluating climate.
                 if b.key == "lush"
                     && (!(0..CHUNK).contains(&x) || !(0..CHUNK).contains(&z))
-                    && hash2(x0 + x, z0 + z, 0xABCD, self.seed).next()
+                    && hash2(ax, az, 0xABCD, self.seed).next()
                         >= self.tree_probability(ecology::MAX_TREE_MULTIPLIER)
                 {
                     columns.push((0, ids::AIR, 0., 0.));
                     continue;
                 }
-                let (h, sub) = self.column((x0 + x) as f32, (z0 + z) as f32);
+                let (h, sub) = self.column(ax as f32, az as f32);
                 let surface = self.surface_block(h, sub.map(|s| s.0));
                 columns.push((h, surface, sub.map_or(1., |s| s.1), sub.map_or(1., |s| s.2)));
             }
@@ -604,7 +653,7 @@ impl WorldGen {
                 gallery.decorate(&mut data, lx, lz, b.key, hash2(wx, wz, 0xC051, self.seed));
                 // water / lava fill
                 if h < seab && (!b.dry || b.lava) {
-                    for y in h + 1..=seab.min(WORLD_H - 1) {
+                    for y in h + 1..=seab.min(TERRAIN_H - 1) {
                         data[lidx(lx, y, lz)] = ids::WATER;
                     }
                 }
@@ -623,7 +672,7 @@ impl WorldGen {
                     } else if b.crystals > 0.0 && rv < 0.0015 + b.crystals {
                         let ch = 1 + (cr.next() * 3.0) as i32;
                         for dy in 1..=ch {
-                            if h + dy < WORLD_H {
+                            if h + dy < TERRAIN_H {
                                 data[lidx(lx, h + dy, lz)] = ids::CRYSTAL;
                             }
                         }
@@ -661,7 +710,7 @@ impl WorldGen {
                     let gh = self.height_at(wx as f32, wz as f32);
                     if gh + 6 <= base {
                         for y in base..base + thick {
-                            if y >= WORLD_H {
+                            if y >= TERRAIN_H {
                                 break;
                             }
                             let id = if y == base {
@@ -673,7 +722,8 @@ impl WorldGen {
                             };
                             data[lidx(lx, y, lz)] = id;
                         }
-                        if base + thick < WORLD_H && hash2(wx, wz, 0xF10A, self.seed).next() < 0.4 {
+                        if base + thick < TERRAIN_H && hash2(wx, wz, 0xF10A, self.seed).next() < 0.4
+                        {
                             data[lidx(lx, base + thick, lz)] = ids::ALIEN;
                         }
                     }
@@ -706,7 +756,7 @@ impl WorldGen {
                 for _ in 0..vein {
                     if (0..CHUNK).contains(&lx)
                         && (0..CHUNK).contains(&lz)
-                        && (0..WORLD_H).contains(&y)
+                        && (0..TERRAIN_H).contains(&y)
                     {
                         let idx = lidx(lx, y, lz);
                         let cur = data[idx];
@@ -731,7 +781,16 @@ impl WorldGen {
                     self.tree_sample(wx, wz, mul, Some((ground, surface)))
                 {
                     if b.key == "lush" {
-                        ecology::tree(&mut data, lx, lz, h, th, surface, &mut tr);
+                        ecology::tree(
+                            &mut data,
+                            lx,
+                            lz,
+                            h,
+                            th,
+                            surface,
+                            &mut tr,
+                            crate::cube::cell(wx, wz).2,
+                        );
                         continue;
                     }
                     if self.biome.mushroom {
@@ -807,7 +866,7 @@ impl WorldGen {
 
     /// RLE decode into data; returns false on corruption/length mismatch.
     /// Uses an O(1) `[bool; 256]` lookup table instead of scanning `BLOCKS` per run.
-    pub fn rle_decode(data: &mut [u8], pairs: &[u16]) -> bool {
+    pub(crate) fn valid_runs(pairs: &[u16], cells: usize) -> bool {
         static VALID_BLOCK_IDS: std::sync::OnceLock<[bool; 256]> = std::sync::OnceLock::new();
         let valid = VALID_BLOCK_IDS.get_or_init(|| {
             let mut lut = [false; 256];
@@ -820,16 +879,19 @@ impl WorldGen {
         if !remainder.is_empty()
             || pairs
                 .iter()
-                .any(|p| p[1] > u8::MAX as u16 || !valid[p[1] as usize])
+                .any(|p| p[0] == 0 || p[1] > u8::MAX as u16 || !valid[p[1] as usize])
         {
             return false;
         }
         let total: u64 = pairs.iter().map(|pair| pair[0] as u64).sum();
-        if total != data.len() as u64 {
+        total == cells as u64
+    }
+    pub fn rle_decode(data: &mut [u8], pairs: &[u16]) -> bool {
+        if !Self::valid_runs(pairs, data.len()) {
             return false;
         }
         let mut i = 0usize;
-        for p in pairs {
+        for p in pairs.chunks_exact(2) {
             data[i..i + p[0] as usize].fill(p[1] as u8);
             i += p[0] as usize;
         }
@@ -950,14 +1012,14 @@ impl WorldGen {
 }
 
 /// Write a block into chunk-local coords if in-bounds and y in range (clamped semantics of g code).
-fn set_local(data: &mut [u8; CHUNK_CELLS], lx: i32, y: i32, lz: i32, id: u8) {
-    if (0..CHUNK).contains(&lx) && (0..CHUNK).contains(&lz) && (0..WORLD_H).contains(&y) {
+fn set_local(data: &mut [u8; TERRAIN_CELLS], lx: i32, y: i32, lz: i32, id: u8) {
+    if (0..CHUNK).contains(&lx) && (0..CHUNK).contains(&lz) && (0..TERRAIN_H).contains(&y) {
         data[lidx(lx, y, lz)] = id;
     }
 }
 
-fn set_local_if_air(data: &mut [u8; CHUNK_CELLS], lx: i32, y: i32, lz: i32, id: u8) {
-    if (0..CHUNK).contains(&lx) && (0..CHUNK).contains(&lz) && (0..WORLD_H).contains(&y) {
+fn set_local_if_air(data: &mut [u8; TERRAIN_CELLS], lx: i32, y: i32, lz: i32, id: u8) {
+    if (0..CHUNK).contains(&lx) && (0..CHUNK).contains(&lz) && (0..TERRAIN_H).contains(&y) {
         let idx = lidx(lx, y, lz);
         if data[idx] == 0 {
             data[idx] = id;
@@ -967,14 +1029,15 @@ fn set_local_if_air(data: &mut [u8; CHUNK_CELLS], lx: i32, y: i32, lz: i32, id: 
 
 fn decor_column(
     g: &WorldGen,
-    data: &mut [u8; CHUNK_CELLS],
+    data: &mut [u8; TERRAIN_CELLS],
     lx: i32,
     h: i32,
     lz: i32,
     cr: &mut Rng,
 ) {
     let b = g.biome;
-    let place = |data: &mut [u8; CHUNK_CELLS], dy: i32, id: u8| set_local(data, lx, h + dy, lz, id);
+    let place =
+        |data: &mut [u8; TERRAIN_CELLS], dy: i32, id: u8| set_local(data, lx, h + dy, lz, id);
     match b.key {
         "desert" | "amber" => {
             if cr.next() < 0.006 {
@@ -1047,7 +1110,7 @@ fn decor_column(
     }
 }
 
-fn stamp_structure(g: &WorldGen, st: &Structure, cx: i32, cz: i32, data: &mut [u8; CHUNK_CELLS]) {
+fn stamp_structure(g: &WorldGen, st: &Structure, cx: i32, cz: i32, data: &mut [u8; TERRAIN_CELLS]) {
     let x0 = cx * CHUNK;
     let z0 = cz * CHUNK;
     let b = g.biome;
@@ -1217,10 +1280,10 @@ pub struct Chunk {
     pub special_mesh: Option<bevy::prelude::Entity>,
     pub water_mesh: Option<bevy::prelude::Entity>,
     pub from_save: bool,
-    /// Small per-chunk indices. A 16 × 256 × 16 chunk fits in a u16; rebuild
+    /// A full-height index now needs 18 bits. Rebuild
     /// these once after RLE restoration, then maintain them on voxel edits.
-    machine_cells: Vec<u16>,
-    light_cells: Vec<u16>,
+    machine_cells: Vec<u32>,
+    light_cells: Vec<u32>,
     pub machine_scan: bool,
     pub need_save: bool,
 }
@@ -1239,7 +1302,7 @@ impl Chunk {
     pub(crate) fn cell(&self, i: usize) -> u8 {
         self.data.get(i).copied().unwrap_or(ids::AIR)
     }
-    fn encoded(&self) -> Vec<u16> {
+    pub(crate) fn encoded(&self) -> Vec<u16> {
         let mut runs = WorldGen::rle_encode(&self.data);
         // Snapshots always decode into a complete fixed-size generation buffer.
         let mut air = CHUNK_CELLS - self.data.len();
@@ -1258,12 +1321,12 @@ impl Chunk {
         let old = std::mem::replace(&mut self.data[i], id);
         let was_machine = data::block_by_id(old).machine.is_some();
         let machine = data::block_by_id(id).machine.is_some();
-        let patch = |cells: &mut Vec<u16>, was: bool, now: bool| {
+        let patch = |cells: &mut Vec<u32>, was: bool, now: bool| {
             if was && !now {
                 cells.retain(|&cell| cell as usize != i);
             }
             if !was && now {
-                cells.push(i as u16);
+                cells.push(i as u32);
             }
         };
         patch(&mut self.machine_cells, was_machine, machine);
@@ -1281,8 +1344,8 @@ impl Chunk {
         }
     }
 
-    fn indexed_cell(&self, index: u16) -> ([i32; 3], u8) {
-        let i = i32::from(index);
+    fn indexed_cell(&self, index: u32) -> ([i32; 3], u8) {
+        let i = index as i32;
         (
             [
                 self.cx * CHUNK + i % CHUNK,
@@ -1319,6 +1382,8 @@ pub struct World {
     pub seed: u32,
     pub g: Arc<WorldGen>,
     pub chunks: HashMap<i64, Chunk>,
+    /// Owner key to loaded views (cx, cz, quarter turns). Empty inland.
+    border_views: HashMap<i64, Vec<(i32, i32, i32)>>,
     pub saved_mods: HashMap<String, Vec<u16>>,
     pub stream_dirty: bool,
     pub last_pcx: i32,
@@ -1328,6 +1393,8 @@ pub struct World {
     /// LOD must cover the gap while geometry is in flight after a jump.
     pub covered_radius: i32,
     pub gen_count: u32,
+    pub(crate) surfaces: lod_cache::SurfaceCache,
+    pub(crate) orbit_revision: u64,
 }
 
 impl World {
@@ -1338,6 +1405,7 @@ impl World {
             seed,
             g,
             chunks: HashMap::new(),
+            border_views: HashMap::new(),
             saved_mods: HashMap::new(),
             stream_dirty: true,
             last_pcx: i32::MAX,
@@ -1345,6 +1413,8 @@ impl World {
             view_dist: view_dist.clamp(3, 32),
             covered_radius: 0,
             gen_count: 0,
+            surfaces: Default::default(),
+            orbit_revision: 0,
         }
     }
 
@@ -1367,36 +1437,54 @@ impl World {
 
     /// Both the synchronous safety ring and worker results restore the latest
     /// save snapshot here, on the main thread, never on an old worker copy.
-    fn install_chunk(&mut self, cx: i32, cz: i32, mut data: Box<[u8; CHUNK_CELLS]>) {
+    fn install_chunk(&mut self, cx: i32, cz: i32, data: Box<[u8]>) {
+        let mut data = data.into_vec();
         let mut from_save = false;
-        if !self.saved_mods.is_empty() {
-            let save_key = strkey(cx, cz);
+        let (ox, oz, turn) = crate::cube::tile(cx, cz);
+        let alias = (cx, cz) != (ox, oz);
+        if alias {
+            let views = self.border_views.entry(ckey(ox, oz)).or_default();
+            if !views.contains(&(cx, cz, turn)) {
+                views.push((cx, cz, turn));
+            }
+        }
+        if alias && let Some(c) = self.chunks.get(&ckey(ox, oz)) {
+            data = c.data.to_vec();
+            crate::cube::orient(&mut data, turn);
+        } else if !self.saved_mods.is_empty() {
+            let save_key = strkey(ox, oz);
             if let Some(mods) = self.saved_mods.get(&save_key) {
+                data.resize(CHUNK_CELLS, ids::AIR);
                 from_save = WorldGen::rle_decode(data.as_mut_slice(), mods);
-                if !from_save {
-                    self.saved_mods.remove(&save_key);
+                if from_save {
+                    crate::cube::orient(&mut data, turn);
+                } else {
+                    // Keep invalid input visible to snapshot validation. Never
+                    // replace an unreadable build with generated terrain.
+                    bevy::log::error!("Invalid in-memory chunk {save_key}, refusing edits");
                 }
             }
         }
-        const { assert!(CHUNK_CELLS <= u16::MAX as usize + 1) };
+
         let area = (CHUNK * CHUNK) as usize;
         let layers = data
             .rchunks_exact(area)
             .take_while(|row| row.iter().all(|&id| id == ids::AIR))
             .count();
-        let data = data[..CHUNK_CELLS - layers * area].to_vec();
+        let data = data[..data.len() - layers * area].to_vec();
         let (mut machine_cells, mut light_cells) = (Vec::new(), Vec::new());
         for (i, &id) in data.iter().enumerate() {
             if id == ids::AIR {
                 continue;
             }
             if data::block_by_id(id).machine.is_some() {
-                machine_cells.push(i as u16);
+                machine_cells.push(i as u32);
             }
             if Chunk::lamp(id) {
-                light_cells.push(i as u16);
+                light_cells.push(i as u32);
             }
         }
+        self.surfaces.install((cx, cz), &data);
         self.gen_count += 1;
         self.chunks.insert(
             ckey(cx, cz),
@@ -1414,7 +1502,7 @@ impl World {
                 special_mesh: None,
                 water_mesh: None,
                 from_save,
-                machine_scan: !machine_cells.is_empty(),
+                machine_scan: !alias && !machine_cells.is_empty(),
                 machine_cells,
                 light_cells,
                 need_save: false,
@@ -1440,6 +1528,10 @@ impl World {
         let cx = x.div_euclid(CHUNK);
         let cz = z.div_euclid(CHUNK);
         let Some(c) = self.chunks.get(&ckey(cx, cz)) else {
+            let (ox, oz, _) = crate::cube::cell(x, z);
+            if (ox, oz) != (x, z) {
+                return self.get(ox, y, oz);
+            }
             return ids::AIR;
         };
         c.cell(lidx(x.rem_euclid(CHUNK), y, z.rem_euclid(CHUNK)))
@@ -1450,6 +1542,19 @@ impl World {
         if !(0..WORLD_H).contains(&y) {
             return;
         }
+        let (ox, oz, _) = crate::cube::cell(x, z);
+        self.set_local(ox, y, oz, id, true);
+        // Mirror loaded border views without ever saving an alias.
+        let owner = ckey(ox.div_euclid(CHUNK), oz.div_euclid(CHUNK));
+        if let Some(views) = self.border_views.get(&owner).cloned() {
+            for (cx, cz, t) in views {
+                let (lx, lz) =
+                    crate::cube::index(ox.rem_euclid(CHUNK), oz.rem_euclid(CHUNK), (4 - t) % 4);
+                self.set_local(cx * CHUNK + lx, y, cz * CHUNK + lz, id, false);
+            }
+        }
+    }
+    fn set_local(&mut self, x: i32, y: i32, z: i32, id: u8, owner: bool) {
         // Unknown IDs are never valid voxel data. Network packets and old
         // saves both pass through this boundary, so reject them here too.
         if data::block_by_id(id).id != id {
@@ -1464,12 +1569,24 @@ impl World {
         let Some(c) = self.chunks.get_mut(&key) else {
             return;
         };
+        if owner
+            && !c.from_save
+            && !self.saved_mods.is_empty()
+            && self.saved_mods.contains_key(&strkey(cx, cz))
+        {
+            return;
+        }
         if c.cell(lidx(lx, y, lz)) == id {
             return;
         }
         c.edit_cell(lidx(lx, y, lz), id);
-        c.modified = true;
-        c.need_save = true;
+        if owner {
+            self.orbit_revision = self.orbit_revision.wrapping_add(1);
+        }
+        self.surfaces.edit((cx, cz), &c.data, lidx(lx, 0, lz));
+        c.machine_scan &= owner;
+        c.modified = owner;
+        c.need_save = owner;
         c.dirty = true;
         c.mesh_revision = c.mesh_revision.wrapping_add(1);
         self.stream_dirty = true;
@@ -1503,6 +1620,10 @@ impl World {
     /// Highest solid-or-liquid block y at column (JS topAt：solid‖liquid，兜底 0)。
     pub fn top_at(&self, x: i32, z: i32) -> i32 {
         let Some(chunk) = self.get_chunk(x.div_euclid(CHUNK), z.div_euclid(CHUNK)) else {
+            let (a, b, _) = crate::cube::cell(x, z);
+            if (a, b) != (x, z) {
+                return self.top_at(a, b);
+            }
             return 0;
         };
         let (lx, lz) = (x.rem_euclid(CHUNK), z.rem_euclid(CHUNK));
@@ -1640,27 +1761,27 @@ impl World {
     /// (JS 语义：命中=非空气且非液体，穿水、中植物).
     pub fn raycast(
         &self,
-        origin: Vec3,
+        origin: impl Into<bevy::math::DVec3>,
         dir: Vec3,
         max_dist: f32,
     ) -> Option<([i32; 3], [i32; 3], f32)> {
-        self.raycast_with_fluids(origin, dir, max_dist, RayFluidMode::None)
+        self.raycast_with_fluids(origin.into(), dir, max_dist, RayFluidMode::None)
     }
 
     /// Fluid-aware raycast powered by `horizon_world::world_ray::clip_world`
     /// (`RayFluidMode::SourceOnly`), enabling liquid scanning and fluid interaction.
     pub fn raycast_fluid(
         &self,
-        origin: Vec3,
+        origin: impl Into<bevy::math::DVec3>,
         dir: Vec3,
         max_dist: f32,
     ) -> Option<([i32; 3], [i32; 3], f32)> {
-        self.raycast_with_fluids(origin, dir, max_dist, RayFluidMode::SourceOnly)
+        self.raycast_with_fluids(origin.into(), dir, max_dist, RayFluidMode::SourceOnly)
     }
 
     fn raycast_with_fluids(
         &self,
-        origin: Vec3,
+        origin: bevy::math::DVec3,
         dir: Vec3,
         max_dist: f32,
         fluids: RayFluidMode,
@@ -1674,12 +1795,12 @@ impl World {
         {
             return None;
         }
-        let ndir = dir.normalize();
-        let start = HVec3::new(origin.x as f64, origin.y as f64, origin.z as f64);
+        let ndir = dir.as_dvec3().normalize();
+        let start = HVec3::new(origin.x, origin.y, origin.z);
         let end = HVec3::new(
-            (origin.x + ndir.x * max_dist) as f64,
-            (origin.y + ndir.y * max_dist) as f64,
-            (origin.z + ndir.z * max_dist) as f64,
+            origin.x + ndir.x * f64::from(max_dist),
+            origin.y + ndir.y * f64::from(max_dist),
+            origin.z + ndir.z * f64::from(max_dist),
         );
         let mut adapter = StarforgeRayWorld { world: self };
         match clip_world(&mut adapter, start, end, RayBlockMode::Outline, fluids, 256) {
@@ -1946,6 +2067,9 @@ fn should_emit_face(
     if def.lowbox.is_some() && face == 3 {
         return !(neighbor.solid && !neighbor.transparent);
     }
+    if def.fancy && neighbor.fancy {
+        return false;
+    }
     if def.transparent {
         return !(neighbor.solid && !neighbor.transparent) && neighbor_id != id;
     }
@@ -2081,32 +2205,14 @@ impl<'a> ChunkMeshBuilder<'a> {
                     let wx = x0 + lx;
                     let wz = z0 + lz;
                     if def.cross {
-                        // two diagonal quads
                         let material = catalog::cross_material(id);
-                        let [u0, v0, u1, v1] = surface_uv(atlas, material);
-                        // Emission is added after lighting, not baked into albedo.
-                        let bright = 1.0;
-                        let (x, z) = (wx as f32, wz as f32);
-                        let (y0, y1) = (y as f32, y as f32 + 1.0);
-                        let quads = [
-                            [
-                                (x, y0, z + 1.0),
-                                (x + 1.0, y0, z),
-                                (x, y1, z + 1.0),
-                                (x + 1.0, y1, z),
-                            ],
-                            [
-                                (x, y0, z),
-                                (x + 1.0, y0, z + 1.0),
-                                (x, y1, z),
-                                (x + 1.0, y1, z + 1.0),
-                            ],
-                        ];
-                        let uv = [[u0, v1], [u1, v1], [u0, v0], [u1, v0]];
-                        for q in quads {
-                            let normal = quad_normal(q);
-                            emit_quad(&mut self.cutout, q, uv, bright, normal, material);
-                        }
+                        foliage::tuft(
+                            &mut self.cutout,
+                            [wx, y, wz],
+                            id,
+                            material,
+                            surface_uv(atlas, material),
+                        );
                         continue;
                     }
                     // The animated chassis belongs to machine_fx. Keep only a
@@ -2117,6 +2223,7 @@ impl<'a> ChunkMeshBuilder<'a> {
                         def.lowbox.unwrap_or(1.0)
                     };
                     let (y0, y1) = (y as f32, y as f32 + lb);
+                    let pigment = ecology::landscape_tint(id, wx, y, wz);
                     for f in 0..6 {
                         let dir = FACE_DIRS[f];
                         let adjacent = index.wrapping_add_signed(FACE_STEPS[f]);
@@ -2169,7 +2276,7 @@ impl<'a> ChunkMeshBuilder<'a> {
                             let mut normal = dir.map(|v| v as f32);
                             let mut shade = shade;
                             let mut aos = hood.face_ao(adjacent, f);
-                            if y >= 53
+                            if y >= SEA + 3
                                 && f != 3
                                 && let Some(map) = &hillsides
                                 && upland_surface(id)
@@ -2184,9 +2291,10 @@ impl<'a> ChunkMeshBuilder<'a> {
                                     aos = aos.map(|v| v + (1. - v) * slope.blend * 0.8);
                                 }
                             }
+                            let tint = pigment;
                             let cols = aos.map(|ao| {
                                 let value = shade * ao;
-                                [value, value, value, 1.0]
+                                [value * tint[0], value * tint[1], value * tint[2], 1.0]
                             });
                             let target = match bucket {
                                 MeshBucket::Opaque => &mut self.opaque,
@@ -2200,6 +2308,16 @@ impl<'a> ChunkMeshBuilder<'a> {
                                 emit_lamp_face(target, corners, normal, material, atlas, shade);
                             } else {
                                 emit_quad_col(target, corners, uv, cols, aos, normal, material);
+                                if def.fancy {
+                                    foliage::shade_leaf(
+                                        target,
+                                        hood,
+                                        index,
+                                        [wx, y, wz],
+                                        corners,
+                                        normal,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2357,9 +2475,37 @@ pub(crate) struct Hillside {
 }
 
 impl Hillside {
+    pub(crate) fn from_grid(y: f32, stride: f32, tops: &[f32], i: usize, row: usize) -> Self {
+        let neighbours = [tops[i - 1], tops[i + 1], tops[i - row], tops[i + row]];
+        if neighbours.contains(&0.) {
+            return Self::default();
+        }
+        // Sobel weights suppress the alternating axis normals along
+        // diagonal staircases. Don't filter across an unloaded corner.
+        let diag = [
+            tops[i - row - 1],
+            tops[i - row + 1],
+            tops[i + row - 1],
+            tops[i + row + 1],
+        ];
+        let heights = if diag.contains(&0.) {
+            neighbours
+        } else {
+            let [nw, ne, sw, se] = diag;
+            let [w, e, n, s] = neighbours;
+            [
+                (nw + 2. * w + sw) * 0.25,
+                (ne + 2. * e + se) * 0.25,
+                (nw + 2. * n + ne) * 0.25,
+                (sw + 2. * s + se) * 0.25,
+            ]
+        };
+        Self::new(y, stride, heights)
+    }
+
     pub fn new(height: f32, stride: f32, [west, east, north, south]: [f32; 4]) -> Self {
         let grade = Vec3::new(west - east, 2. * stride, north - south).normalize();
-        let blend = crate::planet_scale::smoothstep(53., 90., height)
+        let blend = crate::planet_scale::smoothstep((SEA + 3) as f32, 60., height)
             * if stride <= 1. {
                 0.91
             } else if stride <= 2. {
@@ -2412,27 +2558,26 @@ impl Hillside {
     }
 }
 
-fn upland_surface(id: u8) -> bool {
+pub(crate) fn upland_surface(id: u8) -> bool {
     use ids::*;
-    matches!(
-        id,
-        GRANITE
-            | SLATE
-            | GNEISS
-            | TILL
-            | BLUE_ICE
-            | SNOW
-            | FELL
-            | MOSS
-            | LARCH_DUFF
-            | CEDAR_DUFF
-            | PODZOL
-            | MEADOW
-            | GRASS
-            | HEATH
-            | STEPPE
-            | KARST
-    )
+    ecology::turf(id)
+        || matches!(
+            id,
+            LOAM | HUMUS
+                | GRANITE
+                | SLATE
+                | GNEISS
+                | TILL
+                | BLUE_ICE
+                | SNOW
+                | LARCH_DUFF
+                | CEDAR_DUFF
+                | PODZOL
+                | KARST
+                | BASALT
+                | ASH
+                | OBSIDIAN
+        )
 }
 
 /// Mean optical depth of the four columns meeting at a water vertex.
@@ -2478,7 +2623,7 @@ impl ChunkNeighborhood {
         let mut tops = [0.; Self::LAYER];
         let mut surfaces = [ids::AIR; Self::LAYER];
         for (i, h) in tops.iter_mut().enumerate() {
-            for py in (50..self.cells.len() / Self::LAYER - 1).rev() {
+            for py in (SEA as usize..self.cells.len() / Self::LAYER - 1).rev() {
                 let id = self.cells[py * Self::LAYER + i];
                 if id == ids::AIR || data::is_tree(id) || data::block_by_id(id).cross {
                     continue;
@@ -2494,39 +2639,10 @@ impl ChunkNeighborhood {
         for (index, light) in result.iter_mut().enumerate() {
             let i = Self::idx(index % CHUNK as usize + 1, 0, index / CHUNK as usize + 1);
             let y = tops[i];
-            if y < 54. {
+            if y < (SEA + 3) as f32 {
                 continue;
             }
-            let neighbours = [
-                tops[i - 1],
-                tops[i + 1],
-                tops[i - Self::W],
-                tops[i + Self::W],
-            ];
-            if neighbours.contains(&0.) {
-                continue;
-            }
-            // Sobel weights suppress the alternating axis normals along
-            // diagonal staircases. Don't filter across an unloaded corner.
-            let diag = [
-                tops[i - Self::W - 1],
-                tops[i - Self::W + 1],
-                tops[i + Self::W - 1],
-                tops[i + Self::W + 1],
-            ];
-            let heights = if diag.contains(&0.) {
-                neighbours
-            } else {
-                let [nw, ne, sw, se] = diag;
-                let [w, e, n, s] = neighbours;
-                [
-                    (nw + 2. * w + sw) * 0.25,
-                    (ne + 2. * e + se) * 0.25,
-                    (nw + 2. * n + ne) * 0.25,
-                    (sw + 2. * s + se) * 0.25,
-                ]
-            };
-            *light = Hillside::new(y, 1., heights);
+            *light = Hillside::from_grid(y, 1., &tops, i, Self::W);
             light.snow_margin(&surfaces, i, Self::W);
         }
         Some(result)
@@ -2580,7 +2696,7 @@ impl ChunkNeighborhood {
             x0,
             z0,
             cells,
-            highland: world.biome().key == "lush" && layers > 54,
+            highland: matches!(world.biome().key, "lush" | "volcanic") && layers > SEA + 3,
             layers,
         }
     }
@@ -3176,7 +3292,7 @@ mod tests {
     #[test]
     fn sparse_sky_roundtrips_at_the_u16_boundary() {
         let mut world = World::new(11, "lush", 3);
-        world.install_chunk(0, 0, Box::new([0; CHUNK_CELLS]));
+        world.install_chunk(0, 0, vec![0; CHUNK_CELLS].into_boxed_slice());
         assert_eq!(world.get_chunk(0, 0).unwrap().layers(), 0);
         let mut buf = vec![1; CHUNK_CELLS];
         assert!(WorldGen::rle_decode(
@@ -3191,7 +3307,7 @@ mod tests {
             &world.get_chunk(0, 0).unwrap().encoded()
         ));
         assert_eq!(buf[65535], ids::LAMP);
-        world.install_chunk(1, 0, Box::new([0; CHUNK_CELLS]));
+        world.install_chunk(1, 0, vec![0; CHUNK_CELLS].into_boxed_slice());
         let halo = ChunkNeighborhood::capture(&world, world.get_chunk(1, 0).unwrap());
         assert_eq!(halo.get_world(15, 255, 15), ids::LAMP);
         world.set(15, 255, 15, ids::AIR);
@@ -3200,21 +3316,98 @@ mod tests {
     }
 
     #[test]
+    fn border_edits_survive_rotation_and_eviction() {
+        let mut w = World::new(11, "lush", 4);
+        // Cross from +Z onto the polar face, where chunk rows change axes.
+        let p = crate::cube::coordinates(bevy::math::DVec3::Z);
+        let x = p.x as i32 + 3;
+        let z = crate::cube::coordinates(bevy::math::DVec3::X + bevy::math::DVec3::Y)
+            .y
+            .round() as i32
+            + 6;
+        let (a, b, t) = crate::cube::cell(x, z);
+        assert!(t == 1 || t == 3);
+        let load = |w: &mut World, x: i32, z: i32| {
+            w.ensure_chunk(cf(x as f64), cf(z as f64));
+        };
+        load(&mut w, x, z);
+        load(&mut w, a, b);
+        for y in 0..WORLD_H {
+            assert_eq!(w.get(x, y, z), w.get(a, y, b));
+        }
+        w.set(x, 511, z, ids::STONE);
+        assert_eq!(w.get(a, 511, b), ids::STONE);
+        w.set(a, 510, b, ids::STONE);
+        assert_eq!(w.get(x, 510, z), ids::STONE);
+        assert_eq!(w.serialize_mods().len(), 1);
+        evict_data(&mut w, 0, 0);
+        assert!(w.chunks.is_empty() && w.border_views.is_empty());
+        assert_eq!(w.saved_mods.len(), 1);
+        load(&mut w, x, z);
+        assert_eq!(w.get(x, 511, z), ids::STONE);
+        load(&mut w, a, b);
+        assert_eq!(w.get(a, 510, b), ids::STONE);
+    }
+
+    #[test]
+    fn malformed_chunk_cannot_be_replaced_by_new_terrain() {
+        let mut world = World::new(11, "lush", 3);
+        world.saved_mods.insert(strkey(0, 0), vec![1, 0]);
+        world.set(0, 511, 0, ids::STONE);
+        assert_eq!(world.get(0, 511, 0), ids::AIR);
+        assert_eq!(world.serialize_mods()[&strkey(0, 0)], vec![1, 0]);
+    }
+
+    #[test]
+    fn high_builds_survive_streaming_and_raycast() {
+        let mut world = World::new(11, "lush", 3);
+        for y in [255, 256, 510, 511, 512] {
+            world.set(-1, y, 0, ids::LAMP);
+        }
+        let mut restored = World::new(11, "lush", 3);
+        restored.saved_mods = world.serialize_mods();
+        restored.ensure_chunk(-1, 0);
+        for y in [255, 256, 510, 511] {
+            assert_eq!(restored.get(-1, y, 0), ids::LAMP);
+        }
+        assert_eq!(restored.get(-1, 512, 0), ids::AIR);
+        assert_eq!(restored.top_at(-1, 0), 511);
+        let eye = bevy::math::DVec3::new(-0.5, 513., 0.5);
+        assert_eq!(
+            restored.raycast(eye, Vec3::NEG_Y, 4.).unwrap().0,
+            [-1, 511, 0]
+        );
+    }
+
+    #[test]
+    fn alpine_chunk_contains_the_high_surface() {
+        let g = WorldGen::new(11, data::biome_by_key("lush"));
+        let (x, z) = (-873_i32, 386_i32);
+        let h = g.height_at(x as f32, z as f32);
+        assert!((170..248).contains(&h), "peak {h}");
+        let chunk = g.gen_chunk_data(x.div_euclid(CHUNK), z.div_euclid(CHUNK));
+        assert_ne!(
+            chunk[lidx(x.rem_euclid(CHUNK), h, z.rem_euclid(CHUNK))],
+            ids::AIR
+        );
+    }
+
+    #[test]
     fn rle_roundtrip() {
-        let mut data = [0u8; CHUNK_CELLS];
+        let mut data = vec![0u8; CHUNK_CELLS];
         data[0] = 7;
         data[1] = 7;
         data[2] = 3;
         data[CHUNK_CELLS - 1] = 16;
         let enc = WorldGen::rle_encode(&data);
-        let mut dec = [0u8; CHUNK_CELLS];
+        let mut dec = vec![0u8; CHUNK_CELLS];
         assert!(WorldGen::rle_decode(&mut dec, &enc));
         assert_eq!(data, dec);
     }
 
     #[test]
     fn rle_rejects_unknown_block_ids() {
-        let mut data = [0u8; CHUNK_CELLS];
+        let mut data = vec![0u8; CHUNK_CELLS];
         assert!(!WorldGen::rle_decode(&mut data, &[65535, 255, 1, 255]));
     }
 
@@ -3249,7 +3442,10 @@ mod tests {
         for x in -300..300 {
             for z in -300..300 {
                 let h = g.height_at(x as f32 * 1.7, z as f32 * 1.3);
-                assert!((3..=88).contains(&h), "height {h} out of range at {x},{z}");
+                assert!(
+                    (3..=TERRAIN_H - 9).contains(&h),
+                    "height {h} out of range at {x},{z}"
+                );
             }
         }
     }
@@ -3326,30 +3522,30 @@ mod tests {
             }
             hash
         }
-        // Terrain fingerprints after the alpine relief update. These cover
+        // Terrain fingerprints for the 512-layer terrain generator. These cover
         // the guaranteed origin village, negative coordinates, far cells and a
         // hazard biome; they must not change when plans/streams are introduced.
         let expected: [(u32, &str, i32, i32, u64); 20] = [
-            (11, "lush", 0, 0, 0xef4bc8f569111d46),
-            (11, "lush", 1, -1, 0x19f7e267ad6cb106),
-            (11, "lush", -2, 3, 0xf00ca8d8ede5919a),
-            (11, "lush", 100, 50, 0xf3486e3f2c6fc56a),
-            (11, "lush", 40, 20, 0xe7ef2b50fb6517ae),
-            (11, "lush", -55, 23, 0x887b3a14a4b10a9c),
-            (11, "lush", 30, 7, 0xc5ac766d6c8b5b11),
-            (11, "lush", -1, -1, 0xcd95fd7e1e653249),
-            (11, "ashen", 0, 0, 0xac0707eabc390880),
-            (11, "ashen", 1, -1, 0x4fa049517dece1a7),
-            (11, "ashen", -2, 3, 0xd20517068de8d871),
-            (11, "ashen", 100, 50, 0xac6eefd1a600f5fd),
-            (11, "ashen", 40, 20, 0x03593c9a00df6c28),
-            (11, "ashen", -1, -1, 0x424d09c9a29140a2),
-            (7777, "volcanic", 0, 0, 0x935b9278a8606422),
-            (7777, "volcanic", 1, -1, 0xdba77b4ee2274208),
-            (7777, "volcanic", -2, 3, 0x0124f927d777e754),
-            (7777, "volcanic", 100, 50, 0x14f009b51769aba7),
-            (7777, "volcanic", 40, 20, 0x33432e8a5bd1c1ac),
-            (7777, "volcanic", -1, -1, 0x05d69b9dd65fc06a),
+            (11, "lush", 0, 0, 0x00c8466afe7b71c9),
+            (11, "lush", 1, -1, 0x46977bae07063f91),
+            (11, "lush", -2, 3, 0x8a16e95a761936c6),
+            (11, "lush", 100, 50, 0x03ac53868c17c56a),
+            (11, "lush", 40, 20, 0xfd45e2ab380ceea4),
+            (11, "lush", -55, 23, 0x2a91c98aab210a9c),
+            (11, "lush", 30, 7, 0xa1185dbf73d8a778),
+            (11, "lush", -1, -1, 0xe68f1743d6fedae3),
+            (11, "ashen", 0, 0, 0x2502f82f5e390880),
+            (11, "ashen", 1, -1, 0x5172fd207b88e1a7),
+            (11, "ashen", -2, 3, 0x32d973d110acd871),
+            (11, "ashen", 100, 50, 0x9ec9afb66af4f5fd),
+            (11, "ashen", 40, 20, 0x878d2887597f6c28),
+            (11, "ashen", -1, -1, 0x55b8dc80a71940a2),
+            (7777, "volcanic", 0, 0, 0xd82c900da09596af),
+            (7777, "volcanic", 1, -1, 0xd6f92b6f5939a170),
+            (7777, "volcanic", -2, 3, 0x1081b4fc39278a21),
+            (7777, "volcanic", 100, 50, 0x4f1e5b3aeb1fa018),
+            (7777, "volcanic", 40, 20, 0x1d4d665c1b92de38),
+            (7777, "volcanic", -1, -1, 0x3c68f44ef4261153),
         ];
         for (seed, biome, cx, cz, hash) in expected {
             let g = WorldGen::new(seed, data::biome_by_key(biome));
@@ -3503,17 +3699,17 @@ mod tests {
                 0,
                 0,
                 "ruin",
-                0xec03_2f14_f96c_7333,
+                0x6652_1676_6eb5_4537,
                 0xaa83_bcb4_bdf5_57da,
-                0x164b_882b_0195_85f1,
+                0x0794_27b6_2e44_7ff1,
             ),
             (
                 2,
                 -3,
                 "ruin",
-                0xc8a0_3588_bdcf_226f,
+                0x2c11_fb8e_3f06_af4f,
                 0x284d_1bc7_9ae4_02ce,
-                0x433d_4830_7a52_5065,
+                0x3a26_ee6f_7ef4_b53e,
             ),
         ];
         for (cx, cz, kind, layout_hash, loot_hash, plan_hash) in volcanic_expected {
@@ -3698,6 +3894,32 @@ mod tests {
     }
 
     #[test]
+    fn leaf_faces_share_the_grid_and_hide_internal_planes() {
+        let mut w = World::new(11, "lush", 3);
+        for cx in 0..2 {
+            w.install_chunk(cx, 0, vec![ids::AIR; CHUNK_CELLS].into_boxed_slice());
+        }
+        w.set(15, 511, 8, ids::LEAVES);
+        w.set(16, 511, 8, ids::LARCH_LEAF);
+        let atlas = crate::textures::Atlas::build();
+        for cx in 0..2 {
+            let mesh = build_chunk_mesh_buckets(&w, w.get_chunk(cx, 0).unwrap(), &atlas)
+                .cutout
+                .unwrap();
+            assert_eq!(mesh.positions.len(), 5 * 4);
+            for p in mesh.positions.chunks_exact(4) {
+                assert!(p.iter().flatten().all(|x| x.fract() == 0.));
+                assert!(!p.iter().all(|v| v[0] == 16.));
+            }
+            for (n, t) in mesh.normals.iter().zip(&mesh.tangents) {
+                let n = Vec3::from_array(*n);
+                assert!(n.is_normalized());
+                assert!(n.dot(Vec4::from_array(*t).truncate()).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
     fn c02_bucket_classification_is_render_compatible() {
         assert_eq!(
             mesh_bucket(data::block_by_id(ids::GRASS)),
@@ -3754,6 +3976,16 @@ mod tests {
         assert!(tint(cells) > 1.);
         cells[4] = ids::GRASS;
         assert_eq!(tint(cells), 1.);
+    }
+
+    #[test]
+    fn grassy_foothills_share_light_but_keep_shores_and_walls_sharp() {
+        let slope = |y| Hillside::new(y, 1., [y + 1., y, y, y]);
+        assert_eq!(slope(SEA as f32 + 1.).blend, 0.);
+        assert!(slope(50.).normal([1., 0., 0.])[1] > 0.45);
+        assert!(upland_surface(ids::PRAIRIE));
+        assert!(!upland_surface(ids::LAMP));
+        assert!(!upland_surface(ids::SAND));
     }
 
     #[test]
@@ -3867,7 +4099,7 @@ mod tests {
         let mut w = World::new(13, "lush", 3);
         let (cx, cz) = (-2, -3);
         for (x, z) in chunk_ring(cx, cz, 0).chain(chunk_ring(cx, cz, 1)) {
-            let mut data = Box::new([0; CHUNK_CELLS]);
+            let mut data = vec![0; CHUNK_CELLS].into_boxed_slice();
             for (i, id) in data.iter_mut().enumerate() {
                 *id = 1 + (i as i32 + x * 7 + z * 11).rem_euclid(12) as u8;
             }
@@ -3895,7 +4127,7 @@ mod tests {
         let mut w = World::new(1, "lush", 3);
         for r in 0..=2 {
             for (x, z) in chunk_ring(0, 0, r) {
-                w.install_chunk(x, z, Box::new([ids::AIR; CHUNK_CELLS]));
+                w.install_chunk(x, z, vec![ids::AIR; CHUNK_CELLS].into_boxed_slice());
             }
         }
         for chunk in w.chunks.values_mut() {
@@ -3911,12 +4143,12 @@ mod tests {
     #[test]
     fn sparse_indices_restore_saved_cells_and_follow_replacements() {
         let mut w = World::new(123, "lush", 3);
-        let mut data = Box::new([ids::AIR; CHUNK_CELLS]);
+        let mut data = vec![ids::AIR; CHUNK_CELLS].into_boxed_slice();
         data[lidx(15, WORLD_H - 1, 15)] = ids::CRYSTAL_LAMP;
         data[lidx(0, 0, 0)] = ids::BELT;
         w.saved_mods
             .insert(strkey(-1, 0), WorldGen::rle_encode(&data[..]));
-        w.install_chunk(-1, 0, Box::new([ids::AIR; CHUNK_CELLS]));
+        w.install_chunk(-1, 0, vec![ids::AIR; CHUNK_CELLS].into_boxed_slice());
         let c = w.get_chunk(-1, 0).unwrap();
         assert_eq!(
             c.lamps().next(),
@@ -3931,13 +4163,13 @@ mod tests {
         w.set(-1, WORLD_H - 1, 15, ids::BELT);
         let c = w.get_chunk(-1, 0).unwrap();
         assert_eq!(c.lamps().count(), 0);
-        assert_eq!(c.machines().count(), 1);
+        assert_eq!(c.machines().next(), Some(([-1, WORLD_H - 1, 15], "belt")));
     }
 
     #[test]
     fn machine_footprint_is_not_a_second_full_size_body() {
         let mut w = World::new(5, "lush", 3);
-        w.install_chunk(0, 0, Box::new([ids::AIR; CHUNK_CELLS]));
+        w.install_chunk(0, 0, vec![ids::AIR; CHUNK_CELLS].into_boxed_slice());
         w.set(4, 2, 4, ids::BELT);
         let atlas = crate::textures::Atlas::build();
         let plate = build_chunk_mesh_buckets(&w, w.get_chunk(0, 0).unwrap(), &atlas)
@@ -4058,9 +4290,9 @@ mod tests {
             water_sig,
             water_verts,
         );
-        // Seed 11. Uranium now follows opaque geometry in the emissive bucket.
-        assert_eq!(solid.signature(), 0xfed8_8156_9bc5_bca0);
-        assert_eq!(solid.positions.len(), 7912);
+        // Seed 11 with grid-aligned leaf faces and foothill normals.
+        assert_eq!(solid.signature(), 0xd8da_a811_8acb_41cc);
+        assert_eq!(solid.positions.len(), 8076);
         assert_eq!(water_sig, 0);
     }
 
@@ -4297,11 +4529,24 @@ fn evict_far_chunks(world: &mut World, pcx: i32, pcz: i32, commands: &mut Comman
             c.mesh_revision = c.mesh_revision.wrapping_add(1);
         }
     }
-    // data eviction
+    // Persist edits before dropping the expanded vertical columns. A
+    // long trip should only retain compressed deltas outside the ring.
+    evict_data(world, pcx, pcz);
+}
+
+fn evict_data(world: &mut World, pcx: i32, pcz: i32) {
     world.chunks.retain(|_, c| {
-        !(!c.has_render_mesh()
-            && World::cheb(c.cx, c.cz, pcx, pcz) > world.view_dist + 9
-            && !c.modified)
+        if c.has_render_mesh() || World::cheb(c.cx, c.cz, pcx, pcz) <= world.view_dist + 9 {
+            return true;
+        }
+        if c.modified {
+            world.saved_mods.insert(strkey(c.cx, c.cz), c.encoded());
+        }
+        false
+    });
+    world.border_views.retain(|_, views| {
+        views.retain(|&(cx, cz, _)| world.chunks.contains_key(&ckey(cx, cz)));
+        !views.is_empty()
     });
 }
 
@@ -4378,7 +4623,7 @@ struct GenChunkResult {
     cz: i32,
     world_seed: u32,
     world_epoch: u64,
-    data: Box<[u8; CHUNK_CELLS]>,
+    data: Box<[u8; TERRAIN_CELLS]>,
 }
 
 struct MeshChunkResult {
@@ -4536,6 +4781,9 @@ fn stream_system(
     if tasks.last_epoch != epoch.0 {
         tasks.clear_in_flight();
         tasks.last_epoch = epoch.0;
+    }
+    if crate::space::suspend_ground(*mode, ship.pos.y) {
+        return;
     }
     let (px, pz) = if *mode == FlightMode::Atmo || *mode == FlightMode::AtmoLand {
         (ship.pos.x, ship.pos.z)
@@ -4820,14 +5068,15 @@ fn far_mesh_system(
     )>,
 ) {
     let (px, pz) = if *mode == FlightMode::Atmo || *mode == FlightMode::AtmoLand {
-        (ship.pos.x, ship.pos.z)
+        (ship.pos.x as f32, ship.pos.z as f32)
     } else {
         match player.single() {
-            Ok(p) => (p.pos.x, p.pos.z),
+            Ok(p) => (p.pos.x as f32, p.pos.z as f32),
             Err(_) => return,
         }
     };
     let show = mode.ground_scene()
+        && !crate::space::globe_only(*mode, ship.pos.y)
         && (settings.lod_mode == crate::save::LodMode::Legacy || !lod_runtime.coverage_ready);
     let radius = world.covered_radius.max(1);
     let tcx = (px / FAR_SNAP).round() * FAR_SNAP;

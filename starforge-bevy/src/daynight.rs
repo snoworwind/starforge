@@ -290,6 +290,14 @@ fn sky_palette(
     };
     let black = Color::srgb(0.005, 0.008, 0.02);
     let mut sky = lerp_color(night, Color::srgb(sky.0, sky.1, sky.2), day);
+    // Keep the clear zenith bluer than the aerosol-rich horizon.
+    if biome.is_some_and(|b| b.key == "lush") {
+        sky = lerp_color(
+            sky,
+            Color::srgb(0.23, 0.55, 0.93),
+            smoothstep(0.58, 0.91, daylight) * (1. - overcast) * 0.85,
+        );
+    }
     sky = lerp_color(sky, Color::srgb(0.38, 0.45, 0.55), day * overcast * 0.65);
     sky = lerp_color(sky, zenith, dusk * 0.60);
     let haze = lerp_color(sky, Color::srgb(haze.0, haze.1, haze.2), day * 0.55);
@@ -311,8 +319,8 @@ fn fog_range(altitude: f32, space_scene: bool, overcast: f32) -> (f32, f32) {
         altitude,
     );
     (
-        96.0 * (1.0 - overcast * 0.72) + thin * 1_600.0,
-        1_760.0 * (1.0 - overcast * 0.65) + thin * 6_400.0,
+        (240.0 - 212.64 * overcast) + thin * 1_600.0,
+        (3_840.0 - 3_232.8 * overcast) + thin * 6_400.0,
     )
 }
 
@@ -433,7 +441,7 @@ pub fn daynight_system(
     // of the direct key for cool skylight to soften repeated riser shadows.
     // A continuous elevation envelope avoids probing terrain every frame.
     let alpine_fill = if home {
-        smoothstep(51., 102., cam_y) * (1. - sf) * 0.15
+        smoothstep(43., 95., cam_y) * (1. - sf) * 0.10
     } else {
         0.
     };
@@ -476,6 +484,22 @@ pub fn daynight_system(
             );
             if !mode.ground_scene() {
                 continue;
+            }
+            if *mode == FlightMode::Atmo && cam_y > PLANET_SCALE.upper_sky_start() {
+                let weight = smoothstep(
+                    PLANET_SCALE.upper_sky_start(),
+                    crate::space::HANDOFF_Y,
+                    cam_y,
+                );
+                let basis = crate::space::tangent_frame(frame.eye.xz());
+                let orbital = basis.inverse() * (-crate::space::SUN_POS.normalize());
+                let travel = Quat::IDENTITY
+                    .slerp(Quat::from_rotation_arc(sun_direction, orbital), weight)
+                    * sun_direction;
+                tf.look_to(travel, Vec3::Y);
+                light.illuminance +=
+                    (lux::RAW_SUNLIGHT * sunlight_boost * sun_scale - light.illuminance) * weight;
+                light.color = lerp_color(light.color, Color::srgb(1., 0.95, 0.82), weight);
             }
             celestial.ground_sun_visible = light.illuminance > 0.0;
         }
@@ -843,7 +867,8 @@ impl Plugin for DayNightPlugin {
             )
             .add_systems(
                 Update,
-                space_sky_sync_system
+                (sync_orbital_background, space_sky_sync_system)
+                    .chain()
                     .in_set(crate::schedule::GameSet::LateSwitchSky)
                     .run_if(in_state(crate::schedule::GameState::Playing)),
             )
@@ -855,6 +880,22 @@ impl Plugin for DayNightPlugin {
             );
     }
 }
+// The flight systems run after CommonDaynight. A crossing can still
+// change coordinate systems before the renderer extracts ClearColor.
+fn sync_orbital_background(
+    mode: Res<FlightMode>,
+    ship: Res<crate::space::ShipState>,
+    mut clear: ResMut<ClearColor>,
+    mut space: ResMut<SpaceFactor>,
+) {
+    if mode.space_scene()
+        || (*mode == FlightMode::Atmo && ship.pos.as_vec3().y >= PLANET_SCALE.sky_space_fade_end)
+    {
+        clear.0 = sky_palette(None, 1., 1., 0., false).0;
+        space.0 = 1.;
+    }
+}
+
 fn space_sky_sync_system(
     mode: Res<crate::space::FlightMode>,
     day: Res<DayTime>,
@@ -910,6 +951,15 @@ fn star_fade(space_factor: f32, daylight: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::rendering::LightingProbeMode;
+
+    #[test]
+    fn clear_weather_extends_sight_without_lifting_storm_fog() {
+        let (start, end) = fog_range(32., false, 1.);
+        assert!((start - 27.36).abs() < 0.001 && (end - 607.2).abs() < 0.001);
+        let clear = fog_range(32., false, 0.);
+        assert_eq!(clear, fog_range(512., false, 0.));
+        assert!(clear.0 > start && clear.1 > end);
+    }
 
     #[test]
     fn saved_clock_twilight_and_exposure_keep_their_reference_points() {
@@ -1040,7 +1090,7 @@ mod tests {
         );
         assert!(
             matches!(&app.world().get::<DistanceFog>(camera).unwrap().falloff,
-            FogFalloff::Linear { start, end } if *start == 96.0 && *end == 1_760.0)
+            FogFalloff::Linear { start, end } if *start == 240.0 && *end == 3_840.0)
         );
 
         *app.world_mut().resource_mut::<FlightMode>() = FlightMode::Space;

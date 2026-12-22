@@ -269,15 +269,17 @@ pub fn music_director_system(
                 creature.hp,
             )
         });
-        target_intensity = wildlife_threat(player.pos, hostiles);
+        target_intensity = wildlife_threat(player.pos.as_vec3(), hostiles);
     } else if *mode == FlightMode::Space {
         let hostile_visitors = visitors
             .iter()
             .filter(|(visitor, _)| visitor.hostile)
             .map(|(_, transform)| {
-                let distance = transform
-                    .translation
-                    .distance(ship.as_ref().map(|ship| ship.pos).unwrap_or(player.pos));
+                let distance = transform.translation.distance(
+                    ship.as_ref()
+                        .map(|ship| ship.pos.as_vec3())
+                        .unwrap_or(player.pos.as_vec3()),
+                );
                 (1.0 - (distance / 320.0)).clamp(0.0, 1.0)
             })
             .fold(0.0f32, f32::max);
@@ -404,12 +406,12 @@ pub fn ambience_director_system(
                 if let (Some(world), Ok(player)) = (world.as_deref(), player.single()) {
                     let surface = world
                         .g
-                        .height_at(player.pos.x.floor(), player.pos.z.floor())
+                        .height_at(player.pos.x.floor() as f32, player.pos.z.floor() as f32)
                         as f32;
                     let eye = player.eye().floor().as_ivec3();
                     let immersed = player.in_liquid
                         && crate::data::block_by_id(world.get(eye.x, eye.y, eye.z)).liquid;
-                    let depth = cave_factor(player.pos.y, surface);
+                    let depth = cave_factor(player.pos.as_vec3().y, surface);
                     kind = ground_bed(world.biome().key, immersed, depth, manager.kind);
                     if *mode == FlightMode::Seated {
                         intensity = 0.12;
@@ -421,7 +423,7 @@ pub fn ambience_director_system(
                         if player.stats.haz < 50.0 {
                             intensity += 0.18;
                         }
-                        if player.pos.y > crate::data::SEA_Y + 400.0 {
+                        if player.pos.as_vec3().y > crate::data::SEA_Y + 400.0 {
                             intensity += 0.1;
                         }
                         if let Some(storm) = storm.as_deref()

@@ -418,7 +418,7 @@ fn reticle(
         // Read an active target directly; only probe a short ray while aiming.
         let cell = mining.map(|m| m.target).or_else(|| {
             world
-                .raycast(player.eye(), player.look_dir(), 6.0)
+                .raycast(player.eye64(), player.look_dir(), 6.0)
                 .map(|hit| hit.0)
         });
         if let Some([x, y, z]) = cell {
@@ -714,12 +714,12 @@ fn flight(
         });
         format!(
             "高度 {:.0} m · 距大气层顶 {:.0} m",
-            (ship.pos.y - gh).max(0.0),
-            (space::EXIT_Y - ship.pos.y).max(0.0)
+            (ship.pos.as_vec3().y - gh).max(0.0),
+            (space::EXIT_Y - ship.pos.as_vec3().y).max(0.0)
         )
     } else if let Some(game) = game {
         let planet = game.planet();
-        let d = ship.pos.distance(Vec3::from(planet.pos)) - planet.radius;
+        let d = ship.pos.as_vec3().distance(Vec3::from(planet.pos)) - planet.radius;
         format!("{} · {:.0} u", planet.name, d.max(0.0))
     } else {
         String::new()
@@ -829,7 +829,7 @@ fn flight(
             color,
         );
         if let Some((cam, tf)) = camera
-            && let Some(pos) = projected(cam, tf, screen, ship.pos + target * 5000.0)
+            && let Some(pos) = projected(cam, tf, screen, ship.pos.as_vec3() + target * 5000.0)
         {
             let bounds = screen.shrink(30.0);
             if bounds.contains(pos) {
@@ -904,7 +904,8 @@ pub fn hud_system(
                 ui.horizontal(|ui| {
                     if let Some(w) = world.as_deref().filter(|_| ground) {
                         if w.biome().key == "lush" {
-                            let region = w.g.origin(p.pos.x.floor(), p.pos.z.floor()).1;
+                            let region =
+                                w.g.origin(p.pos.x.floor() as f32, p.pos.z.floor() as f32).1;
                             ui.colored_label(MINT, format!("起源星 · {}", region.name()));
                         } else {
                             ui.colored_label(MINT, w.biome().name);
@@ -1072,8 +1073,8 @@ pub fn hud_system(
         let prompt = ground
             .then(|| {
                 super::nearby_prompt(
-                    p.pos,
-                    game.as_deref().map(|g| g.ship_pos),
+                    p.pos.as_vec3(),
+                    game.as_deref().map(|g| g.ship_pos.as_vec3()),
                     quests.as_deref().and_then(|q| q.villager_pos),
                 )
                 .or(ui.prompt.as_deref())

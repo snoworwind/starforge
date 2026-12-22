@@ -86,6 +86,11 @@ pub fn builtin_manifest() -> Vec<ArtAsset> {
             "shared voxel and curved ocean shading",
         ),
         (
+            "shader.orbital_planet",
+            "shaders/orbital_planet.wesl",
+            "orbital surface and atmosphere",
+        ),
+        (
             "shader.cloud_shell",
             "shaders/cloud_shell.wesl",
             "volumetric cloud shell",

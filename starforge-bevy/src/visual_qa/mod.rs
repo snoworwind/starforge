@@ -1742,7 +1742,7 @@ fn pin_player(player: &mut Query<&mut Player>, pose: &ScenePose) {
     let Ok(mut player) = player.single_mut() else {
         return;
     };
-    player.pos = Vec3::from_array(pose.eye) - Vec3::Y;
+    player.pos = (Vec3::from_array(pose.eye) - Vec3::Y).as_dvec3();
     player.vel = Vec3::ZERO;
     player.yaw = pose.yaw;
     player.pitch = pose.pitch;

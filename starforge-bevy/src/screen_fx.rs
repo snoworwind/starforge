@@ -163,16 +163,16 @@ pub fn screen_fx_track_system(
         if let Some((_, tf)) = creatures
             .iter()
             .filter(|(c, tf)| {
-                c.hp > 0.0 && c.aggro_t > 0.0 && tf.translation.distance(p.pos) < 24.0
+                c.hp > 0.0 && c.aggro_t > 0.0 && tf.translation.distance(p.pos.as_vec3()) < 24.0
             })
             .min_by(|a, b| {
                 a.1.translation
-                    .distance_squared(p.pos)
-                    .partial_cmp(&b.1.translation.distance_squared(p.pos))
+                    .distance_squared(p.pos.as_vec3())
+                    .partial_cmp(&b.1.translation.distance_squared(p.pos.as_vec3()))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
         {
-            fx.hit(tf.translation, p.pos, 0.6);
+            fx.hit(tf.translation, p.pos.as_vec3(), 0.6);
         }
     }
     if p.stats.hp > fx.last_hp + 0.01 {

@@ -26,18 +26,29 @@ pub struct PlanetScaleProfile {
     pub curvature_full_radius: f32,
 }
 
+// Keep the flight bands clear of the build ceiling, including jetpack headroom.
+const BUILD_TOP: f32 = crate::data::WORLD_H as f32;
 pub const PLANET_SCALE: PlanetScaleProfile = PlanetScaleProfile {
     local_planet_radius: 16_384.0,
-    cloud_bottom: 420.0,
-    cloud_top: 780.0,
-    sky_space_fade_start: 1_200.0,
-    sky_space_fade_end: 2_400.0,
-    reentry_altitude: 1_800.0,
-    exit_altitude: 2_400.0,
-    atmosphere_top: 2_800.0,
+    cloud_bottom: BUILD_TOP + 164.0,
+    cloud_top: BUILD_TOP + 524.0,
+    sky_space_fade_start: BUILD_TOP + 564.0,
+    sky_space_fade_end: BUILD_TOP + 1364.0,
+    reentry_altitude: BUILD_TOP + 1544.0,
+    exit_altitude: BUILD_TOP + 2144.0,
+    atmosphere_top: BUILD_TOP + 2544.0,
     curvature_flat_radius: 256.0,
     curvature_full_radius: 1_500.0,
 };
+
+impl PlanetScaleProfile {
+    pub fn orbit_blend_start(&self) -> f32 {
+        1. + self.atmosphere_top / self.local_planet_radius
+    }
+    pub fn upper_sky_start(&self) -> f32 {
+        self.sky_space_fade_start + 180.
+    }
+}
 
 /// Continuous local planet frame used only by ground-scene rendering.
 /// Canonical voxel/space coordinates remain unchanged; moving this visual
@@ -50,6 +61,8 @@ pub struct PlanetVisualFrame {
     pub radius: f32,
     pub flat_radius: f32,
     pub full_radius: f32,
+    /// Fraction of the spherical displacement applied to distant terrain.
+    pub curvature: f32,
 }
 
 impl Default for PlanetVisualFrame {
@@ -63,8 +76,17 @@ impl Default for PlanetVisualFrame {
             radius,
             flat_radius: PLANET_SCALE.curvature_flat_radius,
             full_radius: PLANET_SCALE.curvature_full_radius,
+            curvature: terrain_curvature(crate::data::SEA_Y),
         }
     }
+}
+
+/// A tall build is still in the ground scene. Reserve most of the bend
+/// for the atmospheric ascent, ending before orbital re-entry.
+fn terrain_curvature(y: f32) -> f32 {
+    let ground = smoothstep(crate::data::SEA_Y, BUILD_TOP, y);
+    let ascent = smoothstep(BUILD_TOP, PLANET_SCALE.sky_space_fade_end, y);
+    0.055 + 0.045 * ground + 0.90 * ascent
 }
 
 pub(crate) fn update_visual_frame(
@@ -82,10 +104,12 @@ pub(crate) fn update_visual_frame(
         *mode,
         crate::space::FlightMode::Atmo | crate::space::FlightMode::AtmoLand
     ) {
-        ship.pos.xz()
+        ship.pos
     } else {
-        player.pos.xz()
+        player.pos
     };
+    frame.curvature = terrain_curvature(focus.y as f32);
+    let focus = focus.xz().as_vec2();
     frame.focus = focus;
     frame.center = Vec3::new(focus.x, frame.datum_y - frame.radius, focus.y);
     let exact_radius = world
@@ -128,23 +152,20 @@ pub fn atmospheric_max_speed(altitude: f32, boost: bool) -> f32 {
 
 #[inline]
 pub fn local_to_planet_direction(x: f32, z: f32) -> Vec3 {
-    let lon = x / PLANET_SCALE.local_planet_radius;
-    let lat = (z / PLANET_SCALE.local_planet_radius).clamp(
-        -std::f32::consts::FRAC_PI_2 + 1.0e-4,
-        std::f32::consts::FRAC_PI_2 - 1.0e-4,
-    );
-    Vec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin())
+    surface_direction(x.into(), z.into()).as_vec3()
+}
+
+pub fn surface_direction(x: f64, z: f64) -> bevy::math::DVec3 {
+    crate::cube::direction(bevy::math::DVec2::new(x, z))
 }
 
 #[inline]
 pub fn planet_direction_to_local(direction: Vec3) -> Vec2 {
-    let direction = direction.normalize_or_zero();
-    let lon = direction.z.atan2(direction.x);
-    let lat = direction.y.clamp(-1.0, 1.0).asin();
-    Vec2::new(
-        lon * PLANET_SCALE.local_planet_radius,
-        lat * PLANET_SCALE.local_planet_radius,
-    )
+    surface_coordinates(direction.as_dvec3()).as_vec2()
+}
+
+pub fn surface_coordinates(direction: bevy::math::DVec3) -> bevy::math::DVec2 {
+    crate::cube::coordinates(direction)
 }
 
 #[inline]
@@ -167,7 +188,7 @@ pub fn curved_surface_position(flat: Vec3, frame: PlanetVisualFrame) -> Vec3 {
     );
     let sphere = frame.center + radial * (frame.radius + flat.y - frame.datum_y);
     let blend = smoothstep(frame.flat_radius, frame.full_radius, distance);
-    flat.lerp(sphere, blend)
+    flat.lerp(sphere, blend * frame.curvature)
 }
 
 /// Planetary scale contract and the transient visual tangent frame.
@@ -189,10 +210,11 @@ mod tests {
     #[test]
     fn vertical_bands_are_ordered_and_separated() {
         let p = PLANET_SCALE;
-        assert!(p.cloud_bottom > 96.0);
+        assert!(f64::from(p.cloud_bottom) > crate::player::JETPACK_CEILING);
         assert!(p.cloud_top > p.cloud_bottom);
         assert!(p.sky_space_fade_start > p.cloud_top);
-        assert!(p.reentry_altitude > p.sky_space_fade_start);
+        assert!(p.sky_space_fade_end > p.sky_space_fade_start);
+        assert!(p.reentry_altitude > p.sky_space_fade_end);
         assert!(p.exit_altitude > p.reentry_altitude);
         assert!(p.atmosphere_top > p.exit_altitude);
     }
@@ -217,6 +239,25 @@ mod tests {
         assert_eq!(atmospheric_max_speed(0.0, true), 55.0);
         assert!((atmospheric_max_speed(1_500.0, false) - 90.0).abs() < 0.01);
         assert!((atmospheric_max_speed(1_500.0, true) - 180.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn build_ceiling_keeps_a_shallow_horizon_and_recovers_before_reentry() {
+        let mut frame = PlanetVisualFrame::default();
+        let point = Vec3::new(2000., frame.datum_y, 0.);
+        let mut last = 0.;
+        for y in 0..=PLANET_SCALE.exit_altitude as i32 {
+            frame.curvature = terrain_curvature(y as f32);
+            let drop = point.y - curved_surface_position(point, frame).y;
+            assert!(drop >= last && (y == 0 || drop - last < 0.13));
+            if y <= crate::data::WORLD_H {
+                assert!(drop < 13.);
+            }
+            if y >= PLANET_SCALE.reentry_altitude as i32 {
+                assert!((drop - 122.).abs() < 0.5);
+            }
+            last = drop;
+        }
     }
 
     #[test]

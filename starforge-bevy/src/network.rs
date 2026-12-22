@@ -21,7 +21,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_ADDR: &str = "127.0.0.1:17889";
-const PROTOCOL_VERSION: u16 = 4;
+// Peers generate untouched chunks locally. A different canopy generator
+// changes harvestable voxels even if seed and biome are identical.
+const PROTOCOL_VERSION: u16 = 7;
 const MAX_PACKET: usize = 60_000;
 const MAX_PLAYERS: usize = 32;
 const MAX_BLOCK_LOG: usize = 100_000;
@@ -38,7 +40,7 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(12);
 pub struct NetPlayer {
     pub id: u64,
     pub name: String,
-    pub pos: [f32; 3],
+    pub pos: [f64; 3],
     pub yaw: f32,
     /// 0 ground, 1 atmosphere, 2 space/warp, 3 station.
     pub mode: u8,
@@ -384,6 +386,8 @@ fn unique_name(clients: &HashMap<SocketAddr, ServerClient>, requested: &str) -> 
 
 fn valid_player(player: &NetPlayer) -> bool {
     player.mode <= 3
+        && (player.mode >= 2
+            || crate::cube::canonical(bevy::math::DVec2::new(player.pos[0], player.pos[2])))
         && player.planet < 1024
         && player.yaw.is_finite()
         && player
@@ -392,8 +396,22 @@ fn valid_player(player: &NetPlayer) -> bool {
             .all(|v| v.is_finite() && v.abs() <= 1_000_000.0)
 }
 
+fn wire_edit(changed: &BlockChanged, galaxy: u32, planet: usize) -> BlockUpdate {
+    let (x, z, t) = crate::cube::cell(changed.x, changed.z);
+    BlockUpdate {
+        seq: 0,
+        galaxy,
+        planet,
+        x,
+        y: changed.y,
+        z,
+        id: changed.id,
+        dir: changed.dir.wrapping_add(t as u8) % 4,
+    }
+}
 fn valid_block(update: &BlockUpdate) -> bool {
     update.planet < 1024
+        && crate::cube::canonical(bevy::math::DVec2::new(update.x as f64, update.z as f64))
         && update.x.unsigned_abs() <= 1_000_000
         && update.z.unsigned_abs() <= 1_000_000
         && (0..crate::data::WORLD_H).contains(&update.y)
@@ -1411,13 +1429,13 @@ pub fn network_system(
                     &npc_art,
                     &mut npc_meshes,
                     &appearance,
-                    Vec3::from(remote.pos),
+                    bevy::math::DVec3::from(remote.pos).as_vec3(),
                     remote.yaw,
                     crate::char::NpcRole::Traveler,
                 );
                 commands.entity(parts.root).insert(RemoteAvatar {
                     id: remote.id,
-                    target: Vec3::from(remote.pos),
+                    target: bevy::math::DVec3::from(remote.pos).as_vec3(),
                     yaw: remote.yaw,
                     mode: remote.mode,
                     galaxy: remote.galaxy,
@@ -1427,7 +1445,7 @@ pub fn network_system(
                 parts.root
             };
             if let Ok((_tf, _vis, mut avatar)) = avatars.get_mut(entity) {
-                avatar.target = Vec3::from(remote.pos);
+                avatar.target = bevy::math::DVec3::from(remote.pos).as_vec3();
                 avatar.yaw = remote.yaw;
                 avatar.mode = remote.mode;
                 avatar.galaxy = remote.galaxy;
@@ -1446,10 +1464,23 @@ pub fn network_system(
         } else {
             Visibility::Hidden
         };
-        transform.translation = transform.translation.lerp(avatar.target, smooth);
-        transform.rotation = transform
-            .rotation
-            .slerp(Quat::from_rotation_y(avatar.yaw), smooth);
+        let mut target = avatar.target;
+        let mut yaw = avatar.yaw;
+        if local_mode <= 1
+            && avatar.mode <= 1
+            && let Ok(local) = player.single()
+        {
+            let (p, t) = crate::cube::unfold(local.pos.xz(), target.xz().as_dvec2());
+            target.x = p.x as f32;
+            target.z = p.y as f32;
+            yaw += crate::cube::yaw(t);
+        }
+        if transform.translation.distance_squared(target) > 1024. * 1024. {
+            transform.translation = target;
+            transform.rotation = Quat::from_rotation_y(yaw);
+        }
+        transform.translation = transform.translation.lerp(target, smooth);
+        transform.rotation = transform.rotation.slerp(Quat::from_rotation_y(yaw), smooth);
     }
 
     // A warp changes galaxy identity before replacing the voxel scene.
@@ -1468,16 +1499,7 @@ pub fn network_system(
     for changed in block_events.read() {
         if net.connected {
             net.send(ClientPacket::Block {
-                update: BlockUpdate {
-                    seq: 0,
-                    galaxy: game.galaxy.seed,
-                    planet: current_planet,
-                    x: changed.x,
-                    y: changed.y,
-                    z: changed.z,
-                    id: changed.id,
-                    dir: changed.dir,
-                },
+                update: wire_edit(changed, game.galaxy.seed, current_planet),
             });
         }
     }
@@ -1531,7 +1553,16 @@ pub fn network_ui_system(
     if !crate::ui::egui_fonts_ready(ctx) {
         return;
     }
-    let world_id = ((world.seed as u64) << 32) | game.galaxy.seed as u64;
+    // A custom start biome changes the surface even for identical seeds.
+    let mut world_id = ((world.seed as u64) << 32) | game.galaxy.seed as u64;
+    for byte in world
+        .biome()
+        .key
+        .bytes()
+        .chain((game.current_planet as u64).to_le_bytes())
+    {
+        world_id = (world_id ^ byte as u64).wrapping_mul(0x100000001b3);
+    }
     enum Action {
         None,
         Host,
@@ -1721,6 +1752,51 @@ impl Plugin for NetworkPlugin {
 mod tests {
     use super::*;
 
+    #[test]
+    fn two_views_share_edits_across_a_rotated_polar_seam() {
+        let mut a = World::new(11, "lush", 4);
+        let mut b = World::new(11, "lush", 4);
+        let x = crate::cube::coordinates(bevy::math::DVec3::Z).x as i32 + 7;
+        let z = crate::cube::coordinates(bevy::math::DVec3::X + bevy::math::DVec3::Y)
+            .y
+            .round() as i32
+            + 1;
+        let event = BlockChanged {
+            x,
+            y: 500,
+            z,
+            id: crate::data::ids::STONE,
+            dir: 0,
+        };
+        let packet = wire_edit(&event, 11, 0);
+        assert!(valid_block(&packet));
+        assert!(matches!(packet.dir, 1 | 3));
+        a.ensure_chunk(x.div_euclid(16), z.div_euclid(16));
+        a.set(x, event.y, z, event.id);
+        b.set(packet.x, packet.y, packet.z, packet.id);
+        assert_eq!(a.serialize_mods(), b.serialize_mods());
+        let mut reply = packet;
+        reply.id = crate::data::ids::AIR;
+        a.set(reply.x, reply.y, reply.z, reply.id);
+        assert_eq!(a.get(x, event.y, z), reply.id);
+    }
+
+    #[test]
+    fn wire_cells_have_only_one_owner() {
+        let mut u = BlockUpdate {
+            seq: 1,
+            galaxy: 11,
+            planet: 0,
+            x: 13000,
+            y: 511,
+            z: 13,
+            id: crate::data::ids::STONE,
+            dir: 1,
+        };
+        assert!(!valid_block(&u));
+        (u.x, u.z, _) = crate::cube::cell(u.x, u.z);
+        assert!(valid_block(&u));
+    }
     #[test]
     fn protocol_round_trip() {
         let packet = ClientPacket::Block {

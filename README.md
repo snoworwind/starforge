@@ -1,66 +1,101 @@
 # STARFORGE 星穹熔炉
 
-[中文](README.md) · [English](README_EN.md)
+[中文](README.md) · [English](README_EN.md) · [运行指南](starforge-bevy/README.md#运行) · [操作表](starforge-bevy/README.md#操作)
 
-STARFORGE 已完成从浏览器 Three.js 版本到原生 Bevy 版本的主线迁移。当前主工程位于 [`starforge-bevy/`](starforge-bevy/)，旧版 Web 游戏、Node 联机服务器和浏览器回归测试统一归档在 [`legacy-web/`](legacy-web/)。
+星穹熔炉是一款用 Rust 和 Bevy 开发的体素沙盒游戏，支持单人和多人联机。
 
-## Bevy 主版本
+![蓝白飞船侧倾转弯，下方是湖岛、红岩与雪山](starforge-bevy/docs/screenshots/coastal-bank.webp)
 
-```powershell
+修好飞船以后，你可以从自家基地起飞，去空间站做笔交易，再沿着熟悉的河流飞回来。下面三张图拍的都是同一颗星球，世界种子是 `11`。
+
+## 开始游戏
+
+当前版本 **0.1.0-alpha.2** 使用 Bevy 0.20.1。从源码启动需要 Rust 1.97.1 或更新的稳定版。在仓库根目录执行以下命令。
+
+```sh
 cd starforge-bevy
 cargo run --locked --release
+```
+
+游戏已在 Vulkan 上测试。启动时需要显卡和驱动支持 wgpu 的 `EXPERIMENTAL_MESH_SHADER`、`IMMEDIATES` 和至少 48 字节的即时参数。各平台的依赖见[运行指南](starforge-bevy/README.md#运行)。
+
+如果下载的是打包版，解压后请把 `assets/` 留在可执行文件旁边。模型、音效和着色器都在里面。
+
+## 在始源星上
+
+![从飞船后方向下俯瞰，河流绕过林地，在雪山脚下的聚落旁汇入湖泊](starforge-bevy/docs/screenshots/river-valley.webp)
+
+图里河湾旁边的小聚落是殖民地。你可以在附近盖座工厂，用传送带运矿石，铺管道输送流体。给殖民地供上电，再送去氧气、医疗包和生物纤维，就能换到研究数据和信用点。
+
+找不到某种材料的用途时，按 `Tab` 打开背包，用材料名搜配方。按 `T` 查看科技树。出门采矿忘了飞船停在哪儿，可以按 `M` 在地图上找，`N` 切换小地图。
+
+想去远一点的地方，可以按 `L` 打开探索终端，接「远征故事」里的「风中邮局」。下船按 `C` 记下第一个方向，走出至少 64 米再扫一次，看看两条线交在哪里。
+
+<details>
+<summary>建造、科技和任务一览</summary>
+
+- 建造范围为 Y=0 到 Y=511。沿边缘施工时可以按住 `Ctrl` 慢走。
+- 始源星有 36 种局部生境，包括潮滩、红杉林和高山草甸。
+- 除空气外有 172 种方块，另有 200 种物品、107 个配方和 28 个科技节点。
+- 主线分两章，共 34 步。边疆公会有 30 种补给委托、7 条远征（共 28 个阶段）、16 种生态调查和 13 个里程碑。「星灯复联」里还有四座等着修复的导航站。
+
+</details>
+
+[边疆公会与远征](starforge-bevy/FRONTIER_EXPANSION.md) · [方块材质、水面与光照](starforge-bevy/README.md#画面与角色)
+
+## 从地表飞向轨道
+
+![飞船驶向始源星的晨昏线，日照面可见海岸与云层，远处是空间站和另一颗天体](starforge-bevy/docs/screenshots/orbital-twilight.webp)
+
+初始星系里有五颗行星和一座空间站。在轨道上看中一片海湾，就可以朝那里飞。进大气层后飞船还会往前滑行一段，斜着切入时记得提前减速。
+
+| 阶段 | 操作 |
+| --- | --- |
+| 登船起飞 | 靠近飞船按 `E` 检查、修复或登船，坐进驾驶舱后按 `W` 起飞。准备好发射燃料，或从发射平台起飞。 |
+| 大气内飞行 | 鼠标转向，`W` 加速，`S` 刹车，`Shift` 加力，`A` / `D` 滚转。 |
+| 调整镜头 | `F` 切换驾驶舱与第三人称。第三人称下按住鼠标右键环视，滚轮调整跟拍距离。 |
+| 太空航行 | `C` 扫描附近天体，`M` 打开星系地图，按住 `J` 启动消耗氚的脉冲引擎。靠近空间站顶部的泊位会自动停靠。 |
+| 返回地面 | 朝星球飞行会自动进入大气层。在陆地上方减速，按 `E` 降落，停稳后再按 `E` 下船。 |
+
+## 星球与光影
+
+从太空看，海岸线和山脉的位置由地面那套地形生成器决定。飞近后，游戏还会读取你改过的区块顶面。远处看不见自己搭的桥，可能只是因为桥太窄，恰好落在两个采样点之间。
+
+每颗星球分成六个相连的区域，局部半径为 16,384 格。玩家和飞船用双精度坐标。近处按需加载 16 × 16 × 512 的区块，远处逐级简化地形和树冠。轨道视角只用一张全球图和两层局部细节图。俯冲得快时，有时能看到远景切换。
+
+地表支持体素间接光、体积光和动态云影。近看方块能看到砖缝和木纹的像素级视差，浅水区能看到屏幕空间反射、折射和水下焦散。实际启用的效果取决于设备能力和画面设置。
+
+[球面坐标、远景 LoD 与再入](starforge-bevy/docs/cubed-sphere.md)
+
+## 联机与存档
+
+按 `O` 创建或加入原生 UDP 房间，最多 32 人，无需另装服务器。房主和访客需使用相同的地形生成器和联机协议（当前为第 7 版）。房主负责处理世界修改，公会任务进度由各玩家在本地记录。
+
+第一次玩需要先创建角色和世界。当前存档格式为第 9 版，不支持导入旧格式。角色、建筑和机器库存都随世界保存。按 `F5` 快速存档。
+
+备份时，请把 `saves/worlds/` 里的 `<世界名>.world.sfw` 和隐藏文件 `.<世界名>.world.sfw.bak` 一起复制。主档损坏时，游戏会提示你从有效备份恢复。
+
+## 开发与发布
+
+在 `starforge-bevy/` 中运行以下命令。冒烟测试会写入测试存档，截图巡游会使用独立的种子 4242 测试世界。
+
+```sh
+cargo test --locked --bin starforge-bevy
 cargo run --locked -- --smoke
+cargo run --locked -- --capture-tour target/tour
 ```
 
-功能、操作、素材许可和测试说明见 [`starforge-bevy/README.md`](starforge-bevy/README.md)。
+- [主工程与技术说明](starforge-bevy/README.md) · [测试指南](starforge-bevy/PLAYTEST_GUIDE.md) · [美术规范](starforge-bevy/art/style-guide.md)
+- [发布指南](starforge-bevy/RELEASING.md)　推送与 Cargo 版本匹配的 `v*` 标签后，GitHub Actions 会检查、测试并发布 Windows x64 压缩包和 SHA-256 校验文件。
+- [旧版 Web 归档](legacy-web/)　保留 Three.js 游戏、Node.js 服务器和浏览器测试，供迁移核对。原生版本独立运行。
 
-## 这个版本可以体验什么
+<details>
+<summary>迁移与设计资料</summary>
 
-- **从地面到轨道**。四种机身、四级飞船、四种空间站、五种小行星和星球地貌由游戏生成。六种动物和遗迹守卫共有 28 段骨骼动作。村民会注视你、向你招手，并按职业穿戴不同装备。
-- **光影与声音**。默认模式的 62 种方块表面共用五级分材质纹理，设置中可选自动抗锯齿、清晰 SMAA、快速 FXAA 或关闭，也可保留经典像素模式。33 个原创音效配合实时音乐、材质脚步、天气和引擎反馈。
-- **控制与界面**。按住 Ctrl 沿建筑边缘慢走，V 切换视角。按 M 定位自己和飞船，按 N 开关小地图，打开 Tab 背包后可按材料搜索配方。
-- **星灯复联**。按 L 进入四站接线挑战。第一站免费，鼠标左、右键旋转线路，点亮所有节点并修复断口后即可结算。后续关卡需要工厂制造的配件。
+[迁移报告](starforge-bevy/MIGRATION_REPORT.md) · [移植规格](STARFORGE_BEVY_PORT_SPEC.md) · [数据](SPEC_data.md) · [玩家](SPEC_player.md) · [世界](SPEC_world.md) · [纹理](TEXTURES_SPEC.md) · [美术规划](starforge-bevy/docs/art-overhaul/README.md)
 
-**边疆公会**：30 种循环委托、7 条远征（28 阶段）、16 种生态调查、13 个里程碑和可连续接取的村庄委托。按 **L → 远征故事 → 风中邮局** 接取新路线，下船后按 **C** 实地测向。找回最后一袋信，选择快递或声音档案业务。详见[玩法与存档说明](starforge-bevy/FRONTIER_EXPANSION.md)。
+</details>
 
-运行时将 `assets/` 与可执行文件放在一起。仓库中已包括全部模型和声音，无需外部素材包。美术制作与校验见 [素材来源](starforge-bevy/CREDITS.md) 和 [风格规范](starforge-bevy/art/style-guide.md)。[历史美术规划](starforge-bevy/docs/art-overhaul/README.md) 记录设计背景。
+## 许可
 
-## 原生 Bevy 实机截图
-
-![飞船掠过海岸线与群岛上空](starforge-bevy/docs/screenshots/coastal-flight.png)
-
-![行星雷暴警报下，飞船在云层上方飞行](starforge-bevy/docs/screenshots/storm-clouds.png)
-
-![飞船在星空中驶向霜白](starforge-bevy/docs/screenshots/deep-space.png)
-
-[画面与角色设置](starforge-bevy/README.md#画面与角色)
-
-## GitHub 自动发布
-
-推送与 `starforge-bevy/Cargo.toml` 版本一致的 `v*` 标签（如 `v0.1.0-alpha.2`）后，
-GitHub Actions 会运行检查与测试、构建 Windows x64 版本，并自动发布包含可执行文件、
-仓库内素材和许可证的 ZIP 及 SHA-256 校验文件。支持手动重跑和预发布标签。
-配置与操作见 [`发布说明`](starforge-bevy/RELEASING.md)。
-
-## 旧版 Web 归档
-
-旧版源码及其说明见 [`legacy-web/`](legacy-web/)；该目录不再维护或进入 CI，仅作历史归档和迁移核对，不是 Bevy 版的依赖或兼容目标。
-
-## 迁移资料
-
-- [`starforge-bevy/MIGRATION_REPORT.md`](starforge-bevy/MIGRATION_REPORT.md)：迁移核对报告
-- [`STARFORGE_BEVY_PORT_SPEC.md`](STARFORGE_BEVY_PORT_SPEC.md)：总体移植规格
-- [`SPEC_data.md`](SPEC_data.md)、[`SPEC_player.md`](SPEC_player.md)、[`SPEC_world.md`](SPEC_world.md)：核心系统规格
-- [`TEXTURES_SPEC.md`](TEXTURES_SPEC.md)：程序化纹理规格
-
-## 目录
-
-```text
-starforge/
-├── starforge-bevy/   # 当前 Bevy/Rust 主工程
-├── legacy-web/       # 旧 Three.js/Node.js 版本与浏览器测试
-├── .github/          # Bevy 主版本的持续集成
-└── *_SPEC.md         # 移植规格与核对资料
-```
-
-原作代码采用 [MIT](LICENSE)。合入组件及二进制的许可见 [第三方声明](starforge-bevy/THIRD_PARTY_NOTICES.md)，字体许可见 [素材登记簿](starforge-bevy/CREDITS.md)。
+原作代码采用 [MIT 许可](LICENSE)。合入组件、字体和素材的许可见[第三方声明](starforge-bevy/THIRD_PARTY_NOTICES.md)和[素材登记簿](starforge-bevy/CREDITS.md)。

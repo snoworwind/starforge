@@ -211,7 +211,7 @@ pub fn orient(data: &mut [u8], t: i32) {
         (z * CHUNK + x) as usize
     });
     for layer in data.as_chunks_mut::<AREA>().0 {
-        let src: [u8; AREA] = (&*layer).try_into().unwrap();
+        let src: [u8; AREA] = *layer;
         for (v, &i) in layer.iter_mut().zip(&lookup) {
             *v = src[i]
         }

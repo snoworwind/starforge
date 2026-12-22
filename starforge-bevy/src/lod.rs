@@ -2249,7 +2249,7 @@ mod tests {
                     uv.as_chunks::<4>()
                         .0
                         .iter()
-                        .any(|q| q == tile_uv(&atlas, ids::LAMP, 2))
+                        .any(|q| *q == tile_uv(&atlas, ids::LAMP, 2))
                 );
             }
         }

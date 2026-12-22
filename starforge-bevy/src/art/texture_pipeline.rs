@@ -270,7 +270,9 @@ pub fn preserve_alpha_coverage(level: &mut SourceImage, target: f32) -> f32 {
     let width = level.width.max(1) as usize;
     let mut ranked: Vec<_> = level
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
         .filter(|(_, pixel)| pixel[3] > 0)
         .map(|(i, pixel)| (255 - pixel[3], BAYER4[i / width % 4][i % 4], i))

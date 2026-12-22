@@ -86,7 +86,7 @@ fn restore((runs, mut tops): (Runs, Tops)) -> Tops {
         let mut columns = Box::new([(0, data::ids::AIR); 256]);
         let mut missing = 256;
         let mut end = CHUNK_CELLS;
-        for pair in data.chunks_exact(2).rev() {
+        for pair in data.as_chunks::<2>().0.iter().rev() {
             let start = end - pair[0] as usize;
             let id = pair[1] as u8;
             if id != data::ids::AIR && !data::block_by_id(id).cross {

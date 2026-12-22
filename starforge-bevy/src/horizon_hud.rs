@@ -427,9 +427,7 @@ pub fn horizon_hud_tick_system(
         hud.clicks_rmb.press(now);
     }
     if let Ok(p) = players.single() {
-        hud.speed_tenths = hud
-            .speed
-            .sample(f64::from(p.pos.x), f64::from(p.pos.z), now);
+        hud.speed_tenths = hud.speed.sample(p.pos.x, p.pos.z, now);
     }
 
     // Advance active emote at 20 Hz ticks

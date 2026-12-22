@@ -682,7 +682,9 @@ mod tests {
         assert!(rock[2] > bake("metal_dark")[2]);
         assert!(
             bake("leaves")
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[0] == 0 && p[1] == 255 && p[3] == 255)
         );
     }

@@ -607,7 +607,7 @@ pub fn stats_tick_system(
         }
     }
     stats.last_pos = Some(player.pos);
-    stats.max(Metric::MaxAltitude, player.pos.y as f64);
+    stats.max(Metric::MaxAltitude, player.pos.y);
     if !ui.as_deref().is_some_and(|u| u.locked()) {
         stats.add(Metric::PlaySeconds, dt as f64);
     }

@@ -149,7 +149,7 @@ fn decode(bytes: &[u8], name: &str) -> Option<WorldData> {
     }
     src.is_empty().then_some(data)
 }
-fn backup(path: &PathBuf) -> PathBuf {
+fn backup(path: &Path) -> PathBuf {
     path.with_file_name(format!(
         ".{}.bak",
         path.file_name().unwrap().to_string_lossy()

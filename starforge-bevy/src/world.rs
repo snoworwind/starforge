@@ -891,7 +891,7 @@ impl WorldGen {
             return false;
         }
         let mut i = 0usize;
-        for p in pairs.chunks_exact(2) {
+        for p in pairs.as_chunks::<2>().0 {
             data[i..i + p[0] as usize].fill(p[1] as u8);
             i += p[0] as usize;
         }
@@ -3907,7 +3907,7 @@ mod tests {
                 .cutout
                 .unwrap();
             assert_eq!(mesh.positions.len(), 5 * 4);
-            for p in mesh.positions.chunks_exact(4) {
+            for p in mesh.positions.as_chunks::<4>().0 {
                 assert!(p.iter().flatten().all(|x| x.fract() == 0.));
                 assert!(!p.iter().all(|v| v[0] == 16.));
             }

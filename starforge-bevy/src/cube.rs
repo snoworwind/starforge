@@ -182,7 +182,7 @@ pub fn relative(view: DVec3, mut p: DVec3) -> (DVec3, i32) {
     (p, t)
 }
 pub fn cell(x: i32, z: i32) -> (i32, i32, i32) {
-    if x >= -HALF && x < HALF && z >= -HALF && z < HALF {
+    if (-HALF..HALF).contains(&x) && (-HALF..HALF).contains(&z) {
         return (x, z, 0);
     }
     let (q, t) = fold(DVec2::new(x as f64 + 0.5, z as f64 + 0.5));
@@ -210,7 +210,7 @@ pub fn orient(data: &mut [u8], t: i32) {
         let (x, z) = index(i as i32 % CHUNK, i as i32 / CHUNK, t);
         (z * CHUNK + x) as usize
     });
-    for layer in data.chunks_exact_mut(AREA) {
+    for layer in data.as_chunks_mut::<AREA>().0 {
         let src: [u8; AREA] = (&*layer).try_into().unwrap();
         for (v, &i) in layer.iter_mut().zip(&lookup) {
             *v = src[i]

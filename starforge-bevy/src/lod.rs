@@ -2246,7 +2246,9 @@ mod tests {
                 };
                 assert_eq!(vertices.len(), uv.len());
                 assert!(
-                    uv.chunks_exact(4)
+                    uv.as_chunks::<4>()
+                        .0
+                        .iter()
                         .any(|q| q == tile_uv(&atlas, ids::LAMP, 2))
                 );
             }

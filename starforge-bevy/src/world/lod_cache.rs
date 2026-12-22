@@ -140,9 +140,9 @@ impl SurfaceCache {
         }
         let p = Arc::make_mut(Arc::make_mut(&mut self.entries).get_mut(&key).unwrap());
         p[i] = new;
-        for level in 1..=4 {
+        for (level, &offset) in OFFSET.iter().enumerate().skip(1) {
             let (x, z) = ((i % 16) >> level, (i / 16) >> level);
-            let j = OFFSET[level] + z * (16 >> level) + x;
+            let j = offset + z * (16 >> level) + x;
             let updated = parent(p, level, x, z);
             if p[j] == updated {
                 break;

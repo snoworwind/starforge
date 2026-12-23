@@ -577,7 +577,7 @@ impl Achievements {
 pub fn stats_tick_system(
     time: Res<Time>,
     mut stats: ResMut<PlayerStats>,
-    player: Query<&crate::player::Player>,
+    player: Query<(&crate::player::PlayerView, &crate::player::VitalView)>,
     ship: Option<Res<crate::space::ShipState>>,
     mode: Res<crate::space::FlightMode>,
     game: Option<Res<crate::space::SpaceGame>>,
@@ -589,14 +589,16 @@ pub fn stats_tick_system(
     mut local: Local<StatsTickLocal>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
-    let Ok(player) = player.single() else { return };
+    let Ok((pose, player)) = player.single() else {
+        return;
+    };
     // Distance: integrate position deltas so teleports do not count. In ship
     // modes the player is mirrored to the ship, so ship distance is counted
     // separately below instead.
     if let Some(last) = stats.last_pos {
-        let delta = (player.pos - last).length();
+        let delta = (pose.pos - last).length();
         if delta < 30.0 {
-            let horizontal = player.pos.xz().distance(last.xz());
+            let horizontal = pose.pos.xz().distance(last.xz());
             if !mode.ship_cam() {
                 if player.in_liquid || !player.on_ground {
                     stats.add(Metric::DistanceFlown, horizontal);
@@ -606,8 +608,8 @@ pub fn stats_tick_system(
             }
         }
     }
-    stats.last_pos = Some(player.pos);
-    stats.max(Metric::MaxAltitude, player.pos.y);
+    stats.last_pos = Some(pose.pos);
+    stats.max(Metric::MaxAltitude, pose.pos.y);
     if !ui.as_deref().is_some_and(|u| u.locked()) {
         stats.add(Metric::PlaySeconds, dt as f64);
     }
@@ -626,7 +628,7 @@ pub fn stats_tick_system(
     }
     stats.was_dead = player.dead;
     // Damage taken: sum shield + hp drops, ignoring healing.
-    let pool = player.stats.hp + player.stats.shield;
+    let pool = player.pool;
     if let Some(previous) = local.last_pool
         && pool < previous - 0.01
     {
@@ -943,11 +945,13 @@ impl Plugin for AchievementsPlugin {
             .add_systems(
                 Update,
                 (
-                    stats_tick_system,
+                    stats_tick_system.after(crate::schedule::GameSet::LateSwitchCursor),
                     colony_stats_system,
                     credits_tick_system,
                     achievement_check_system,
-                    achievements_hotkey_system,
+                    achievements_hotkey_system
+                        .before(crate::schedule::GameSet::FrontierProgress)
+                        .run_if(|keys: Res<ButtonInput<KeyCode>>| keys.just_pressed(KeyCode::KeyJ)),
                 )
                     .chain()
                     .run_if(in_state(GameState::Playing)),
@@ -955,6 +959,8 @@ impl Plugin for AchievementsPlugin {
             .add_systems(
                 Update,
                 achievements_panel_system
+                    .after(achievements_hotkey_system)
+                    .run_if(|ui: Res<UiState>| ui.panel == Panel::Achievements)
                     .after(crate::schedule::GameSet::UiBeginPass)
                     .before(crate::schedule::GameSet::UiEndPass)
                     .run_if(in_state(GameState::Playing)),

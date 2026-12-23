@@ -53,6 +53,7 @@ pub(crate) struct HudCamera<'w, 's> {
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct HudRuntime<'w, 's> {
+    state: Res<'w, State<GameState>>,
     markers: Query<'w, 's, &'static ScanMarker>,
     day: Option<Res<'w, crate::daynight::DayTime>>,
     power: Res<'w, crate::factory::Power>,
@@ -2055,7 +2056,7 @@ pub fn pause_panel_system(
                                 }
                             }
                         });
-                        ui.small("自动使用时域抗锯齿，低配使用 FXAA。像素风模式保持原始像素。");
+                        ui.small("自动优先使用 SMAA，低配使用 FXAA。TAA 在低帧率下可能出现抖动。像素风模式保持原始像素。");
                         // A03: toggles show the resolved state, not the raw request. An
                         // unsupported feature is disabled and explains the fallback.
                         let mut climate_changed = false;
@@ -3851,6 +3852,29 @@ fn build_icon_assets(
     commands.insert_resource(icon_imgs);
 }
 
+// Use real quest, inventory and locale data once per newly loaded player.
+fn draw_or_prime_hud(
+    state: Res<State<GameState>>,
+    players: Query<Entity, With<Player>>,
+    ready: Option<Res<EguiReady>>,
+    mut warmed: Local<Option<Entity>>,
+) -> bool {
+    if *state.get() == GameState::Playing {
+        return true;
+    }
+    if *state.get() != GameState::Loading || ready.is_none() {
+        return false;
+    }
+    let Ok(player) = players.single() else {
+        return false;
+    };
+    if *warmed == Some(player) {
+        return false;
+    }
+    *warmed = Some(player);
+    true
+}
+
 /// egui/UI plugin: panel state machine, HUD, icons and the manual egui pass loop.
 pub struct UiPlugin;
 
@@ -3908,29 +3932,50 @@ impl Plugin for UiPlugin {
             )
             .add_systems(
                 Update,
-                (
-                    ghost_system
-                        .in_set(GameSet::HudGhostUi)
-                        .run_if(in_planet_mode),
-                    (hud_system, ship_label_system)
-                        .chain()
-                        .in_set(GameSet::HudMain),
-                )
-                    .chain()
-                    .run_if(in_state(GameState::Playing)),
+                ghost_system
+                    .in_set(GameSet::HudGhostUi)
+                    .run_if(in_state(GameState::Playing).and_then(in_planet_mode)),
             )
             .add_systems(
                 Update,
                 (
-                    lighting_panel_system.in_set(GameSet::PanelLighting),
-                    inventory_panel_system.in_set(GameSet::PanelInventory),
-                    tech_panel_system.in_set(GameSet::PanelTech),
-                    machine_panel_system.in_set(GameSet::PanelMachine),
-                    pause_panel_system.in_set(GameSet::PanelPause),
-                    trade_panel_system.in_set(GameSet::PanelTrade),
-                    garage_panel_system.in_set(GameSet::PanelGarage),
+                    hud_system.run_if(draw_or_prime_hud),
+                    ship_label_system.run_if(in_state(GameState::Playing)),
+                )
+                    .chain()
+                    .in_set(GameSet::HudMain)
+                    .run_if(crate::app::scene_active),
+            )
+            .add_systems(
+                Update,
+                (
+                    // Test each panel at its original chain position: an earlier
+                    // panel may open the next one in the same frame. Frontier
+                    // and planet map also reset state while closed.
+                    lighting_panel_system
+                        .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::Lighting))
+                        .in_set(GameSet::PanelLighting),
+                    inventory_panel_system
+                        .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::Inventory))
+                        .in_set(GameSet::PanelInventory),
+                    tech_panel_system
+                        .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::Tech))
+                        .in_set(GameSet::PanelTech),
+                    machine_panel_system
+                        .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::Machine(_)))
+                        .in_set(GameSet::PanelMachine),
+                    pause_panel_system
+                        .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::Pause))
+                        .in_set(GameSet::PanelPause),
+                    trade_panel_system
+                        .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::Trade))
+                        .in_set(GameSet::PanelTrade),
+                    garage_panel_system
+                        .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::Garage))
+                        .in_set(GameSet::PanelGarage),
                     (
-                        station_services_panel_system,
+                        station_services_panel_system
+                            .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::Station)),
                         crate::frontier_ui::panel_system,
                     )
                         .chain()
@@ -3942,10 +3987,17 @@ impl Plugin for UiPlugin {
             .add_systems(
                 Update,
                 (
-                    (buy_ship_panel_system, galaxy_map_system)
+                    (
+                        buy_ship_panel_system
+                            .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::BuyShip)),
+                        galaxy_map_system
+                            .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::GalaxyMap)),
+                    )
                         .chain()
                         .in_set(GameSet::SaveBuy),
-                    creative_panel_system.in_set(GameSet::SaveCreative),
+                    creative_panel_system
+                        .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::Creative))
+                        .in_set(GameSet::SaveCreative),
                     planet_map_system.in_set(GameSet::SaveMap),
                 )
                     .chain()

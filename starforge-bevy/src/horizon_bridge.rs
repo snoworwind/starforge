@@ -1569,13 +1569,7 @@ fn polytone_fluid_fog_system(
         return;
     };
     let eye = p.eye();
-    let eye_id = world.get(
-        eye.x.floor() as i32,
-        eye.y.floor() as i32,
-        eye.z.floor() as i32,
-    );
-    let eye_def = crate::data::block_by_id(eye_id);
-    if !eye_def.liquid {
+    if !world.in_water(eye.x.floor() as i32, f64::from(eye.y), eye.z.floor() as i32) {
         palette.submerged_fluid = None;
         // Apply optional OptiFine color.properties atmospheric fog tint on volcanic/alien worlds (ground only)
         if mode.as_deref().is_none_or(|m| m.ground_scene()) {
@@ -2114,6 +2108,11 @@ impl Plugin for HorizonBridgePlugin {
                         .before(crate::schedule::GameSet::GroundPlayer),
                     crate::horizon_hud::horizon_hud_tick_system,
                     crate::horizon_hud::exosuit_emote_pose_system
+                        // Keep updating existing rigs even after leaving third person.
+                        .run_if(|camera: Option<Res<crate::player::PlayerCameraMode>>,
+                                 rigs: Query<(), With<crate::horizon_hud::LocalEmoteTarget>>| {
+                            camera.is_some_and(|mode| mode.third_person) || !rigs.is_empty()
+                        })
                         .after(crate::schedule::GameSet::CommonNpc),
                 )
                     .run_if(in_state(crate::schedule::GameState::Playing)),

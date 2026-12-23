@@ -453,7 +453,7 @@ pub fn suit_hud_system(
     ui_state: Res<crate::ui::UiState>,
     suit: Res<SuitState>,
     research: Res<Research>,
-    player: Query<&Player>,
+    player: Query<(&crate::player::VitalView, &crate::player::SupplyView)>,
 ) {
     if ui_state.locked() {
         return;
@@ -462,7 +462,9 @@ pub fn suit_hud_system(
     if !crate::ui::egui_fonts_ready(ctx) {
         return;
     }
-    let Ok(player) = player.single() else { return };
+    let Ok((player, supplies)) = player.single() else {
+        return;
+    };
     if player.dead {
         return;
     }
@@ -545,7 +547,7 @@ pub fn suit_hud_system(
         );
         // Medkit count badge.
         if *ability == Ability::Medkit {
-            let count = player.inv.count_item("medkit");
+            let count = supplies.medkits;
             let text_color = egui::Color32::from_gray(235);
             let count_galley = painter.layout_no_wrap(
                 format!("{count}"),

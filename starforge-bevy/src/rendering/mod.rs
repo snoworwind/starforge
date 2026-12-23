@@ -66,16 +66,22 @@ impl LightingProbe {
     }
 }
 
+// The first irradiance volume switches the mesh view pipeline key.
+// Keep the loading overlay up until the renderer has seen that switch.
+#[derive(Resource, Default)]
+pub(crate) struct InitialBouncePending(pub bool);
+
 pub struct RenderingPlugin;
 
 impl Plugin for RenderingPlugin {
     fn build(&self, app: &mut App) {
         reflections::install(app);
+        app.init_resource::<InitialBouncePending>();
         app.add_systems(
             Update,
             indirect::update
                 .after(GameSet::CommonDaynight)
-                .run_if(in_state(crate::GameState::Playing)),
+                .run_if(crate::app::scene_active),
         );
         app.init_resource::<ProbeRequest>()
             .init_resource::<ProbeStatus>()

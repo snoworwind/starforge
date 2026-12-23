@@ -41,15 +41,17 @@ impl MaterialExtension for PlanetCurveExtension {
 
 pub type CurvedTerrainMaterial = ExtendedMaterial<StandardMaterial, PlanetCurveExtension>;
 
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-pub struct Relief {
+mod shared;
+use shared::{FrameLighting, SurfaceUniform};
+
+#[derive(AsBindGroup, Debug, Clone)]
+pub struct ReliefMaps {
     #[texture(101)]
     detail: Handle<Image>,
-    #[uniform(102)]
-    sun_wet: Vec4,
-    #[uniform(103)]
-    tint_strength: Vec4,
 }
+
+#[derive(Asset, TypePath, Debug, Clone)]
+pub struct Relief(ReliefMaps);
 impl MaterialExtension for Relief {
     fn fragment_shader() -> ShaderRef {
         "shaders/block_surface.wesl".into()
@@ -58,8 +60,7 @@ impl MaterialExtension for Relief {
 pub type BlockMaterial = ExtendedMaterial<StandardMaterial, Relief>;
 
 fn update_surfaces(
-    terrain: Option<Res<TerrainMaterials>>,
-    mut materials: ResMut<Assets<BlockMaterial>>,
+    mut lighting: ResMut<FrameLighting>,
     sky: Res<crate::visual::CelestialLighting>,
     storm: Option<Res<crate::storms::StormState>>,
     quality: Res<crate::visual::ResolvedQuality>,
@@ -68,7 +69,6 @@ fn update_surfaces(
     mut wet: Local<f32>,
     mut epoch: Local<u64>,
 ) {
-    let Some(t) = terrain else { return };
     if *epoch != frame.world_epoch {
         *epoch = frame.world_epoch;
         *wet = 0.;
@@ -82,12 +82,10 @@ fn update_surfaces(
     let c = sky.sun_color;
     let sun = sky.to_sun_direction.extend(*wet);
     let tint = Vec3::new(c.red, c.green, c.blue).extend(sky.cloud_energy());
-    for h in [&t.solid, &t.special, &t.cutout, &t.transparent, &t.emissive] {
-        if let Some(mut m) = materials.get_mut(h) {
-            m.extension.sun_wet = sun;
-            m.extension.tint_strength = tint;
-        }
-    }
+    lighting.surface = SurfaceUniform {
+        sun_wet: sun,
+        tint_strength: tint,
+    };
 }
 
 #[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
@@ -100,16 +98,17 @@ pub struct WaterReflectionUniform {
     pub surface: Vec4,
 }
 
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
-pub struct WaterReflectionExtension {
-    #[uniform(101)]
-    pub water: WaterReflectionUniform,
+#[derive(AsBindGroup, Debug, Clone, Default, PartialEq)]
+pub struct WaterMaps {
     #[texture(102, dimension = "3d")]
     #[sampler(103)]
     pub cloud_density: Option<Handle<Image>>,
     #[texture(104)]
     pub scene_color: Option<Handle<Image>>,
 }
+
+#[derive(Asset, TypePath, Debug, Clone, Default)]
+pub struct WaterReflectionExtension(WaterMaps);
 
 impl MaterialExtension for WaterReflectionExtension {
     fn fragment_shader() -> ShaderRef {
@@ -118,26 +117,19 @@ impl MaterialExtension for WaterReflectionExtension {
 
     fn specialize(
         _pipeline: &bevy::pbr::MaterialExtensionPipeline,
-        _descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
         _layout: &MeshVertexBufferLayoutRef,
         _key: bevy::pbr::MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.vertex.shader_defs.push("LOCAL_WATER".into());
         Ok(())
     }
 }
 
 pub type WaterMaterial = ExtendedMaterial<StandardMaterial, WaterReflectionExtension>;
 
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
-pub struct CurvedWaterReflectionExtension {
-    #[uniform(101)]
-    pub water: WaterReflectionUniform,
-    #[texture(102, dimension = "3d")]
-    #[sampler(103)]
-    pub cloud_density: Option<Handle<Image>>,
-    #[texture(104)]
-    pub scene_color: Option<Handle<Image>>,
-}
+#[derive(Asset, TypePath, Debug, Clone, Default)]
+pub struct CurvedWaterReflectionExtension(WaterMaps);
 
 impl MaterialExtension for CurvedWaterReflectionExtension {
     fn fragment_shader() -> ShaderRef {
@@ -175,6 +167,7 @@ pub struct TerrainMaterials {
     /// separate from `far` avoids transparent-section sorting seams.
     pub lod: Handle<CurvedTerrainMaterial>,
     pub lod_detail: Handle<CurvedTerrainMaterial>,
+    pub lod_cutout: Handle<CurvedTerrainMaterial>,
     pub lod_water: Handle<CurvedWaterMaterial>,
     pub atlas_image: Handle<Image>,
     /// B04 ORM atlas (R=occlusion 255, G=roughness, B=metallic), aligned with
@@ -221,11 +214,9 @@ impl TerrainMaterials {
         let mut add = |base| {
             materials.add(ExtendedMaterial {
                 base,
-                extension: Relief {
+                extension: Relief(ReliefMaps {
                     detail: detail.clone(),
-                    sun_wet: Vec4::ZERO,
-                    tint_strength: Vec4::ZERO,
-                },
+                }),
             })
         };
         let solid = add(opaque_material.clone());
@@ -254,14 +245,6 @@ impl TerrainMaterials {
             ..opaque_material.clone()
         });
         let special = add(opaque_material);
-        let default_water_uniform = WaterReflectionUniform {
-            sun_dir_time: Vec4::new(0.45, 0.72, 0.52, 0.0),
-            sky_zenith: Vec4::new(0.14, 0.34, 0.72, 1.0),
-            sky_horizon: Vec4::new(0.56, 0.72, 0.88, 0.0),
-            sun_color_cloud: Vec4::new(1.0, 0.96, 0.88, 0.55),
-            cloud_layer: Vec4::ZERO,
-            surface: Vec4::ZERO,
-        };
         let water = water_materials.add(ExtendedMaterial {
             base: StandardMaterial {
                 base_color: Color::WHITE,
@@ -275,11 +258,7 @@ impl TerrainMaterials {
                 metallic: 0.0,
                 ..default()
             },
-            extension: WaterReflectionExtension {
-                water: default_water_uniform,
-                cloud_density: None,
-                scene_color: None,
-            },
+            extension: WaterReflectionExtension::default(),
         });
         let far = curved_materials.add(ExtendedMaterial {
             base: StandardMaterial {
@@ -306,14 +285,23 @@ impl TerrainMaterials {
             },
             extension: PlanetCurveExtension::default(),
         });
+        // Keep both sides of cliff skirts and overhangs. Only perforated
+        // atlas tiles need alpha testing in the forward and depth passes.
+        let detail_base = StandardMaterial {
+            base_color_texture: Some(atlas_image.clone()),
+            perceptual_roughness: 0.87,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        };
         let lod_detail = curved_materials.add(ExtendedMaterial {
+            base: detail_base.clone(),
+            extension: PlanetCurveExtension::default(),
+        });
+        let lod_cutout = curved_materials.add(ExtendedMaterial {
             base: StandardMaterial {
-                base_color_texture: Some(atlas_image.clone()),
-                perceptual_roughness: 0.87,
-                double_sided: true,
-                cull_mode: None,
                 alpha_mode: AlphaMode::Mask(0.35),
-                ..default()
+                ..detail_base
             },
             extension: PlanetCurveExtension::default(),
         });
@@ -332,11 +320,7 @@ impl TerrainMaterials {
                 metallic: 0.0,
                 ..default()
             },
-            extension: CurvedWaterReflectionExtension {
-                water: default_water_uniform,
-                cloud_density: None,
-                scene_color: None,
-            },
+            extension: CurvedWaterReflectionExtension::default(),
         });
         Self {
             solid,
@@ -348,6 +332,7 @@ impl TerrainMaterials {
             far,
             lod,
             lod_detail,
+            lod_cutout,
             lod_water,
             atlas_image,
             orm_atlas,
@@ -360,6 +345,7 @@ impl TerrainMaterials {
 /// even after switching worlds with the same material handles.
 #[allow(clippy::too_many_arguments)]
 fn sync_liquid_material(
+    mut lighting: ResMut<FrameLighting>,
     buffers: Query<&crate::rendering::reflections::SceneColor>,
     world: Option<Res<crate::world::World>>,
     handles: Option<Res<TerrainMaterials>>,
@@ -409,7 +395,16 @@ fn sync_liquid_material(
         ),
     };
 
-    if let Some(mut liquid) = water_materials.get_mut(&handles.water) {
+    lighting.water = uniform;
+    let maps = WaterMaps {
+        scene_color,
+        cloud_density,
+    };
+    if water_materials
+        .get(&handles.water)
+        .is_some_and(|m| m.base.emissive_texture.is_some() != molten || m.extension.0 != maps)
+        && let Some(mut liquid) = water_materials.get_mut(&handles.water)
+    {
         if liquid.base.emissive_texture.is_some() != molten {
             if molten {
                 liquid.base.emissive_texture = Some(handles.atlas_image.clone());
@@ -421,21 +416,21 @@ fn sync_liquid_material(
                 liquid.base.perceptual_roughness = 0.14;
             }
         }
-        liquid.extension.scene_color = scene_color.clone();
-        liquid.extension.water = uniform;
-        liquid.extension.cloud_density = cloud_density.clone();
+        liquid.extension.0 = maps.clone();
     }
+    let emission = if molten {
+        LinearRgba::rgb(3.2, 0.65, 0.06)
+    } else {
+        LinearRgba::BLACK
+    };
     if let Some(lw_mats) = lod_water_materials.as_deref_mut()
+        && lw_mats
+            .get(&handles.lod_water)
+            .is_some_and(|m| m.base.emissive != emission || m.extension.0 != maps)
         && let Some(mut lw) = lw_mats.get_mut(&handles.lod_water)
     {
-        if molten {
-            lw.base.emissive = LinearRgba::rgb(3.2, 0.65, 0.06);
-        } else {
-            lw.base.emissive = LinearRgba::BLACK;
-        }
-        lw.extension.scene_color = scene_color;
-        lw.extension.water = uniform;
-        lw.extension.cloud_density = cloud_density;
+        lw.base.emissive = emission;
+        lw.extension.0 = maps;
     }
 }
 
@@ -555,6 +550,7 @@ pub struct MaterialsPlugin;
 impl Plugin for MaterialsPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins((
+            shared::TerrainLightingPlugin,
             MaterialPlugin::<BlockMaterial>::default(),
             MaterialPlugin::<CurvedTerrainMaterial>::default(),
             MaterialPlugin::<WaterMaterial>::default(),
@@ -564,7 +560,7 @@ impl Plugin for MaterialsPlugin {
             Update,
             update_surfaces
                 .after(crate::schedule::GameSet::CommonDaynight)
-                .run_if(in_state(crate::GameState::Playing)),
+                .run_if(crate::app::scene_active),
         )
         .add_systems(
             Update,
@@ -610,6 +606,7 @@ mod tests {
         });
         let atlas = handles.atlas_image.clone();
         app.insert_resource(handles)
+            .init_resource::<FrameLighting>()
             .insert_resource(water_materials)
             .insert_resource(lod_water_materials)
             .add_systems(Update, sync_liquid_material);
@@ -622,9 +619,9 @@ mod tests {
                 liquid.base.emissive_texture.as_ref(),
                 molten.then_some(&atlas)
             );
-            let params = liquid.extension.water;
+            let params = app.world().resource::<FrameLighting>().water;
             let distant = app.world().resource::<Assets<CurvedWaterMaterial>>();
-            assert_eq!(params, distant.get(&ocean).unwrap().extension.water);
+            assert_eq!(liquid.extension.0, distant.get(&ocean).unwrap().extension.0);
             assert_eq!(params.sky_zenith.truncate(), Vec3::new(0.1, 0.2, 0.4));
             assert_eq!(params.sky_horizon.truncate(), Vec3::new(0.7, 0.3, 0.1));
             assert_eq!(params.sky_horizon.w > 0.5, molten);

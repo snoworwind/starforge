@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+pub(crate) mod cache;
 mod snapshot;
 pub const SAVE_VERSION: u32 = 9;
 
@@ -213,6 +214,9 @@ pub struct WorldData {
     pub biome: String,
     pub day_t: f32,
     pub mods: HashMap<String, Vec<u16>>,
+    /// Optional explored natural chunks. Edited chunks are always in mods.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) explored: crate::world::lod_cache::history::Footprint,
     #[serde(default)]
     pub character: Option<(String, CharData)>,
     #[serde(skip)]
@@ -610,6 +614,7 @@ pub fn save_world_full(
         biome: world.biome().key.into(),
         day_t,
         mods: world.serialize_mods(),
+        explored: world.surfaces.history.footprint(),
         character,
         recovered: false,
         state: state.into(),
@@ -634,7 +639,12 @@ pub fn save_world_full(
         creatures: creatures.to_vec(),
         creature_cells: creature_cells.to_vec(),
     };
-    snapshot::commit(&world_path(name), data)
+    let path = world_path(name);
+    let committed = snapshot::commit(&path, data);
+    if committed && let Some(session) = &world.surfaces.history.session {
+        session.committed(&path);
+    }
+    committed
 }
 
 pub fn save_world(world: &World, name: &str, day_t: f32) -> bool {
@@ -1219,7 +1229,8 @@ pub struct SaveSettingsPlugin(pub Settings);
 
 impl Plugin for SaveSettingsPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(self.0.clone());
+        app.insert_resource(self.0.clone())
+            .add_systems(Startup, cache::reap_sessions);
     }
 }
 
@@ -1330,6 +1341,7 @@ mod tests {
         archive.planets.insert(
             0,
             crate::space::PlanetArchive {
+                explored: Vec::new(),
                 seed: 7,
                 biome: "not-a-biome".into(),
                 ship_pos: [f64::NAN, 0.0, 0.0],

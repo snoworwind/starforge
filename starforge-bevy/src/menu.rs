@@ -9,7 +9,7 @@ use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, Rect, RichText, Stroke, pos2, vec2};
 
 use crate::data::{self, Difficulty};
-use crate::{GameState, WorldRequest, rng, save};
+use crate::{GameState, flow::WorldRequest, rng, save};
 
 const CYAN: Color32 = Color32::from_rgb(101, 231, 230);
 const INK: Color32 = Color32::from_rgb(7, 20, 35);
@@ -628,8 +628,13 @@ pub(crate) fn loading_screen(
             .fill(CYAN),
     );
     ui.horizontal_wrapped(|ui| {
-        ui.colored_label(STEEL, format!("着陆区块   {ready} / {total}"));
-        ui.colored_label(CYAN, format!("{:.0}%", (progress * 100.0).floor()));
+        if ready == total {
+            ui.spinner();
+            ui.colored_label(CYAN, "正在准备地形、光照与阴影…");
+        } else {
+            ui.colored_label(STEEL, format!("着陆区块   {ready} / {total}"));
+            ui.colored_label(CYAN, format!("{:.0}%", (progress * 100.0).floor()));
+        }
     });
     ui.add_space(6.0);
     ui.colored_label(PALE, "按 0 选择采矿激光，长按左键采集。按 C 扫描附近矿藏。");

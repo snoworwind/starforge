@@ -4,19 +4,21 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::Hdr,
     core_pipeline::{
-        core_3d::{main_opaque_pass_3d, main_transparent_pass_3d},
+        core_3d::{Transparent3d, main_opaque_pass_3d, main_transparent_pass_3d},
         prepass::DepthPrepass,
         schedule::{Core3d, Core3dSystems},
     },
     prelude::*,
     render::{
         RenderApp,
+        diagnostic::RecordDiagnostics,
         extract_component::{ExtractComponent, ExtractComponentPlugin},
         render_asset::RenderAssets,
+        render_phase::ViewSortedRenderPhases,
         render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
         renderer::{RenderContext, ViewQuery},
         texture::GpuImage,
-        view::ViewTarget,
+        view::{ExtractedView, ViewTarget},
     },
 };
 
@@ -79,11 +81,23 @@ fn resize(
 }
 
 fn copy_opaque(
-    view: ViewQuery<(&ViewTarget, &SceneColor)>,
+    view: ViewQuery<(&ViewTarget, &SceneColor, &ExtractedView)>,
+    phases: Res<ViewSortedRenderPhases<Transparent3d>>,
+    geometry: Option<Res<crate::mesh_shader::Geometry>>,
     images: Res<RenderAssets<GpuImage>>,
     mut ctx: RenderContext,
 ) {
-    let (target, buffer) = view.into_inner();
+    let (target, buffer, camera) = view.into_inner();
+    // Check the current sorted phase, not the previous frame or CPU distance.
+    // Leave SceneColor allocated: both water materials and Hi-Z depend on it.
+    if let (Some(geometry), Some(phase)) = (geometry, phases.get(&camera.retained_view_entity))
+        && !phase
+            .items
+            .values()
+            .any(|item| geometry.samples_scene_color(item.pipeline))
+    {
+        return;
+    }
     let Some(dest) = buffer.image.as_ref().and_then(|h| images.get(h)) else {
         return;
     };
@@ -92,10 +106,14 @@ fn copy_opaque(
         && src.format() == dest.texture.format()
         && src.usage().contains(TextureUsages::COPY_SRC)
     {
+        let recorder = ctx.diagnostic_recorder();
+        let diagnostics = recorder.as_deref();
+        let span = diagnostics.time_span(ctx.command_encoder(), "water_snapshot");
         ctx.command_encoder().copy_texture_to_texture(
             src.as_image_copy(),
             dest.texture.as_image_copy(),
             src.size(),
         );
+        span.end(ctx.command_encoder());
     }
 }

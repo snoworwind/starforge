@@ -19,21 +19,35 @@
 //!      ocean, shaded by the curved Fresnel sky + volumetric cloud + sun-path
 //!      reflection shader (`assets/shaders/water_reflection.wesl`).
 
+mod cache;
+mod demand;
+mod outer;
+pub(crate) mod pages;
+pub(crate) mod regions;
+mod requests;
+use demand::Demand;
+pub(crate) use demand::FullRing;
+pub(crate) use requests::{Requests, Tree};
+
 use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
-use std::collections::{HashMap, HashSet};
+// These tables contain only internal integer tile coordinates.
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use bevy::asset::RenderAssetUsages;
-use bevy::camera::{primitives::Aabb, visibility::NoAutoAabb};
+use bevy::camera::{
+    primitives::{Aabb, MeshAabb},
+    visibility::NoAutoAabb,
+};
 use bevy::light::NotShadowCaster;
-use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 
 use crate::art::catalog;
 use crate::data::{self, ids};
 use crate::materials::TerrainMaterials;
-use crate::player::Player;
+use crate::player::PlayerView;
 use crate::save::{LodMode, Settings};
 use crate::space::FlightMode;
 use crate::world::{self, World};
@@ -57,9 +71,25 @@ const VOXEL_LEVEL: u8 = 4;
 /// tiles retain crisp coastlines, islands, and mountain silhouettes.
 const SURFACE_MAX_LEVEL: u8 = 6;
 const LOD_RADIUS: f32 = (HORIZON_DISTANCE_CHUNKS * TILE_COLUMNS as u32) as f32;
-/// Steady-state and initial tile build budgets.
+/// Maximum tile upload and eviction rates.
 const BUILD_BUDGET_PER_FRAME: usize = 64;
-const BURST_BUILD_BUDGET: usize = 160;
+// Keep the coarse cover moving, but leave workers and GPU uploads for
+// nearby collision terrain. This never changes the selected tree or LOD.
+fn tile_budget(previous: usize, frame_ms: f32, build_ms: f32, warming: bool) -> usize {
+    if warming {
+        return 48;
+    }
+    let previous = if previous == 0 { 24 } else { previous };
+    if frame_ms > 25.0 || build_ms > 4.0 {
+        (previous / 2).max(8)
+    } else if frame_ms > 18.0 || build_ms > 2.5 {
+        previous.saturating_sub(4).max(12).min(previous)
+    } else if frame_ms < 16.9 && build_ms < 1.8 {
+        (previous + 4).min(BUILD_BUDGET_PER_FRAME)
+    } else {
+        previous
+    }
+}
 const EVICT_AFTER_FRAMES: u64 = 180;
 const INACTIVE_TILE_BUDGET: usize = 384;
 
@@ -119,16 +149,26 @@ impl LodSectionKey {
     // A child exists only while its parent is split. Bound its greatest
     // possible distance by the split threshold plus the parent diagonal.
     // Include the 32-chunk detail setting, chunk snapping and crown overhang.
-    fn curved_bounds(self) -> Aabb {
+    fn max_reach(self) -> f32 {
         let span = self.span();
         let parent = span * 2.0;
         let diagonal = std::f32::consts::SQRT_2;
-        let reach = if self.level == SURFACE_MAX_LEVEL {
+        if self.level == SURFACE_MAX_LEVEL {
             LOD_RADIUS + diagonal * span
         } else {
-            (parent * HORIZON_SPLIT_MULTIPLIER as f32).max(544.) + diagonal * parent
-        };
-        let d = reach + 64.0;
+            let split = if demand::extra_detail(self.level + 1) {
+                demand::MAX_SPLIT
+            } else {
+                HORIZON_SPLIT_MULTIPLIER
+            };
+            (parent * split as f32).max(544.) + diagonal * parent
+        }
+    }
+
+    // Queue prioritization before we have any mesh data.
+    fn curved_bounds(self) -> Aabb {
+        let span = self.span();
+        let d = self.max_reach() + 64.0;
         let r = crate::planet_scale::PLANET_SCALE.local_planet_radius;
         // sin(a) >= a - a^3/6, 1 - cos(a) <= a^2/2. Interpolating
         // flat and curved coordinates cannot leave their shared envelope.
@@ -141,6 +181,31 @@ impl LodSectionKey {
         Aabb::from_min_max(
             origin + Vec3::new(-pad, -32.0 - drop, -pad),
             origin + Vec3::new(span + pad, ceiling, span + pad),
+        )
+    }
+
+    // After generation bound only the vertices that this bucket contains.
+    fn curved_mesh_bounds(self, flat: Aabb) -> Aabb {
+        let span = self.span();
+        let lo = Vec3::from(flat.min());
+        let hi = Vec3::from(flat.max());
+        let (x, z) = self.origin_blocks();
+        let origin = Vec2::new(x as f32, z as f32);
+        let overhang = (origin - lo.xz())
+            .max(hi.xz() - origin - Vec2::splat(span))
+            .max(Vec2::ZERO);
+        // Include motion within the cached 16-block selection and overhangs.
+        let d = self.max_reach() + 64.0 + overhang.length();
+        let r = crate::planet_scale::PLANET_SCALE.local_planet_radius;
+        let height = (lo.y - data::SEA_Y).abs().max((hi.y - data::SEA_Y).abs());
+        // sin(a) >= a - a^3/6 and 1 - cos(a) <= a^2/2. The shader
+        // interpolates between these extrema, bending only downwards.
+        let angle = d / r;
+        let pad = 0.5 + d * angle * angle / 6.0 + height * angle;
+        let drop = (r + height) * angle * angle * 0.5;
+        Aabb::from_min_max(
+            lo - Vec3::new(pad, drop + 0.5, pad),
+            hi + Vec3::new(pad, 0.5, pad),
         )
     }
 
@@ -279,37 +344,164 @@ pub fn horizon_plan(
 }
 
 #[derive(Component)]
-pub struct LodMesh;
+pub struct LodMesh {
+    flat: Aabb,
+    triangles: usize,
+}
+mod ridge;
+
+// The outer grid shares vertices across cells. Unlike QUAD_TAG these
+// indices are not consecutive, and the GPU must keep both diagonal choices.
+// GRID_TAG high byte, 15 bits for the first bounds slot, 9 bits for group
+// count. Zero count falls back to normal indexed drawing of the grid.
+pub(crate) const GRID_TAG: u32 = 0x48000000;
+fn terrain_tag(level: u8, m: &Mesh) -> bevy::mesh::MeshTag {
+    if level <= VOXEL_LEVEL {
+        return crate::mesh_shader::QUAD_TAG;
+    }
+    let groups = m.indices().unwrap().len().div_ceil(64);
+    let total = m.count_vertices();
+    let packed = if groups < 512 && total >= 2 * groups && total - 2 * groups < 32768 {
+        ((total - 2 * groups) as u32) << 9 | groups as u32
+    } else {
+        0
+    };
+    bevy::mesh::MeshTag::new(GRID_TAG | packed)
+}
+
+// Bounds are unindexed; existing triangle order and shared vertices survive
+// intact, including shoreline fans and transparent water. Compute them
+// before octahedral normal / half-float color conversion.
+fn prepare_grid(mesh: &mut Mesh) {
+    use bevy::mesh::VertexAttributeValues as Values;
+    // Cyclic rotations preserve both triangle order and winding. All three
+    // topologies become ABC, BDC. AB and DC are two aligned u16 pairs.
+    use bevy::mesh::Indices;
+    fn canonical<T: Copy + Eq>(indices: &mut [T]) {
+        for q in indices.chunks_exact_mut(6) {
+            let [a, b, c, x, y, z] = [q[0], q[1], q[2], q[3], q[4], q[5]];
+            if a == b && y == z && x == a && c == z {
+                continue;
+            }
+            if x == a && y == c {
+                q.copy_from_slice(&[b, c, a, c, z, a]);
+            } else if x == c && y == b {
+                q.copy_from_slice(&[a, b, c, b, z, c]);
+            } else {
+                assert!(x == b && z == c);
+            }
+        }
+    }
+    match mesh.indices_mut().unwrap() {
+        Indices::U16(v) => canonical(v),
+        Indices::U32(v) => canonical(v),
+    }
+    let indices = mesh.indices().unwrap();
+    let groups = indices.len().div_ceil(96);
+    let Some(Values::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+        unreachable!()
+    };
+    let mut bounds = Vec::with_capacity(groups * 2);
+    let mut it = indices.iter();
+    for _ in 0..groups {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for i in it.by_ref().take(96) {
+            let v = Vec3::from(positions[i]);
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        bounds.extend([lo.to_array(), hi.to_array()]);
+    }
+    drop(it);
+    for (a, values) in mesh.attributes_mut() {
+        match values {
+            Values::Float32x3(p) if a.id == Mesh::ATTRIBUTE_POSITION.id => {
+                p.extend_from_slice(&bounds)
+            }
+            Values::Float32x3(v) => v.resize(v.len() + bounds.len(), v[0]),
+            Values::Float32x4(v) => v.resize(v.len() + bounds.len(), v[0]),
+            _ => unreachable!(),
+        }
+    }
+}
+
+// The mandatory mesh pipeline reads the persistent Bevy index slab as
+// storage. Compact only after AABB computation and triangle-list caching.
+fn resident_quads(m: &mut Mesh) {
+    fn compact<T: Copy + Ord + From<u16> + Into<u32>>(v: &mut Vec<T>, extra: std::ops::Range<u32>) {
+        let mut last = None;
+        let mut face = 0u16;
+        assert!(v.len().is_multiple_of(6));
+        let faces = v.len() / 6;
+        for j in 0..faces {
+            let i = j * 6;
+            debug_assert!(v[i + 1] == v[i + 3] && v[i + 2] == v[i + 5]);
+            // Repeated endpoints survive the cache as valid vertex IDs.
+            // Encode face and descriptor only for the mesh shader upload.
+            let pair = if v[i] == v[i + 1] && v[i + 4] == v[i + 5] {
+                let id = v[i].min(v[i + 4]);
+                if last != Some(id) {
+                    last = Some(id);
+                    face = if v[i] < v[i + 4] { 6 } else { 0 };
+                }
+                let k = id.into();
+                let aux = if extra.contains(&k) {
+                    0x4000 | (((k - extra.start) / 2) as u16) << 3
+                } else {
+                    0
+                };
+                let op = T::from(0x8000 | aux | face);
+                face += 1;
+                [op, id, op, id]
+            } else {
+                [v[i], v[i + 1], v[i + 4], v[i + 5]]
+            };
+            v[j * 4..j * 4 + 4].copy_from_slice(&pair);
+        }
+        v.truncate(faces * 4);
+    }
+    let first = m.count_vertices() - 2 * m.indices().unwrap().len().div_ceil(96);
+    let mut extra = 0..0;
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x4(c)) =
+        m.attribute(Mesh::ATTRIBUTE_COLOR)
+    {
+        let h = c[first - 1];
+        if h[3] < -1. {
+            let root = (first - 1) as u32 - h[0] as u32;
+            extra = root - 2 * ((-h[3] - 1.) as u32)..root;
+        }
+    }
+    match m.indices_mut().unwrap() {
+        bevy::mesh::Indices::U16(v) => compact(v, extra),
+        bevy::mesh::Indices::U32(v) => compact(v, extra),
+    }
+}
 
 struct ResidentNode {
     land: Option<(Entity, Handle<Mesh>)>,
+    cutout: Option<(Entity, Handle<Mesh>)>,
     water: Option<(Entity, Handle<Mesh>)>,
     visible: bool,
     last_used_frame: u64,
 }
 
 impl ResidentNode {
+    fn parts(&self) -> impl Iterator<Item = &(Entity, Handle<Mesh>)> {
+        self.land.iter().chain(&self.cutout).chain(&self.water)
+    }
     fn handle_count(&self) -> usize {
-        usize::from(self.land.is_some()) + usize::from(self.water.is_some())
+        self.parts().count()
     }
-
     fn despawn(self, commands: &mut Commands, meshes: &mut Assets<Mesh>) {
-        if let Some((entity, mesh)) = self.land {
-            commands.entity(entity).despawn();
-            meshes.remove(&mesh);
-        }
-        if let Some((entity, mesh)) = self.water {
-            commands.entity(entity).despawn();
-            meshes.remove(&mesh);
+        for (entity, mesh) in self.parts() {
+            commands.entity(*entity).despawn();
+            meshes.remove(mesh);
         }
     }
-
     fn release_handles(self, meshes: &mut Assets<Mesh>) {
-        if let Some((_, mesh)) = self.land {
-            meshes.remove(&mesh);
-        }
-        if let Some((_, mesh)) = self.water {
-            meshes.remove(&mesh);
+        for (_, mesh) in self.parts() {
+            meshes.remove(mesh);
         }
     }
 }
@@ -335,7 +527,27 @@ pub struct LodNodeView {
     pub visible: bool,
 }
 
-type TileMeshes = (Option<Mesh>, Option<Mesh>);
+type TileMeshes<T = Mesh> = (Option<T>, Option<T>, Option<T>);
+type PreparedTile = TileMeshes<(Mesh, Aabb, LodMesh)>;
+
+struct TileAtlas {
+    store: cache::Store,
+    atlas: crate::textures::Atlas,
+    cutouts: Vec<bool>,
+}
+impl TileAtlas {
+    fn new(atlas: &crate::textures::Atlas) -> Self {
+        Self {
+            store: cache::Store::new(atlas),
+            atlas: atlas.clone(),
+            cutouts: atlas
+                .tiles
+                .iter()
+                .map(|tile| tile.iter().any(|p| p[3] != 255))
+                .collect(),
+        }
+    }
+}
 
 #[derive(Resource, Default)]
 pub struct LodRuntime {
@@ -347,8 +559,9 @@ pub struct LodRuntime {
     last_query: Option<(i32, i32, i32)>,
     cached_selection: Option<Selection>,
     scratch_missing: Vec<LodSectionKey>,
-    pending: HashMap<LodSectionKey, Task<TileMeshes>>,
-    atlas: Option<Arc<crate::textures::Atlas>>,
+    pending: HashMap<LodSectionKey, Task<PreparedTile>>,
+    budget: usize,
+    atlas: Option<Arc<TileAtlas>>,
     queue_forward: Vec3,
     scratch_visible: Vec<LodSectionKey>,
     scratch_visible_set: HashSet<LodSectionKey>,
@@ -369,6 +582,7 @@ impl LodRuntime {
         self.pending.clear();
         self.atlas = None;
         self.queue_forward = Vec3::ZERO;
+        self.budget = 0;
         self.scratch_visible.clear();
         self.scratch_visible_set.clear();
         self.scratch_stale.clear();
@@ -429,6 +643,7 @@ impl LodRuntime {
         self.pending.clear();
         self.atlas = None;
         self.queue_forward = Vec3::ZERO;
+        self.budget = 0;
         self.scratch_visible.clear();
         self.scratch_visible_set.clear();
         self.scratch_stale.clear();
@@ -442,6 +657,11 @@ fn cleanup_lod_runtime(mut runtime: ResMut<LodRuntime>, mut meshes: ResMut<Asset
 
 #[derive(Default)]
 struct Selection {
+    demand: Option<Demand>,
+    applied_feedback: bool,
+    gpu_refined: bool,
+    extra_limit: Option<usize>,
+    coverage: HashMap<LodSectionKey, RootCoverage>,
     roots: Vec<LodSectionKey>,
     active: HashSet<LodSectionKey>,
     split: HashSet<LodSectionKey>,
@@ -451,6 +671,62 @@ struct Selection {
     overlaps_exact: HashSet<LodSectionKey>,
     /// Horizon squared integer distance (`reach`) for nearest-first scheduling.
     reach: HashMap<LodSectionKey, i64>,
+}
+
+#[derive(Default)]
+struct RootCoverage {
+    visible: Vec<LodSectionKey>,
+    fallbacks: usize,
+    complete: bool,
+    valid: bool,
+}
+
+impl Selection {
+    // Each root has independent sibling fallback decisions. Only keys (not
+    // entities, transforms or camera visibility) survive between batches.
+    fn invalidate_root(&mut self, key: LodSectionKey) {
+        let width = 1_i32 << (SURFACE_MAX_LEVEL - key.level);
+        let root = LodSectionKey {
+            level: SURFACE_MAX_LEVEL,
+            x: key.x.div_euclid(width),
+            z: key.z.div_euclid(width),
+            y: key.y,
+        };
+        if let Some(entry) = self.coverage.get_mut(&root) {
+            entry.valid = false;
+        }
+    }
+
+    fn resolve_batch(
+        &mut self,
+        resident: &HashMap<LodSectionKey, ResidentNode>,
+        visible: &mut Vec<LodSectionKey>,
+    ) -> (bool, usize) {
+        let mut cache = std::mem::take(&mut self.coverage);
+        let mut complete = true;
+        let mut fallbacks = 0;
+        visible.clear();
+        for &root in &self.roots {
+            let entry = cache.entry(root).or_default();
+            if !entry.valid {
+                entry.visible.clear();
+                entry.fallbacks = 0;
+                entry.complete = resolve_visible(
+                    root,
+                    self,
+                    resident,
+                    &mut entry.visible,
+                    &mut entry.fallbacks,
+                );
+                entry.valid = true;
+            }
+            complete &= entry.complete;
+            fallbacks += entry.fallbacks;
+            visible.extend_from_slice(&entry.visible);
+        }
+        self.coverage = cache;
+        (complete, fallbacks)
+    }
 }
 
 fn select_horizon_node(
@@ -481,21 +757,26 @@ fn select_horizon_node(
         return;
     }
 
-    if exact_radius > 0
+    let overlaps_exact = exact_radius > 0
         && ox < camera[0] + exact_radius
         && ox + size > camera[0] - exact_radius
         && oz < camera[1] + exact_radius
-        && oz + size > camera[1] - exact_radius
-    {
+        && oz + size > camera[1] - exact_radius;
+    if overlaps_exact {
         selection.overlaps_exact.insert(key);
     }
 
     selection.active.insert(key);
     selection.reach.insert(key, reach);
 
-    let distance = (reach as f64).sqrt() as i64;
+    let threshold = (detail_blocks + 16).max(size * HORIZON_SPLIT_MULTIPLIER);
+    let baseline = reach < threshold * threshold;
     if key.level > SURFACE_MIN_LEVEL
-        && (distance < detail_blocks + 16 || distance < size * HORIZON_SPLIT_MULTIPLIER)
+        // The square's corners extend beyond the radial near band. Keep
+        // their exact boundary invariant even when turning away from it.
+        && (if overlaps_exact { baseline } else {
+            selection.demand.map_or(baseline, |d| d.refine(key, reach, baseline))
+        })
     {
         selection.split.insert(key);
         for child in key.children_2d() {
@@ -506,8 +787,29 @@ fn select_horizon_node(
     }
 }
 
+#[cfg(test)]
 fn build_selection(player: Vec2, detail_chunks: i32, exact_radius: f32) -> Selection {
-    let mut selection = Selection::default();
+    plan_view(player, detail_chunks, exact_radius, None)
+}
+
+fn plan_view(
+    player: Vec2,
+    detail_chunks: i32,
+    exact_radius: f32,
+    demand: Option<Demand>,
+) -> Selection {
+    let mut selection = Selection {
+        demand,
+        ..default()
+    };
+    // A view usually selects 4k leaves and ~1.4k ancestors. Capacity
+    // hints only: a different split policy or view can grow freely.
+    selection.active.reserve(6000);
+    selection.reach.reserve(6000);
+    selection.split.reserve(1600);
+    selection.targets.reserve(4500);
+    selection.overlaps_exact.reserve(256);
+    selection.roots.reserve(256);
     let camera = [player.x.floor() as i64, player.y.floor() as i64];
     let range = i64::from(HORIZON_DISTANCE_CHUNKS) * TILE_COLUMNS as i64;
     let detail_blocks = i64::from(detail_chunks.max(0)) * TILE_COLUMNS as i64;
@@ -659,6 +961,14 @@ fn tile_uv(atlas: &crate::textures::Atlas, block: u8, face: usize) -> [[f32; 2];
     [[u0, v0], [u0, v1], [u1, v1], [u1, v0]]
 }
 
+// Position triples include the meshlet bounds read by compute. Neither these
+// nor the atlas coordinates may be quantized. HDR tint needs floating point.
+fn pack_attributes(mesh: &mut Mesh) {
+    mesh.compress_normals().expect("terrain normals");
+    mesh.quantize_colors(bevy::mesh::AttributeQuantization::Float16)
+        .expect("terrain colors");
+}
+
 fn finish_mesh(
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
@@ -672,7 +982,7 @@ fn finish_mesh(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::default(),
     );
-    mesh.insert_indices(Indices::U32(indices));
+    mesh.insert_indices(world::terrain_indices(positions.len(), indices));
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
@@ -709,6 +1019,104 @@ impl Terrace {
     }
 }
 
+// A projected forest cell has real silhouette even on the very first coarse
+// cover. Four triangles per tuft, sharing the existing curved grid draw.
+// Sample the actual triangulated ground, including its optional central peak.
+#[derive(Clone, Copy, Default)]
+struct Forest {
+    color: [f32; 3],
+    density: f32,
+    seed: u32,
+}
+
+impl Forest {
+    fn count(self, step: f32) -> usize {
+        if self.density <= 0. {
+            return 0;
+        }
+        (self.density * step * step * 0.26).clamp(1., if step >= 64. { 9. } else { 5. }) as usize
+    }
+}
+// Store opposite corners and endpoint tints. Each placeholder face
+// references both extrema even across meshlet boundaries. Ascending IDs
+// describe a crown, descending IDs a box with an optional underside.
+fn shape_faces(faces: &mut Vec<u32>, id: u32, n: usize) {
+    let (a, b) = if n == 2 { (id, id + 1) } else { (id + 1, id) };
+    for _ in 0..n {
+        faces.extend([a, a, b, a, b, b]);
+    }
+}
+fn crowns(
+    gpu: bool,
+    forest: Forest,
+    step: f32,
+    corners: [usize; 4],
+    middle: Option<usize>,
+    pos: &mut Vec<[f32; 3]>,
+    normals: &mut Vec<[f32; 3]>,
+    tint: &mut Vec<[f32; 4]>,
+    faces: &mut Vec<u32>,
+) {
+    if forest.density <= 0. {
+        return;
+    }
+    let [a, b, c, d] = corners.map(|i| Vec3::from(pos[i]));
+    let ac = (a.y - c.y).abs() < (b.y - d.y).abs();
+    let center = middle.map_or_else(
+        || if ac { (a + c) * 0.5 } else { (b + d) * 0.5 },
+        |i| Vec3::from(pos[i]),
+    );
+    let count = forest.count(step);
+    for i in 0..count {
+        let bits = hash_u32(i as i32, 19, forest.seed);
+        let f = |n: u32| ((bits >> n) & 255) as f32 / 255.;
+        let u = (f(0) - 0.5) * 0.82;
+        let v = (f(8) - 0.5) * 0.82;
+        let (p, q, t) = if u.abs() > v.abs() {
+            if u > 0. { (d, c, v) } else { (a, b, v) }
+        } else if v > 0. {
+            (b, c, u)
+        } else {
+            (a, d, u)
+        };
+        let r = u.abs().max(v.abs());
+        let ground = center * (1. - 2. * r) + p * (r - t) + q * (r + t);
+        let radius = (0.095 * step).min(5.) * (0.74 + 0.48 * f(16));
+        let height = 4. + 5. * f(24);
+        let start = pos.len() as u32;
+        let variation = 0.68 + f(16) * 0.35;
+        if gpu {
+            let [r, g, b] = forest.color.map(|ch| ch * variation);
+            pos.extend([
+                (ground - Vec3::new(radius, 1., radius)).to_array(),
+                (ground + Vec3::new(radius, height, radius)).to_array(),
+            ]);
+            normals.extend([[0., 1., 0.]; 2]);
+            tint.extend([
+                [r * 0.34, g * 0.34, b * 0.34, 1.],
+                [r * 1.02, g * 1.02, b * 1.02, 1.],
+            ]);
+            shape_faces(faces, start, 2);
+            continue;
+        }
+        for [x, y, z] in [
+            [-1., 0., -1.],
+            [-1., 0., 1.],
+            [1., 0., 1.],
+            [1., 0., -1.],
+            [0., 1., 0.],
+        ] {
+            pos.push(
+                (ground + Vec3::new(x * radius, y * (height + 1.) - 1., z * radius)).to_array(),
+            );
+            normals.push(Vec3::new(x, 0.65 + y, z).normalize().to_array());
+            let [red, green, blue] = forest.color.map(|ch| ch * variation * (0.34 + 0.68 * y));
+            tint.push([red, green, blue, 1.]);
+        }
+        faces.extend([0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4].map(|j| start + j));
+    }
+}
+
 // Beyond the voxel rings a single sample spans 8–64 blocks. Reconstruct
 // shared vertices from four surrounding columns, including the tile halo.
 // Equal-level neighbours evaluate exactly the same taps in the same order.
@@ -719,6 +1127,10 @@ fn distant_surface(
     depths: &[u8],
     sea: f32,
     lava: bool,
+    forest: &[Forest],
+    landmarks: &[outer::Landmark],
+    gpu: bool,
+    pages: Option<pages::Pages>,
 ) -> (Option<Mesh>, Option<Mesh>) {
     const N: usize = TILE_COLUMNS + 1;
     const PITCH: usize = N + 1;
@@ -780,12 +1192,15 @@ fn distant_surface(
                 let avg = corners.iter().map(|&v| tint[v][k]).sum::<f32>() * 0.25;
                 (colors[i][k] - avg).abs() > 0.055
             });
-            if shore || residual.abs() > step * 0.095 || contrast {
+            let mut middle = None;
+            let grove = forest.get(i).copied().unwrap_or_default();
+            if shore || residual.abs() > step * 0.065 || contrast || grove.density > 0. {
+                middle = Some(pos.len());
                 let center = pos.len() as u32;
                 let height = if shore {
                     heights[i]
                 } else {
-                    mean + residual * 0.78
+                    mean + residual * 0.96
                 };
                 pos.push([
                     ox as f32 + (x as f32 - 0.5) * step,
@@ -813,11 +1228,26 @@ fn distant_surface(
             } else {
                 faces.extend(tris);
             }
+            if grove.density > 0. && corners.iter().all(|&j| pos[j][1] > sea) {
+                crowns(
+                    gpu,
+                    grove,
+                    step,
+                    corners,
+                    middle,
+                    &mut pos,
+                    &mut normals,
+                    &mut tint,
+                    &mut faces,
+                );
+            }
             if has_water && (heights[i] < sea || corners.iter().any(|&v| pos[v][1] < sea)) {
                 wet_faces.extend(tris);
             }
         }
     }
+    // GRID_TAG requires ordered triangle pairs. Each pair introduces
+    // exactly one vertex beyond the first triangle, including these skirts.
     // Close T-junctions against a coarser ring without extruding every cell.
     for edge in 0..4 {
         let start = pos.len() as u32;
@@ -845,6 +1275,19 @@ fn distant_surface(
             }
         }
     }
+    for landmark in landmarks {
+        landmark.append(gpu, &mut pos, &mut normals, &mut tint, &mut faces);
+    }
+    if let Some(p) = pages {
+        p.append(
+            key.level,
+            colors,
+            &mut pos,
+            &mut normals,
+            &mut tint,
+            &mut faces,
+        );
+    }
     (
         finish_mesh(pos, normals, tint, faces),
         finish_mesh(water, vec![[0., 1., 0.]; N * N], water_colors, wet_faces),
@@ -857,12 +1300,100 @@ fn distant_surface(
 /// - `water`: greedy-merged reflective ocean/lake surface with shallow
 ///   turquoise-aqua coastal reefs transitioning to deep sapphire ocean.
 #[cfg(test)]
-fn build_horizon_tile_meshes(
+pub(crate) fn build_horizon_tile_meshes(
     world: &World,
     atlas: &crate::textures::Atlas,
     key: LodSectionKey,
 ) -> (Option<Mesh>, Option<Mesh>) {
-    mesh_tile(&world.g, &world.surfaces.snapshot(), atlas, key)
+    let (land, _, water) = mesh_tile(&world.g, &world.surfaces.snapshot(), atlas, key, None);
+    (land, water)
+}
+
+#[derive(Default)]
+struct LandQuads {
+    pos: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    colors: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+    uvs: Vec<[f32; 2]>,
+}
+
+impl LandQuads {
+    // tile_uv starts at the upper left of an exact 16x16 atlas cell.
+    // Classify by actual alpha, including roofs and edited foliage spans.
+    // Compact opaque faces in place without changing either triangle diagonal.
+    fn take_cutouts(&mut self, mask: &[bool]) -> Self {
+        let mut foliage = Self::default();
+        debug_assert_eq!(self.uvs.len(), self.pos.len());
+        debug_assert_eq!(self.indices.len() * 2, self.pos.len() * 3);
+        let mut solid = 0;
+        for face in 0..self.pos.len() / 4 {
+            let v = face * 4;
+            let i = face * 6;
+            let [u, t] = self.uvs[v];
+            let cell = (t * 16.) as usize * 16 + (u * 16.) as usize;
+            if mask.get(cell).copied().unwrap_or(true) {
+                let base = foliage.pos.len() as u32;
+                foliage.pos.extend_from_slice(&self.pos[v..v + 4]);
+                foliage.normals.extend_from_slice(&self.normals[v..v + 4]);
+                foliage.colors.extend_from_slice(&self.colors[v..v + 4]);
+                foliage.uvs.extend_from_slice(&self.uvs[v..v + 4]);
+                foliage
+                    .indices
+                    .extend(self.indices[i..i + 6].iter().map(|&n| n - v as u32 + base));
+            } else {
+                if solid != face {
+                    let base = solid * 4;
+                    self.pos.copy_within(v..v + 4, base);
+                    self.normals.copy_within(v..v + 4, base);
+                    self.colors.copy_within(v..v + 4, base);
+                    self.uvs.copy_within(v..v + 4, base);
+                    for k in 0..6 {
+                        self.indices[solid * 6 + k] = self.indices[i + k] - (v - base) as u32;
+                    }
+                }
+                solid += 1;
+            }
+        }
+        self.pos.truncate(solid * 4);
+        self.normals.truncate(solid * 4);
+        self.colors.truncate(solid * 4);
+        self.uvs.truncate(solid * 4);
+        self.indices.truncate(solid * 6);
+        foliage
+    }
+
+    fn finish(self) -> Option<Mesh> {
+        let mut mesh = finish_mesh(self.pos, self.normals, self.colors, self.indices)?;
+        if !self.uvs.is_empty() {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
+        }
+        Some(mesh)
+    }
+}
+
+// Cache spatially clustered indices and appended bounds as well as
+// positions. Flat bounds are unchanged by appending their own extrema.
+fn indexed_tile(
+    g: &world::WorldGen,
+    s: &world::lod_cache::SurfaceSnapshot,
+    atlas: &TileAtlas,
+    k: LodSectionKey,
+) -> TileMeshes {
+    let mut parts = mesh_tile(g, s, &atlas.atlas, k, Some(&atlas.cutouts));
+    for (i, m) in [&mut parts.0, &mut parts.1, &mut parts.2]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(mesh) = m {
+            if k.level <= VOXEL_LEVEL {
+                crate::mesh_shader::meshlet::prepare(mesh, i != 2);
+            } else {
+                prepare_grid(mesh);
+            }
+        }
+    }
+    parts
 }
 
 fn mesh_tile(
@@ -870,6 +1401,7 @@ fn mesh_tile(
     surfaces: &world::lod_cache::SurfaceSnapshot,
     atlas: &crate::textures::Atlas,
     key: LodSectionKey,
+    cutouts: Option<&[bool]>,
 ) -> TileMeshes {
     let cols = TILE_COLUMNS;
     let grid = cols + 2; // 18x18: 16x16 interior + 1-column neighbor halo
@@ -886,11 +1418,16 @@ fn mesh_tile(
     let mut land_h = vec![0.0f32; grid * grid];
     let mut land_col = vec![[1.0f32; 4]; grid * grid];
     let mut groves = Vec::new();
+    let mut forest = if key.level > VOXEL_LEVEL {
+        vec![Forest::default(); grid * grid]
+    } else {
+        Vec::new()
+    };
     let mut is_water = vec![false; grid * grid];
     let mut water_depth = vec![0u8; grid * grid];
 
     // Cache each tile's linear averages once, not once per column.
-    let mut palette = HashMap::new();
+    let mut palette = std::collections::HashMap::new();
     let mut albedo = |block, face| {
         let id = catalog::face_material(block, face);
         *palette
@@ -924,7 +1461,7 @@ fn mesh_tile(
                     && (0..cols as i32).contains(&cx)
                     && (0..cols as i32).contains(&cz)
                 {
-                    spans.push((cx, cz, sample));
+                    spans.extend(sample.layers().map(|r| (cx, cz, r)));
                 }
                 if sample.block == ids::WATER && sample.h as f32 == sea_y {
                     // Preserve the optical depth of the underlying sea bed.
@@ -1015,8 +1552,13 @@ fn mesh_tile(
                     for k in 0..3 {
                         foliage[k] *= leaf[k];
                     }
-                    // Outside the voxel rings only the integrated colour
-                    // is resolved. Keep the silhouette of the original ridge.
+                    if !voxel {
+                        forest[idx] = Forest {
+                            color: foliage,
+                            density,
+                            seed: hash_u32(view_x, view_z, g.seed),
+                        };
+                    }
                     let ground = lerp_rgb(rgb, foliage, if !voxel { 0.62 } else { 0.24 });
                     land_col[idx] = [ground[0] * 0.64, ground[1] * 0.68, ground[2] * 0.67, grain];
                     if voxel && (1..=cols).contains(&gx) && (1..=cols).contains(&gz) {
@@ -1044,14 +1586,31 @@ fn mesh_tile(
         }
     }
     if !voxel {
-        return distant_surface(
+        let mut pages = cutouts.is_some().then(pages::Pages::default);
+        let landmarks = outer::apply(
+            key,
+            surfaces,
+            g.sea(),
+            &mut land_h,
+            &mut land_col,
+            &mut water_depth,
+            &mut forest,
+            pages.as_mut(),
+            albedo,
+        );
+        let (land, water) = distant_surface(
             key,
             &land_h,
             &land_col,
             &water_depth,
-            sea_y + 0.99,
+            sea_y + world::WATER_HEIGHT - 0.01,
             biome.lava,
+            &forest,
+            &landmarks,
+            cutouts.is_some(),
+            pages,
         );
+        return (land, None, water);
     }
     for &(gx, gz, ..) in &trees {
         for z in gz.saturating_sub(1)..=(gz + 1).min(grid - 1) {
@@ -1635,9 +2194,11 @@ fn mesh_tile(
                 (wz + dz * stride) as i32,
                 key.level,
             );
-            if neighbor
-                .is_some_and(|s| s.h >= span.top || (s.bottom <= span.bottom && s.top >= span.top))
-            {
+            if neighbor.is_some_and(|s| {
+                s.h >= span.top
+                    || s.layers()
+                        .any(|r| r.bottom <= span.bottom && r.top >= span.top)
+            }) {
                 continue;
             }
             face(
@@ -1651,10 +2212,19 @@ fn mesh_tile(
             );
         }
     }
-    let mut land = finish_mesh(l_pos, l_nrm, l_col, l_idx);
-    if textured && let Some(mesh) = &mut land {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-    }
+    let mut terrain = LandQuads {
+        pos: l_pos,
+        normals: l_nrm,
+        colors: l_col,
+        indices: l_idx,
+        uvs,
+    };
+    let cutout = if textured && let Some(mask) = cutouts {
+        terrain.take_cutouts(mask).finish()
+    } else {
+        None
+    };
+    let land = terrain.finish();
 
     // ---- Bucket 2: Greedy-Merged Reflective Ocean/Lake Water Mesh ----
     let mut w_pos = Vec::new();
@@ -1663,7 +2233,7 @@ fn mesh_tile(
     let mut w_idx = Vec::new();
     // Sea is the last filled voxel, not its top. Recess the distant
     // surface slightly to avoid coplanar fragments under exact water.
-    let wy = sea_y + 1.0 - 0.01;
+    let wy = sea_y + world::WATER_HEIGHT - 0.01;
 
     for cz in 0..cols {
         let gz = cz + 1;
@@ -1721,7 +2291,7 @@ fn mesh_tile(
         }
     }
 
-    (land, finish_mesh(w_pos, w_nrm, w_col, w_idx))
+    (land, cutout, finish_mesh(w_pos, w_nrm, w_col, w_idx))
 }
 
 fn set_node_visible(commands: &mut Commands, node: &mut ResidentNode, visible: bool) {
@@ -1734,11 +2304,8 @@ fn set_node_visible(commands: &mut Commands, node: &mut ResidentNode, visible: b
     } else {
         Visibility::Hidden
     };
-    if let Some((entity, _)) = node.land {
-        commands.entity(entity).insert(vis);
-    }
-    if let Some((entity, _)) = node.water {
-        commands.entity(entity).insert(vis);
+    for (entity, _) in node.parts() {
+        commands.entity(*entity).insert(vis);
     }
 }
 
@@ -1801,23 +2368,83 @@ fn order_tiles(
     });
 }
 
+/// Extract only the immutable generator and surface index, plus the edit
+/// journal. Release World before dispatch, visibility and entity updates.
+#[derive(Resource, Default)]
+pub(crate) struct TerrainFrame {
+    pub generator: Option<Arc<world::WorldGen>>,
+    session: Option<Arc<crate::save::cache::Session>>,
+    pub radius: i32,
+    surfaces: Option<world::lod_cache::SurfaceSnapshot>,
+    changed: Vec<(i32, i32)>,
+    outer: HashSet<(i32, i32)>,
+    overflow: bool,
+}
+
+fn extract_terrain(
+    mut world: ResMut<World>,
+    mut frame: ResMut<TerrainFrame>,
+    runtime: Option<Res<LodRuntime>>,
+    logging: Option<Res<LodLogging>>,
+) {
+    if let Some(runtime) = runtime {
+        if runtime.coverage_ready && runtime.frame.is_multiple_of(16) {
+            let center = (world.last_pcx, world.last_pcz);
+            if center.0 != i32::MAX && center.1 != i32::MAX {
+                frame.outer.extend(
+                    world
+                        .bypass_change_detection()
+                        .surfaces
+                        .outer_changes(center),
+                );
+            }
+        }
+        world
+            .bypass_change_detection()
+            .stream_history(runtime.coverage_ready, logging.is_some_and(|l| l.0));
+    }
+    let frame = &mut *frame;
+    frame.generator = Some(world.g.clone());
+    frame.session = world.surfaces.history.session.clone();
+    frame.radius = world.covered_radius;
+    frame.surfaces = Some(world.surfaces.snapshot());
+    let (overflow, edits) = world.bypass_change_detection().surfaces.changes();
+    frame.overflow |= overflow;
+    if !frame.overflow && frame.changed.len() + edits.size_hint().0 <= 4096 {
+        frame.changed.extend(edits);
+    } else {
+        frame.overflow = true;
+        frame.changed.clear();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn hierarchical_lod_system(
     mut commands: Commands,
     settings: Res<Settings>,
     mode: Res<FlightMode>,
-    player: Query<&Player>,
+    player: Query<&PlayerView>,
     ship: Res<crate::space::ShipState>,
-    mut world: ResMut<World>,
+    mut frame: ResMut<TerrainFrame>,
     epoch: Res<crate::visual::WorldEpoch>,
     atlas: Res<crate::textures::AtlasRes>,
     materials: Res<TerrainMaterials>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut runtime: ResMut<LodRuntime>,
-    logging: Res<LodLogging>,
+    (logging, full_ring, mut requests, detail_budget): (
+        Res<LodLogging>,
+        Res<FullRing>,
+        ResMut<Requests>,
+        Option<Res<crate::mesh_shader::DetailBudget>>,
+    ),
+    timing: (Res<Time<Real>>, Res<State<crate::GameState>>),
     visual_frame: Option<Res<crate::visual::VisualFrame>>,
     mut guards: Option<ResMut<crate::horizon_bridge::HorizonRuntimeGuards>>,
 ) {
+    // Do not hold the COW index over the next frame's voxel edits.
+    let Some(snapshot) = frame.surfaces.take() else {
+        return;
+    };
     runtime.frame = runtime.frame.wrapping_add(1);
     let globe_only = crate::space::globe_only(*mode, ship.pos.y);
     if settings.lod_mode != LodMode::Hierarchical
@@ -1827,6 +2454,7 @@ pub fn hierarchical_lod_system(
         for node in runtime.nodes.values_mut() {
             set_node_visible(&mut commands, node, false);
         }
+        requests.0 = None;
         runtime.pending.clear();
         runtime.last_query = None;
         runtime.coverage_ready = false;
@@ -1847,42 +2475,69 @@ pub fn hierarchical_lod_system(
     }
 
     let mut refresh = false;
+    let mut repairs = Vec::new();
     // Rebuild edited columns and their one-cell halo under the regular
     // streaming budget. Keep the previous mesh visible until replacement.
     {
         let runtime = &mut *runtime;
-        let (overflow, changed) = world.bypass_change_detection().surfaces.changes();
+        let overflow = std::mem::take(&mut frame.overflow);
+        let frame = &mut *frame;
+        let changed = frame.changed.drain(..);
         if overflow {
             runtime.pending.clear();
             refresh = true;
             runtime.dirty.extend(runtime.nodes.keys().copied());
         }
-        for (cx, cz) in changed {
-            for level in 0..=VOXEL_LEVEL {
+        let inner = changed.map(|(x, z)| (x, z, 0..=VOXEL_LEVEL, 0, 0));
+        // A page spans 16 chunks. Include adjacent tiles sharing its halo.
+        let outer = frame
+            .outer
+            .drain()
+            .map(|(x, z)| (x, z, VOXEL_LEVEL + 1..=SURFACE_MAX_LEVEL, 8, 7));
+        for (cx, cz, levels, lo, hi) in inner.chain(outer) {
+            for level in levels {
                 let width = 1_i32 << level;
-                for x in (cx - 1).div_euclid(width)..=(cx + 1).div_euclid(width) {
-                    for z in (cz - 1).div_euclid(width)..=(cz + 1).div_euclid(width) {
+                let pad = (width / 16).max(1);
+                for x in (cx - lo - pad).div_euclid(width)..=(cx + hi + pad).div_euclid(width) {
+                    for z in (cz - lo - pad).div_euclid(width)..=(cz + hi + pad).div_euclid(width) {
                         let key = LodSectionKey { x, z, y: 0, level };
                         // Discard stale jobs even when the first mesh has not arrived.
-                        refresh |= runtime.pending.remove(&key).is_some();
-                        if runtime.nodes.contains_key(&key) {
-                            refresh |= runtime.dirty.insert(key);
+                        let cancelled = runtime.pending.remove(&key).is_some();
+                        let dirty = runtime.nodes.contains_key(&key) && runtime.dirty.insert(key);
+                        if cancelled || dirty {
+                            repairs.push(key);
                         }
                     }
                 }
             }
         }
     }
-    let detail_chunks = world.covered_radius.max(0);
+    let detail_chunks = frame.radius.max(0);
     let exact_radius = (detail_chunks as f32 * crate::data::CHUNK as f32 - 8.0).max(0.0);
     let query_key = (
         (player_xz.x / 16.0).floor() as i32,
         (player_xz.y / 16.0).floor() as i32,
         detail_chunks,
     );
-    let changed = runtime.last_query != Some(query_key) || runtime.cached_selection.is_none();
+    let demand = visual_frame
+        .as_deref()
+        .filter(|v| !full_ring.0 && v.world_epoch == epoch.0)
+        .and_then(Demand::new);
+    let limit = detail_budget.as_ref().map_or(8, |b| b.limit);
+    let changed = runtime.last_query != Some(query_key)
+        || (runtime.coverage_ready
+            && runtime.frame.is_multiple_of(60)
+            && runtime
+                .cached_selection
+                .as_ref()
+                .is_some_and(|s| s.extra_limit != Some(limit)))
+        || runtime
+            .cached_selection
+            .as_ref()
+            .is_none_or(|s| Demand::changed(s.demand, demand));
     if !changed
         && !refresh
+        && repairs.is_empty()
         && runtime.coverage_ready
         && runtime.stats.queued_sections == 0
         && !runtime.frame.is_multiple_of(30)
@@ -1893,10 +2548,12 @@ pub fn hierarchical_lod_system(
     }
     let build_start = Instant::now();
     if changed {
-        runtime.cached_selection = Some(build_selection(player_xz, detail_chunks, exact_radius));
+        runtime.cached_selection = Some(plan_view(player_xz, detail_chunks, exact_radius, demand));
+        runtime.cached_selection.as_mut().unwrap().extra_limit = Some(limit);
+        requests.0 = runtime.cached_selection.as_ref().and_then(Tree::new);
         runtime.last_query = Some(query_key);
     }
-    let Some(selection) = runtime.cached_selection.take() else {
+    let Some(mut selection) = runtime.cached_selection.take() else {
         return;
     };
     let mut missing = std::mem::take(&mut runtime.scratch_missing);
@@ -1919,17 +2576,58 @@ pub fn hierarchical_lod_system(
         });
         order_tiles(&mut missing, &selection, frustum);
         runtime.queue_forward = forward;
+    } else {
+        // These keys either had a resident clean mesh or were in flight,
+        // so none is already waiting in the queue. Repair only the affected
+        // tiles instead of re-sorting the whole horizon on each chunk install.
+        missing.extend(repairs.into_iter().filter(|k| usable(&selection, k)));
+    }
+    // Once the coarse cover is ready, refresh depth-based demand. The
+    // first prepass may contain only the sky and the landing platform.
+    if runtime.coverage_ready
+        && !changed
+        && !missing.is_empty()
+        && runtime.frame.is_multiple_of(120)
+        && selection.applied_feedback
+    {
+        requests.0 = Tree::new(&selection);
+        selection.applied_feedback = false;
+    }
+    if !selection.applied_feedback
+        && let Some(tree) = requests.0.as_ref()
+    {
+        selection.applied_feedback = tree.apply(&selection, &mut missing, logging.0);
+    }
+    if runtime.coverage_ready
+        && selection.applied_feedback
+        && !selection.gpu_refined
+        && let Some(tree) = requests.0.as_ref()
+    {
+        let mut extra = Vec::new();
+        let promoted = tree.refine(&mut selection, &snapshot, player_xz, |key| {
+            if !runtime.pending.contains_key(&key)
+                && (!runtime.nodes.contains_key(&key) || runtime.dirty.contains(&key))
+            {
+                extra.push(key);
+            }
+        });
+        // pop() serves the original workload first.
+        missing.splice(0..0, extra.into_iter().rev());
+        selection.gpu_refined = true;
+        if logging.0 {
+            println!("HORIZON-REFINE parents={promoted} budget={limit}");
+        }
     }
     let mut generated = 0;
     let current_frame = runtime.frame;
-    // Taper the startup burst as the first rings become resident. A hard
-    // 160 -> 64 cut immediately after coverage stalls the first refinement.
-    let budget = match runtime.nodes.len() {
-        0..480 => BURST_BUILD_BUDGET,
-        480..960 => 128,
-        960..1536 => 96,
-        _ => BUILD_BUDGET_PER_FRAME,
-    };
+    let warming = *timing.1.get() == crate::GameState::Loading;
+    let budget = tile_budget(
+        runtime.budget,
+        timing.0.delta_secs() * 1000.,
+        runtime.stats.build_ms,
+        warming,
+    );
+    runtime.budget = budget;
     let mut ready = Vec::new();
     runtime.pending.retain(|&key, job| {
         if ready.len() < budget
@@ -1940,22 +2638,66 @@ pub fn hierarchical_lod_system(
         }
         true
     });
+    let issue_limit = if runtime.coverage_ready
+        && selection.applied_feedback
+        && let Some(&next) = missing.last()
+        && !runtime.dirty.contains(&next)
+        && requests
+            .0
+            .as_ref()
+            .is_some_and(|t| t.background(next, &selection))
+    {
+        (budget / 4).max(2)
+    } else {
+        budget
+    };
     // Bounded back-pressure. Keep snapshots alive only for submitted work.
-    if !missing.is_empty() && runtime.pending.len() < budget {
+    if !missing.is_empty()
+        && runtime.pending.len() < issue_limit
+        && !(warming && runtime.coverage_ready)
+    {
         let pool = AsyncComputeTaskPool::get();
         let shared = runtime
             .atlas
-            .get_or_insert_with(|| Arc::new(atlas.atlas.clone()))
+            .get_or_insert_with(|| {
+                let mut tiles = TileAtlas::new(&atlas.atlas);
+                tiles.store.session = frame.session.clone();
+                Arc::new(tiles)
+            })
             .clone();
-        while runtime.pending.len() < budget
+        while runtime.pending.len() < issue_limit
             && let Some(key) = missing.pop()
         {
-            let g = world.g.clone();
-            let surfaces = world.surfaces.snapshot();
+            let g = frame
+                .generator
+                .as_ref()
+                .expect("extracted generator")
+                .clone();
+            let surfaces = snapshot.clone();
             let tiles = shared.clone();
             runtime.pending.insert(
                 key,
-                pool.spawn(async move { mesh_tile(&g, &surfaces, &tiles, key) }),
+                pool.spawn(async move {
+                    let (land, cutout, water) = tiles.store.get(&g, &surfaces, key, || {
+                        indexed_tile(&g, &surfaces, &tiles, key)
+                    });
+                    let prepare = |mut mesh: Mesh| {
+                        let flat = mesh.get_aabb().expect("nonempty LOD mesh");
+                        // Immutable tiles retain their handle and explicit bounds only.
+                        mesh.asset_usage = RenderAssetUsages::RENDER_WORLD;
+                        let triangles = mesh.indices().unwrap().len() / 3;
+                        if key.level > VOXEL_LEVEL {
+                            resident_quads(&mut mesh)
+                        }
+                        pack_attributes(&mut mesh);
+                        (
+                            mesh,
+                            key.curved_mesh_bounds(flat),
+                            LodMesh { flat, triangles },
+                        )
+                    };
+                    (land.map(prepare), cutout.map(prepare), water.map(prepare))
+                }),
             );
         }
     }
@@ -1968,31 +2710,38 @@ pub fn hierarchical_lod_system(
         runtime.scratch_missing = missing;
         return;
     }
-    for (key, (land_mesh, water_mesh)) in ready {
-        let land = land_mesh.map(|m| {
-            let handle = meshes.add(m);
-            let detailed = key.level <= ATLAS_LEVEL;
-            let mat = if detailed {
-                &materials.lod_detail
-            } else {
-                &materials.lod
+    for (key, (land_mesh, cutout_mesh, water_mesh)) in ready {
+        let mut spawn_land =
+            |(m, bounds, lod): (Mesh, Aabb, LodMesh),
+             mat: &Handle<crate::materials::CurvedTerrainMaterial>| {
+                let tag = terrain_tag(key.level, &m);
+                let handle = meshes.add(m);
+                let mut entity = commands.spawn((
+                    Mesh3d(handle.clone()),
+                    MeshMaterial3d(mat.clone()),
+                    Transform::IDENTITY,
+                    Visibility::Hidden,
+                    lod,
+                    crate::InGame,
+                ));
+                entity.insert((bounds, NoAutoAabb));
+                entity.insert(tag);
+                // Only the adjacent textured rings participate in shadow cascades.
+                if key.level > 1 {
+                    entity.insert(NotShadowCaster);
+                }
+                let entity = entity.id();
+                (entity, handle)
             };
-            let mut entity = commands.spawn((
-                Mesh3d(handle.clone()),
-                MeshMaterial3d(mat.clone()),
-                Transform::IDENTITY,
-                Visibility::Hidden,
-                LodMesh,
-                crate::InGame,
-            ));
-            // Only the adjacent textured rings participate in shadow cascades.
-            if key.level > 1 {
-                entity.insert((NotShadowCaster, key.curved_bounds(), NoAutoAabb));
-            }
-            let entity = entity.id();
-            (entity, handle)
-        });
-        let water = water_mesh.map(|m| {
+        let mat = if key.level <= ATLAS_LEVEL {
+            &materials.lod_detail
+        } else {
+            &materials.lod
+        };
+        let land = land_mesh.map(|m| spawn_land(m, mat));
+        let cutout = cutout_mesh.map(|m| spawn_land(m, &materials.lod_cutout));
+        let water = water_mesh.map(|(m, bounds, lod)| {
+            let tag = terrain_tag(key.level, &m);
             let handle = meshes.add(m);
             let entity = commands
                 .spawn((
@@ -2001,12 +2750,13 @@ pub fn hierarchical_lod_system(
                     Transform::IDENTITY,
                     Visibility::Hidden,
                     NotShadowCaster,
-                    key.curved_bounds(),
+                    bounds,
                     NoAutoAabb,
-                    LodMesh,
+                    lod,
                     crate::InGame,
                 ))
                 .id();
+            commands.entity(entity).insert(tag);
             (entity, handle)
         });
         if runtime.dirty.remove(&key)
@@ -2014,10 +2764,12 @@ pub fn hierarchical_lod_system(
         {
             old.despawn(&mut commands, &mut meshes);
         }
+        selection.invalidate_root(key);
         runtime.nodes.insert(
             key,
             ResidentNode {
                 land,
+                cutout,
                 water,
                 visible: false,
                 last_used_frame: current_frame,
@@ -2027,18 +2779,7 @@ pub fn hierarchical_lod_system(
     }
 
     let mut visible = std::mem::take(&mut runtime.scratch_visible);
-    visible.clear();
-    let mut fallbacks = 0;
-    let mut complete = true;
-    for root in &selection.roots {
-        complete &= resolve_visible(
-            *root,
-            &selection,
-            &runtime.nodes,
-            &mut visible,
-            &mut fallbacks,
-        );
-    }
+    let (complete, fallbacks) = selection.resolve_batch(&runtime.nodes, &mut visible);
     let mut visible_set = std::mem::take(&mut runtime.scratch_visible_set);
     visible_set.clear();
     visible_set.extend(visible.iter().copied());
@@ -2076,6 +2817,8 @@ pub fn hierarchical_lod_system(
             .take(limit),
     );
     for key in stale.drain(..) {
+        // Only inactive tiles can age out. Recenter replaces the entire selection.
+        debug_assert!(!selection.active.contains(&key));
         runtime.dirty.remove(&key);
         if let Some(node) = runtime.nodes.remove(&key) {
             node.despawn(&mut commands, &mut meshes);
@@ -2098,6 +2841,14 @@ pub fn hierarchical_lod_system(
     runtime.scratch_visible_set = visible_set;
     runtime.scratch_stale = stale;
     if logging.0 && (runtime.frame <= 20 || runtime.frame.is_multiple_of(60)) {
+        if let Some(a) = &runtime.atlas {
+            use std::sync::atomic::Ordering::Relaxed;
+            println!(
+                "HORIZON-CACHE hits={} misses={}",
+                a.store.hits.load(Relaxed),
+                a.store.misses.load(Relaxed)
+            );
+        }
         let stats = runtime.stats;
         println!(
             "HORIZON-LOD target={} resident={} visible={} queued={} generated={} build_ms={:.2} fallback={} ready={}",
@@ -2118,14 +2869,31 @@ pub struct LodPlugin;
 
 impl Plugin for LodPlugin {
     fn build(&self, app: &mut App) {
+        app.add_systems(
+            PostUpdate,
+            ridge::filter
+                .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
+                .run_if(in_state(crate::GameState::Playing))
+                .run_if(|mode: Option<Res<FlightMode>>| {
+                    matches!(mode.as_deref(), Some(FlightMode::Planet))
+                }),
+        );
         app.init_resource::<LodRuntime>()
+            .init_resource::<TerrainFrame>()
+            .add_systems(
+                OnExit(crate::GameState::Playing),
+                |mut frame: ResMut<TerrainFrame>| *frame = default(),
+            )
             .init_resource::<LodLogging>()
+            .init_resource::<FullRing>()
+            .init_resource::<Requests>()
             .add_systems(
                 Update,
-                hierarchical_lod_system
+                (extract_terrain, hierarchical_lod_system)
+                    .chain()
                     .in_set(crate::schedule::GameSet::FarLod)
                     .before(crate::schedule::GameSet::FarMesh)
-                    .run_if(in_state(crate::schedule::GameState::Playing)),
+                    .run_if(crate::app::scene_active),
             )
             .add_systems(
                 OnExit(crate::schedule::GameState::Playing),
@@ -2137,6 +2905,125 @@ impl Plugin for LodPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracted_surfaces_hold_edits_until_consumed() {
+        let mut app = App::new();
+        app.insert_resource(World::new(11, "lush", 3))
+            .init_resource::<TerrainFrame>()
+            .add_systems(Update, extract_terrain);
+        for x in [-1, 17] {
+            app.world_mut()
+                .resource_mut::<World>()
+                .set(x, 511, -1, ids::LAMP);
+            app.update();
+        }
+        let frame = app.world().resource::<TerrainFrame>();
+        assert!(frame.changed.contains(&(-1, -1)));
+        assert!(frame.changed.contains(&(1, -1)));
+        for x in [-1, 17] {
+            let sample = frame.surfaces.as_ref().unwrap().get(x, -1, 0).unwrap();
+            assert_eq!((sample.upper, sample.top), (ids::LAMP, 511));
+            assert!(sample.h < sample.top);
+        }
+        assert!(!frame.overflow);
+    }
+
+    #[test]
+    fn streaming_recovers_after_slow_frames_without_starving() {
+        let mut n = tile_budget(0, 45., 8., true);
+        assert_eq!(n, 48);
+        for _ in 0..16 {
+            n = tile_budget(n, 40., 5., false);
+        }
+        assert_eq!(n, 8);
+        for _ in 0..20 {
+            n = tile_budget(n, 11., 1., false);
+        }
+        assert_eq!(n, BUILD_BUDGET_PER_FRAME);
+        assert!(tile_budget(n, 11., 5., false) < n);
+    }
+
+    #[test]
+    fn split_keeps_every_textured_triangle_and_only_masks_cutouts() {
+        use bevy::mesh::VertexAttributeValues;
+        // Compare the full indexed stream, not just triangle counts. This
+        // catches accidental changes to UVs, colours, winding and diagonals.
+        fn streams(mesh: &Mesh, mask: &[bool]) -> [Vec<[u32; 12]>; 2] {
+            let Some(VertexAttributeValues::Float32x3(p)) =
+                mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!()
+            };
+            let Some(VertexAttributeValues::Float32x3(n)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+            else {
+                panic!()
+            };
+            let Some(VertexAttributeValues::Float32x2(u)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+            else {
+                panic!()
+            };
+            let Some(VertexAttributeValues::Float32x4(c)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+            else {
+                panic!()
+            };
+            let indices: Vec<_> = mesh.indices().unwrap().iter().map(|i| i as u32).collect();
+            crate::mesh_shader::check_quad_stream(p.len(), &indices);
+            let mut out = [vec![], vec![]];
+            for q in indices.chunks_exact(6) {
+                let start = q[0] as usize;
+                let mid = (Vec2::from(u[start]) + Vec2::from(u[start + 2])) * 8.;
+                let k = usize::from(mask[mid.y as usize * 16 + mid.x as usize]);
+                for &idx in q {
+                    let i = idx as usize;
+                    let mut record = [0.; 12];
+                    record[..3].copy_from_slice(&p[i]);
+                    record[3..6].copy_from_slice(&n[i]);
+                    record[6..8].copy_from_slice(&u[i]);
+                    record[8..].copy_from_slice(&c[i]);
+                    out[k].push(record.map(f32::to_bits));
+                }
+            }
+            out
+        }
+        let world = World::new(11, "lush", 10);
+        for atlas in [
+            crate::textures::Atlas::build(),
+            crate::textures::Atlas::build_classic(),
+        ] {
+            let tiles = TileAtlas::new(&atlas);
+            let mut counts = [0; 2];
+            for level in 0..=ATLAS_LEVEL {
+                for x in -2..=2 {
+                    let key = LodSectionKey {
+                        x,
+                        z: 1,
+                        y: 0,
+                        level,
+                    };
+                    let (combined, _) = build_horizon_tile_meshes(&world, &atlas, key);
+                    let (rock, plants, _) = mesh_tile(
+                        &world.g,
+                        &world.surfaces.snapshot(),
+                        &atlas,
+                        key,
+                        Some(&tiles.cutouts),
+                    );
+                    let expected = combined
+                        .map(|m| streams(&m, &tiles.cutouts))
+                        .unwrap_or_default();
+                    for (i, m) in [rock, plants].into_iter().enumerate() {
+                        let actual = m.map(|m| streams(&m, &tiles.cutouts)).unwrap_or_default();
+                        assert!(actual[1 - i].is_empty());
+                        assert_eq!(expected[i], actual[i]);
+                        counts[i] += actual[i].len() / 3;
+                    }
+                }
+            }
+            println!("solid/masked triangles {counts:?}");
+            assert!(counts.iter().all(|&n| n > 0));
+        }
+    }
 
     #[test]
     fn overlook_culls_offscreen_coarse_tiles() {
@@ -2160,6 +3047,63 @@ mod tests {
         }
         println!("Overlook coarse tiles within frustum {visible}/{total}");
         assert!(visible > 0 && visible * 2 < total);
+    }
+
+    // One terrain-only main-view pass. Includes occluded geometry inside
+    // the frustum, excludes exact chunks, shadows, fallback parents and UI.
+    #[test]
+    #[ignore = "generates a full horizon for an offline workload comparison"]
+    fn benchmark_lod_view_workload() {
+        let world = World::new(11, "lush", 10);
+        let atlas = crate::textures::Atlas::build();
+        let eye = Vec3::new(103.5, 104., 89.5);
+        let proj =
+            bevy::math::proj::perspective_infinite_reverse(75f32.to_radians(), 16. / 9., 0.1);
+        let views = [-2.35, -2.35 + std::f32::consts::PI].map(|yaw| {
+            let rotation = Quat::from_euler(EulerRot::YXZ, yaw, -0.50, 0.);
+            let view = Mat4::from_rotation_translation(rotation, eye).inverse();
+            starforge_cull::ViewFrustum::from_view_proj_cols((proj * view).to_cols_array_2d())
+        });
+        let mut before = [[0usize; 3]; 2];
+        let mut after = before;
+        for key in build_selection(eye.xz(), 10, 152.).targets {
+            let (land, water) = build_horizon_tile_meshes(&world, &atlas, key);
+            for (mesh, is_land) in [(land, true), (water, false)] {
+                let Some(mesh) = mesh else { continue };
+                let flat = mesh.get_aabb().unwrap();
+                let old = if is_land && key.level <= 1 {
+                    flat
+                } else {
+                    key.curved_bounds()
+                };
+                let new = key.curved_mesh_bounds(flat);
+                let n = mesh.indices().unwrap().len();
+                for (i, f) in views.iter().enumerate() {
+                    for (b, stats, transforms) in [
+                        (old, &mut before[i], n),
+                        (
+                            new,
+                            &mut after[i],
+                            if key.level <= VOXEL_LEVEL {
+                                mesh.count_vertices()
+                            } else {
+                                n / 3 * 2
+                            },
+                        ),
+                    ] {
+                        if f.intersects_aabb(b.min().to_array(), b.max().to_array()) {
+                            stats[0] += 1;
+                            stats[1] += n / 3;
+                            stats[2] += transforms;
+                        }
+                    }
+                }
+            }
+        }
+        println!("[meshes, triangles, vertex transforms] {before:?} -> {after:?}");
+        for i in 0..2 {
+            assert!(after[i][2] > 0 && after[i][2] < before[i][2]);
+        }
     }
 
     #[test]
@@ -2190,6 +3134,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn terrain_quad_layout_and_bounds_cover_generated_tiles() {
+        use crate::planet_scale::{PlanetVisualFrame, curved_surface_position};
+        let atlas = crate::textures::Atlas::build();
+        let mut total = 0;
+        for biome in ["lush", "ocean"] {
+            let world = World::new(11, biome, 10);
+            for level in 0..=SURFACE_MAX_LEVEL {
+                let key = LodSectionKey {
+                    level,
+                    x: -2,
+                    z: 1,
+                    y: 0,
+                };
+                let (land, water) = build_horizon_tile_meshes(&world, &atlas, key);
+                for mesh in [land, water].into_iter().flatten() {
+                    if level <= VOXEL_LEVEL {
+                        let indices: Vec<u32> =
+                            mesh.indices().unwrap().iter().map(|i| i as u32).collect();
+                        crate::mesh_shader::check_quad_stream(mesh.count_vertices(), &indices);
+                        total += mesh.count_vertices();
+                        let mut packed = mesh.clone();
+                        crate::mesh_shader::meshlet::prepare(&mut packed, true);
+                        crate::mesh_shader::meshlet::check_bounds(&packed);
+                    }
+                    let bounds = key.curved_mesh_bounds(mesh.get_aabb().unwrap());
+                    let Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) =
+                        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+                    else {
+                        panic!("expected tile positions")
+                    };
+                    for curvature in [0.055, 1.] {
+                        let frame = PlanetVisualFrame {
+                            curvature,
+                            ..default()
+                        };
+                        for &v in pos {
+                            let bent = curved_surface_position(Vec3::from_array(v), frame);
+                            assert!(
+                                (bent - Vec3::from(bounds.center))
+                                    .abs()
+                                    .cmple(bounds.half_extents.into())
+                                    .all(),
+                                "{key:?} {bent:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(total > 0);
+        println!("LOD 0–4 transforms {} -> {total}", total / 4 * 6);
     }
 
     #[test]
@@ -2278,7 +3276,10 @@ mod tests {
             let (left, right) = (build(-1), build(0));
             let n = TILE_COLUMNS + 1;
             let base = n * n + 4 * n;
-            assert!((base..=base + TILE_COLUMNS * TILE_COLUMNS).contains(&left.count_vertices()));
+            // One optional center and up to nine 5-vertex crowns per cell.
+            assert!(
+                (base..=base + 46 * TILE_COLUMNS * TILE_COLUMNS).contains(&left.count_vertices())
+            );
             for attribute in [
                 Mesh::ATTRIBUTE_POSITION,
                 Mesh::ATTRIBUTE_NORMAL,
@@ -2320,7 +3321,18 @@ mod tests {
             heights[i] = height;
             colors[i] = color;
             depths[i] = depth;
-            distant_surface(key, &heights, &colors, &depths, 33., false)
+            distant_surface(
+                key,
+                &heights,
+                &colors,
+                &depths,
+                33.,
+                false,
+                &[],
+                &[],
+                false,
+                None,
+            )
         };
         let base = (TILE_COLUMNS + 1).pow(2) + 4 * (TILE_COLUMNS + 1);
         assert_eq!(build(40., [0.4; 4], 0).0.unwrap().count_vertices(), base);
@@ -2374,6 +3386,10 @@ mod tests {
                 &vec![depth; len],
                 33.,
                 false,
+                &[],
+                &[],
+                false,
+                None,
             )
         };
         assert!(build(0).1.is_none());
@@ -2549,6 +3565,465 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cached_coverage_matches_full_traversal_during_streaming() {
+        use std::time::Duration;
+        let mut full_time = Duration::ZERO;
+        let mut cached_time = Duration::ZERO;
+        let mut rounds = 0;
+        for (eye, distance) in [(Vec2::new(103.5, 89.5), 10), (Vec2::new(-1024.5, -0.25), 5)] {
+            let mut plan = build_selection(eye, distance, (distance * 16 - 8) as f32);
+            let mut keys: Vec<_> = plan
+                .active
+                .iter()
+                .copied()
+                .filter(|k| usable(&plan, k))
+                .collect();
+            order_tiles(&mut keys, &plan, None);
+            keys.reverse();
+            let mut resident = HashMap::new();
+            let mut expected = vec![];
+            let mut actual = vec![];
+            for batch in keys.chunks(48) {
+                for &k in batch {
+                    resident.insert(
+                        k,
+                        ResidentNode {
+                            land: None,
+                            cutout: None,
+                            water: None,
+                            visible: false,
+                            last_used_frame: 1,
+                        },
+                    );
+                }
+                let t = Instant::now();
+                for &k in batch {
+                    plan.invalidate_root(k);
+                }
+                let result = plan.resolve_batch(&resident, &mut actual);
+                cached_time += t.elapsed();
+                let t = Instant::now();
+                expected.clear();
+                let mut fallbacks = 0;
+                let mut complete = true;
+                for &root in &plan.roots {
+                    complete &=
+                        resolve_visible(root, &plan, &resident, &mut expected, &mut fallbacks);
+                }
+                full_time += t.elapsed();
+                rounds += 1;
+                assert_eq!(result, (complete, fallbacks));
+                assert_eq!(actual, expected);
+            }
+            assert_eq!(actual.len(), plan.targets.len());
+        }
+        println!(
+            "ECS_LOD batches={rounds} full_us={} cached_us={}",
+            full_time.as_micros(),
+            cached_time.as_micros()
+        );
+    }
+
+    fn demand_camera(
+        eye: Vec3,
+        yaw: f32,
+        pitch: f32,
+        degrees: f32,
+        height: u32,
+    ) -> crate::visual::VisualFrame {
+        let rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.);
+        let view = Mat4::from_rotation_translation(rotation, eye).inverse();
+        let projection =
+            bevy::math::proj::perspective_infinite_reverse(degrees.to_radians(), 16. / 9., 0.1);
+        crate::visual::VisualFrame {
+            eye,
+            view,
+            projection,
+            view_proj: projection * view,
+            forward: rotation * Vec3::NEG_Z,
+            up: rotation * Vec3::Y,
+            frame_id: 1,
+            viewport: UVec2::new(height * 16 / 9, height),
+            fov_y_radians: degrees.to_radians(),
+            ..default()
+        }
+    }
+
+    #[test]
+    #[ignore = "runs the 1080p camera plan on WGPU with clear reverse-Z depth"]
+    fn adaptive_view_replay() {
+        let eye = Vec3::new(103.5, 104., 89.5);
+        let frame = demand_camera(eye, -2.35, -0.5, 75., 1080);
+        let demand = Demand::new(&frame).unwrap();
+        let mut s = plan_view(eye.xz(), 10, 152., Some(demand));
+        let before = s.targets.clone();
+        let t = Tree::new(&s).unwrap();
+        use wgpu::{util::DeviceExt, *};
+        let instance = Instance::default();
+        let adapter =
+            bevy::tasks::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+                .unwrap();
+        let (dev, q) =
+            bevy::tasks::block_on(adapter.request_device(&DeviceDescriptor::default())).unwrap();
+        let module = dev.create_shader_module(ShaderModuleDescriptor {
+            label: None,
+            source: ShaderSource::Wgsl(include_str!("mesh_shader/horizon.wgsl").into()),
+        });
+        let pipeline = dev.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("traverse"),
+            compilation_options: default(),
+            cache: None,
+        });
+        let tex = dev.create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width: 960,
+                height: 540,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 10,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R32Float,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let init = |usage, bytes: &[u8]| {
+            dev.create_buffer_init(&util::BufferInitDescriptor {
+                label: None,
+                contents: bytes,
+                usage,
+            })
+        };
+
+        let camera = init(
+            BufferUsages::UNIFORM,
+            &floats(&frame.view_proj.to_cols_array()),
+        );
+        let tree = init(BufferUsages::STORAGE, bytemuck::cast_slice(&t.words));
+        let size = t.feedback_words() * 4;
+        let out = init(
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            &vec![0; size],
+        );
+        let read = init(
+            BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            &vec![0; size],
+        );
+        let view = tex.create_view(&default());
+        let bindings = [
+            camera.as_entire_binding(),
+            BindingResource::TextureView(&view),
+            tree.as_entire_binding(),
+            out.as_entire_binding(),
+        ];
+        let group = dev.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &bindings
+                .into_iter()
+                .enumerate()
+                .map(|(i, resource)| BindGroupEntry {
+                    binding: i as u32,
+                    resource,
+                })
+                .collect::<Vec<_>>(),
+        });
+        let mut enc = dev.create_command_encoder(&default());
+        enc.clear_buffer(&out, 0, None);
+        {
+            let mut pass = enc.begin_compute_pass(&default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(t.words[0][7].div_ceil(32), 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&out, 0, &read, 0, size as u64);
+        q.submit([enc.finish()]);
+        read.slice(..).map_async(MapMode::Read, |r| r.unwrap());
+        dev.poll(PollType::wait_indefinitely()).unwrap();
+        let bytes = read.slice(..).get_mapped_range().unwrap();
+
+        let scores: Vec<u32> = bytemuck::cast_slice(&bytes).to_vec();
+        let votes = scores[..8].iter().filter(|&&v| v != 0).count();
+        assert!(
+            scores[..8]
+                .windows(2)
+                .all(|pair| pair[0] > pair[1] || pair[0] == 0 && pair[1] == 0)
+        );
+        println!(
+            "LOD_FEEDBACK old_bytes={} compact_bytes={size}",
+            t.words.len() * 4
+        );
+        t.result.set(scores).unwrap();
+        drop(bytes);
+        read.unmap();
+        let world = super::World::new(11, "lush", 10);
+        let snap = world.surfaces.snapshot();
+        let atlas = TileAtlas::new(&crate::textures::Atlas::build());
+        let n = t.refine(&mut s, &snap, eye.xz(), |_| {});
+        let count = |a: &HashSet<LodSectionKey>, b: &HashSet<LodSectionKey>| {
+            let mut all = 0;
+            let mut visible = 0;
+            let mut meshes = 0;
+            for &key in a.difference(b) {
+                let (l, c, w) = indexed_tile(&world.g, &snap, &atlas, key);
+                for m in [l, c, w].into_iter().flatten() {
+                    let triangles = m.indices().unwrap().len() / 3;
+                    all += triangles;
+                    let bb = key.curved_mesh_bounds(m.get_aabb().unwrap());
+                    if demand
+                        .frustum
+                        .intersects_aabb(bb.min().to_array(), bb.max().to_array())
+                    {
+                        visible += triangles;
+                        meshes += 1;
+                    }
+                }
+            }
+            (all, visible, meshes)
+        };
+        println!(
+            "ADAPTIVE_VIEW votes={votes} promoted={n} old={:?} new={:?}",
+            count(&before, &s.targets),
+            count(&s.targets, &before)
+        );
+        let (_, visible, meshes) = count(&s.targets, &before);
+        assert!(visible > 0 && meshes >= n);
+        assert!((1..=8).contains(&n));
+        assert_eq!(s.targets.len(), before.len() + 3 * n);
+    }
+    #[test]
+    fn demand_keeps_visible_detail_shadows_and_turn_coverage() {
+        let mut total = [0; 4];
+        for (eye, radius, pitch) in [
+            (Vec3::new(103.5, 104., 89.5), 10, -0.50),
+            (Vec3::new(-1024.5, 71., -0.25), 5, 0.),
+            (Vec3::new(40., 340., 180.), 32, -0.85),
+        ] {
+            let exact = (radius * 16 - 8) as f32;
+            let old = build_selection(eye.xz(), radius, exact);
+            let jobs = |s: &Selection| s.active.iter().filter(|k| usable(s, k)).count();
+            let mut last_queue = vec![];
+            for n in 0..8 {
+                let yaw = -2.35 + n as f32 * std::f32::consts::FRAC_PI_4;
+                let camera = demand_camera(eye, yaw, pitch, 75., 1080);
+                let d = Demand::new(&camera).unwrap();
+                let plan = plan_view(eye.xz(), radius, exact, Some(d));
+                assert_eq!(old.roots, plan.roots);
+                assert!(plan.active.is_subset(&old.active));
+                let mut queue: Vec<_> = plan
+                    .active
+                    .iter()
+                    .copied()
+                    .filter(|k| usable(&plan, k))
+                    .collect();
+                order_tiles(&mut queue, &plan, Some(d.frustum));
+                let final_tiles = coverage_after(&plan, &queue, queue.len()).unwrap();
+                assert_eq!(final_tiles.len(), plan.targets.len());
+                if !last_queue.is_empty() {
+                    // New view, no new jobs completed yet.
+                    assert!(coverage_after(&plan, &last_queue, last_queue.len()).is_some());
+                }
+                last_queue = queue;
+                for delta in [-0.115, 0., 0.115] {
+                    let other = demand_camera(eye, yaw + delta, pitch, 75., 1080);
+                    let f = Demand::new(&other).unwrap().frustum;
+                    for &k in &old.targets {
+                        let b = k.curved_bounds();
+                        if k.level <= 1 || f.intersects_aabb(b.min().to_array(), b.max().to_array())
+                        {
+                            assert!(
+                                plan.targets.contains(&k),
+                                "missing {k:?}, {eye:?}, {yaw}, {delta}"
+                            );
+                        }
+                    }
+                }
+                let counts = [
+                    old.targets.len(),
+                    plan.targets.len(),
+                    jobs(&old),
+                    jobs(&plan),
+                ];
+                for (v, c) in total.iter_mut().zip(counts) {
+                    *v += c;
+                }
+                println!(
+                    "LOD_DEMAND radius={radius} yaw={n} leaves={} demand={} jobs={} issued={}",
+                    counts[0], counts[1], counts[2], counts[3]
+                );
+            }
+        }
+        println!("LOD_TOTAL {total:?}");
+        assert!(total[3] * 100 < total[2] * 85);
+    }
+
+    #[test]
+    fn demand_zoom_adds_detail_and_invalidates_idle_plan() {
+        let eye = Vec3::new(106., 76., -100.);
+        let make = |yaw, fov, height| Demand::new(&demand_camera(eye, yaw, 0., fov, height));
+        let normal = make(0., 75., 1080);
+        assert!(!Demand::changed(normal, make(0.05, 75., 1080)));
+        assert!(Demand::changed(normal, make(0.2, 75., 1080)));
+        assert!(Demand::changed(normal, make(0., 50., 1080)));
+        assert!(Demand::changed(normal, make(0., 75., 2160)));
+        assert!(Demand::new(&default()).is_none());
+        let old = build_selection(eye.xz(), 10, 152.);
+        for d in [make(0., 50., 1080), make(0., 75., 2160)] {
+            let plan = plan_view(eye.xz(), 10, 152., d);
+            let f = d.unwrap().frustum;
+            let mut refined = 0;
+            for &k in &old.targets {
+                let b = k.curved_bounds();
+                if f.intersects_aabb(b.min().to_array(), b.max().to_array()) {
+                    assert!(plan.active.contains(&k));
+                    if plan.split.contains(&k) {
+                        refined += 1;
+                        assert!(demand::extra_detail(k.level));
+                        assert!(k.children_2d().iter().all(|c| plan.targets.contains(c)));
+                    }
+                }
+            }
+            println!(
+                "LOD_DETAIL refined={refined} targets={} old={}",
+                plan.targets.len(),
+                old.targets.len()
+            );
+            assert!(refined > 0);
+        }
+    }
+    #[test]
+    #[ignore = "builds every resident mesh in a 512-chunk horizon"]
+    fn demand_mesh_workload() {
+        let world = World::new(11, "lush", 10);
+        let atlas = TileAtlas::new(&crate::textures::Atlas::build());
+        let snapshot = world.surfaces.snapshot();
+        let eye = Vec3::new(103.5, 104., 89.5);
+        let camera = demand_camera(eye, -2.35, -0.5, 75., 1080);
+        let demand = Demand::new(&camera).unwrap();
+        let old = build_selection(eye.xz(), 10, 152.);
+        let new = plan_view(eye.xz(), 10, 152., Some(demand));
+        let mut counters = [[0usize; 5]; 2];
+        let mut seen: [HashSet<(LodSectionKey, usize)>; 2] =
+            [HashSet::default(), HashSet::default()];
+        for &key in old.active.union(&new.active) {
+            if !usable(&old, &key) && !usable(&new, &key) {
+                continue;
+            }
+            let (land, cutout, water) =
+                mesh_tile(&world.g, &snapshot, &atlas.atlas, key, Some(&atlas.cutouts));
+            for (bucket, mesh) in [land, cutout, water].into_iter().enumerate() {
+                let Some(mesh) = mesh else { continue };
+                let b = key.curved_mesh_bounds(mesh.get_aabb().unwrap());
+                let triangles = mesh.indices().unwrap().len() / 3;
+                for (i, plan) in [&old, &new].into_iter().enumerate() {
+                    if !usable(plan, &key) {
+                        continue;
+                    }
+                    counters[i][0] += 1;
+                    counters[i][1] += triangles;
+                    if !plan.targets.contains(&key) {
+                        continue;
+                    }
+                    counters[i][2] += triangles;
+                    if demand
+                        .frustum
+                        .intersects_aabb(b.min().to_array(), b.max().to_array())
+                    {
+                        seen[i].insert((key, bucket));
+                        counters[i][3] += 1;
+                        counters[i][4] += triangles;
+                    }
+                }
+            }
+        }
+        println!(
+            "LOD_MESH [resident meshes, resident triangles, target triangles, in-view meshes, in-view triangles] {counters:?}"
+        );
+        assert!(counters[1][1] < counters[0][1]);
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(counters[0][4], counters[1][4]);
+    }
+
+    // One cold camera plus a reverse turn. Run individually on an idle
+    // machine. Count the same generated tile once for each plan needing it,
+    // avoiding order-dependent differences in worker time for shared keys.
+    #[test]
+    #[ignore = "times mesh construction and meshlet preparation for a full view"]
+    fn demand_streaming_profile() {
+        use std::time::Duration;
+        let world = World::new(11, "lush", 10);
+        let atlas = TileAtlas::new(&crate::textures::Atlas::build());
+        let snapshot = world.surfaces.snapshot();
+        let eye = Vec3::new(103.5, 104., 89.5);
+        let view = |angle, height| Demand::new(&demand_camera(eye, angle, -0.5, 75., height));
+        let plans = [
+            None,
+            view(-2.35, 1080),
+            view(-2.35 + std::f32::consts::PI, 1080),
+            view(-2.35, 2160),
+        ]
+        .map(|d| plan_view(eye.xz(), 10, 152., d));
+        let mut keys: Vec<_> = plans
+            .iter()
+            .flat_map(|s| s.active.iter().copied().filter(|k| usable(s, k)))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut costs = [[Duration::ZERO; 2]; 5];
+        let mut counts = [0usize; 5];
+        for key in keys {
+            let start = Instant::now();
+            let (land, cutout, water) =
+                mesh_tile(&world.g, &snapshot, &atlas.atlas, key, Some(&atlas.cutouts));
+            let generated = start.elapsed();
+            let start = Instant::now();
+            for (n, mesh) in [land, cutout, water].into_iter().enumerate() {
+                let Some(mut mesh) = mesh else { continue };
+                let bounds = key.curved_mesh_bounds(mesh.get_aabb().unwrap());
+                if key.level <= VOXEL_LEVEL {
+                    crate::mesh_shader::meshlet::prepare(&mut mesh, n != 2);
+                }
+                std::hint::black_box((mesh, bounds));
+            }
+            let prepared = start.elapsed();
+            let needed = |i: usize| usable(&plans[i], &key);
+            for (i, include) in [
+                needed(0),
+                needed(1),
+                needed(2),
+                needed(3),
+                needed(2) && !needed(1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if include {
+                    counts[i] += 1;
+                    costs[i][0] += generated;
+                    costs[i][1] += prepared;
+                }
+            }
+        }
+        for (i, name) in ["full", "1080p", "reverse", "2160p", "reverse_new"]
+            .into_iter()
+            .enumerate()
+        {
+            println!(
+                "LOD_WORK {name} jobs={} generate_us={} prepare_us={}",
+                counts[i],
+                costs[i][0].as_micros(),
+                costs[i][1].as_micros()
+            );
+        }
+        assert!(counts[1] < counts[0]);
+        assert!(counts[1] + counts[4] <= counts[0]);
+    }
     fn coverage_after(
         selection: &Selection,
         queue: &[LodSectionKey],
@@ -2563,6 +4038,7 @@ mod tests {
                     key,
                     ResidentNode {
                         land: None,
+                        cutout: None,
                         water: None,
                         visible: false,
                         last_used_frame: 1,
@@ -2665,6 +4141,7 @@ mod tests {
             children[0],
             ResidentNode {
                 land: None,
+                cutout: None,
                 water: None,
                 visible: false,
                 last_used_frame: 1,
@@ -2699,6 +4176,7 @@ mod tests {
                         ecs_world.spawn_empty().id(),
                         assets.add(Mesh::from(Cuboid::new(1.0, 1.0, 1.0))),
                     )),
+                    cutout: None,
                     water: None,
                     visible: false,
                     last_used_frame: 1,
@@ -2725,13 +4203,13 @@ mod tests {
         let non_overlapping = selection
             .roots
             .iter()
-            .filter(|r| !selection.overlaps_exact.contains(r))
+            .filter(|&r| !selection.overlaps_exact.contains(r))
             .count();
         assert_eq!(visible.len(), non_overlapping);
         let expected_fallbacks = selection
             .roots
             .iter()
-            .filter(|r| selection.split.contains(r) && !selection.overlaps_exact.contains(r))
+            .filter(|&r| selection.split.contains(r) && !selection.overlaps_exact.contains(r))
             .count();
         assert_eq!(fallbacks, expected_fallbacks);
     }
@@ -2740,6 +4218,7 @@ mod tests {
     fn menu_cleanup_releases_resident_mesh_handles() {
         let mut assets = Assets::<Mesh>::default();
         let handle = assets.add(Mesh::from(Cuboid::new(1.0, 1.0, 1.0)));
+        let cutout_handle = assets.add(Mesh::from(Cuboid::new(1., 1., 1.)));
         let water_handle = assets.add(Mesh::from(Cuboid::new(1.0, 1.0, 1.0)));
         let mut ecs_world = bevy::ecs::world::World::new();
         let entity = ecs_world.spawn_empty().id();
@@ -2758,6 +4237,7 @@ mod tests {
             key,
             ResidentNode {
                 land: Some((entity, handle.clone())),
+                cutout: Some((ecs_world.spawn_empty().id(), cutout_handle.clone())),
                 water: Some((water_entity, water_handle.clone())),
                 visible: true,
                 last_used_frame: 7,
@@ -2770,5 +4250,6 @@ mod tests {
         assert_eq!(runtime.world_epoch, None);
         assert!(assets.get(&handle).is_none());
         assert!(assets.get(&water_handle).is_none());
+        assert!(assets.get(&cutout_handle).is_none());
     }
 }

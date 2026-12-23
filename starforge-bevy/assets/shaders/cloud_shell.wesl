@@ -71,7 +71,10 @@ fn shell_intervals(origin: vec3<f32>, direction: vec3<f32>, limit: f32) -> vec4<
 
 fn density_at(world_position: vec3<f32>) -> f32 {
     let local = world_position - params.center_radius.xyz;
-    let radius = length(local);
+    return density_at_radius(local, length(local));
+}
+
+fn density_at_radius(local: vec3f, radius: f32) -> f32 {
     if radius <= params.shell.x || radius >= params.shell.y {
         return 0.0;
     }
@@ -122,8 +125,7 @@ fn light_transmittance(world_position: vec3<f32>) -> f32 {
 // Project two slices of the moving cloud field onto opaque depth. This
 // premultiplied approximation cannot isolate the direct PBR contribution,
 // so cap attenuation and fade it off nearby objects and distant haze.
-fn ground_shadow(point: vec3<f32>, distance_to_eye: f32) -> vec4<f32> {
-    let radius = length(point - params.center_radius.xyz);
+fn ground_shadow(point: vec3<f32>, radius: f32, distance_to_eye: f32) -> vec4<f32> {
     let reach = smoothstep(5.0, 28.0, distance_to_eye)
         * (1.0 - smoothstep(480.0, 1350.0, distance_to_eye));
     let energy = smoothstep(0.04, 0.28, params.sun.y) * smoothstep(0.0, 42000.0, params.sun.w);
@@ -193,9 +195,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             // Most ground pixels terminate well below cloud base. Reject before
             // sphere intersections and the noise hash, retaining diagnostic views.
             if debug_mode == 0u {
-                shadow = ground_shadow(scene_world, scene_limit);
-                if length(ray_origin - params.center_radius.xyz) + scene_limit <= params.shell.x {
+                let receiver_radius = length(scene_world - params.center_radius.xyz);
+                shadow = ground_shadow(scene_world, receiver_radius, scene_limit);
+                // The inner sphere is convex. If both endpoints are below
+                // cloud base, no part of the finite segment can reach the deck.
+                // Keep a small margin for depth reconstruction at the boundary.
+                let inner = params.shell.x - 1.0;
+                if receiver_radius < inner && length(ray_origin - params.center_radius.xyz) < inner {
                     out.color = shadow;
+                    if scene_limit > 2300.0 {
+                        out.color = horizon_veil(ray_origin, ray_direction, scene_limit);
+                    }
                     return out;
                 }
             }
@@ -264,7 +274,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
         let distance_along_ray = select(interval.x + path, interval.z + (path - near_length), path >= near_length);
         let sample_position = ray_origin + ray_direction * distance_along_ray;
-        let density = density_at(sample_position);
+        let local = sample_position - params.center_radius.xyz;
+        let radius = length(local);
+        let density = density_at_radius(local, radius);
         if density > 0.0 {
             let ext = density * params.ambient.w * step_length;
             let sample_transmittance = exp(-ext);
@@ -277,7 +289,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 // Height gradient inside the cloud deck: cool slate-blue bellies,
                 // bright sunlit silver-white cumulus tops.
                 let h_norm = clamp(
-                    (length(sample_position - params.center_radius.xyz) - params.shell.x) / shell_span,
+                    (radius - params.shell.x) / shell_span,
                     0.0,
                     1.0
                 );

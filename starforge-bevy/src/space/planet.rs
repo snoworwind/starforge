@@ -1,6 +1,6 @@
 //! One globe per world, retained across the two flight coordinate systems.
 mod approach;
-use super::{FlightCameraFeel, FlightMode, SUN_POS, ShipState, SpaceGame, VoxelWorld};
+use super::{FlightCameraFeel, FlightMode, ShipState, SpaceGame, VoxelWorld};
 use crate::{
     data,
     planet_scale::{PLANET_SCALE, smoothstep},
@@ -173,7 +173,7 @@ pub(super) fn sync(
     feel: Res<FlightCameraFeel>,
     time: Res<Time>,
     quality: Res<crate::visual::ResolvedQuality>,
-    sky: Res<crate::visual::CelestialLighting>,
+    clock: Option<Res<crate::daynight::DayTime>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut mats: ResMut<Assets<GlobeMaterial>>,
@@ -181,6 +181,8 @@ pub(super) fn sync(
     mut mesh: Local<Option<Handle<Mesh>>>,
 ) {
     let space = mode.space_scene();
+    let phase = clock.as_deref().map_or(0.5, |t| t.0);
+    let spin = crate::daynight::body_from_orbit(phase);
     let blend = if *mode == FlightMode::Atmo {
         super::altitude_blend(ship.pos.as_vec3().y)
     } else {
@@ -252,7 +254,7 @@ pub(super) fn sync(
                     continue;
                 }
                 let focus = if space {
-                    (ship.pos.as_vec3() - Vec3::from(pd.pos)).normalize_or(Vec3::X)
+                    spin * (ship.pos.as_vec3() - Vec3::from(pd.pos)).normalize_or(Vec3::X)
                 } else {
                     crate::cube::direction(ship.pos.xz()).as_vec3()
                 };
@@ -359,7 +361,7 @@ pub(super) fn sync(
                     continue;
                 }
                 let eye = feel.pos.value;
-                let mut sun = SUN_POS.normalize();
+                let sun = crate::daynight::body_sun(phase);
                 let frame = if space {
                     let center = Vec3::from(pd.pos);
 
@@ -371,14 +373,10 @@ pub(super) fn sync(
                         super::voxel_scale(pd),
                     );
                     mat.center_radius = (center + shift).extend(pd.radius);
-                    Quat::IDENTITY
+                    spin
                 } else {
                     mat.center_radius = local_sphere(eye, ship.pos.as_vec3());
-                    let frame = crate::cube::frame(ship.pos.xz());
-                    sun = (frame * sky.to_sun_direction)
-                        .lerp(sun, blend)
-                        .normalize_or(sun);
-                    frame
+                    crate::cube::frame(ship.pos.xz())
                 };
                 mat.rotation = Vec4::from_array(frame.to_array());
                 mat.sun_time = sun.extend(time.elapsed_secs());

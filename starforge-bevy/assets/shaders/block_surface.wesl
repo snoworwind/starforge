@@ -6,12 +6,20 @@ import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
 };
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var relief_map: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> sun_wet: vec4<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(103) var<uniform> tint_strength: vec4<f32>;
+struct SurfaceUniform {
+    sun_wet: vec4<f32>,
+    tint_strength: vec4<f32>,
+}
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> lighting: SurfaceUniform;
 
 // Walk texel boundaries rather than sampling a filtered ramp. The first
 // intersection can be a floor (zero side normal) or a vertical riser.
-fn relief_hit(origin: vec2<f32>, slope: vec2<f32>) -> vec4<f32> {
+struct ReliefHit {
+    uv_wall: vec4<f32>,
+    properties: vec4<f32>,
+    cell: vec2<i32>,
+}
+fn relief_hit(origin: vec2<f32>, slope: vec2<f32>) -> ReliefHit {
     let tile = floor(origin / 16.0) * 16.0;
     let stride = sign(slope);
     let dt = 1.0 / max(abs(slope), vec2<f32>(0.00001));
@@ -20,12 +28,13 @@ fn relief_hit(origin: vec2<f32>, slope: vec2<f32>) -> vec4<f32> {
     var entered = 0.0;
     var wall = vec2<f32>(0.0);
     for (var i = 0; i < 10; i += 1) {
-        let depth = textureLoad(relief_map, vec2<i32>(cell), 0).r;
+        let sample = textureLoad(relief_map, vec2<i32>(cell), 0);
+        let depth = sample.r;
         if depth < entered {
-            return vec4<f32>(cell + 0.5, wall);
+            return ReliefHit(vec4<f32>(cell + 0.5, wall), sample, vec2<i32>(cell));
         }
         if depth <= min(next.x, next.y) {
-            return vec4<f32>(clamp(origin + slope * depth, cell + 0.001, cell + 0.999), 0.0, 0.0);
+            return ReliefHit(vec4<f32>(clamp(origin + slope * depth, cell + 0.001, cell + 0.999), 0.0, 0.0), sample, vec2<i32>(cell));
         }
         let axis = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), next.x < next.y);
         entered = min(next.x, next.y);
@@ -34,32 +43,43 @@ fn relief_hit(origin: vec2<f32>, slope: vec2<f32>) -> vec4<f32> {
         if any(cell < tile) || any(cell >= tile + 16.0) { break; }
         next += axis * dt;
     }
-    return vec4<f32>(origin, 0.0, 0.0);
+    return ReliefHit(vec4<f32>(origin, 0.0, 0.0), vec4<f32>(0.0), vec2<i32>(-1));
 }
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
+    let sun_wet = lighting.sun_wet;
+    let tint_strength = lighting.tint_strength;
     var surface = in;
     var side = vec3<f32>(0.0);
     var properties = vec4<f32>(0.0, 1.0, 0.0, 0.0);
     @if(VERTEX_UVS_A && VERTEX_TANGENTS) {
-        let eye = view.world_position - in.world_position.xyz;
-        let tbn = calculate_tbn_mikktspace(in.world_normal, in.world_tangent);
-        let local = transpose(tbn) * normalize(eye);
+        // Derivatives must stay outside divergent control flow.
         let size = vec2<f32>(textureDimensions(relief_map));
         let uv = in.uv * size;
         let span = fwidth(uv);
-        let fade = (1.0 - smoothstep(5.0, 16.0, length(eye)))
-            * (1.0 - smoothstep(0.55, 1.5, max(span.x, span.y)));
-        // Classic atlas has no mip chain. Keep it locked to its original UVs.
-        if textureNumLevels(relief_map) > 1u && fade > 0.0 && is_front {
-            let hit = relief_hit(uv, -local.xy * (1.333 * fade / max(local.z, 0.20)));
-            surface.uv = hit.xy / size;
-            side = tbn * vec3<f32>(hit.zw, 0.0) * fade;
-        }
         if textureNumLevels(relief_map) > 1u {
-            let level = clamp(floor(log2(max(1.0, max(span.x, span.y)))), 0.0, 4.0);
-            properties = textureLoad(relief_map, vec2<i32>(surface.uv * size / exp2(level)), i32(level));
+            let width = max(span.x, span.y);
+            let eye = view.world_position - in.world_position.xyz;
+            let fade = (1.0 - smoothstep(5.0, 16.0, length(eye)))
+                * (1.0 - smoothstep(0.55, 1.5, width));
+            if fade > 0.0 && is_front {
+                let tbn = calculate_tbn_mikktspace(in.world_normal, in.world_tangent);
+                let local = transpose(tbn) * normalize(eye);
+                let hit = relief_hit(uv, -local.xy * (1.333 * fade / max(local.z, 0.20)));
+                surface.uv = hit.uv_wall.xy / size;
+                side = tbn * vec3<f32>(hit.uv_wall.zw, 0.0) * fade;
+                // Nonzero fade implies width < 1.5, so the original mip is
+                // always zero. Reuse all channels of the final height fetch.
+                let cell = vec2<i32>(surface.uv * size);
+                properties = hit.properties;
+                if any(cell != hit.cell) || hit.cell.x < 0 {
+                    properties = textureLoad(relief_map, cell, 0);
+                }
+            } else {
+                let level = clamp(floor(log2(max(1.0, width))), 0.0, 4.0);
+                properties = textureLoad(relief_map, vec2<i32>(uv / exp2(level)), i32(level));
+            }
         }
     }
     var pbr = pbr_input_from_standard_material(surface, is_front);

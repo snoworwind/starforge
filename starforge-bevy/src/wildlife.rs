@@ -6,7 +6,6 @@
 use bevy::prelude::*;
 
 use crate::creatures::Creature;
-use crate::daynight::{DayTime, day_factor};
 use crate::particles::{EmitOptions, ParticleStyle, ParticleSystem};
 use crate::player::Player;
 use crate::schedule::GameState;
@@ -62,7 +61,7 @@ pub struct WildlifeState {
 #[allow(clippy::too_many_arguments)]
 pub fn wildlife_system(
     time: Res<Time>,
-    day: Option<Res<DayTime>>,
+    day: Option<Res<crate::visual::CelestialLighting>>,
     mut state: ResMut<WildlifeState>,
     player: Query<&Player>,
     mut creatures: Query<(Entity, &mut Creature, &mut Transform)>,
@@ -71,10 +70,7 @@ pub fn wildlife_system(
 ) {
     let Ok(player) = player.single() else { return };
     let dt = time.delta_secs().clamp(0.0, 0.1);
-    let night = day
-        .as_deref()
-        .map(|day| 1.0 - day_factor(day.0))
-        .unwrap_or(0.0);
+    let night = day.as_deref().map(|day| 1.0 - day.daylight).unwrap_or(0.0);
 
     // Snapshot positions so steering can look at neighbours without aliasing.
     positions.clear();

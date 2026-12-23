@@ -25,7 +25,7 @@ use bevy::render::view::Tonemapping;
 use bevy::window::PresentMode;
 use bevy_egui::EguiPlugin;
 
-use crate::schedule::{GameSet, GameState};
+use crate::schedule::GameState;
 use crate::visual_qa::{VisualQaConfig, VisualQaPlugin};
 
 // ---------- Launch options ----------
@@ -46,6 +46,7 @@ pub struct LaunchOptions {
     pub legacy_lod: bool,
     pub simulate_low_device: bool,
     pub lod_log: bool,
+    pub lod_full_ring: bool,
     pub art_audit: bool,
     /// B03 `--texture-audit`: headless mip/atlas/array audit, no window/GPU.
     pub texture_audit: bool,
@@ -78,6 +79,7 @@ impl LaunchOptions {
             legacy_lod: has("--legacy-lod"),
             simulate_low_device: has("--simulate-low-device"),
             lod_log: has("--lod-log"),
+            lod_full_ring: has("--lod-full-ring"),
             art_audit: has("--art-audit"),
             texture_audit: has("--texture-audit"),
             mcp_stdio: has("--mcp-stdio"),
@@ -275,55 +277,18 @@ impl PluginGroup for StarForgePlugins {
     }
 }
 
-/// 游戏流程插件：状态机、菜单/加载、进驻清理与调度契约配置。
+/// State ownership and the ordering contract live at the composition root.
 pub struct GameFlowPlugin;
 
 impl Plugin for GameFlowPlugin {
     fn build(&self, app: &mut App) {
         app.init_state::<GameState>()
-            .init_resource::<crate::menu::Artwork>()
             .add_systems(Startup, startup)
-            .add_systems(OnEnter(GameState::Loading), crate::on_enter_loading)
-            .add_systems(OnExit(GameState::Loading), crate::on_exit_loading)
-            .add_systems(OnExit(GameState::Playing), crate::cleanup_playing)
-            .add_systems(
-                Update,
-                (
-                    (crate::smoke_boot, crate::menu::menu_system)
-                        .chain()
-                        .in_set(GameSet::Menu)
-                        .run_if(in_state(GameState::Menu)),
-                    crate::loading_system
-                        .in_set(GameSet::Loading)
-                        .run_if(in_state(GameState::Loading)),
-                ),
-            )
-            // playing 后段：星球切换/可见性（天空同步归 daynight 插件）
-            .add_systems(
-                Update,
-                ((
-                    crate::planet_switch_system,
-                    crate::ground_scene_visibility_system,
-                )
-                    .chain()
-                    .in_set(GameSet::LateSwitchFlow)
-                    .run_if(in_state(GameState::Playing)),),
-            )
-            // playing 保存尾链（map → save → quit → smoke）
-            .add_systems(
-                Update,
-                (
-                    (crate::save_settings_system, crate::save_system)
-                        .chain()
-                        .run_if(not(resource_exists::<crate::visual_qa::tour::Tour>))
-                        .in_set(GameSet::SaveWrite),
-                    (crate::quit_to_menu_system, crate::smoke_exit)
-                        .chain()
-                        .in_set(GameSet::SaveQuit),
-                )
-                    .chain()
-                    .run_if(in_state(GameState::Playing)),
-            );
+            .add_plugins((
+                crate::flow::SessionPlugin,
+                crate::flow::PlanetTransitionPlugin,
+                crate::flow::PersistencePlugin,
+            ));
         crate::schedule::configure(app);
     }
 }
@@ -333,6 +298,13 @@ impl Plugin for GameFlowPlugin {
 pub fn run() {
     install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Use the game's actual path resolution even for launchers with a
+    // different working directory. No window, GPU or directory creation.
+    if args.iter().any(|arg| arg == "--print-saves-dir") {
+        let root = crate::save::saves_dir();
+        println!("{}", std::path::absolute(&root).unwrap_or(root).display());
+        return;
+    }
     let options = LaunchOptions::parse(&args);
 
     let exe_dir = executable_dir();
@@ -392,6 +364,7 @@ pub fn run() {
     let mut app = App::new();
     app.insert_resource(settings_load_report)
         .insert_resource(crate::lod::LodLogging(options.lod_log))
+        .insert_resource(crate::lod::FullRing(options.lod_full_ring))
         .insert_resource(ClearColor(Color::srgb(0.05, 0.07, 0.1)))
         .insert_resource(DirectionalLightShadowMap { size: 4096 })
         .add_plugins(
@@ -420,6 +393,8 @@ pub fn run() {
                 })
                 .set(WindowPlugin {
                     primary_window: Some(Window {
+                        // Avoid exposing the native white client area before Bevy presents.
+                        visible: false,
                         title: "STARFORGE · 星穹熔炉".into(),
                         resolution: options
                             .playtest
@@ -432,6 +407,15 @@ pub fn run() {
                     }),
                     ..default()
                 }),
+        );
+    let progress = RenderProgress::default();
+    app.insert_resource(progress.clone())
+        .add_systems(Update, show_first_frame);
+    app.sub_app_mut(bevy::render::RenderApp)
+        .insert_resource(progress)
+        .add_systems(
+            bevy::render::Render,
+            record_frame.in_set(bevy::render::RenderSystems::Cleanup),
         );
     app.add_plugins(crate::mesh_shader::MeshShaderPlugin);
     // AssetPlugin's root is read during plugin build, but the summary must be
@@ -483,7 +467,7 @@ pub fn run() {
     // Visual QA needs its config resource before the plugin is built so the
     // plugin can stay a no-op in normal runs.
     if let Some(config) = options.visual_qa.clone() {
-        app.insert_resource(crate::WorldRequest {
+        app.insert_resource(crate::flow::WorldRequest {
             world_name: "visual_qa".into(),
             char_name: "visual_qa".into(),
             seed: config.seed,
@@ -507,7 +491,7 @@ pub fn run() {
     }
     if options.smoke || options.play || options.capture_tour.is_some() {
         // 自动建世界进入游戏（--play 不退出，供交互验证；--smoke 额外自测退出）
-        app.insert_resource(crate::WorldRequest {
+        app.insert_resource(crate::flow::WorldRequest {
             world_name: "smoke".into(),
             char_name: "smoker".into(),
             seed: 4242,
@@ -525,7 +509,7 @@ pub fn run() {
             }
             crate::playtest::PlaytestMode::Visual1080p => ("visual_1080p", "visual_qa"),
         };
-        app.insert_resource(crate::WorldRequest {
+        app.insert_resource(crate::flow::WorldRequest {
             world_name: world_name.into(),
             char_name: char_name.into(),
             seed: pt.seed,
@@ -538,7 +522,7 @@ pub fn run() {
     }
     add_plugin_once(&mut app, crate::playtest::PlaytestPlugin);
     if options.smoke {
-        app.insert_resource(crate::SmokeFlag { frames: 0 });
+        app.insert_resource(crate::flow::SmokeFlag { frames: 0 });
     }
     if options.play
         || options.smoke
@@ -547,6 +531,9 @@ pub fn run() {
         || options.playtest.is_some()
     {
         app.insert_resource(crate::player::CursorCaptureDisabled);
+    }
+    if std::env::args().any(|a| a == "--ecs-audit" || a == "--ecs-timeline") {
+        app.add_plugins(crate::ecs_audit::EcsAuditPlugin);
     }
     app.run();
 }
@@ -580,6 +567,99 @@ fn executable_dir() -> Option<PathBuf> {
 }
 
 // ---------- Startup ----------
+
+// The spawn scene also needs the view-dependent lighting pipeline variants.
+// Simulation and input remain gated on Playing.
+pub(crate) fn scene_active(
+    state: Res<State<crate::GameState>>,
+    world: Option<Res<crate::world::World>>,
+) -> bool {
+    *state.get() == crate::GameState::Playing
+        || (*state.get() == crate::GameState::Loading && world.is_some())
+}
+
+// One writer in the render world. The main thread never blocks on a GPU
+// fence or assumes that a CPU update has already reached presentation.
+#[derive(Resource, Clone, Default)]
+pub(crate) struct RenderProgress(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl RenderProgress {
+    pub(crate) fn snapshot(&self) -> (u64, u8) {
+        let value = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (value >> 8, value as u8)
+    }
+
+    fn record(&self, idle: bool) {
+        let (frame, quiet) = self.snapshot();
+        let quiet = if idle { quiet.saturating_add(1) } else { 0 };
+        self.0.store(
+            ((frame + 1) << 8) | u64::from(quiet),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+// A permanently missing optional shader can otherwise keep Loading open.
+// A busy queue is allowed to finish as long as it continues making progress.
+#[derive(Default)]
+struct PipelineWatch {
+    remaining: usize,
+    unchanged: u32,
+    since: Option<std::time::Instant>,
+}
+
+impl PipelineWatch {
+    fn idle(&mut self, remaining: usize, now: std::time::Instant) -> bool {
+        if remaining == 0 {
+            self.remaining = 0;
+            return true;
+        }
+        if remaining != self.remaining {
+            self.remaining = remaining;
+            self.unchanged = 0;
+            self.since = Some(now);
+        }
+        self.unchanged = self.unchanged.saturating_add(1);
+        self.unchanged >= 120
+            && self
+                .since
+                .is_some_and(|t| now.duration_since(t).as_secs() >= 20)
+    }
+}
+
+fn record_frame(
+    mut watch: Local<PipelineWatch>,
+    progress: Res<RenderProgress>,
+    pipelines: Res<bevy::render::render_resource::PipelineCache>,
+) {
+    let remaining = pipelines.waiting_pipelines().count();
+    progress.record(
+        remaining == 0 && watch.remaining == 0 || watch.idle(remaining, std::time::Instant::now()),
+    );
+}
+
+fn show_first_frame(
+    progress: Res<RenderProgress>,
+    mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>,
+    mut shown: Local<bool>,
+    mut started: Local<Option<std::time::Instant>>,
+) {
+    if *shown {
+        return;
+    }
+    let (frames, quiet) = progress.snapshot();
+    let elapsed = started
+        .get_or_insert_with(std::time::Instant::now)
+        .elapsed();
+    // A hidden/minimised surface or a missing optional shader must never
+    // prevent the user from accessing the window.
+    if ((frames >= 3 && quiet > 0) || elapsed.as_secs() >= 3)
+        && let Ok(mut window) = windows.single_mut()
+    {
+        window.visible = true;
+        *shown = true;
+    }
+}
 
 fn startup(
     mut commands: Commands,
@@ -758,6 +838,7 @@ mod tests {
             "--legacy-lod",
             "--simulate-low-device",
             "--lod-log",
+            "--lod-full-ring",
             "--art-audit",
             "--texture-audit",
             "--terrain-overlay",
@@ -773,6 +854,7 @@ mod tests {
         assert!(options.legacy_lod);
         assert!(options.simulate_low_device);
         assert!(options.lod_log);
+        assert!(options.lod_full_ring);
         assert!(options.art_audit);
         assert!(options.texture_audit);
         assert!(options.terrain_overlay);
@@ -855,4 +937,35 @@ mod tests {
         assert_eq!(std::fs::read(dst.join(clip)).unwrap(), b"new wave");
         std::fs::remove_dir_all(&root).unwrap();
     }
+}
+
+#[test]
+fn render_progress_requires_consecutive_completed_frames() {
+    let main = RenderProgress::default();
+    let render = main.clone();
+    for _ in 0..300 {
+        render.record(true);
+    }
+    assert_eq!(main.snapshot(), (300, 255));
+    render.record(false);
+    assert_eq!(main.snapshot(), (301, 0));
+    render.record(true);
+    assert_eq!(main.snapshot(), (302, 1));
+}
+
+#[test]
+fn landing_waits_while_pipeline_compilation_progresses() {
+    use std::time::{Duration, Instant};
+    let mut watch = PipelineWatch::default();
+    let start = Instant::now();
+    for i in 0..150 {
+        assert!(!watch.idle(200 - i, start + Duration::from_secs(i as u64)));
+    }
+    let later = start + Duration::from_secs(180);
+    for _ in 0..120 {
+        assert!(!watch.idle(1, later));
+    }
+    assert!(watch.idle(1, later + Duration::from_secs(21)));
+    assert!(!watch.idle(2, later + Duration::from_secs(22)));
+    assert!(watch.idle(0, later + Duration::from_secs(23)));
 }

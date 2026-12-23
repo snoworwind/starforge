@@ -49,7 +49,7 @@ pub fn tutorial_restore_system(mut tutorial: ResMut<Tutorial>, quests: Res<crate
 pub fn tutorial_system(
     time: Res<Time>,
     mode: Res<crate::space::FlightMode>,
-    day: Option<Res<crate::daynight::DayTime>>,
+    day: Option<Res<crate::visual::CelestialLighting>>,
     stats: Res<PlayerStats>,
     research: Res<Research>,
     mut tutorial: ResMut<Tutorial>,
@@ -92,9 +92,7 @@ pub fn tutorial_system(
     {
         tip = Some("研究完成：按 C 脉冲击扫描矿物，标记会持续 25 秒");
     } else if tip_unseen(&tutorial, &quests, "night")
-        && day
-            .as_deref()
-            .is_some_and(|day| crate::daynight::day_factor(day.0) < 0.25)
+        && day.as_deref().is_some_and(|day| day.daylight < 0.25)
     {
         tip = Some("夜幕降临：放置光源方块，注意氧气与温度");
     } else if tip_unseen(&tutorial, &quests, "ship")

@@ -190,7 +190,7 @@ pub fn music_director_system(
     settings: Res<Settings>,
     world: Option<Res<crate::world::World>>,
     ambience: Option<Res<AmbienceManager>>,
-    day: Option<Res<crate::daynight::DayTime>>,
+    day: Option<Res<crate::visual::CelestialLighting>>,
     player: Query<&Player>,
     ship: Option<Res<ShipState>>,
     creatures: Query<(&crate::creatures::Creature, &Transform)>,
@@ -256,7 +256,7 @@ pub fn music_director_system(
         manager.shared.set_seed(world.seed);
     }
     if let Some(day) = day {
-        manager.shared.set_day(crate::daynight::day_factor(day.0));
+        manager.shared.set_day(day.daylight);
     }
 
     // ---------- Intensity ----------
@@ -376,7 +376,7 @@ pub fn ambience_director_system(
     mode: Res<FlightMode>,
     settings: Res<Settings>,
     world: Option<Res<crate::world::World>>,
-    day: Option<Res<crate::daynight::DayTime>>,
+    day: Option<Res<crate::visual::CelestialLighting>>,
     player: Query<&Player>,
     storm: Option<Res<crate::storms::StormState>>,
     ship: Option<Res<ShipState>>,
@@ -386,9 +386,7 @@ pub fn ambience_director_system(
     manager.shared.set_master(settings.volume);
     manager.shared.set_paused(settings.ambience_volume <= 0.0);
     if let Some(day) = day {
-        manager
-            .shared
-            .set_night(1.0 - crate::daynight::day_factor(day.0));
+        manager.shared.set_night(1.0 - day.daylight);
     }
     let mut kind = AmbienceKind::None;
     let mut intensity = 0.45;

@@ -295,6 +295,13 @@ pub fn blueprint_hint_system(
 
 pub struct BlueprintPlugin;
 
+// Keep the mutable player and voxel world off the idle input path.
+fn blueprint_input(keys: Res<ButtonInput<KeyCode>>) -> bool {
+    keys.any_just_pressed([KeyCode::BracketLeft, KeyCode::BracketRight])
+        || (keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+            && keys.any_just_pressed([KeyCode::KeyC, KeyCode::KeyV]))
+}
+
 impl Plugin for BlueprintPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<BlueprintClipboard>()
@@ -302,11 +309,13 @@ impl Plugin for BlueprintPlugin {
                 Update,
                 blueprint_system
                     .run_if(in_state(GameState::Playing))
-                    .run_if(crate::schedule::ground_mode),
+                    .run_if(crate::schedule::ground_mode)
+                    .run_if(blueprint_input),
             )
             .add_systems(
                 Update,
                 blueprint_hint_system
+                    .run_if(|clipboard: Res<BlueprintClipboard>| !clipboard.blocks.is_empty())
                     .in_set(crate::schedule::GameSet::HudMain)
                     .run_if(in_state(GameState::Playing)),
             );
@@ -316,6 +325,29 @@ impl Plugin for BlueprintPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_input_skips_blueprint_writers_but_accepts_all_shortcuts() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut ecs = bevy::prelude::World::new();
+        for (keys, expected) in [
+            (vec![], false),
+            (vec![KeyCode::KeyC], false),
+            (vec![KeyCode::ControlLeft, KeyCode::KeyC], true),
+            (vec![KeyCode::ControlRight, KeyCode::KeyV], true),
+            (vec![KeyCode::BracketLeft], true),
+            (vec![KeyCode::BracketRight], true),
+        ] {
+            let mut input = ButtonInput::default();
+            for key in keys {
+                input.press(key);
+            }
+            ecs.insert_resource(input);
+            assert_eq!(ecs.run_system_once(blueprint_input).unwrap(), expected);
+            ecs.resource_mut::<ButtonInput<KeyCode>>().clear();
+            assert!(!ecs.run_system_once(blueprint_input).unwrap());
+        }
+    }
 
     #[test]
     fn rotation_cycles_four_ways() {

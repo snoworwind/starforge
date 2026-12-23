@@ -1,10 +1,6 @@
-//! Game-wide scheduling contract + shared flow types.
-//!
-//! `GameSet` mirrors the total update order that `main.rs` used to enforce
-//! with a single deeply nested `.chain()` tuple. Every plugin that registers
-//! systems into `Update` tags them with one of these sets; the set chain in
-//! [`configure`] restores the original deterministic order after modules are
-//! split into their own plugins.
+//! Gameplay dependencies. The save and world-switch barriers must precede
+//! terrain selection. UI finalization only consumes egui state, so it can run
+//! alongside the two dependent terrain stages once save/quit processing ends.
 
 use bevy::prelude::*;
 
@@ -119,7 +115,7 @@ pub enum GameSet {
     UiEndPass,
 }
 
-/// Applies the total `Update` order defined by [`GameSet`].
+/// Keep same-frame transitions ordered while allowing independent work.
 pub fn configure(app: &mut App) {
     app.configure_sets(
         Update,
@@ -183,9 +179,10 @@ pub fn configure(app: &mut App) {
                 GameSet::SaveMap,
                 GameSet::SaveWrite,
                 GameSet::SaveQuit,
-                GameSet::FarLod,
-                GameSet::FarMesh,
-                GameSet::UiEndPass,
+                (
+                    (GameSet::FarLod, GameSet::FarMesh).chain(),
+                    GameSet::UiEndPass,
+                ),
             )
                 .chain(),
         )

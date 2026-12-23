@@ -64,12 +64,17 @@ impl Codex {
     }
 
     pub fn count(&self, category: CodexCategory) -> (usize, usize) {
-        let total = crate::codex::entries(category).len();
-        let found = crate::codex::entries(category)
-            .iter()
-            .filter(|entry| self.unlocked.contains(&entry.id))
-            .count();
-        (found, total)
+        // Entries are static definitions. Do not allocate every description
+        // and hint twice per category on every achievement tick.
+        static IDS: std::sync::LazyLock<[Vec<String>; CodexCategory::ALL.len()]> =
+            std::sync::LazyLock::new(|| {
+                CodexCategory::ALL.map(|c| entries(c).into_iter().map(|e| e.id).collect())
+            });
+        let ids = &IDS[category as usize];
+        (
+            ids.iter().filter(|id| self.unlocked.contains(*id)).count(),
+            ids.len(),
+        )
     }
 
     pub fn total(&self) -> (usize, usize) {
@@ -597,13 +602,20 @@ impl Plugin for CodexPlugin {
             .add_systems(OnEnter(GameState::Playing), codex_restore_system)
             .add_systems(
                 Update,
-                (codex_scan_system, codex_reward_system, codex_hotkey_system)
+                (
+                    codex_scan_system,
+                    codex_reward_system.run_if(|c: Res<Codex>| !c.pending.is_empty()),
+                    codex_hotkey_system
+                        .run_if(|keys: Res<ButtonInput<KeyCode>>| keys.just_pressed(KeyCode::KeyK)),
+                )
                     .chain()
                     .run_if(in_state(GameState::Playing)),
             )
             .add_systems(
                 Update,
                 codex_panel_system
+                    .run_if(|ui: Res<UiState>| ui.panel == Panel::Codex)
+                    .after(codex_hotkey_system)
                     .after(crate::schedule::GameSet::UiBeginPass)
                     .before(crate::schedule::GameSet::UiEndPass)
                     .run_if(in_state(GameState::Playing)),

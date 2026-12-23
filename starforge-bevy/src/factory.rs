@@ -2113,7 +2113,7 @@ pub fn factory_system(
 
     // 阶段 A：快照
     let mut snap = Snapshot::new(&q);
-    let day_f = daynight::day_factor(day.0);
+    let sun = daynight::body_sun(day.0);
     let mut gen_total = 0.0;
     let mut used = 0.0;
     let gen_by = &mut *gen_by_buf;
@@ -2128,7 +2128,12 @@ pub fn factory_system(
             match &mut *st {
                 MachineState::Plain => {
                     if m.kind == MachineKind::Solar {
-                        let generated = power_gen(MachineKind::Solar) * day_f.max(0.0);
+                        let up = crate::cube::direction(bevy::math::DVec2::new(
+                            m.pos[0] as f64,
+                            m.pos[2] as f64,
+                        ));
+                        let generated = power_gen(MachineKind::Solar)
+                            * daynight::daylight_from_cosine(up.as_vec3().dot(sun));
                         gen_total += generated;
                         gen_by.insert(e, generated);
                         m.active = generated > 0.05;

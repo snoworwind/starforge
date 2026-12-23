@@ -200,6 +200,7 @@ mod tests {
 pub(super) struct UpperSky;
 
 pub(super) fn upper_sky(
+    clock: Option<Res<crate::daynight::DayTime>>,
     mut commands: Commands,
     mode: Res<super::FlightMode>,
     game: Res<super::SpaceGame>,
@@ -226,7 +227,8 @@ pub(super) fn upper_sky(
         }
         *visibility = Visibility::Inherited;
         tf.translation = camera.pos.value;
-        tf.rotation = crate::cube::frame(ship.pos.xz()).inverse();
+        tf.rotation = crate::cube::frame(ship.pos.xz()).inverse()
+            * crate::daynight::body_from_orbit(clock.as_deref().map_or(0.5, |t| t.0));
         if let Some(mut mat) = materials.get_mut(&handle.0) {
             mat.base_color.set_alpha(crate::planet_scale::smoothstep(
                 crate::planet_scale::PLANET_SCALE.upper_sky_start() + 50.,

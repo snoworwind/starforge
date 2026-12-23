@@ -70,17 +70,22 @@ fn column(world: &World, pos: IVec2, revision: Option<u64>) -> Sample {
 pub(crate) struct Survey {
     generation: Weak<WorldGen>,
     cells: Vec<Option<Sample>>,
+    revisions: Vec<Option<u64>>,
     size: [usize; 2],
     origin: IVec2,
     spacing: i32,
     texture: Option<TextureHandle>,
+    pending: Option<egui::ColorImage>,
 }
 
 impl Survey {
     fn refresh(&mut self, world: &World, origin: IVec2, spacing: i32, size: [usize; 2]) -> usize {
         let [w, h] = size;
         let generation = Arc::downgrade(&world.g);
-        if !self.generation.ptr_eq(&generation) || self.size != size || spacing != self.spacing {
+        let reset =
+            !self.generation.ptr_eq(&generation) || self.size != size || spacing != self.spacing;
+        let stationary = !reset && self.origin == origin;
+        if reset {
             self.cells.clear();
             self.cells.resize(w * h, None);
             self.generation = generation;
@@ -89,27 +94,46 @@ impl Survey {
         self.origin = origin;
         self.spacing = spacing;
         let mut changed = 0;
-        // Wrap each axis independently so panning never shifts the array.
-        for y in origin.y..origin.y + h as i32 {
-            let row = y.rem_euclid(h as i32) as usize * w;
+        // Partition the sample lattice by chunk, including negative coordinates.
+        // A stationary map can skip entire rectangles after one revision read.
+        let x_end = origin.x + w as i32;
+        let y_end = origin.y + h as i32;
+        let boundary = |chunk: i32| ((chunk + 1) * CHUNK + spacing - 1).div_euclid(spacing);
+        let mut index = 0;
+        let mut y = origin.y;
+        while y < y_end {
             let cz = (y * spacing).div_euclid(CHUNK);
-            let mut previous = None;
-            let mut revision = None;
-            for x in origin.x..origin.x + w as i32 {
-                let pos = IVec2::new(x, y) * spacing;
-                let cx = pos.x.div_euclid(CHUNK);
-                if previous != Some(cx) {
-                    revision = world.get_chunk(cx, cz).map(|c| c.mesh_revision);
-                    previous = Some(cx);
+            let next_y = boundary(cz).min(y_end);
+            let mut x = origin.x;
+            while x < x_end {
+                let cx = (x * spacing).div_euclid(CHUNK);
+                let next_x = boundary(cx).min(x_end);
+                let revision = world.get_chunk(cx, cz).map(|c| c.mesh_revision);
+                if !stationary || self.revisions[index] != revision {
+                    for j in y..next_y {
+                        let row = j.rem_euclid(h as i32) as usize * w;
+                        for i in x..next_x {
+                            let pos = IVec2::new(i, j) * spacing;
+                            let slot = &mut self.cells[row + i.rem_euclid(w as i32) as usize];
+                            if slot.is_some_and(|s| s.pos == pos && s.revision == revision) {
+                                continue;
+                            }
+                            *slot = Some(column(world, pos, revision));
+                            changed += 1;
+                        }
+                    }
+                    if index == self.revisions.len() {
+                        self.revisions.push(revision);
+                    } else {
+                        self.revisions[index] = revision;
+                    }
                 }
-                let slot = &mut self.cells[row + x.rem_euclid(w as i32) as usize];
-                if slot.is_some_and(|s| s.pos == pos && s.revision == revision) {
-                    continue;
-                }
-                *slot = Some(column(world, pos, revision));
-                changed += 1;
+                index += 1;
+                x = next_x;
             }
+            y = next_y;
         }
+        self.revisions.truncate(index);
         changed
     }
 
@@ -163,6 +187,19 @@ impl Survey {
         due: bool,
         tint: Color32,
     ) {
+        self.prepare(world, view, spacing, size, due);
+        self.paint(painter, view, tint);
+    }
+
+    // CPU-only sampling can run while another system owns the egui context.
+    pub(crate) fn prepare(
+        &mut self,
+        world: &World,
+        view: Projection,
+        spacing: i32,
+        size: [usize; 2],
+        due: bool,
+    ) {
         let changed = self.size != size
             || self.spacing != spacing
             || !self.generation.ptr_eq(&Arc::downgrade(&world.g));
@@ -173,16 +210,21 @@ impl Survey {
             let center = (view.center / spacing as f32).round().as_ivec2();
             let origin = center - IVec2::new(size[0] as i32 / 2, size[1] as i32 / 2);
             if self.refresh(world, origin, spacing, size) > 0 {
-                let image = self.image();
-                if let Some(texture) = &mut self.texture {
-                    texture.set(image, TextureOptions::NEAREST);
-                } else {
-                    self.texture = Some(painter.ctx().load_texture(
-                        "survey",
-                        image,
-                        TextureOptions::NEAREST,
-                    ));
-                }
+                self.pending = Some(self.image());
+            }
+        }
+    }
+
+    pub(crate) fn paint(&mut self, painter: &egui::Painter, view: Projection, tint: Color32) {
+        if let Some(image) = self.pending.take() {
+            if let Some(texture) = &mut self.texture {
+                texture.set(image, TextureOptions::NEAREST);
+            } else {
+                self.texture = Some(painter.ctx().load_texture(
+                    "survey",
+                    image,
+                    TextureOptions::NEAREST,
+                ));
             }
         }
         if let Some(texture) = &self.texture {

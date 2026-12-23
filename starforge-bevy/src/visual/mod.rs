@@ -41,7 +41,10 @@ pub use settings::{
 use bevy::camera::{Exposure, Hdr};
 use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::light::{AtmosphereEnvironmentMapLight, DirectionalLightShadowMap};
-use bevy::pbr::{AtmosphereSettings, ContactShadows, ScreenSpaceAmbientOcclusion};
+use bevy::pbr::{
+    AtmosphereSettings, ContactShadows, ScreenSpaceAmbientOcclusion,
+    ScreenSpaceAmbientOcclusionQualityLevel as AoQuality,
+};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 
@@ -207,11 +210,224 @@ fn log_first_frame(frame: Res<VisualFrame>, exposure: Query<&Exposure, With<Came
     }
 }
 
+// Keep the same four cascades, outer range and occlusion radius.
+// Previously even Low rendered four 4096² maps and 18 AO taps per pixel.
+fn ground_budget(preset: VisualPreset) -> (u32, AoQuality, u32) {
+    match preset {
+        VisualPreset::Low => (2048, AoQuality::Medium, 12),
+        VisualPreset::Medium => (
+            2048,
+            AoQuality::Custom {
+                slice_count: 3,
+                samples_per_slice_side: 2,
+            },
+            16,
+        ),
+        VisualPreset::High | VisualPreset::Custom => (4096, AoQuality::High, 20),
+    }
+}
+
+fn apply_ground_budget(
+    settings: Res<Settings>,
+    caps: Res<RenderCapabilities>,
+    mut shadow: ResMut<DirectionalLightShadowMap>,
+    mut cameras: Query<
+        (
+            Option<&mut ScreenSpaceAmbientOcclusion>,
+            Option<&mut bevy::light::VolumetricFog>,
+        ),
+        With<Camera3d>,
+    >,
+    mut sun: Query<&mut bevy::light::CascadeShadowConfig, With<crate::daynight::Sun>>,
+    mut current: Local<Option<(u32, AoQuality, u32)>>,
+) {
+    if current.is_none() || settings.is_changed() || caps.is_changed() {
+        let next = ground_budget(detect_visual_preset(&settings));
+        if *current != Some(next) && std::env::args().any(|a| a == "--gpu-timings") {
+            println!(
+                "STARFORGE ground settings shadow={} ao={:?} fog_steps={}",
+                caps.recommended_shadow_map_size(next.0),
+                next.1,
+                next.2
+            );
+        }
+        *current = Some(next);
+    }
+    let (size, quality, steps) = current.unwrap();
+    let size = caps.recommended_shadow_map_size(size) as usize;
+    if shadow.size != size {
+        shadow.size = size;
+    }
+    // Cascades snap to a power-of-two grid. Scale the first split with the
+    // texture so nearby objects retain the original world-space texel size.
+    let first = (40.0 * size as f32 / 4096.0).max(10.0);
+    for mut config in &mut sun {
+        if config.bounds.first().copied() != Some(first) {
+            *config = bevy::light::CascadeShadowConfigBuilder {
+                num_cascades: 4,
+                first_cascade_far_bound: first,
+                maximum_distance: 1200.0,
+                ..default()
+            }
+            .build();
+        }
+    }
+    for (ao, fog) in &mut cameras {
+        if let Some(mut ao) = ao
+            && ao.quality_level != quality
+        {
+            ao.quality_level = quality;
+        }
+        if let Some(mut fog) = fog
+            && fog.step_count != steps
+        {
+            fog.step_count = steps;
+        }
+    }
+}
+
+#[test]
+fn ground_presets_change_expensive_passes() {
+    for (preset, size, steps) in [
+        (VisualPreset::Low, 2048, 12),
+        (VisualPreset::Medium, 2048, 16),
+        (VisualPreset::High, 4096, 20),
+    ] {
+        let mut settings = Settings::default();
+        apply_visual_preset(&mut settings, preset);
+        let (map, _, fog) = ground_budget(detect_visual_preset(&settings));
+        assert!(map.is_power_of_two());
+        assert_eq!((map, fog), (size, steps));
+    }
+    assert_eq!(
+        ground_budget(VisualPreset::Custom),
+        ground_budget(VisualPreset::High)
+    );
+}
+
+// Bevy 0.20 exposes ray length and step count but no contact jitter control.
+// Adapt only this function in the embedded library, leaving all other random
+// sequences (including TAA) alone. A changed library retains Bevy's original.
+fn stable_contact_source(source: &str) -> Option<String> {
+    let start = source.find("fn calculate_contact_shadow(")?;
+    let body = source.get(start..)?.split_once("\n}")?.0;
+    let jitter = "rm.jitter = noise;";
+    if !body.contains(jitter)
+        || !body.contains("let depth_size =")
+        || !body.contains("raymarch::depth_ray_march_to_ws(")
+    {
+        return None;
+    }
+    let stable = r#"let delta_px = (rm.ray_end_cs.xy - rm.ray_start_cs.xy) * depth_size * 0.5;
+    let span = length(delta_px);
+    // A ray shorter than half a pixel cannot resolve a reliable occluder.
+    if span <= 0.5 { return 1.0; }
+    rm.jitter = utils::interleaved_gradient_noise(frag_coord, 0u);"#;
+    let hit = "return clamp((rm_result.hit_penetration_frac - 0.5) / (1.0 - 0.5), 0.0, 1.0);";
+    if !body.contains(hit) {
+        return None;
+    }
+    let changed = body.replace(jitter, stable).replace(hit,
+        "return mix(1.0, clamp((rm_result.hit_penetration_frac - 0.5) * 2.0, 0.0, 1.0), smoothstep(0.5, 1.5, span));");
+    Some(source.replacen(body, &changed, 1))
+}
+
+// The base BRDF is multiplied by saturate(dot(N,L)). Transmission and
+// clear coat have different normals, so keep those paths untouched.
+// Fog uses max(dot(view,L),0)^exponent, independent of the surface normal.
+fn skip_unlit_samples(source: &str) -> Option<String> {
+    let key = "let light = &view_bindings::lights.directional_lights[i];";
+    let fog = "let light = view_bindings::lights.directional_lights[i];";
+    let distance = "let distance = length(view_to_world);";
+    let brdf =
+        "var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);";
+    if source.matches(distance).count() != 1
+        || source.matches(brdf).count() != 1
+        || !source.contains("fog_params.mode == mesh_view_types::FOG_MODE_LINEAR")
+        || source.matches(key).count() != 1
+        || source.matches(fog).count() != 1
+        || !source.contains("lighting_input.layers[LAYER_BASE].N = in.N;")
+        || !source.contains("dot(view_to_world_normalized, light.direction_to_light)")
+    {
+        return None;
+    }
+    let s=source.replacen(key,&format!(r#"{key}
+        @if(!STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_DIFFUSE_TRANSMISSION && !DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES && !LIGHT_TEXTURES) {{
+            if dot(lighting_input.layers[LAYER_BASE].N, (*light).direction_to_light) <= 0.0 {{ continue; }}
+        }}"#),1);
+    // Linear fog has exactly zero opacity up to its start distance.
+    // Avoid a second shadow lookup on all nearby ground pixels.
+    let s = s.replacen(
+        distance,
+        &format!(
+            r#"{distance}
+    if fog_params.mode == mesh_view_types::FOG_MODE_LINEAR &&
+        fog_params.be.y > fog_params.be.x && distance <= fog_params.be.x {{
+        return input_color;
+    }}"#
+        ),
+        1,
+    );
+    // Do this after contact shadows. Transmission has its own visibility.
+    let s = s.replacen(brdf, &format!(r#"@if(!STANDARD_MATERIAL_DIFFUSE_TRANSMISSION && !DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES && !LIGHT_TEXTURES) {{
+            if shadow == 0.0 {{ continue; }}
+        }}
+        {brdf}"#), 1);
+    Some(s.replacen(
+        fog,
+        &format!(
+            r#"{fog}
+            if fog_params.directional_light_exponent > 0.0 &&
+                dot(view_to_world_normalized,light.direction_to_light) <= 0.0 {{ continue; }}"#
+        ),
+        1,
+    ))
+}
+
+fn stabilize_contacts(mut shaders: ResMut<Assets<Shader>>, mut loaded: Local<bool>) {
+    if *loaded {
+        return;
+    }
+    let Some(id) = shaders.iter().find_map(|(id, shader)| {
+        shader
+            .path
+            .ends_with("bevy_pbr/render/pbr_functions.wesl")
+            .then_some(id)
+    }) else {
+        return;
+    };
+    *loaded = true;
+    if let Some(mut shader) = shaders.get_mut(id)
+        && let bevy::shader::Source::Wesl(source) = &mut shader.source
+        && let Some(updated) = stable_contact_source(source)
+    {
+        let mut updated = updated;
+        if !std::env::args().any(|a| a == "--no-solar-culling") {
+            if let Some(optimized) = skip_unlit_samples(&updated) {
+                updated = optimized;
+                if std::env::args().any(|a| a == "--lod-log" || a == "--gpu-timings") {
+                    println!("STARFORGE solar culling active");
+                }
+            } else {
+                warn!("Unrecognized directional lighting source, retaining original samples");
+            }
+        }
+        *source = updated.into();
+        if std::env::args().any(|a| a == "--gpu-timings") {
+            println!("STARFORGE stable contact shadows active");
+        }
+    } else {
+        warn!("Unknown PBR contact shader, retaining engine sampling");
+    }
+}
+
 pub struct VisualPlugin;
 
 impl Plugin for VisualPlugin {
     fn build(&self, app: &mut App) {
         antialias::install(app);
+        app.add_systems(PreUpdate, stabilize_contacts)
+            .add_systems(Update, apply_ground_budget);
         app.init_resource::<WorldEpoch>()
             .init_resource::<VisualLifecycle>()
             .init_resource::<VisualLifecycleDiagnostics>()

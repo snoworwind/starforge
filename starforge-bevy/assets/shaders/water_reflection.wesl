@@ -70,18 +70,21 @@ fn reflect_scene(start: vec3<f32>, ray: vec3<f32>, distance_to_eye: f32) -> vec4
         if z > 0.0 && gap >= 0.0 {
             hi = t;
             refining = true;
-            let confidence = smoothstep(0.0, 0.055, min(margin.x, margin.y))
-                * (1.0 - smoothstep(56.0, 96.0, distance_to_eye))
-                * (1.0 - smoothstep(0.10, 0.32 + t * 0.012, gap))
-                * smoothstep(0.015, 0.13, t);
-            candidate = vec4<f32>(uv, gap, confidence);
+            // Only the final back endpoint contributes to the reflection.
+            candidate = vec4<f32>(uv, gap, t);
         } else {
             lo = t;
             if !refining { hi = t * 1.30 + 0.11; }
         }
         if refining && (hi - lo < 0.025 || iterations >= 7u) { break; }
     }
-    if candidate.w <= 0.0 { return vec4<f32>(0.0); }
+    if !refining { return vec4<f32>(0.0); }
+    let margin = min(candidate.xy, 1.0 - candidate.xy);
+    let confidence = smoothstep(0.0, 0.055, min(margin.x, margin.y))
+        * (1.0 - smoothstep(56.0, 96.0, distance_to_eye))
+        * (1.0 - smoothstep(0.10, 0.32 + candidate.w * 0.012, candidate.z))
+        * smoothstep(0.015, 0.13, candidate.w);
+    if confidence <= 0.0 { return vec4<f32>(0.0); }
     // Filter subpixel movement of reflected silhouettes and small lamps.
     let st = candidate.xy * vec2<f32>(size) - 0.5;
     let a = max(vec2<i32>(floor(st)), vec2<i32>(0));
@@ -91,7 +94,7 @@ fn reflect_scene(start: vec3<f32>, ray: vec3<f32>, distance_to_eye: f32) -> vec4
         textureLoad(opaque_scene, vec2<i32>(b.x, a.y), 0).rgb, f.x);
     let bottom = mix(textureLoad(opaque_scene, vec2<i32>(a.x, b.y), 0).rgb,
         textureLoad(opaque_scene, b, 0).rgb, f.x);
-    return vec4<f32>(mix(top, bottom, f.y), candidate.w);
+    return vec4<f32>(mix(top, bottom, f.y), confidence);
 }
 
 fn hash21(p: vec2<f32>) -> f32 {
@@ -126,15 +129,18 @@ fn reflected_cloud(pos: vec3<f32>, ray: vec3<f32>, height: f32) -> f32 {
 // Filter each wavelength by its projected footprint, including at grazing
 // incidence. The same world-space phases cross every mesh boundary.
 fn wave_slope(xz: vec2<f32>, t: f32, footprint: f32) -> vec2<f32> {
+    // The wavelength filters are exactly zero beyond these footprints.
+    if footprint >= 10.0 { return vec2<f32>(0.0); }
     let wind = vec2<f32>(0.894, -0.448);
     let crosswind = vec2<f32>(-wind.y, wind.x);
     let p = vec2<f32>(dot(xz, wind), dot(xz, crosswind));
     let swell = noise_slope(p * vec2<f32>(0.094, 0.053) + t * vec2<f32>(-0.13, 0.027));
+    var slope = swell * vec2<f32>(0.035,0.022) * (1.0 - smoothstep(2.0, 10.0, footprint));
+    if footprint >= 2.6 { return wind * slope.x + crosswind * slope.y; }
     let q = p + 0.85 * swell;
     let oblique = vec2<f32>(0.81*q.x + 0.586*q.y, -0.586*q.x + 0.81*q.y);
     let chop = noise_slope(oblique * vec2<f32>(0.47, 0.23) - t * vec2<f32>(0.37, 0.091));
-    var slope = swell * vec2<f32>(0.035,0.022) * (1.0 - smoothstep(2.0, 10.0, footprint))
-        + vec2<f32>(0.81*chop.x - 0.586*chop.y, 0.586*chop.x + 0.81*chop.y)
+    slope += vec2<f32>(0.81*chop.x - 0.586*chop.y, 0.586*chop.x + 0.81*chop.y)
         * (0.052 * (1.0 - smoothstep(0.50, 2.6, footprint)));
     if footprint < 0.95 {
         let ripple = noise_slope(p * vec2<f32>(1.82, 0.81) + 0.51*chop + t*vec2<f32>(-0.65,0.29));
@@ -155,6 +161,7 @@ fn wave_phase(p: vec2<f32>, t: f32) -> vec4<f32> {
 }
 
 fn ripple_normal(p: vec2<f32>, t: f32, footprint: f32) -> vec2<f32> {
+    if footprint * length(vec2f(KX.x, KZ.x)) >= 2.2 { return vec2f(0.0); }
     let phase = wave_phase(p, t);
     let filter_width = footprint * sqrt(KX * KX + KZ * KZ);
     let band = 1.0 - smoothstep(vec4<f32>(0.55), vec4<f32>(2.2), filter_width);
@@ -302,7 +309,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Restore water above the cloud deck as the atmospheric sight range grows.
     let deck = water_params.surface.y;
     let air = 1.0 - smoothstep(deck, deck + max(1.0, water_params.surface.z), view.world_position.y);
-    let visibility_far = 1.0 - air * smoothstep(3000.0, 3840.0, distance(view.world_position, world_pos));
+    let to_eye = view.world_position - world_pos;
+    let eye_distance = length(to_eye);
+    let visibility_far = 1.0 - air * smoothstep(3000.0, 3840.0, eye_distance);
+    // Straight-alpha blending with zero weight leaves the target unchanged.
+    if visibility_far <= 0.0 {
+        out.color = vec4f(0.0);
+        return out;
+    }
     if water_params.sky_horizon.w > 0.5 {
         out.color = main_pass_post_lighting_processing(pbr_input, apply_pbr_lighting(pbr_input));
         out.color.a *= visibility_far;
@@ -313,7 +327,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let sun_dir = normalize(water_params.sun_dir_time.xyz);
     let daylight = clamp(water_params.sky_zenith.w, 0.0, 1.0);
     let cloud_cov = clamp(water_params.sun_color_cloud.w, 0.0, 1.0);
-    let to_eye = view.world_position - world_pos;
     let V = normalize(to_eye);
     let geom_n = normalize(in.world_normal);
     let slope = wave_slope(world_pos.xz, time, footprint);
@@ -322,19 +335,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     @if(VERTEX_UVS_A)
     let edge = max(8.0, water_params.surface.x - 8.0);
     @if(VERTEX_UVS_A)
-    let detail = 1.0 - smoothstep(edge * 0.35, edge, length(to_eye));
+    let detail = 1.0 - smoothstep(edge * 0.35, edge, eye_distance);
     // Atlas normals are discontinuous at texels. Only continuous waves
     // steer rays. Retain the broad slope for the transmitted image.
     var refraction_normal = normalize(geom_n + wave);
     @if(VERTEX_UVS_A) {
-        let pool = 1.0 - smoothstep(2.0, 7.0, in.color.a * 15.0);
-        let r = ripple_normal(world_pos.xz, time, footprint);
-        let ripples = vec3<f32>(r.x, 0.0, r.y);
-        let current = noise_slope(world_pos.xz * vec2<f32>(0.54, 0.84) + time * vec2<f32>(-0.19, 0.26));
-        let broad = wave * 0.23 + vec3<f32>(current.x, 0.0, current.y) * 0.031;
-        refraction_normal = normalize(geom_n + broad + ripples * 0.64);
-        // Fade the capillary band before the distant ocean mesh takes over.
-        wave = mix(wave, broad + ripples * 0.78, pool * detail);
+        // Broad refraction and capillary waves both have zero weight outside detail.
+        if detail > 0.0 {
+            let pool = 1.0 - smoothstep(2.0, 7.0, in.color.a * 15.0);
+            let r = ripple_normal(world_pos.xz, time, footprint);
+            let ripples = vec3<f32>(r.x, 0.0, r.y);
+            let current = noise_slope(world_pos.xz * vec2<f32>(0.54, 0.84) + time * vec2<f32>(-0.19, 0.26));
+            let broad = wave * 0.23 + vec3<f32>(current.x, 0.0, current.y) * 0.031;
+            refraction_normal = normalize(geom_n + broad + ripples * 0.64);
+            // Fade the capillary band before the distant ocean mesh takes over.
+            wave = mix(wave, broad + ripples * 0.78, pool * detail);
+        }
     }
     let N = normalize(geom_n + wave * smoothstep(0.4, 0.9, geom_n.y));
     let ndotv = clamp(dot(N, V), 0.0, 1.0);
@@ -342,7 +358,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // at the horizon, unlike dividing the water column by the view cosine.
     // Broaden reflections at medium angles for the small voxel scale.
     let fresnel = mix(0.0204 + 0.9796 * pow(1.0 - ndotv, 5.0),
-        0.038 + 0.962 * pow(1.0 - ndotv, 2.85), 1.0 - smoothstep(28.0, 72.0, length(to_eye)));
+        0.038 + 0.962 * pow(1.0 - ndotv, 2.85), 1.0 - smoothstep(28.0, 72.0, eye_distance));
     let depth = clamp(in.color.a, 0.0, 1.0) * 15.0;
     let path = depth * inverseSqrt(1.0 - 0.5625 * (1.0 - ndotv * ndotv));
     // Beer-Lambert transmission of the shelf into blue-green deep water.
@@ -363,11 +379,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         opacity -= detail * 0.84 * visibility * (1.0 - fresnel);
         pbr_input.material.base_color = vec4<f32>(albedo, 1.0);
         pbr_input.N = select(-N, N, is_front);
-        lit = mix(lit, apply_pbr_lighting(pbr_input).rgb, detail);
+        if detail > 0.0 {
+            lit = mix(lit, apply_pbr_lighting(pbr_input).rgb, detail);
+        }
     }
 
     @if(DEPTH_PREPASS && !MULTISAMPLED && VERTEX_UVS_A) {
-        let near = detail * (1.0 - smoothstep(28.0, 52.0, length(to_eye)))
+        let near = detail * (1.0 - smoothstep(28.0, 52.0, eye_distance))
             * (1.0 - smoothstep(7.0, 11.0, depth));
         if is_front && geom_n.y > 0.9 && near > 0.0 {
             let transmitted = through_water(world_pos, refraction_normal, -V, in.position.xy, depth, footprint, solar);
@@ -411,8 +429,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         + 0.60 * pow(alignment, 30.0);
     var reflection = sky + water_params.sun_color_cloud.rgb * glint * solar * (1.0 - 0.94 * mask);
     @if(DEPTH_PREPASS && !MULTISAMPLED) {
-        if is_front && fresnel > 0.024 {
-            let hit = reflect_scene(world_pos + geom_n * 0.018, R, length(to_eye));
+        if is_front && fresnel > 0.024 && eye_distance < 96.0 {
+            let hit = reflect_scene(world_pos + geom_n * 0.018, R, eye_distance);
             reflection = mix(reflection, hit.rgb, hit.a);
         }
     }

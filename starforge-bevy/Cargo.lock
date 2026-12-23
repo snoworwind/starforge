@@ -6707,6 +6707,7 @@ dependencies = [
  "bevy",
  "bevy_egui",
  "bevy_world_serialization",
+ "bytemuck",
  "horizon-antidupe",
  "horizon-assets",
  "horizon-bench",
@@ -6747,6 +6748,7 @@ dependencies = [
  "starforge-dynres",
  "starforge-input",
  "starforge-net-limits",
+ "wgpu",
  "xxhash-rust",
 ]
 

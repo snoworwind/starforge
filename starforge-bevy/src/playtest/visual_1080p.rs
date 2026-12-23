@@ -45,6 +45,7 @@ pub struct VisualQaDriver {
     pub queue: Vec<String>,
     pub cursor: usize,
     pub settle_ticks: u32,
+    burst: bool,
     pub factory_built: bool,
     pub cave_carved: bool,
     pub cave_center: [i32; 3],
@@ -98,6 +99,7 @@ pub fn visual_1080p_step_system(
 
     if !drv.initialized {
         drv.initialized = true;
+        drv.burst = std::env::args().any(|a| a == "--stability-burst");
         drv.home_pos = p.pos.as_vec3();
         drv.queue = if rec.config.visual_scenes.is_empty() {
             DEFAULT_SCENES.iter().map(|s| (*s).to_string()).collect()
@@ -192,6 +194,12 @@ pub fn visual_1080p_step_system(
         return;
     }
 
+    // Cover a full Halton cycle without resetting the scene between shots.
+    if drv.burst && scene == "ocean_overlook" && drv.settle_ticks < wait_frames + 7 {
+        rec.capture(&mut commands, "stability", *vw.mode);
+        drv.settle_ticks += 1;
+        return;
+    }
     if scene == "photo_radial" {
         let drift = vw.ship.pos.xz().distance(RADIAL_TARGET);
         rec.record_check(
@@ -415,6 +423,9 @@ fn setup_scene(
             reset_to_ground(drv, p, vw);
             vw.day.0 = 0.36;
             p.pos.y = p.pos.y.max(68.0) + 36.0;
+            if drv.burst && scene == "ocean_overlook" {
+                drv.landscape_eye = Some(p.pos);
+            }
             p.yaw = -2.35;
             p.pitch = -0.50;
             if scene == "planet_panorama" {
@@ -625,11 +636,13 @@ fn setup_scene(
             commands.insert_resource(crate::space::FlightCameraFeel::default());
             vw.ui.close_panel();
             let pd = &vw.game.galaxy.planets[0];
-            let dir = crate::cube::direction(RADIAL_TARGET);
+            let orbit = crate::daynight::body_from_orbit(vw.day.0).inverse();
+            let dir = orbit.as_dquat() * crate::cube::direction(RADIAL_TARGET);
             let radius = f64::from(pd.radius + crate::space::handoff_dist(pd));
             vw.ship.pos = Vec3::from(pd.pos).as_dvec3()
                 + dir * (radius + 0.1 * f64::from(crate::space::voxel_scale(pd)));
-            let q = crate::cube::frame(RADIAL_TARGET)
+            let q = orbit
+                * crate::cube::frame(RADIAL_TARGET)
                 * crate::space::ship_quat(0., -std::f32::consts::FRAC_PI_2, 0.);
             let (yaw, pitch, roll) = q.to_euler(EulerRot::YXZ);
             vw.ship.yaw = yaw;
@@ -670,7 +683,8 @@ fn setup_scene(
                 if scene == "photo_inbound" {
                     vw.ship.speed = 90. * crate::space::voxel_scale(pd);
                 }
-                let frame = crate::space::tangent_frame(Vec2::ZERO);
+                let frame = crate::daynight::body_from_orbit(vw.day.0).inverse()
+                    * crate::space::tangent_frame(Vec2::ZERO);
                 vw.ship.pos = (Vec3::from(pd.pos)
                     + frame
                         * Vec3::Y

@@ -156,7 +156,7 @@ fn crossed(now: f32, phase: f32, period: f32) -> bool {
 
 pub(super) fn effects(
     time: Res<Time>,
-    day: Option<Res<crate::daynight::DayTime>>,
+    day: Option<Res<crate::visual::CelestialLighting>>,
     fx: Res<MachineFx>,
     kit: Res<Kit>,
     machines: Query<&Machine>,
@@ -174,9 +174,7 @@ pub(super) fn effects(
     if !fx.sample {
         return;
     }
-    let daylight = day
-        .as_deref()
-        .map_or(1., |d| crate::daynight::day_factor(d.0));
+    let daylight = day.as_deref().map_or(1., |d| d.daylight);
     let mut assigned = [None; MACHINE_LIGHT_POOL];
     let mut slot = 0;
     let mut left = PUFFS_PER_SAMPLE;

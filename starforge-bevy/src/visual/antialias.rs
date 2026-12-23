@@ -19,17 +19,25 @@ pub enum AntiAlias {
     Off,
     Fast,
     Sharp,
+    Temporal,
     #[default]
     #[serde(other)]
     Auto,
 }
 impl AntiAlias {
-    pub const ALL: [Self; 4] = [Self::Auto, Self::Sharp, Self::Fast, Self::Off];
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Sharp,
+        Self::Fast,
+        Self::Temporal,
+        Self::Off,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "自动",
             Self::Sharp => "清晰 SMAA",
             Self::Fast => "快速 FXAA",
+            Self::Temporal => "时域 TAA",
             Self::Off => "关闭",
         }
     }
@@ -39,7 +47,10 @@ impl AntiAlias {
             return Method::Off;
         }
         match self {
-            Self::Auto
+            // Keep the default projection stationary even on devices with
+            // motion vectors. At low frame rates the eight Halton offsets
+            // can be visible on fine voxel edges after history rejection.
+            Self::Auto | Self::Temporal
                 if caps.simulated.is_none()
                     && !caps.adapter.to_ascii_lowercase().contains("llvmpipe")
                     && caps.depth_supported()
@@ -47,9 +58,13 @@ impl AntiAlias {
                     && caps.depth.texture_binding
                     && caps.limits.max_texture_dimension_2d >= 4096 =>
             {
-                Method::Temporal
+                if self == Self::Temporal {
+                    Method::Temporal
+                } else {
+                    Method::Sharp
+                }
             }
-            Self::Auto | Self::Fast => Method::Fast,
+            Self::Auto | Self::Temporal | Self::Fast => Method::Fast,
             Self::Sharp => Method::Sharp,
             Self::Off => Method::Off,
         }
@@ -172,6 +187,9 @@ fn update(
         };
         passes.aa.motion_vectors_active = next == Method::Temporal;
     }
+    if std::env::args().any(|a| a == "--frame-profile") {
+        println!("STARFORGE aa={next:?} jitter={}", next == Method::Temporal);
+    }
     info!("3D anti-aliasing: {next:?}");
 }
 
@@ -197,35 +215,44 @@ mod tests {
             .world_mut()
             .spawn((Camera3d::default(), DepthPrepass, Msaa::Off))
             .id();
+        assert_eq!(Settings::default().anti_alias, AntiAlias::Auto);
         for setting in [
             AntiAlias::Auto,
+            AntiAlias::Temporal,
             AntiAlias::Fast,
             AntiAlias::Sharp,
             AntiAlias::Off,
+            AntiAlias::Temporal,
             AntiAlias::Auto,
         ] {
             app.world_mut().resource_mut::<Settings>().anti_alias = setting;
             app.update();
             let view = app.world().entity(camera);
+            if setting != AntiAlias::Temporal {
+                assert!(!view.contains::<MipBias>());
+            }
             assert!(view.contains::<DepthPrepass>());
             assert_eq!(
                 view.contains::<TemporalJitter>(),
-                setting == AntiAlias::Auto
+                setting == AntiAlias::Temporal
             );
             assert_eq!(
                 view.contains::<MotionVectorPrepass>(),
-                setting == AntiAlias::Auto
+                setting == AntiAlias::Temporal
             );
             assert_eq!(
                 view.contains::<TemporalAntiAliasing>(),
-                setting == AntiAlias::Auto
+                setting == AntiAlias::Temporal
             );
             assert_eq!(view.contains::<Fxaa>(), setting == AntiAlias::Fast);
-            assert_eq!(view.contains::<Smaa>(), setting == AntiAlias::Sharp);
+            assert_eq!(
+                view.contains::<Smaa>(),
+                matches!(setting, AntiAlias::Sharp | AntiAlias::Auto)
+            );
         }
     }
     #[test]
-    fn auto_uses_temporal_history_only_with_sampleable_depth() {
+    fn auto_keeps_a_fixed_projection_even_with_sampleable_depth() {
         let mut caps = RenderCapabilities::default();
         assert_eq!(AntiAlias::Auto.resolve(&caps, false), Method::Fast);
         caps.hdr_color.render_attachment = true;
@@ -234,7 +261,8 @@ mod tests {
         caps.depth.render_attachment = true;
         assert_eq!(AntiAlias::Auto.resolve(&caps, false), Method::Fast);
         caps.depth.texture_binding = true;
-        assert_eq!(AntiAlias::Auto.resolve(&caps, false), Method::Temporal);
+        assert_eq!(AntiAlias::Auto.resolve(&caps, false), Method::Sharp);
+        assert_eq!(AntiAlias::Temporal.resolve(&caps, false), Method::Temporal);
         assert_eq!(AntiAlias::Sharp.resolve(&caps, false), Method::Sharp);
         assert_eq!(AntiAlias::Off.resolve(&caps, false), Method::Off);
         for choice in AntiAlias::ALL {

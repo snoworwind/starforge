@@ -8,7 +8,7 @@
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
-use crate::player::Player;
+use crate::player::PlayerView;
 use crate::schedule::GameState;
 use crate::ui::{
     ScanMarker, UiState,
@@ -22,17 +22,17 @@ const REFRESH_SECONDS: f32 = 0.35;
 #[derive(Resource)]
 pub struct MinimapState {
     pub visible: bool,
+}
+
+#[derive(Resource, Default)]
+struct MinimapSurvey {
     refresh_timer: f32,
     survey: Survey,
 }
 
 impl Default for MinimapState {
     fn default() -> Self {
-        Self {
-            visible: true,
-            refresh_timer: 0.0,
-            survey: Survey::default(),
-        }
+        Self { visible: true }
     }
 }
 
@@ -143,15 +143,57 @@ pub fn minimap_hotkey_system(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn minimap_system(
-    mut contexts: EguiContexts,
+// A 132-texel square covers 396 blocks regardless of UI scale.
+fn prepare_minimap(
     time: Res<Time>,
+    mut map: ResMut<MinimapSurvey>,
+    state: Res<State<GameState>>,
+    world: Option<Res<crate::world::World>>,
+    player: Query<&PlayerView>,
+    visible: Res<MinimapState>,
+    mode: Res<crate::space::FlightMode>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+) {
+    if !visible.visible
+        || !matches!(
+            *mode,
+            crate::space::FlightMode::Planet | crate::space::FlightMode::Seated
+        )
+    {
+        return;
+    }
+    let (Some(world), Ok(player)) = (world, player.single()) else {
+        return;
+    };
+    if windows
+        .single()
+        .is_ok_and(|w| w.width() < 480. || w.height() < 380.)
+    {
+        return;
+    }
+    if *state.get() == GameState::Playing {
+        map.refresh_timer -= time.delta_secs();
+    }
+    let due = map.refresh_timer <= 0.;
+    if due {
+        map.refresh_timer = REFRESH_SECONDS;
+    }
+    let view = Projection {
+        frame: Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(MAP_PIXELS as f32)),
+        center: player.pos.as_vec3().xz(),
+        blocks_per_point: 3.,
+    };
+    map.survey
+        .prepare(&world, view, 3, [MAP_PIXELS + 16; 2], due);
+}
+
+fn minimap_system(
+    mut contexts: EguiContexts,
     ui_state: Res<UiState>,
     mode: Res<crate::space::FlightMode>,
-    mut minimap: ResMut<MinimapState>,
-    world: Option<Res<crate::world::World>>,
-    player: Query<&Player>,
+    minimap: Res<MinimapState>,
+    mut map: ResMut<MinimapSurvey>,
+    player: Query<&PlayerView>,
     creatures: Query<(&crate::creatures::Creature, &Transform)>,
     machines: Query<&crate::factory::Machine>,
     scans: Query<&ScanMarker>,
@@ -166,7 +208,7 @@ pub fn minimap_system(
     {
         return;
     }
-    let Some(world) = world else { return };
+
     let Ok(player) = player.single() else { return };
     let Ok(ctx) = contexts.ctx_mut() else { return };
     if !crate::ui::egui_fonts_ready(ctx) {
@@ -200,20 +242,8 @@ pub fn minimap_system(
         center: Vec2::new(player.pos.as_vec3().x, player.pos.as_vec3().z),
         blocks_per_point: MAP_PIXELS as f32 * 3.0 / size,
     };
-    minimap.refresh_timer -= time.delta_secs();
-    let due = minimap.refresh_timer <= 0.0;
-    if due {
-        minimap.refresh_timer = REFRESH_SECONDS;
-    }
-    minimap.survey.draw(
-        &painter,
-        &world,
-        view,
-        3,
-        [MAP_PIXELS + 16; 2],
-        due,
-        Color32::from_rgb(208, 224, 235),
-    );
+    map.survey
+        .paint(&painter, view, Color32::from_rgb(208, 224, 235));
     let rect = frame.shrink(3.0);
     let world_to_map = |position: Vec3| view.at(position.x, position.z);
     // 50-m range ring, independent of map size.
@@ -367,13 +397,19 @@ pub struct MinimapPlugin;
 
 impl Plugin for MinimapPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<MinimapState>().add_systems(
-            Update,
-            (minimap_hotkey_system, minimap_system)
-                .chain()
-                .in_set(crate::schedule::GameSet::HudMain)
-                .run_if(in_state(GameState::Playing)),
-        );
+        app.init_resource::<MinimapState>()
+            .init_resource::<MinimapSurvey>()
+            .add_systems(
+                Update,
+                (
+                    minimap_hotkey_system.run_if(in_state(GameState::Playing)),
+                    prepare_minimap.run_if(|ui: Res<UiState>| !ui.locked()),
+                    minimap_system.run_if(in_state(GameState::Playing)),
+                )
+                    .chain()
+                    .in_set(crate::schedule::GameSet::HudMain)
+                    .run_if(crate::app::scene_active),
+            );
     }
 }
 

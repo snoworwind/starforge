@@ -417,6 +417,9 @@ pub struct PlanetArchive {
     /// 已修改区块 RLE（星球离开时归档，返回时恢复）
     #[serde(default)]
     pub mods: std::collections::HashMap<String, Vec<u16>>,
+    /// Optional explored natural chunks. Edited chunks are always in mods.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) explored: crate::world::lod_cache::history::Footprint,
     /// 该星球地图标记
     #[serde(default)]
     pub marks: Vec<Mark>,
@@ -2280,6 +2283,7 @@ pub fn atmo_land_trigger_system(
 
 #[allow(clippy::too_many_arguments)]
 pub fn atmo_system(
+    clock: Option<Res<crate::daynight::DayTime>>,
     time: Res<Time>,
     mut next_mode: ResMut<FlightMode>,
     mut ship: ResMut<ShipState>,
@@ -2386,12 +2390,20 @@ pub fn atmo_system(
     }
     // 出大气
     if ship.pos.y > f64::from(EXIT_Y) {
-        exit_to_space(&mut next_mode, &mut ship, &game, &mut commands, &sfx);
+        exit_to_space(
+            crate::daynight::body_from_orbit(clock.as_deref().map_or(0.5, |t| t.0)),
+            &mut next_mode,
+            &mut ship,
+            &game,
+            &mut commands,
+            &sfx,
+        );
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn exit_to_space(
+    spin: Quat,
     mode: &mut FlightMode,
     ship: &mut ShipState,
     game: &SpaceGame,
@@ -2400,8 +2412,11 @@ fn exit_to_space(
 ) {
     let planet = game.planet();
     let s = voxel_scale(planet);
-    let dir = crate::planet_scale::surface_direction(ship.pos.x, ship.pos.z);
-    let q = crate::cube::frame(ship.pos.xz()) * ship_quat(ship.yaw, ship.pitch, ship.cam_roll);
+    let dir =
+        spin.inverse().as_dquat() * crate::planet_scale::surface_direction(ship.pos.x, ship.pos.z);
+    let q = spin.inverse()
+        * crate::cube::frame(ship.pos.xz())
+        * ship_quat(ship.yaw, ship.pitch, ship.cam_roll);
     (ship.yaw, ship.pitch, ship.roll) = q.to_euler(EulerRot::YXZ);
     ship.pos = Vec3::from(planet.pos).as_dvec3()
         + dir * (f64::from(planet.radius) + (ship.pos.y - f64::from(data::SEA_Y)) * f64::from(s));
@@ -2419,6 +2434,7 @@ fn exit_to_space(
 /// space_system 参数组（超出 16 参数元组上限，聚合为 SystemParam）。
 #[derive(bevy::ecs::system::SystemParam)]
 pub struct SpaceSysParams<'w, 's> {
+    clock: Option<Res<'w, crate::daynight::DayTime>>,
     pub time: Res<'w, Time>,
     pub next_mode: ResMut<'w, FlightMode>,
     pub ship: ResMut<'w, ShipState>,
@@ -2626,6 +2642,7 @@ pub fn space_system(mut p: SpaceSysParams) {
     if let Some((_, pid, hit)) = entering {
         p.ship.pos = hit;
         enter_planet(
+            crate::daynight::body_from_orbit(p.clock.as_deref().map_or(0.5, |t| t.0)),
             &mut p.next_mode,
             &mut p.ship,
             &mut p.game,
@@ -2875,6 +2892,7 @@ fn snapshot_current_planet(
     archive.biome = world.biome().key.to_string();
     archive.ship_pos = [game.ship_pos.x, game.ship_pos.y, game.ship_pos.z];
     archive.mods = world.serialize_mods();
+    archive.explored = world.surfaces.history.footprint();
     archive.machines = factory::serialize_machines(machines);
     archive.marks = game.marks.clone();
     let (herds, cells) = spawner.serialize(creatures);
@@ -3040,6 +3058,7 @@ fn finish_warp(
 
 #[allow(clippy::too_many_arguments)]
 fn enter_planet(
+    spin: Quat,
     mode: &mut FlightMode,
     ship: &mut ShipState,
     game: &mut SpaceGame,
@@ -3066,7 +3085,7 @@ fn enter_planet(
         // local landing coordinates and every later transform.
         DVec3::Y
     };
-    let local = crate::planet_scale::surface_coordinates(dir);
+    let local = crate::planet_scale::surface_coordinates(spin.as_dquat() * dir);
     let ex = local.x;
     let ez = local.y;
     let alt =
@@ -3075,6 +3094,7 @@ fn enter_planet(
     let gy = f64::from(data::SEA_Y);
     ship.pos = DVec3::new(ex, alt.max(gy + 40.0), ez);
     let q = crate::cube::frame(local).inverse()
+        * spin
         * ship_quat(
             ship.yaw,
             ship.pitch,
@@ -3314,6 +3334,7 @@ impl Default for FlightCameraFeel {
 }
 
 pub fn flight_camera_system(
+    clock: Option<Res<crate::daynight::DayTime>>,
     ship: Res<ShipState>,
     game: Res<SpaceGame>,
     time: Res<Time>,
@@ -3343,14 +3364,16 @@ pub fn flight_camera_system(
     // Position is in different units after a handoff. Carry the camera's
     // angular lag through the same change of basis as the ship.
     if feel.initialized && feel.last_mode != *mode {
+        let spin = crate::daynight::body_from_orbit(clock.as_deref().map_or(0.5, |t| t.0));
         let basis = match (feel.last_mode, *mode) {
-            (FlightMode::Atmo, FlightMode::Space) => Some(tangent_frame(
-                crate::planet_scale::planet_direction_to_local(
-                    ship.pos.as_vec3() - Vec3::from(game.planet().pos),
-                ),
-            )),
+            (FlightMode::Atmo, FlightMode::Space) => Some(
+                spin.inverse()
+                    * tangent_frame(crate::planet_scale::planet_direction_to_local(
+                        spin * (ship.pos.as_vec3() - Vec3::from(game.planet().pos)),
+                    )),
+            ),
             (FlightMode::Space, FlightMode::Atmo) => {
-                Some(crate::cube::frame(ship.pos.xz()).inverse())
+                Some(crate::cube::frame(ship.pos.xz()).inverse() * spin)
             }
             _ => None,
         };
@@ -3642,7 +3665,7 @@ impl Plugin for SpacePlugin {
                     ship_cam_input_system,
                     ship_interact_system,
                     ship_recall_system,
-                    seated_system,
+                    seated_system.run_if(|m: Res<FlightMode>| matches!(*m, FlightMode::Seated)),
                     atmo_land_trigger_system,
                 )
                     .chain()
@@ -3652,12 +3675,15 @@ impl Plugin for SpacePlugin {
             .add_systems(
                 Update,
                 (
+                    // Evaluate per system, after the preceding mode writer.
+                    // A single condition on the chain would miss transitions.
                     flight_respawn_system,
-                    atmo_system,
-                    atmoland_system,
-                    seated_camera_system,
-                    space_system,
-                    warp_system,
+                    atmo_system.run_if(|m: Res<FlightMode>| matches!(*m, FlightMode::Atmo)),
+                    atmoland_system.run_if(|m: Res<FlightMode>| matches!(*m, FlightMode::AtmoLand)),
+                    seated_camera_system
+                        .run_if(|m: Res<FlightMode>| matches!(*m, FlightMode::Seated)),
+                    space_system.run_if(|m: Res<FlightMode>| matches!(*m, FlightMode::Space)),
+                    warp_system.run_if(|m: Res<FlightMode>| matches!(*m, FlightMode::Warping)),
                 )
                     .chain()
                     .in_set(crate::schedule::GameSet::LateSpaceFlight)
@@ -3673,10 +3699,14 @@ impl Plugin for SpacePlugin {
             .add_systems(
                 Update,
                 (
-                    visitor_system,
-                    bolt_system,
+                    visitor_system.run_if(|m: Res<FlightMode>| {
+                        matches!(*m, FlightMode::Space | FlightMode::Station)
+                    }),
+                    bolt_system.run_if(|m: Res<FlightMode>| {
+                        matches!(*m, FlightMode::Space | FlightMode::Atmo)
+                    }),
                     asteroid_spin_system,
-                    space_drop_system,
+                    space_drop_system.run_if(|m: Res<FlightMode>| matches!(*m, FlightMode::Space)),
                 )
                     .chain()
                     .in_set(crate::schedule::GameSet::LateSpaceActors)

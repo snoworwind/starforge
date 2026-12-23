@@ -9,7 +9,7 @@ use super::{
 use crate::inventory::HOTBAR;
 use crate::quests::{QuestDialog, Quests};
 use crate::space::{self, FlightMode, ShipState, SpaceGame};
-use bevy::prelude::{Camera, Camera3d, GlobalTransform, Query, Res, ResMut, Time, Vec3, With};
+use bevy::prelude::{Camera, Camera3d, GlobalTransform, Query, Res, Time, Vec3, With};
 use bevy_egui::{EguiContexts, egui};
 use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2, pos2, vec2,
@@ -680,7 +680,7 @@ pub(super) fn projected(
 fn flight(
     paint: &Painter,
     screen: Rect,
-    player: &Player,
+    supplies: &crate::player::SupplyView,
     mode: FlightMode,
     ship: &ShipState,
     game: Option<&SpaceGame>,
@@ -724,12 +724,8 @@ fn flight(
     } else {
         String::new()
     };
-    let cells = player.inv.count_item("warpcell");
-    let fuel = format!(
-        "氚 {}   曲率电池 {}",
-        player.inv.count_item("tritium"),
-        cells
-    );
+    let cells = supplies.cells;
+    let fuel = format!("氚 {}   曲率电池 {}", supplies.tritium, cells);
     let rect = Align2::CENTER_BOTTOM.anchor_size(
         pos2(center.x, top),
         vec2(width, if compact { 72.0 } else { 50.0 }),
@@ -852,9 +848,9 @@ fn flight(
 pub fn hud_system(
     mut contexts: EguiContexts,
     cache: Res<EguiIcons>,
-    player: Query<&Player>,
+    player: Query<(&Player, &crate::player::SupplyView)>,
     world: Option<Res<World>>,
-    ui: ResMut<UiState>,
+    ui: Res<UiState>,
     research: Res<Research>,
     time: Res<Time>,
     settings: Res<Settings>,
@@ -869,256 +865,277 @@ pub fn hud_system(
     if ui.locked() || runtime.console.as_deref().is_some_and(|c| c.open) {
         return;
     }
-    let Ok(p) = player.single() else { return };
+    let Ok((p, supplies)) = player.single() else {
+        return;
+    };
     let Ok(ctx) = contexts.ctx_mut() else { return };
     if !egui_fonts_ready(ctx) {
         return;
     }
-    let screen = ctx.content_rect();
-    if screen.width() < 200.0 || screen.height() < 150.0 {
-        return;
-    }
-    let paint = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Middle,
-        egui::Id::new("instruments"),
-    ));
-    let ground = *mode == FlightMode::Planet;
-    let radial = runtime
-        .input
-        .as_deref()
-        .is_some_and(|input| input.radial.open);
-    let map = crate::minimap::map_size(screen) > 0.0
-        && matches!(*mode, FlightMode::Planet | FlightMode::Seated)
-        && world.is_some()
-        && runtime.minimap.as_deref().is_some_and(|m| m.visible);
-    let compact = screen.width() < 820.0 || screen.height() < 520.0;
-    let edge = ((screen.width() - MARGIN * 3.0) * 0.5).min(if compact { 190.0 } else { 250.0 });
-    card(
-        ctx,
-        "vitals",
-        screen.left_top() + Vec2::splat(MARGIN),
-        Align2::LEFT_TOP,
-        edge,
-        |ui| {
-            if !compact {
-                ui.horizontal(|ui| {
-                    if let Some(w) = world.as_deref().filter(|_| ground) {
-                        if w.biome().key == "lush" {
-                            let region =
-                                w.g.origin(p.pos.x.floor() as f32, p.pos.z.floor() as f32).1;
-                            ui.colored_label(MINT, format!("起源星 · {}", region.name()));
-                        } else {
-                            ui.colored_label(MINT, w.biome().name);
-                        }
-                    } else if let Some(g) = game.as_deref() {
-                        ui.colored_label(MINT, &g.galaxy.name);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.colored_label(AMBER, format!("Cr {}", p.credits));
-                    });
-                });
-                ui.separator();
-            }
-            vitals(ui, p, ground, &runtime);
-            if ground && let Some(w) = world.as_deref() {
-                let b = w.biome();
-                if p.stats.haz < 82.0 && !b.haz_name.is_empty() {
-                    ui.colored_label(AMBER, b.haz_name);
-                }
-                if !compact && let Some(g) = game.as_deref() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(
-                            DIM,
-                            format!("{} · 海拔 {:.0} m", g.galaxy.name, p.eye().y),
-                        );
-                        if let Some(day) = runtime.day.as_deref() {
-                            let minute = (day.0.rem_euclid(1.0) * 1440.0) as u32;
-                            let daylight = crate::daynight::day_factor(day.0);
-                            let tint = if daylight > 0.35 { AMBER } else { SKY };
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{:02}:{:02}",
-                                            minute / 60,
-                                            minute % 60
-                                        ))
-                                        .monospace()
-                                        .color(tint),
-                                    );
-                                },
-                            );
-                        }
-                    });
-                }
-            }
-            if space.0 > 0.01 && ground {
-                ui.colored_label(SKY, format!("轨道高度 {:.0}%", space.0 * 100.0));
-            }
-            let power = &runtime.power;
-            if power.used > 0.0 || power.generation > 0.0 {
-                ui.colored_label(
-                    if power.sat < 0.99 { ALERT } else { AMBER },
-                    format!("电网  {:.0} / {:.0} kW", power.generation, power.used),
-                );
-            }
-            if settings.show_fps {
-                let s = &runtime.lod.stats;
-                ui.separator();
-                ui.colored_label(
-                    DIM,
-                    format!(
-                        "{:.0} FPS · 高度 {:.0}",
-                        1.0 / time.delta_secs().max(1e-6),
-                        p.eye().y
-                    ),
-                );
-                ui.small(format!(
-                    "LOD 目标/驻留/可见 {}/{}/{}",
-                    s.target_sections, s.resident_sections, s.visible_sections
-                ));
-                ui.small(format!(
-                    "队列 {} · 本帧 {} · {:.2} ms · 回退 {}",
-                    s.queued_sections, s.generated_this_frame, s.build_ms, s.parent_fallbacks
-                ));
-            }
-        },
-    );
-    if quests.is_some() || research.active.is_some() {
+    // Populate glyphs and first-pass area sizes in the same egui context.
+    // Restore all existing paint lists even on early return from HUD layout.
+    let loading = *runtime.state.get() == crate::GameState::Loading;
+    let original = loading.then(|| ctx.graphics_mut(std::mem::take));
+    let draw = || {
+        let screen = ctx.content_rect();
+        if screen.width() < 200.0 || screen.height() < 150.0 {
+            return;
+        }
+        let paint = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("instruments"),
+        ));
+        let ground = *mode == FlightMode::Planet;
+        let radial = runtime
+            .input
+            .as_deref()
+            .is_some_and(|input| input.radial.open);
+        let map = crate::minimap::map_size(screen) > 0.0
+            && matches!(*mode, FlightMode::Planet | FlightMode::Seated)
+            && world.is_some()
+            && runtime.minimap.as_deref().is_some_and(|m| m.visible);
+        let compact = screen.width() < 820.0 || screen.height() < 520.0;
+        let edge = ((screen.width() - MARGIN * 3.0) * 0.5).min(if compact { 190.0 } else { 250.0 });
         card(
             ctx,
-            "quests",
-            screen.right_top() + vec2(-MARGIN, MARGIN),
-            Align2::RIGHT_TOP,
+            "vitals",
+            screen.left_top() + Vec2::splat(MARGIN),
+            Align2::LEFT_TOP,
             edge,
             |ui| {
-                if let Some(qs) = quests.as_deref() {
-                    objectives(ui, p, qs, &research, compact);
+                if !compact {
+                    ui.horizontal(|ui| {
+                        if let Some(w) = world.as_deref().filter(|_| ground) {
+                            if w.biome().key == "lush" {
+                                let region =
+                                    w.g.origin(p.pos.x.floor() as f32, p.pos.z.floor() as f32).1;
+                                ui.colored_label(MINT, format!("起源星 · {}", region.name()));
+                            } else {
+                                ui.colored_label(MINT, w.biome().name);
+                            }
+                        } else if let Some(g) = game.as_deref() {
+                            ui.colored_label(MINT, &g.galaxy.name);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.colored_label(AMBER, format!("Cr {}", p.credits));
+                        });
+                    });
+                    ui.separator();
                 }
-                if let Some((id, time)) = &research.active
-                    && let Some(tech) = data::TECHS.iter().find(|t| t.id == id.as_str())
-                {
-                    let ratio = fraction(*time, tech.time);
+                vitals(ui, p, ground, &runtime);
+                if ground && let Some(w) = world.as_deref() {
+                    let b = w.biome();
+                    if p.stats.haz < 82.0 && !b.haz_name.is_empty() {
+                        ui.colored_label(AMBER, b.haz_name);
+                    }
+                    if !compact && let Some(g) = game.as_deref() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                DIM,
+                                format!("{} · 海拔 {:.0} m", g.galaxy.name, p.eye().y),
+                            );
+                            if let Some(day) = runtime.day.as_deref() {
+                                let up = crate::cube::direction(bevy::math::DVec2::new(
+                                    p.pos.x, p.pos.z,
+                                ))
+                                .as_vec3();
+                                let minute =
+                                    (crate::daynight::local_clock(day.0, up) * 1440.) as u32 % 1440;
+                                let daylight = crate::daynight::daylight_from_cosine(
+                                    up.dot(crate::daynight::body_sun(day.0)),
+                                );
+                                let tint = if daylight > 0.35 { AMBER } else { SKY };
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:02}:{:02}",
+                                                minute / 60,
+                                                minute % 60
+                                            ))
+                                            .monospace()
+                                            .color(tint),
+                                        );
+                                    },
+                                );
+                            }
+                        });
+                    }
+                }
+                if space.0 > 0.01 && ground {
+                    ui.colored_label(SKY, format!("轨道高度 {:.0}%", space.0 * 100.0));
+                }
+                let power = &runtime.power;
+                if power.used > 0.0 || power.generation > 0.0 {
+                    ui.colored_label(
+                        if power.sat < 0.99 { ALERT } else { AMBER },
+                        format!("电网  {:.0} / {:.0} kW", power.generation, power.used),
+                    );
+                }
+                if settings.show_fps {
+                    let s = &runtime.lod.stats;
                     ui.separator();
                     ui.colored_label(
-                        MINT,
-                        format!("研究 · {}   {:.0}%", tech.name, ratio * 100.0),
+                        DIM,
+                        format!(
+                            "{:.0} FPS · 高度 {:.0}",
+                            1.0 / time.delta_secs().max(1e-6),
+                            p.eye().y
+                        ),
                     );
-                    let (r, _) = ui
-                        .allocate_exact_size(vec2(ui.available_width(), 4.0), egui::Sense::hover());
-                    meter(ui.painter(), r, ratio, 1, MINT);
+                    ui.small(format!(
+                        "LOD 目标/驻留/可见 {}/{}/{}",
+                        s.target_sections, s.resident_sections, s.visible_sections
+                    ));
+                    ui.small(format!(
+                        "队列 {} · 本帧 {} · {:.2} ms · 回退 {}",
+                        s.queued_sections, s.generated_this_frame, s.build_ms, s.parent_fallbacks
+                    ));
                 }
             },
         );
-    }
-    if ground {
-        hotbar(&paint, screen, p, &cache, map);
-    } else if *mode == FlightMode::Seated {
-        let ignition = if p.creative() {
-            "W 点火起飞".to_owned()
-        } else if game.as_deref().is_some_and(|g| g.fuel_loaded > 0) {
-            "已加注 · W 点火起飞".to_owned()
-        } else {
-            format!("W 加注 / 起飞   ·   背包燃料 ×{}", p.inv.count_item("fuel"))
-        };
-        badge(
-            &paint,
-            screen.center() + vec2(0.0, 46.0),
-            screen.width() - 32.0,
-            format!("{ignition}   ·   E 离开座舱"),
-            14.0,
-            MINT,
-        );
-    } else if *mode != FlightMode::Station
-        && let Some(ship) = ship.as_deref()
-    {
-        flight(
-            &paint,
-            screen,
-            p,
-            *mode,
-            ship,
-            game.as_deref(),
-            world.as_deref(),
-            cam_q.single().ok(),
-        );
-    }
-    if radial {
-        return;
-    }
-    let dialog = quests
-        .as_deref()
-        .and_then(|q| q.dialog.as_ref().or(q.side_dialog.as_ref()));
-    if let Some(dialog) = dialog {
-        let tutorial = runtime
-            .tutorial
-            .as_deref()
-            .is_some_and(|t| t.hint.is_some() && t.hint_fade > 0.01);
-        let inset = if tutorial {
-            170.0
-        } else {
-            HOTBAR_BOTTOM_INSET + HOTBAR_SLOT_SIZE + SUIT_CHIP_GAP + 42.0
-        };
-        let available = if map && screen.width() < 1024.0 && screen.width() >= 480.0 {
-            Rect::from_min_max(
-                screen.min + vec2(crate::minimap::map_size(screen) + 24.0, 0.0),
-                screen.max,
-            )
-        } else {
-            screen
-        };
-        dialog_box(ctx, available, dialog, screen.bottom() - inset);
-    } else if *mode != FlightMode::Station && *mode != FlightMode::Seated {
-        let prompt = ground
-            .then(|| {
-                super::nearby_prompt(
-                    p.pos.as_vec3(),
-                    game.as_deref().map(|g| g.ship_pos.as_vec3()),
-                    quests.as_deref().and_then(|q| q.villager_pos),
-                )
-                .or(ui.prompt.as_deref())
-            })
-            .flatten();
-        if ground
-            && !p.dead
-            && p.mining.is_none()
-            && prompt.is_none()
-            && !compact
-            && ui.big.is_none()
-            && let Ok(camera) = cam_q.single()
-        {
-            scan_focus(&paint, screen, p, &runtime, camera);
+        if quests.is_some() || research.active.is_some() {
+            card(
+                ctx,
+                "quests",
+                screen.right_top() + vec2(-MARGIN, MARGIN),
+                Align2::RIGHT_TOP,
+                edge,
+                |ui| {
+                    if let Some(qs) = quests.as_deref() {
+                        objectives(ui, p, qs, &research, compact);
+                    }
+                    if let Some((id, time)) = &research.active
+                        && let Some(tech) = data::TECHS.iter().find(|t| t.id == id.as_str())
+                    {
+                        let ratio = fraction(*time, tech.time);
+                        ui.separator();
+                        ui.colored_label(
+                            MINT,
+                            format!("研究 · {}   {:.0}%", tech.name, ratio * 100.0),
+                        );
+                        let (r, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 4.0),
+                            egui::Sense::hover(),
+                        );
+                        meter(ui.painter(), r, ratio, 1, MINT);
+                    }
+                },
+            );
         }
-        reticle(&paint, screen.center(), p, world.as_deref(), ground, prompt);
-    } else if *mode == FlightMode::Station
-        && let Some(prompt) = &ui.prompt
-    {
-        badge(
-            &paint,
-            screen.center() + vec2(0.0, 36.0),
-            screen.width() - 32.0,
-            prompt.clone(),
-            15.0,
-            MINT,
-        );
-    }
-    if ui.big.is_some() || !p.toasts.is_empty() {
-        let width = (screen.width() - 2.0 * (edge + MARGIN + 8.0)).min(526.0);
-        let (top, width) = if width < 220.0 {
-            (140.0, (screen.width() - 36.0).min(440.0))
-        } else {
-            (92.0, width)
-        };
-        messages(
-            &paint,
-            screen,
-            p,
-            &ui,
-            screen.top() + top,
-            width,
-            mode.space_scene(),
-        );
+        if ground {
+            hotbar(&paint, screen, p, &cache, map);
+        } else if *mode == FlightMode::Seated {
+            let ignition = if p.creative() {
+                "W 点火起飞".to_owned()
+            } else if game.as_deref().is_some_and(|g| g.fuel_loaded > 0) {
+                "已加注 · W 点火起飞".to_owned()
+            } else {
+                format!("W 加注 / 起飞   ·   背包燃料 ×{}", supplies.fuel)
+            };
+            badge(
+                &paint,
+                screen.center() + vec2(0.0, 46.0),
+                screen.width() - 32.0,
+                format!("{ignition}   ·   E 离开座舱"),
+                14.0,
+                MINT,
+            );
+        } else if *mode != FlightMode::Station
+            && let Some(ship) = ship.as_deref()
+        {
+            flight(
+                &paint,
+                screen,
+                supplies,
+                *mode,
+                ship,
+                game.as_deref(),
+                world.as_deref(),
+                cam_q.single().ok(),
+            );
+        }
+        if radial {
+            return;
+        }
+        let dialog = quests
+            .as_deref()
+            .and_then(|q| q.dialog.as_ref().or(q.side_dialog.as_ref()));
+        if let Some(dialog) = dialog {
+            let tutorial = runtime
+                .tutorial
+                .as_deref()
+                .is_some_and(|t| t.hint.is_some() && t.hint_fade > 0.01);
+            let inset = if tutorial {
+                170.0
+            } else {
+                HOTBAR_BOTTOM_INSET + HOTBAR_SLOT_SIZE + SUIT_CHIP_GAP + 42.0
+            };
+            let available = if map && screen.width() < 1024.0 && screen.width() >= 480.0 {
+                Rect::from_min_max(
+                    screen.min + vec2(crate::minimap::map_size(screen) + 24.0, 0.0),
+                    screen.max,
+                )
+            } else {
+                screen
+            };
+            dialog_box(ctx, available, dialog, screen.bottom() - inset);
+        } else if *mode != FlightMode::Station && *mode != FlightMode::Seated {
+            let prompt = ground
+                .then(|| {
+                    super::nearby_prompt(
+                        p.pos.as_vec3(),
+                        game.as_deref().map(|g| g.ship_pos.as_vec3()),
+                        quests.as_deref().and_then(|q| q.villager_pos),
+                    )
+                    .or(ui.prompt.as_deref())
+                })
+                .flatten();
+            if ground
+                && !p.dead
+                && p.mining.is_none()
+                && prompt.is_none()
+                && !compact
+                && ui.big.is_none()
+                && let Ok(camera) = cam_q.single()
+            {
+                scan_focus(&paint, screen, p, &runtime, camera);
+            }
+            reticle(&paint, screen.center(), p, world.as_deref(), ground, prompt);
+        } else if *mode == FlightMode::Station
+            && let Some(prompt) = &ui.prompt
+        {
+            badge(
+                &paint,
+                screen.center() + vec2(0.0, 36.0),
+                screen.width() - 32.0,
+                prompt.clone(),
+                15.0,
+                MINT,
+            );
+        }
+        if ui.big.is_some() || !p.toasts.is_empty() {
+            let width = (screen.width() - 2.0 * (edge + MARGIN + 8.0)).min(526.0);
+            let (top, width) = if width < 220.0 {
+                (140.0, (screen.width() - 36.0).min(440.0))
+            } else {
+                (92.0, width)
+            };
+            messages(
+                &paint,
+                screen,
+                p,
+                &ui,
+                screen.top() + top,
+                width,
+                mode.space_scene(),
+            );
+        }
+    };
+    draw();
+    if let Some(original) = original {
+        ctx.graphics_mut(|g| *g = original);
     }
 }
 

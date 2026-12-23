@@ -244,22 +244,33 @@ pub fn day_factor(t: f32) -> f32 {
     ((t * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2).sin() * 0.5 + 0.5).clamp(0.0, 1.0)
 }
 
-/// Direction that sunlight travels from the sun toward the world. Deriving
-/// elevation from the same day factor used for illuminance keeps a bright sun
-/// high in the sky, which gives the cascades a useful, visible shadow length
-/// instead of leaving the default starting frame almost horizontal.
-fn sun_travel_direction(day_time: f32, daylight: f32) -> Vec3 {
-    // Keep the noon sun high enough for a natural sky, but not vertical: a
-    // small amount of horizontal travel makes voxel-caster silhouettes
-    // readable on the ground instead of hiding them directly underneath.
-    let elevation = (daylight.mul_add(2.0, -1.0)).clamp(-1.0, 1.0).asin() * 0.68;
-    let horizontal = elevation.cos();
-    let azimuth = day_time * std::f32::consts::TAU;
-    Vec3::new(
-        azimuth.cos() * horizontal,
-        -elevation.sin(),
-        azimuth.sin() * horizontal,
-    )
+/// Orbit has a stationary star. Rotate the planet, its terrain lookup and
+/// the flight basis together. At saved noon the old atlas alignment is exact.
+fn spin_axis() -> Vec3 {
+    crate::space::SUN_POS
+        .cross(Vec3::X)
+        .cross(crate::space::SUN_POS)
+        .normalize()
+}
+pub(crate) fn body_from_orbit(t: f32) -> Quat {
+    let axis = spin_axis();
+    Quat::from_axis_angle(axis, (t - 0.5) * std::f32::consts::TAU)
+}
+pub(crate) fn body_sun(t: f32) -> Vec3 {
+    body_from_orbit(t) * crate::space::SUN_POS.normalize()
+}
+pub(crate) fn daylight_from_cosine(mu: f32) -> f32 {
+    (0.5 + 0.5 * mu / crate::space::SUN_POS.normalize().x).clamp(0., 1.)
+}
+pub(crate) fn local_clock(t: f32, up: Vec3) -> f32 {
+    let noon = crate::space::SUN_POS.normalize();
+    let side = Vec3::X.cross(noon).normalize();
+    let a = up.dot(noon);
+    let b = up.dot(side);
+    if a * a + b * b < 1e-10 {
+        return t;
+    }
+    (t - b.atan2(a) / std::f32::consts::TAU).rem_euclid(1.)
 }
 
 /// Keep the broad gameplay clock (factory power, music, etc.) independent of
@@ -378,6 +389,8 @@ pub fn daynight_system(
     weather: (
         Option<Res<crate::storms::StormState>>,
         Option<Res<crate::visual::ResolvedQuality>>,
+        Option<Res<State<crate::GameState>>>,
+        Option<Res<crate::space::ShipState>>,
     ),
     frame: Res<crate::visual::VisualFrame>,
     mut celestial: ResMut<crate::visual::CelestialLighting>,
@@ -406,10 +419,26 @@ pub fn daynight_system(
         .as_deref()
         .map(|r| r.bool_rule("advance_time"))
         .unwrap_or(true);
-    if advance_time {
+    if advance_time
+        && !weather
+            .2
+            .as_deref()
+            .is_some_and(|state| *state.get() == crate::GameState::Loading)
+    {
         day.0 = (day.0 + time.delta_secs() / 480.0) % 1.0; // JS DAY_LEN=480s 全周期
     }
-    let f = day_factor(day.0);
+    let xz = weather
+        .3
+        .as_deref()
+        .filter(|_| matches!(*mode, FlightMode::Atmo | FlightMode::AtmoLand))
+        .map_or(frame.eye.xz().as_dvec2(), |ship| ship.pos.xz());
+    let basis = crate::cube::frame(xz);
+    let sun_direction = -(basis.inverse() * body_sun(day.0));
+    let f = if mode.space_scene() {
+        day_factor(day.0)
+    } else {
+        daylight_from_cosine(-sun_direction.y)
+    };
     let cam_y = frame.eye.y;
     let home = mode.ground_scene() && world.as_deref().is_some_and(|w| w.biome().key == "lush");
     let sf = if mode.space_scene() {
@@ -423,7 +452,7 @@ pub fn daynight_system(
         .as_deref()
         .filter(|_| weather.1.as_deref().is_some_and(|q| q.weather.effective));
     let overcast = crate::weather::storm_cover(storm, cam_y) * (1.0 - sf);
-    let sun_direction = sun_travel_direction(day.0, f);
+
     // D01 QA matrix: one-effect-at-a-time scales. `Full` is the shipping look;
     // the probe never touches `Settings` or the save file.
     let (sun_scale, ambient_scale, environment_scale) =
@@ -467,13 +496,13 @@ pub fn daynight_system(
                 continue;
             }
         } else {
-            // The maximum elevation stays below vertical, so world up gives
-            // a stable cascade basis even as the sun passes through +Z.
-            tf.look_to(sun_direction, Vec3::Y);
-            // Bias scales with cascade texel size. Reduce self-shadow on
-            // distant steps without altering the other planets or orbital sun.
-            light.shadow_normal_bias = if home { 1.35 + 16. * alpine_fill } else { 0.25 };
-            light.shadow_depth_bias = 0.005 + 1.6 * alpine_fill;
+            // The spin axis is perpendicular to the solar orbit. Local Y
+            // becomes singular at zenith and used to flip the cascade grid.
+            tf.look_to(sun_direction, basis.inverse() * spin_axis());
+            // Most of the offset follows the cascade texel size. Keep the
+            // depth term small and stable while walking across elevation bands.
+            light.shadow_normal_bias = 1.4 + 4.0 * alpine_fill;
+            light.shadow_depth_bias = 0.012;
             // Leave highlight headroom on sand and snow without changing the
             // orbital light, night exposure or indirect light in the shade.
             light.illuminance = key_lux * sun_scale * (1. - alpine_fill);
@@ -491,12 +520,6 @@ pub fn daynight_system(
                     crate::space::HANDOFF_Y,
                     cam_y,
                 );
-                let basis = crate::space::tangent_frame(frame.eye.xz());
-                let orbital = basis.inverse() * (-crate::space::SUN_POS.normalize());
-                let travel = Quat::IDENTITY
-                    .slerp(Quat::from_rotation_arc(sun_direction, orbital), weight)
-                    * sun_direction;
-                tf.look_to(travel, Vec3::Y);
                 light.illuminance +=
                     (lux::RAW_SUNLIGHT * sunlight_boost * sun_scale - light.illuminance) * weight;
                 light.color = lerp_color(light.color, Color::srgb(1., 0.95, 0.82), weight);
@@ -522,7 +545,14 @@ pub fn daynight_system(
     )
     .normalize();
     for (mut transform, mut light) in &mut moon_q {
-        transform.look_to(moon_direction, Vec3::Y);
+        transform.look_to(
+            moon_direction,
+            if moon_direction.y.abs() > 0.9999 {
+                Vec3::Z
+            } else {
+                Vec3::Y
+            },
+        );
         light.illuminance =
             lux::RAW_SUNLIGHT * 0.0045 * (1.0 - smoothstep(0.1, 0.53, f)) * sun_scale * sky_vis;
         light.color = Color::srgb(0.58, 0.70, 1.0);
@@ -533,7 +563,7 @@ pub fn daynight_system(
         f,
         sf,
         overcast,
-        day.0 >= 0.5,
+        local_clock(day.0, basis * Vec3::Y) >= 0.5,
     );
     let cave_dark = Color::srgb(0.012, 0.015, 0.022);
     clear.0 = lerp_color(sky, cave_dark, underground);
@@ -727,11 +757,11 @@ pub fn spawn_sky(
     ));
 
     // directional sunlight
-    commands.spawn((
+    let mut sunlight = commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT * DIRECT_SUNLIGHT_BOOST,
-            shadow_maps_enabled: true,
-            contact_shadows_enabled: true,
+            shadow_maps_enabled: !std::env::args().any(|a| a == "--no-sun-cascades"),
+            contact_shadows_enabled: !std::env::args().any(|a| a == "--no-sun-contact"),
             // The voxel terrain is small relative to the 4096px cascade.
             // Keep the bias tight so nearby casters do not detach from the
             // ground and make their shadows appear to be missing.
@@ -748,12 +778,12 @@ pub fn spawn_sky(
         }
         .build(),
         Transform::IDENTITY,
-        // Keep the volumetric marker for other fog/light-shaft effects; the
-        // spherical cloud shader reads the same live sun transform directly.
-        VolumetricLight,
         Sun,
         crate::InGame,
     ));
+    if !std::env::args().any(|a| a == "--no-sun-volumetric") {
+        sunlight.insert(VolumetricLight);
+    }
     commands.spawn((
         DirectionalLight {
             illuminance: 0.0,
@@ -863,7 +893,7 @@ impl Plugin for DayNightPlugin {
                 Update,
                 daynight_system
                     .in_set(crate::schedule::GameSet::CommonDaynight)
-                    .run_if(in_state(crate::schedule::GameState::Playing)),
+                    .run_if(crate::app::scene_active),
             )
             .add_systems(
                 Update,
@@ -911,7 +941,11 @@ fn space_sky_sync_system(
         With<Star>,
     >,
 ) {
-    let daylight = day_factor(day.0);
+    let daylight = daylight_from_cosine(
+        crate::cube::direction(frame.eye.xz().as_dvec2())
+            .as_vec3()
+            .dot(body_sun(day.0)),
+    );
     let fade = star_fade(space.0, daylight);
     let show = mode.ground_scene() && fade > 0.0;
     for (mut vis, mut transform, handle) in &mut stars {
@@ -962,10 +996,67 @@ mod tests {
     }
 
     #[test]
+    fn shadow_grid_is_continuous_through_local_zenith() {
+        let up = body_sun(0.5);
+        let basis = crate::cube::frame(crate::planet_scale::surface_coordinates(up.as_dvec3()));
+        let mut tf = Transform::IDENTITY;
+        for frame in -120..=120 {
+            let prev = tf.rotation;
+            let to_sun = basis.inverse() * body_sun(0.5 + frame as f32 / (480.0 * 30.0));
+            tf.look_to(-to_sun, basis.inverse() * spin_axis());
+            assert!(tf.rotation.is_finite());
+            assert!((tf.rotation * Vec3::Z).distance(to_sun) < 1e-5);
+            if frame > -120 {
+                assert!(prev.dot(tf.rotation).abs() > 0.999999);
+            }
+        }
+    }
+
+    #[test]
+    fn orbital_limb_matches_sun_and_ship_through_every_handoff() {
+        let sun = crate::space::SUN_POS.normalize();
+        let mut checked = 0;
+        for i in 0..32 {
+            let t = i as f32 / 32.;
+            let spin = body_from_orbit(t);
+            for radial in [
+                Vec3::X,
+                -Vec3::X,
+                Vec3::Y,
+                -Vec3::Y,
+                Vec3::Z,
+                -Vec3::Z,
+                sun,
+                -sun,
+                Vec3::new(-1., 1., 0.99).normalize(),
+                Vec3::new(1., 1., 1.).normalize(),
+            ] {
+                let xz = crate::planet_scale::surface_coordinates((spin * radial).as_dvec3());
+                let frame = crate::cube::frame(xz);
+                let local = frame.inverse() * body_sun(t);
+                let mu = radial.dot(sun);
+                assert!((local.y - mu).abs() < 2e-5);
+                assert_eq!(local.y > 0., mu > 0.);
+                let back = spin.inverse() * crate::cube::direction(xz).as_vec3();
+                assert!(back.distance(radial) < 2e-5);
+                let view = Quat::from_euler(EulerRot::YXZ, 0.7, -0.38, 0.12);
+                let landed = frame.inverse() * spin * view;
+                assert!((spin.inverse() * frame * landed).dot(view).abs() > 0.99999);
+                assert!((daylight_from_cosine(local.y) - daylight_from_cosine(mu)).abs() < 2e-5);
+                checked += 1;
+            }
+            assert!((local_clock(t, Vec3::X) - t).abs() < 1e-6);
+            assert!((daylight_from_cosine(body_sun(t).x) - day_factor(t)).abs() < 1e-5);
+        }
+        println!("SOLAR_HANDOFF cases={checked}");
+    }
+
+    #[test]
     fn saved_clock_twilight_and_exposure_keep_their_reference_points() {
         for (t, expected) in [(0.0, 0.0), (0.25, 0.5), (0.5, 1.0), (0.75, 0.5), (1.0, 0.0)] {
             let f = day_factor(t);
-            let direction = sun_travel_direction(t, f);
+            let direction = -(crate::cube::frame(Default::default()).inverse() * body_sun(t));
+            assert!((daylight_from_cosine(-direction.y) - f).abs() < 1e-5);
             assert!((f - expected).abs() < 1e-5);
             assert!((direction.length() - 1.0).abs() < 1e-5);
             if expected == 0.5 {
@@ -1058,7 +1149,10 @@ mod tests {
         let sun = app.world_mut().spawn((Sun, SunDisk::EARTH)).id();
         let moon = app.world_mut().spawn((GroundMoon, SunDisk::EARTH)).id();
         let orbital = app.world_mut().spawn(SunDisk::EARTH).id();
+        app.insert_resource(State::new(crate::GameState::Loading));
         app.update();
+        assert_eq!(app.world().resource::<DayTime>().0, 0.0);
+        app.insert_resource(State::new(crate::GameState::Playing));
         let night_ev = app.world().get::<Exposure>(camera).unwrap().ev100;
         assert!((7.5..13.0).contains(&night_ev));
         let light = app.world().resource::<crate::visual::CelestialLighting>();
@@ -1149,7 +1243,7 @@ mod tests {
     #[test]
     fn ground_stars_sync_across_daylight_and_flight_transitions() {
         let mut app = App::new();
-        let eye = Vec3::new(6000.0, 900.0, 500.0);
+        let eye = Vec3::new(0.0, 900.0, 0.0);
         app.insert_resource(FlightMode::Planet)
             .insert_resource(DayTime(0.0))
             .insert_resource(SpaceFactor(0.0))
@@ -1189,10 +1283,8 @@ mod tests {
             if expected == Visibility::Visible {
                 assert_eq!(app.world().get::<Transform>(star).unwrap().translation, eye);
                 let materials = app.world().resource::<Assets<StandardMaterial>>();
-                assert_eq!(
-                    materials.get(&mat).unwrap().base_color.alpha(),
-                    star_fade(space, day_factor(day))
-                );
+                let alpha = materials.get(&mat).unwrap().base_color.alpha();
+                assert!((alpha - star_fade(space, day_factor(day))).abs() < 1e-5);
             }
             assert_eq!(
                 *app.world().get::<Visibility>(star).unwrap(),
@@ -1204,5 +1296,16 @@ mod tests {
                 Visibility::Visible,
             );
         }
+        // At the same global dawn, a western location still sees stars.
+        *app.world_mut().resource_mut::<FlightMode>() = FlightMode::AtmoLand;
+        app.world_mut().resource_mut::<DayTime>().0 = 0.25;
+        app.world_mut()
+            .resource_mut::<crate::visual::VisualFrame>()
+            .eye = Vec3::new(6000.0, 900.0, 500.0);
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(star).unwrap(),
+            Visibility::Visible
+        );
     }
 }

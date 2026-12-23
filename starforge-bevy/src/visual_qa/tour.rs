@@ -2,11 +2,12 @@
 //! staged encounter with live game rigs, not a pre-rendered menu preview.
 
 use crate::{
-    FlightMode, GameState, ShipState, SpaceGame,
+    GameState,
     char::{NpcArt, spawn_villager},
     creatures::Creature,
     player::Player,
     schedule::GameSet,
+    space::{FlightMode, ShipState, SpaceGame},
     ui::{Panel, UiState},
 };
 use bevy::{

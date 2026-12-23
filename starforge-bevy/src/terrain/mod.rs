@@ -27,8 +27,8 @@ use bevy::prelude::*;
 
 use crate::schedule::{GameSet, GameState};
 
-/// C01 plugin: diagnostics resource + opt-in overlay. Normal runs only pay for
-/// the per-frame snapshot counters, not for any mesh/visibility change.
+/// Full counters are consumed by visual QA. Avoid walking every resident
+/// chunk and LOD node on frames with no consumer.
 pub struct TerrainPlugin;
 
 impl Plugin for TerrainPlugin {
@@ -38,8 +38,17 @@ impl Plugin for TerrainPlugin {
             .add_systems(
                 Update,
                 (
-                    diag::collect_terrain_diagnostics.in_set(GameSet::LateScan),
-                    overlay::terrain_overlay_system.in_set(GameSet::LateScan),
+                    diag::collect_terrain_diagnostics
+                        .in_set(GameSet::LateScan)
+                        .run_if(
+                            |qa: Option<Res<crate::visual_qa::VisualQaConfig>>,
+                             overlay: Res<TerrainOverlay>| {
+                                qa.is_some() || overlay.0
+                            },
+                        ),
+                    overlay::terrain_overlay_system
+                        .in_set(GameSet::LateScan)
+                        .run_if(|overlay: Res<TerrainOverlay>| overlay.0),
                 )
                     .run_if(in_state(GameState::Playing)),
             );

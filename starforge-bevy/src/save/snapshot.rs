@@ -52,7 +52,20 @@ fn key(x: i32, z: i32) -> Option<String> {
 }
 fn encode(mut data: WorldData) -> Option<Vec<u8>> {
     let maps: Vec<_> = groups(&mut data)?.into_iter().map(std::mem::take).collect();
-    let meta = serde_json::to_vec(&data).ok()?;
+    // Exploration is an optimization. Never sacrifice the ability to save
+    // player edits when a very large multi-galaxy index fills the header.
+    let mut meta = serde_json::to_vec(&data).ok()?;
+    if meta.len() as u64 > MAX_SAVE_BYTES {
+        data.explored.clear();
+        for p in data.visited.values_mut().chain(
+            data.archives
+                .values_mut()
+                .flat_map(|g| g.planets.values_mut()),
+        ) {
+            p.explored.clear();
+        }
+        meta = serde_json::to_vec(&data).ok()?;
+    }
     if meta.len() as u64 > MAX_SAVE_BYTES {
         return None;
     }
@@ -219,6 +232,90 @@ mod tests {
             "hot_idx":0,"credits":15,"difficulty":3,"techs":[]}]
         })).unwrap()
     }
+    #[test]
+    fn cold_planet_restores_saved_roofs_in_real_lod_mesh_without_visiting() {
+        use bevy::mesh::{Mesh, VertexAttributeValues};
+        use bevy::tasks::{AsyncComputeTaskPool, TaskPoolBuilder};
+        AsyncComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(2).build());
+        let atlas = crate::textures::Atlas::build();
+        let mut data = garden();
+        assert!(data.explored.is_empty());
+        let mut old = World::new(11, "lush", 3);
+        old.ensure_chunk(-2, -3);
+        old.set(5, 511, 6, ids::LAMP);
+        old.set(-413 * 16 + 5, 511, 6, ids::LAMP);
+        data.explored = old.surfaces.history.footprint();
+        data.mods = old.serialize_mods();
+        let mut other = World::new(11, "lush", 3);
+        other.set(5, 488, 6, ids::STONE);
+        other.set(-413 * 16 + 5, 488, 6, ids::STONE);
+        data.visited.insert(
+            1,
+            PlanetArchive {
+                seed: 11,
+                biome: "lush".into(),
+                mods: other.serialize_mods(),
+                explored: other.surfaces.history.footprint(),
+                ..Default::default()
+            },
+        );
+        let bytes = encode(data).unwrap();
+        let data = decode(&bytes, "garden").unwrap();
+        assert_eq!(data.explored, old.surfaces.history.footprint());
+        let archive = &data.visited[&1];
+        assert_eq!(archive.explored, other.surfaces.history.footprint());
+        for (mods, bits, height) in [
+            (&data.mods, &data.explored, 511.),
+            (&archive.mods, &archive.explored, 488.),
+        ] {
+            let mut cold = World::new(11, "lush", 3);
+            cold.saved_mods = mods.clone();
+            cold.restore_history(bits);
+            cold.last_pcx = 40;
+            cold.last_pcz = 0;
+            let start = std::time::Instant::now();
+            while cold.surfaces.snapshot().get(5, 6, 0).is_none() {
+                cold.stream_history(false, false);
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::yield_now();
+            }
+            let far_ready = |world: &World| {
+                let mut found = false;
+                world
+                    .surfaces
+                    .snapshot()
+                    .2
+                    .visit(-7, 0, 6, |x, z, _| found |= (x, z) == (-413, 0));
+                found
+            };
+            assert!(!far_ready(&cold));
+            while !far_ready(&cold) {
+                cold.stream_history(true, false);
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::yield_now();
+            }
+            assert!(cold.chunks.is_empty());
+            assert_eq!(cold.serialize_mods(), *mods);
+            for level in 0..=6 {
+                let key = crate::lod::LodSectionKey {
+                    x: if level > 4 { -413i32 >> level } else { 0 },
+                    level,
+                    ..Default::default()
+                };
+                let m = crate::lod::build_horizon_tile_meshes(&cold, &atlas, key)
+                    .0
+                    .unwrap();
+                let Some(VertexAttributeValues::Float32x3(p)) =
+                    m.attribute(Mesh::ATTRIBUTE_POSITION)
+                else {
+                    panic!()
+                };
+                let top = p.iter().map(|v| v[1]).fold(f32::NEG_INFINITY, f32::max);
+                assert!((top - height - 0.99).abs() < 0.001, "level {level}: {top}");
+            }
+        }
+    }
+
     #[test]
     fn builds_and_excavations_survive_multiple_planets_and_cold_resaves() {
         let mut w = World::new(11, "lush", 4);

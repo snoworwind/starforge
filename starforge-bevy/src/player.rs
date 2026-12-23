@@ -154,7 +154,84 @@ impl Equipment {
     }
 }
 
+/// Presentation sample after movement, flight and planet transitions. Simulation
+/// and save files continue to own the full precision authoritative position.
+#[derive(Component, Default, Clone, Copy, PartialEq)]
+pub(crate) struct PlayerView {
+    pub pos: DVec3,
+    pub yaw: f32,
+}
+/// Small, read-only HUD values. Never copy slots, item strings or ownership IDs.
+#[derive(Component, Default, PartialEq)]
+pub(crate) struct SupplyView {
+    pub medkits: i32,
+    pub fuel: i32,
+    pub cells: i32,
+    pub tritium: i32,
+}
+#[derive(Component, Default, PartialEq)]
+pub(crate) struct VitalView {
+    pub dead: bool,
+    pub pool: f32,
+    pub play_time: f32,
+    pub on_ground: bool,
+    pub in_liquid: bool,
+}
+fn publish_view(mut players: Query<(&Player, &mut PlayerView, &mut SupplyView, &mut VitalView)>) {
+    for (p, mut view, mut supplies, mut vitals) in &mut players {
+        view.set_if_neq(PlayerView {
+            pos: p.pos,
+            yaw: p.yaw,
+        });
+        let mut next = SupplyView::default();
+        for stack in p.inv.slots.iter().flatten() {
+            match stack.item.as_str() {
+                "medkit" => next.medkits = next.medkits.saturating_add(stack.n.max(0)),
+                "fuel" => next.fuel = next.fuel.saturating_add(stack.n.max(0)),
+                "warpcell" => next.cells = next.cells.saturating_add(stack.n.max(0)),
+                "tritium" => next.tritium = next.tritium.saturating_add(stack.n.max(0)),
+                _ => (),
+            }
+        }
+        supplies.set_if_neq(next);
+        vitals.set_if_neq(VitalView {
+            dead: p.dead,
+            pool: p.stats.hp + p.stats.shield,
+            play_time: p.play_time,
+            on_ground: p.on_ground,
+            in_liquid: p.in_liquid,
+        });
+    }
+}
+
+#[derive(Component, Default)]
+pub(crate) struct MotionEffects {
+    generation: u64,
+    jet_fx_t: f32,
+    water_fx_t: f32,
+    step_t: f32,
+}
+#[derive(Component, Default)]
+pub(crate) struct ToolFeedback {
+    generation: u64,
+    no_laser_t: f32,
+}
+#[derive(Component, Default)]
+pub(crate) struct SurvivalTimers {
+    generation: u64,
+    dmg_acc: f32,
+    haz_beep_t: f32,
+}
+
 #[derive(Component)]
+#[require(
+    PlayerView,
+    SupplyView,
+    VitalView,
+    MotionEffects,
+    ToolFeedback,
+    SurvivalTimers
+)]
 pub struct Player {
     pub pos: DVec3,
     pub vel: Vec3,
@@ -172,7 +249,8 @@ pub struct Player {
     laser_reach: Option<f32>,
     /// Precision walk protects supported feet at construction edges.
     pub precision_walk: bool,
-    pub dmg_acc: f32,
+    control_generation: u64,
+    life_generation: u64,
     pub dead: bool,
     pub respawn_timer: f32,
     pub difficulty: Difficulty,
@@ -182,11 +260,6 @@ pub struct Player {
     pub toasts: Vec<(String, f32)>,
     pub play_time: f32,
     pub appearance: crate::save::Appearance,
-    /// 危险低值警报计时（JS hazBeepT）
-    pub haz_beep_t: f32,
-    /// 「需要采矿激光」提示计时（JS noLaserHintT）
-    pub no_laser_t: f32,
-    pub step_t: f32,
     /// 离开地面后的跳跃宽限时间（土狼时间），让边缘起跳更宽容。
     pub coyote_t: f32,
     /// 落地前按下的跳跃输入缓存。
@@ -194,8 +267,6 @@ pub struct Player {
     /// 当前脚下材质，用于脚步音效与粒子。
     pub surface: crate::particles::FootSurface,
     pub was_in_liquid: bool,
-    pub jet_fx_t: f32,
-    pub water_fx_t: f32,
     /// Speed at actual ground contact, latched for one frame (including buffered hops).
     pub last_fall_speed: f32,
 }
@@ -217,7 +288,8 @@ impl Player {
             mining: None,
             laser_reach: None,
             precision_walk: false,
-            dmg_acc: 0.0,
+            control_generation: 0,
+            life_generation: 0,
             dead: false,
             respawn_timer: 0.0,
             difficulty,
@@ -227,15 +299,10 @@ impl Player {
             toasts: Vec::new(),
             play_time: 0.0,
             appearance: crate::save::Appearance::default(),
-            haz_beep_t: 0.0,
-            no_laser_t: 0.0,
-            step_t: 0.0,
             coyote_t: 0.0,
             jump_buffer_t: 0.0,
             surface: crate::particles::FootSurface::Grass,
             was_in_liquid: false,
-            jet_fx_t: 0.0,
-            water_fx_t: 0.0,
             last_fall_speed: 0.0,
         }
     }
@@ -331,7 +398,7 @@ impl Player {
         self.stats.shield = self.stat_max("shield");
         self.dead = false;
         self.respawn_timer = 0.0;
-        self.dmg_acc = 0.0;
+        self.life_generation = self.life_generation.wrapping_add(1);
         self.reset_controls();
         self.on_ground = false;
         self.was_ground = false;
@@ -340,15 +407,12 @@ impl Player {
     }
 
     fn reset_controls(&mut self) {
+        self.control_generation = self.control_generation.wrapping_add(1);
         self.laser_reach = None;
         self.precision_walk = false;
         self.coyote_t = 0.0;
         self.jump_buffer_t = 0.0;
         self.last_fall_speed = 0.0;
-        self.jet_fx_t = 0.0;
-        self.water_fx_t = 0.0;
-        self.step_t = 0.0;
-        self.no_laser_t = 0.0;
         self.mining = None;
     }
 
@@ -580,7 +644,7 @@ fn approaching_floor(p: &Player, voxel: impl Fn(i32, i32, i32) -> u8) -> bool {
 pub fn movement_system(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
-    mut q: Query<&mut Player>,
+    mut q: Query<(&mut Player, &mut MotionEffects)>,
     ui: Res<UiState>,
     world: Res<World>,
     mut commands: Commands,
@@ -593,7 +657,13 @@ pub fn movement_system(
 ) {
     let dt = time.delta_secs().clamp(0.0, MAX_PHYSICS_DT);
     let console_open = console.as_deref().is_some_and(|c| c.open);
-    for mut p in &mut q {
+    for (mut p, mut timers) in &mut q {
+        if timers.generation != p.control_generation {
+            *timers = MotionEffects {
+                generation: p.control_generation,
+                ..default()
+            };
+        }
         if p.dead
             || ui.locked()
             || console_open
@@ -660,19 +730,11 @@ pub fn movement_system(
         p.vel.z += (wish.z - p.vel.z) * k;
 
         // liquid test (previous frame pos)
-        let feet_id = world.get(
-            p.pos.x.floor() as i32,
-            (p.pos.y + 0.1).floor() as i32,
-            p.pos.z.floor() as i32,
-        );
-        let feet = data::block_by_id(feet_id);
-        let eye = data::block_by_id(world.get(
-            p.pos.x.floor() as i32,
-            (p.pos.y + f64::from(EYE)).floor() as i32,
-            p.pos.z.floor() as i32,
-        ));
+        let x = p.pos.x.floor() as i32;
+        let z = p.pos.z.floor() as i32;
         p.was_in_liquid = p.in_liquid;
-        p.in_liquid = feet.liquid || eye.liquid;
+        p.in_liquid =
+            world.in_water(x, p.pos.y + 0.1, z) || world.in_water(x, p.pos.y + f64::from(EYE), z);
         // Dry surface comes from the actual supporting voxel after collision.
         if p.in_liquid {
             p.surface = crate::particles::FootSurface::Water;
@@ -703,9 +765,9 @@ pub fn movement_system(
             p.on_ground = false;
             // 水下气泡
             if p.pos.y + f64::from(EYE) > 0.0 {
-                p.water_fx_t += dt;
-                if p.water_fx_t > 0.55 {
-                    p.water_fx_t = 0.0;
+                timers.water_fx_t += dt;
+                if timers.water_fx_t > 0.55 {
+                    timers.water_fx_t = 0.0;
                     fx.emit(
                         crate::particles::ParticleStyle::Bubble,
                         p.eye() - Vec3::Y * 0.25,
@@ -740,9 +802,9 @@ pub fn movement_system(
                 p.vel.y = (p.vel.y + 33.0 * dt).min(8.5);
                 p.stats.jet = (p.stats.jet - 28.0 * dt).max(0.0);
                 // 喷气尾焰粒子
-                p.jet_fx_t += dt;
-                if p.jet_fx_t >= 0.035 {
-                    p.jet_fx_t = 0.0;
+                timers.jet_fx_t += dt;
+                if timers.jet_fx_t >= 0.035 {
+                    timers.jet_fx_t = 0.0;
                     fx.jetpack(
                         p.pos.as_vec3() + Vec3::Y * 0.35,
                         p.vel,
@@ -953,7 +1015,7 @@ fn move_body(
 
 pub fn collision_system(
     time: Res<Time>,
-    mut q: Query<&mut Player>,
+    mut q: Query<(&mut Player, &mut MotionEffects)>,
     world: Res<World>,
     mut commands: Commands,
     sfx: Res<audio::Sfx>,
@@ -968,7 +1030,13 @@ pub fn collision_system(
         .as_deref()
         .map(|hi| hi.is_sprinting())
         .unwrap_or_else(|| keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]));
-    for mut p in &mut q {
+    for (mut p, mut timers) in &mut q {
+        if timers.generation != p.control_generation {
+            *timers = MotionEffects {
+                generation: p.control_generation,
+                ..default()
+            };
+        }
         if p.dead {
             continue;
         }
@@ -1004,10 +1072,10 @@ pub fn collision_system(
         }
         if p.on_ground && p.was_ground && moved > 0.0001 {
             let sprint = sprint && !p.precision_walk;
-            p.step_t += moved / if sprint { 7.2 } else { 4.5 };
+            timers.step_t += moved / if sprint { 7.2 } else { 4.5 };
             let stride = if sprint { 0.28 } else { 0.38 };
-            if p.step_t >= stride {
-                p.step_t %= stride;
+            if timers.step_t >= stride {
+                timers.step_t %= stride;
                 let jitter =
                     1.0 + ((p.pos.x * 12.9898).sin() * 0.5 + (p.pos.z * 7.233).sin() * 0.5) * 0.045;
                 audio::play(
@@ -1026,7 +1094,7 @@ pub fn collision_system(
                 fx.footstep(p.pos.as_vec3(), p.vel, p.surface, sprint);
             }
         } else {
-            p.step_t = 0.0;
+            timers.step_t = 0.0;
         }
     }
 }
@@ -1034,7 +1102,7 @@ pub fn collision_system(
 /// Survival stats: oxygen/hazard drain, regen, lava burn, death respawn.
 pub fn survival_system(
     time: Res<Time>,
-    mut q: Query<&mut Player>,
+    mut q: Query<(&mut Player, &mut SurvivalTimers)>,
     world: Res<World>,
     mut commands: Commands,
     sfx: Res<audio::Sfx>,
@@ -1044,7 +1112,13 @@ pub fn survival_system(
     rules: Option<Res<crate::horizon_gameplay::StarforgeGameRules>>,
 ) {
     let dt = time.delta_secs();
-    for mut p in &mut q {
+    for (mut p, mut timers) in &mut q {
+        if timers.generation != p.life_generation {
+            *timers = SurvivalTimers {
+                generation: p.life_generation,
+                ..default()
+            };
+        }
         if p.dead {
             let immediate = rules
                 .as_deref()
@@ -1113,7 +1187,7 @@ pub fn survival_system(
                 p.toast("营养不足 · 背包内可烹饪，快捷栏右键食用");
             }
             if p.stats.satiety <= 0. {
-                p.dmg_acc += dt * 0.10;
+                timers.dmg_acc += dt * 0.10;
             }
             let life_support_mul = if p.equipment.bonus("o2_capacity") > 0.0 {
                 0.75
@@ -1122,18 +1196,18 @@ pub fn survival_system(
             };
             p.stats.o2 = (p.stats.o2 - 0.35 * life_support_mul * dt).max(0.0);
             if p.stats.o2 <= 0.0 {
-                p.dmg_acc += dt * 0.5;
+                timers.dmg_acc += dt * 0.5;
             }
             // 危险低值警报（JS: haz<25 每 3s 提示）
             if p.stats.haz < 25.0 {
-                p.haz_beep_t += dt;
-                if p.haz_beep_t > 3.0 {
-                    p.haz_beep_t = 0.0;
+                timers.haz_beep_t += dt;
+                if timers.haz_beep_t > 3.0 {
+                    timers.haz_beep_t = 0.0;
                     audio::play(&mut commands, sfx.error.clone(), 0.35, None);
                     p.toast("⚠ 危险防护不足");
                 }
             } else {
-                p.haz_beep_t = 0.0;
+                timers.haz_beep_t = 0.0;
             }
         }
         if p.creative() {
@@ -1173,7 +1247,7 @@ pub fn survival_system(
                     p.stats.o2 = (p.stats.o2 - 0.16 * exposure * dt).max(0.0);
                 }
                 "rad" if p.stats.haz < 20.0 => {
-                    p.dmg_acc += 0.35 * exposure * dt;
+                    timers.dmg_acc += 0.35 * exposure * dt;
                 }
                 "storm" => {
                     p.stats.shield = (p.stats.shield - 0.12 * exposure * dt).max(0.0);
@@ -1194,14 +1268,14 @@ pub fn survival_system(
             }
         }
         if p.stats.haz <= 0.0 && biome.haz.is_some() {
-            p.dmg_acc += dt * 0.4;
+            timers.dmg_acc += dt * 0.4;
         }
         if p.in_liquid && biome.lava {
-            p.dmg_acc += dt * 3.0;
+            timers.dmg_acc += dt * 3.0;
         }
-        if p.dmg_acc >= 1.0 {
-            let whole = p.dmg_acc.floor();
-            p.dmg_acc -= whole;
+        if timers.dmg_acc >= 1.0 {
+            let whole = timers.dmg_acc.floor();
+            timers.dmg_acc -= whole;
             let died = p.damage(whole);
             if died {
                 audio::play(&mut commands, sfx.alarm.clone(), 0.8, None);
@@ -1327,7 +1401,7 @@ pub fn mining_system(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut commands: Commands,
-    mut q: Query<(Entity, &mut Player)>,
+    mut q: Query<(Entity, &mut Player, &mut ToolFeedback)>,
     mut creatures: ParamSet<(Query<(Entity, &Creature, &Transform)>, Query<&mut Creature>)>,
     world: Res<World>,
     sfx: Res<audio::Sfx>,
@@ -1351,24 +1425,30 @@ pub fn mining_system(
         .unwrap_or_else(|| {
             mouse.pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Left)
         });
-    for (pe, mut p) in &mut q {
+    for (pe, mut p, mut timers) in &mut q {
+        if timers.generation != p.control_generation {
+            *timers = ToolFeedback {
+                generation: p.control_generation,
+                ..default()
+            };
+        }
         p.laser_reach = None;
         if p.dead || ui.locked() {
             p.mining = None;
             continue;
         }
         let laser_selected = p.hot_idx == -1;
-        p.no_laser_t = (p.no_laser_t - dt).max(0.0);
+        timers.no_laser_t = (timers.no_laser_t - dt).max(0.0);
         if !laser_selected || !primary_held {
             if primary_held
                 && !laser_selected
-                && p.no_laser_t == 0.0
+                && timers.no_laser_t == 0.0
                 && let Some(([x, y, z], _, _)) = world.raycast(p.eye64(), p.look_dir(), 6.0)
                 && let hard = data::block_by_id(world.get(x, y, z)).hard
                 && hard.is_finite()
                 && hard > 0.0
             {
-                p.no_laser_t = 2.5;
+                timers.no_laser_t = 2.5;
                 audio::play(&mut commands, sfx.error.clone(), 0.5, None);
                 p.toast("需要采矿激光：按 0 或滚轮切换到激光枪");
             }
@@ -1708,11 +1788,9 @@ pub fn hotbar_system(
     pixels_per_line: Res<MouseScrollPixelsPerLine>,
     mut q: Query<&mut Player>,
     mut commands: Commands,
-    world: Res<World>,
     sfx: Res<audio::Sfx>,
     ui: Res<UiState>,
     console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
-    icons: Res<crate::ui::IconMaterials>,
     mut horizon_input: Option<ResMut<crate::horizon_bridge::HorizonInputState>>,
     mut fallback_scroll: Local<starforge_input::ScrollWheelHandler>,
 ) {
@@ -1733,6 +1811,27 @@ pub fn hotbar_system(
         ) {
             p.hot_idx = slot;
             audio::play(&mut commands, sfx.click.clone(), volume, None);
+        }
+    }
+}
+
+// Only request the world and inventory drop assets on an actual drop edge.
+fn drop_selected(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut q: Query<&mut Player>,
+    mut commands: Commands,
+    world: Res<World>,
+    sfx: Res<audio::Sfx>,
+    ui: Res<UiState>,
+    console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
+    icons: Res<crate::ui::IconMaterials>,
+) {
+    if ui.locked() || console.as_deref().is_some_and(|c| c.open) {
+        return;
+    }
+    for mut p in &mut q {
+        if p.dead {
+            continue;
         }
         // G: drop item
         if keys.just_pressed(KeyCode::KeyG) {
@@ -2098,6 +2197,12 @@ pub struct PlayerPlugin;
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PlayerCameraMode>()
+            .add_systems(
+                Update,
+                publish_view
+                    .in_set(GameSet::LateSwitchCursor)
+                    .run_if(crate::app::scene_active),
+            )
             .init_resource::<BreakQueue>()
             .add_systems(OnEnter(GameState::Playing), on_enter_playing)
             .add_systems(OnExit(GameState::Playing), on_exit_playing)
@@ -2115,7 +2220,15 @@ impl Plugin for PlayerPlugin {
                         .chain()
                         .run_if(ground_controls_active),
                     survival_system.run_if(ground_mode),
-                    (hotbar_system, mining_system, break_system, placement_system)
+                    (
+                        hotbar_system,
+                        drop_selected.run_if(|keys: Res<ButtonInput<KeyCode>>| {
+                            keys.just_pressed(KeyCode::KeyG)
+                        }),
+                        mining_system,
+                        break_system.run_if(|queue: Res<BreakQueue>| !queue.0.is_empty()),
+                        placement_system,
+                    )
                         .chain()
                         .run_if(ground_controls_active),
                 )
@@ -2162,6 +2275,54 @@ mod control_tests {
         let mut p = Player::new(Difficulty::Normal);
         p.pos = DVec3::new(0.5, y.into(), 0.5);
         p
+    }
+
+    #[test]
+    fn view_tracks_motion_without_rounding_the_simulation() {
+        let mut app = App::new();
+        app.add_systems(Update, publish_view);
+        let entity = app.world_mut().spawn(player(1.)).id();
+        for x in [0.5, -900000.125, 900000.125] {
+            let mut p = app.world_mut().get_mut::<Player>(entity).unwrap();
+            p.pos.x = x;
+            p.yaw = 0.75;
+            app.update();
+            let view = app.world().get::<PlayerView>(entity).unwrap();
+            assert_eq!(view.pos.x, x);
+            assert_eq!(view.yaw, 0.75);
+        }
+    }
+
+    #[test]
+    fn hud_inventory_and_health_are_published_without_mutating_stacks() {
+        let mut app = App::new();
+        app.add_systems(Update, publish_view);
+        let mut p = player(2.);
+        for (i, n) in [3, -1, i32::MAX].into_iter().enumerate() {
+            p.inv.slots[i] = Some(crate::inventory::Slot {
+                item: "medkit".into(),
+                n,
+                stack_id: Some(i as u64 + 1),
+            });
+        }
+        let entity = app.world_mut().spawn(p).id();
+        app.update();
+        let p = app.world().get::<Player>(entity).unwrap();
+        assert_eq!(p.inv.slots[0].as_ref().unwrap().stack_id, Some(1));
+        assert_eq!(
+            p.inv.count_item("medkit"),
+            app.world().get::<SupplyView>(entity).unwrap().medkits
+        );
+        assert_eq!(
+            p.stats.hp + p.stats.shield,
+            app.world().get::<VitalView>(entity).unwrap().pool
+        );
+        let mut p = app.world_mut().get_mut::<Player>(entity).unwrap();
+        p.inv = default();
+        p.dead = true;
+        app.update();
+        assert!(app.world().get::<VitalView>(entity).unwrap().dead);
+        assert_eq!(app.world().get::<SupplyView>(entity).unwrap().medkits, 0);
     }
 
     #[test]

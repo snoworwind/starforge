@@ -192,6 +192,7 @@ pub(super) struct Bake {
 }
 
 pub(super) fn update(
+    mut initial: ResMut<super::InitialBouncePending>,
     mut commands: Commands,
     world: Option<Res<Terrain>>,
     frame: Res<VisualFrame>,
@@ -206,6 +207,7 @@ pub(super) fn update(
     mut volumes: Query<(Entity, &IrradianceVolume, &mut Transform), With<Bounce>>,
     mut fog: Query<(Entity, &mut FogVolume, &mut Transform), (With<LocalFog>, Without<Bounce>)>,
 ) {
+    initial.0 = false;
     let active = mode.ground_scene()
         && caps.hdr_supported()
         && caps.depth_supported()
@@ -237,7 +239,13 @@ pub(super) fn update(
     let low = 1. - sun.y.clamp(0., 1.);
     let density = (0.00038 + 0.00072 * low) * (sky.cloud_energy() * 10.).min(1.);
     let transform = Transform::from_translation(frame.eye).with_scale(Vec3::splat(112.));
-    if let Ok((_, mut volume, mut tf)) = fog.single_mut() {
+    // At zero density both extinction and in-scattering are exactly zero.
+    // Remove only this volume, never short-circuit the irradiance bake below.
+    if density == 0.0 {
+        for (entity, _, _) in &fog {
+            commands.entity(entity).despawn();
+        }
+    } else if let Ok((_, mut volume, mut tf)) = fog.single_mut() {
         volume.density_factor = density;
         *tf = transform;
     } else {
@@ -261,6 +269,7 @@ pub(super) fn update(
     {
         return;
     }
+    initial.0 = volumes.is_empty();
     if let Some((center, bytes)) = bake.task.as_mut().and_then(check_ready) {
         bake.task = None;
         if (center.as_vec3() - frame.eye).abs().max_element() < N as f32 * 0.5 {

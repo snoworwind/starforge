@@ -9,7 +9,6 @@
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 
-use crate::daynight::DayTime;
 use crate::particles::{EmitOptions, ParticleStyle, ParticleSystem};
 use crate::player::Player;
 use crate::schedule::{GameState, ground_scene_mode};
@@ -150,7 +149,7 @@ pub fn storm_director_system(
     quality: Res<ResolvedQuality>,
     mode: Res<FlightMode>,
     world: Option<Res<World>>,
-    day: Option<Res<DayTime>>,
+    day: Option<Res<crate::visual::CelestialLighting>>,
     player: Query<&Player>,
     mut state: ResMut<StormState>,
     mut commands: Commands,
@@ -182,10 +181,7 @@ pub fn storm_director_system(
     let Some(world) = world.as_deref() else {
         return;
     };
-    let night = day
-        .as_deref()
-        .map(|day| 1.0 - crate::daynight::day_factor(day.0))
-        .unwrap_or(0.0);
+    let night = day.as_deref().map(|day| 1.0 - day.daylight).unwrap_or(0.0);
     let mut rng =
         crate::rng::Rng::new((time.elapsed_secs() * 100.0) as u32 ^ world.seed.wrapping_mul(31));
     let (kind, duration, cooldown) = choose_event(world.biome().key, night, &mut rng);
@@ -339,7 +335,7 @@ pub fn lightning_system(
 #[allow(clippy::too_many_arguments)]
 pub fn aurora_system(
     time: Res<Time>,
-    day: Option<Res<DayTime>>,
+    day: Option<Res<crate::visual::CelestialLighting>>,
     player: Query<&Player>,
     mut state: ResMut<StormState>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -349,10 +345,7 @@ pub fn aurora_system(
         return;
     }
     let Ok(player) = player.single() else { return };
-    let night = day
-        .as_deref()
-        .map(|day| 1.0 - crate::daynight::day_factor(day.0))
-        .unwrap_or(0.0);
+    let night = day.as_deref().map(|day| 1.0 - day.daylight).unwrap_or(0.0);
     state.intensity = exp_approach(
         state.intensity,
         night.clamp(0.0, 1.0),

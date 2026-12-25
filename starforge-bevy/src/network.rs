@@ -1513,9 +1513,7 @@ pub fn network_system(
         net.seq = net.seq.wrapping_add(1);
         let Ok(player) = player.single() else { return };
         let pos = match *mode {
-            FlightMode::Atmo | FlightMode::Space | FlightMode::Warping => {
-                ship.pos
-            }
+            FlightMode::Atmo | FlightMode::Space | FlightMode::Warping => ship.pos,
             _ => player.pos,
         };
         net.send(ClientPacket::State {

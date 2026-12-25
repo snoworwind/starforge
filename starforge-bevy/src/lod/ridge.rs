@@ -297,8 +297,8 @@ mod tests {
     fn check_grid(mesh: &Mesh) {
         let indices: Vec<_> = mesh.indices().unwrap().iter().collect();
         assert_eq!(indices.len() % 6, 0);
-        for q in indices.chunks_exact(6) {
-            let [a, b, c, x, y, z]: [usize; 6] = q.try_into().unwrap();
+        for &q in indices.as_chunks::<6>().0 {
+            let [a, b, c, x, y, z] = q;
             let second = if z == c {
                 [b, y, c]
             } else if x == c {

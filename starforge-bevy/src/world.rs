@@ -2777,8 +2777,16 @@ impl ChunkNeighborhood {
             let copy_rows = |cells: &mut [u8], width: usize| {
                 for (src_layer, dst_layer) in neighbour
                     .data
-                    .chunks_exact((CHUNK * CHUNK) as usize)
-                    .zip(cells.chunks_exact_mut(Self::LAYER).skip(1))
+                    .as_chunks::<{ (CHUNK * CHUNK) as usize }>()
+                    .0
+                    .iter()
+                    .zip(
+                        cells
+                            .as_chunks_mut::<{ Self::LAYER }>()
+                            .0
+                            .iter_mut()
+                            .skip(1),
+                    )
                 {
                     let mut src = lidx(sx, 0, sz);
                     let mut dst = Self::idx(dx as usize, 0, dz as usize);
@@ -4187,9 +4195,10 @@ mod tests {
                         .unwrap()
                         .as_float3()
                         .unwrap();
-                    let pairs = pos[n..].chunks_exact(2);
+                    let pairs = pos[n..].as_chunks::<2>().0;
                     let groups = pairs.len();
                     let tight = pairs
+                        .iter()
                         .filter(|p| {
                             Vec3::from(p[0]).distance(Vec3::from(p[1]))
                                 <= bounds.half_extents.length()

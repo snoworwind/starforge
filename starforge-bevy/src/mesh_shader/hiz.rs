@@ -266,7 +266,7 @@ mod tests {
                 let mut mip = 0;
                 loop {
                     let last = row.len() - 1;
-                    assert_eq!(row[(hole / 2 >> mip).min(last)], 0);
+                    assert_eq!(row[((hole / 2) >> mip).min(last)], 0);
                     if last == 0 {
                         break;
                     }

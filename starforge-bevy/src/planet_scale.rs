@@ -100,10 +100,7 @@ pub(crate) fn update_visual_frame(
         return;
     }
     let Ok(player) = player.single() else { return };
-    let focus = if matches!(
-        *mode,
-        crate::space::FlightMode::Atmo
-    ) {
+    let focus = if matches!(*mode, crate::space::FlightMode::Atmo) {
         ship.pos
     } else {
         player.pos

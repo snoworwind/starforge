@@ -137,7 +137,7 @@ impl Pages {
             for (id, page) in pages {
                 let offset = *slots.entry(page).or_insert_with(|| {
                     let start = color.len() - table;
-                    for row in page.chunks_exact(4) {
+                    for row in page.as_chunks::<4>().0 {
                         color.push(std::array::from_fn(|i| row[i] as f32));
                     }
                     start
@@ -250,8 +250,10 @@ pub(crate) fn probe() -> Vec<u32> {
     let bytes = m.create_packed_vertex_buffer_data();
     assert_eq!(bytes.len(), m.count_vertices() * 24);
     bytes
-        .chunks_exact(4)
-        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| u32::from_le_bytes(b))
         .collect()
 }
 

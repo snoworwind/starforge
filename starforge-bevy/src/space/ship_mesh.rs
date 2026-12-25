@@ -1287,7 +1287,7 @@ mod tests {
         };
         let origin = socket - Vec3::Z * 0.20;
         let indices: Vec<_> = mesh.indices().unwrap().iter().collect();
-        indices.chunks_exact(3).all(|f| {
+        indices.as_chunks::<3>().0.iter().all(|f| {
             let [a, b, c] = [f[0], f[1], f[2]].map(|i| Vec3::from(vertices[i]) - origin);
             if a.z.max(b.z).max(c.z) < 0. {
                 return true;

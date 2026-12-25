@@ -1063,11 +1063,7 @@ mod tests {
     #[test]
     fn cloud_visibility_respects_downgrade_altitude_and_debug_views() {
         let ceiling = crate::planet_scale::PLANET_SCALE.sky_space_fade_end;
-        for mode in [
-            FlightMode::Planet,
-            FlightMode::Seated,
-            FlightMode::Atmo,
-        ] {
+        for mode in [FlightMode::Planet, FlightMode::Seated, FlightMode::Atmo] {
             assert!(local_clouds_visible(
                 true,
                 mode,

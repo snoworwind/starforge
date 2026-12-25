@@ -563,7 +563,7 @@ fn header(id: u64, bytes: &[u8]) -> Option<outer::Summary> {
     };
     for (f, row) in [&mut s.roof, &mut s.terrace, &mut s.crown]
         .into_iter()
-        .zip(b[15..HEADER - 8].chunks_exact(9))
+        .zip(b[15..HEADER - 8].as_chunks::<9>().0)
     {
         f.lo = [row[0], row[1]];
         f.hi = [row[2], row[3]];
@@ -583,7 +583,7 @@ fn header(id: u64, bytes: &[u8]) -> Option<outer::Summary> {
         for (child, data) in s
             .prisms
             .iter_mut()
-            .zip(b[HEADER - 8..base_len - 8].chunks_exact(6))
+            .zip(b[HEADER - 8..base_len - 8].as_chunks::<6>().0)
         {
             child.0.copy_from_slice(data);
             if child.0 == [0; 6] {
@@ -606,7 +606,12 @@ fn header(id: u64, bytes: &[u8]) -> Option<outer::Summary> {
         }
     }
     if extra {
-        for (i, row) in b[base_len - 8..len - 8].chunks_exact(6).enumerate() {
+        for (i, row) in b[base_len - 8..len - 8]
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let child = &mut s.instances[i];
             child.0.copy_from_slice(row);
             if child.0 == [0; 6] {

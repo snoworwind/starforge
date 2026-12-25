@@ -253,10 +253,13 @@ fn serialize(parts: &Parts) -> Option<Vec<u8>> {
         // just the two outer words per quad, also used by the mesh shader.
         if let bevy::mesh::Indices::U16(v) = indices
             && v.len().is_multiple_of(6)
-            && v.chunks_exact(6).all(|q| q[1] == q[3] && q[2] == q[5])
+            && v.as_chunks::<6>()
+                .0
+                .iter()
+                .all(|q| q[1] == q[3] && q[2] == q[5])
         {
             raw.push(2);
-            for q in v.chunks_exact(6) {
+            for q in v.as_chunks::<6>().0 {
                 raw.extend_from_slice(bytemuck::cast_slice(&[q[0], q[1], q[4], q[5]]));
             }
         } else {
@@ -332,7 +335,7 @@ fn decode(id: u128, bytes: &[u8]) -> Option<Parts> {
             }
             2 => {
                 let mut v = Vec::with_capacity(l);
-                for row in input.split_off(..l / 6 * 8)?.chunks_exact(8) {
+                for row in input.split_off(..l / 6 * 8)?.as_chunks::<8>().0 {
                     let [a, b, d, c]: [u16; 4] = bytemuck::pod_read_unaligned(row);
                     if a.max(b).max(c).max(d) as usize >= n {
                         return None;
@@ -525,10 +528,17 @@ mod tests {
                     prepare_grid(&mut m);
                     // Reconstruct the GPU triangles from just AB and DC.
                     let canonical = m.indices().unwrap().iter().collect::<Vec<_>>();
-                    for (q, old) in canonical.chunks_exact(6).zip(idx.chunks_exact(6)) {
-                        let [a, b, _, _, d, c]: [usize; 6] = q.try_into().unwrap();
-                        assert_eq!(q, [a, b, c, b, d, c]);
-                        for (tri, original) in q.chunks_exact(3).zip(old.chunks_exact(3)) {
+                    for (q, old) in canonical
+                        .as_chunks::<6>()
+                        .0
+                        .iter()
+                        .zip(idx.as_chunks::<6>().0)
+                    {
+                        let [a, b, _, _, d, c] = *q;
+                        assert_eq!(*q, [a, b, c, b, d, c]);
+                        for (tri, original) in
+                            q.as_chunks::<3>().0.iter().zip(old.as_chunks::<3>().0)
+                        {
                             assert!(
                                 (0..3).any(|r| (0..3).all(|i| tri[i] == original[(i + r) % 3]))
                             );
@@ -539,9 +549,14 @@ mod tests {
                     after += m.get_index_buffer_bytes().unwrap().len();
                     let compact = m.indices().unwrap().iter().collect::<Vec<_>>();
                     assert_eq!(compact.len() * 3, idx.len() * 2);
-                    for (q, old) in compact.chunks_exact(4).zip(canonical.chunks_exact(6)) {
-                        let [a, b, d, c]: [usize; 4] = q.try_into().unwrap();
-                        assert_eq!(old, [a, b, c, b, d, c]);
+                    for (q, old) in compact
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(canonical.as_chunks::<6>().0)
+                    {
+                        let [a, b, d, c] = *q;
+                        assert_eq!(*old, [a, b, c, b, d, c]);
                     }
                     let tag = terrain_tag(level, &m).value;
                     assert_eq!(tag >> 24, 0x48);

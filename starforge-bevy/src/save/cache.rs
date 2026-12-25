@@ -30,12 +30,11 @@ impl Lease {
         Ok(Self { file, lock, dir })
     }
     fn release(self, moved: bool) {
-        if !moved {
-            if let Err(e) = fs::remove_dir_all(&self.dir) {
-                if e.kind() != io::ErrorKind::NotFound {
-                    return;
-                }
-            }
+        if !moved
+            && let Err(e) = fs::remove_dir_all(&self.dir)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return;
         }
         // The lease is beside the cache, so Windows can rename the latter
         // without ever opening a window for another instance's cleanup.

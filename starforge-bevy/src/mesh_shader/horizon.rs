@@ -145,8 +145,10 @@ fn dispatch(
         if let Some(tree) = weak.upgrade() {
             let bytes = mapped.slice(..).get_mapped_range().unwrap();
             let scores = bytes
-                .chunks_exact(4)
-                .map(|p| u32::from_le_bytes(p.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&p| u32::from_le_bytes(p))
                 .collect();
             let _ = tree.result.set(scores);
         }
@@ -289,7 +291,12 @@ fn traversal_uses_depth_and_skips_discarded_children() {
         read.slice(..).map_async(MapMode::Read, |r| r.unwrap());
         dev.poll(PollType::wait_indefinitely()).unwrap();
         let bytes = read.slice(..).get_mapped_range().unwrap();
-        let visible: Vec<_> = bytes[32..].chunks_exact(2).map(|v| v != [0; 2]).collect();
+        let visible: Vec<_> = bytes[32..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&v| v != [0; 2])
+            .collect();
         assert_eq!(
             visible,
             [false, depth < 0.1, false, false, false, depth == 0.]

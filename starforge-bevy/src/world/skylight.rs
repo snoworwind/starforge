@@ -39,8 +39,10 @@ impl Skylight {
         // division per voxel, and the all-air top padding needs no lookup.
         for (y, (cells, layer)) in hood
             .cells
-            .chunks_exact(AREA)
-            .zip(levels.chunks_exact_mut(AREA))
+            .as_chunks::<AREA>()
+            .0
+            .iter()
+            .zip(levels.as_chunks_mut::<AREA>().0)
             .enumerate()
             .skip(1)
             .take(hood.cells.len() / AREA - 2)

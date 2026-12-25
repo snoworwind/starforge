@@ -70,7 +70,7 @@ impl Region {
         f.read_exact(&mut row[..self.ways * ENTRY as usize]).ok()?;
         let mut entries = [Entry::default(); 3];
         let mut stamp = 0;
-        for (e, b) in entries.iter_mut().zip(row.chunks_exact(24)) {
+        for (e, b) in entries.iter_mut().zip(row.as_chunks::<24>().0) {
             let [pos, len, cap, time] = std::array::from_fn(|i| {
                 u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())
             });
@@ -118,7 +118,7 @@ impl Region {
         f.rewind().ok()?;
         f.read_exact(&mut table).ok()?;
         let pos = self.table + self.id % (budget - self.table - cap as u64 + 1);
-        for row in table.chunks_exact_mut(ENTRY as usize) {
+        for row in table.as_chunks_mut::<{ ENTRY as usize }>().0 {
             let start = u32::from_le_bytes(row[..4].try_into().ok()?) as u64;
             let size = u32::from_le_bytes(row[8..12].try_into().ok()?) as u64;
             if start < pos + cap as u64 && start + size > pos {
@@ -181,11 +181,12 @@ impl Region {
         f.write_all(b).ok()?;
         f.seek(SeekFrom::Start(offset)).ok()?;
         let mut record = [0; 24];
-        for (dst, v) in
-            record
-                .chunks_exact_mut(4)
-                .zip([pos as u32, b.len() as u32, cap as u32, stamp])
-        {
+        for (dst, v) in record.as_chunks_mut::<4>().0.iter_mut().zip([
+            pos as u32,
+            b.len() as u32,
+            cap as u32,
+            stamp,
+        ]) {
             dst.copy_from_slice(&v.to_le_bytes());
         }
         record[16..].copy_from_slice(&self.id.to_le_bytes());

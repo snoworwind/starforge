@@ -278,11 +278,9 @@ impl Summary {
             out.prisms = sparse(p);
         }
         out.instances = detail.map(Prism::pack);
-        out.h = if count > 0 {
-            ((sum + count / 2) / count) as u16
-        } else {
-            ground
-        };
+        out.h = (sum + count / 2)
+            .checked_div(count)
+            .map_or(ground, |h| h as u16);
 
         out
     }

@@ -229,12 +229,14 @@ mod tests {
     #[test]
     fn threaded_subtrees_and_async_priorities_preserve_all_jobs() {
         let mut s = build_selection(Vec2::ZERO, 10, 152.);
-        let mut frame = crate::visual::VisualFrame::default();
-        frame.frame_id = 1;
-        frame.viewport = UVec2::new(1920, 1080);
-        frame.forward = Vec3::NEG_Z;
-        frame.up = Vec3::Y;
-        frame.fov_y_radians = 1.;
+        let frame = crate::visual::VisualFrame {
+            frame_id: 1,
+            viewport: UVec2::new(1920, 1080),
+            forward: Vec3::NEG_Z,
+            up: Vec3::Y,
+            fov_y_radians: 1.,
+            ..Default::default()
+        };
         s.demand = Demand::new(&frame);
         let t = Tree::new(&s).unwrap();
         let roots = t.words[0][7] as usize;
@@ -244,8 +246,8 @@ mod tests {
             assert_eq!(root[3] as usize, cursor);
             let end = t.words[cursor][7] as usize;
             assert!(end > cursor && end <= t.words.len());
-            for i in cursor..end {
-                assert!((i + 1..=end).contains(&(t.words[i][3] as usize)));
+            for (i, word) in t.words.iter().enumerate().take(end).skip(cursor) {
+                assert!((i + 1..=end).contains(&(word[3] as usize)));
             }
             cursor = end;
         }
@@ -266,12 +268,14 @@ mod tests {
     #[test]
     fn adaptive_lod_needs_visible_gpu_votes_and_preserves_parent_cover() {
         let mut s = build_selection(Vec2::ZERO, 10, 152.);
-        let mut frame = crate::visual::VisualFrame::default();
-        frame.frame_id = 1;
-        frame.viewport = UVec2::new(1920, 1080);
-        frame.forward = Vec3::NEG_Z;
-        frame.up = Vec3::Y;
-        frame.fov_y_radians = 1.;
+        let frame = crate::visual::VisualFrame {
+            frame_id: 1,
+            viewport: UVec2::new(1920, 1080),
+            forward: Vec3::NEG_Z,
+            up: Vec3::Y,
+            fov_y_radians: 1.,
+            ..Default::default()
+        };
         s.demand = Demand::new(&frame);
         let t = Tree::new(&s).unwrap();
         assert!(t.candidates.len() > 8);

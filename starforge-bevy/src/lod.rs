@@ -378,7 +378,7 @@ fn prepare_grid(mesh: &mut Mesh) {
     // topologies become ABC, BDC. AB and DC are two aligned u16 pairs.
     use bevy::mesh::Indices;
     fn canonical<T: Copy + Eq>(indices: &mut [T]) {
-        for q in indices.chunks_exact_mut(6) {
+        for q in indices.as_chunks_mut::<6>().0 {
             let [a, b, c, x, y, z] = [q[0], q[1], q[2], q[3], q[4], q[5]];
             if a == b && y == z && x == a && c == z {
                 continue;
@@ -2970,7 +2970,7 @@ mod tests {
             let indices: Vec<_> = mesh.indices().unwrap().iter().map(|i| i as u32).collect();
             crate::mesh_shader::check_quad_stream(p.len(), &indices);
             let mut out = [vec![], vec![]];
-            for q in indices.chunks_exact(6) {
+            for q in indices.as_chunks::<6>().0 {
                 let start = q[0] as usize;
                 let mid = (Vec2::from(u[start]) + Vec2::from(u[start + 2])) * 8.;
                 let k = usize::from(mask[mid.y as usize * 16 + mid.x as usize]);

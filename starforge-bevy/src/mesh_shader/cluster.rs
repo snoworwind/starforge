@@ -85,7 +85,9 @@ pub(super) fn apply(mesh: &mut Mesh) {
         return;
     };
     let mut faces: Vec<_> = pos
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
         .map(|(source, q)| Face {
             source,
@@ -198,8 +200,8 @@ mod tests {
             super::super::meshlet::check_bounds(&mesh);
             let after = stream(&mesh);
             assert_ne!(before, after);
-            let mut a: Vec<_> = before.chunks_exact(6).collect();
-            let mut b: Vec<_> = after.chunks_exact(6).collect();
+            let mut a: Vec<_> = before.as_chunks::<6>().0.iter().collect();
+            let mut b: Vec<_> = after.as_chunks::<6>().0.iter().collect();
             a.sort_unstable();
             b.sort_unstable();
             assert_eq!(a, b);
@@ -247,7 +249,7 @@ mod tests {
             let mut rejected = 0;
             for step in 1..16 {
                 let edge = min_x + step as f32 + 2. * 80. / 4096.;
-                for (group, pair) in pos[n..].chunks_exact(2).enumerate() {
+                for (group, pair) in pos[n..].as_chunks::<2>().0.iter().enumerate() {
                     if pair[0][0] - 0.25 > edge {
                         let start = group * 64;
                         let end = (start + 64).min(n);

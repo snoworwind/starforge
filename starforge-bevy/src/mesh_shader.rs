@@ -674,6 +674,28 @@ fn dispatch_batches(
     }
 }
 
+fn log_gpu(store: Res<bevy::diagnostic::DiagnosticsStore>, mut frames: Local<u32>) {
+    *frames += 1;
+    if *frames > 30 && !frames.is_multiple_of(60) {
+        return;
+    }
+    let mut timings: Vec<_> = store
+        .iter()
+        .filter_map(|d| {
+            let stage = d
+                .path()
+                .as_str()
+                .strip_prefix("render/")?
+                .strip_suffix("/elapsed_gpu")?;
+            Some(format!("{stage}={:.3}", d.average()?))
+        })
+        .collect();
+    timings.sort();
+    if !timings.is_empty() {
+        println!("STARFORGE GPU ms (rolling mean) {}", timings.join(" "));
+    }
+}
+
 /// Mirror the mesh workgroup's rebasing on real generated index buffers.
 #[cfg(test)]
 pub(crate) fn check_quad_stream(vertices: usize, indices: &[u32]) {
@@ -683,7 +705,7 @@ pub(crate) fn check_quad_stream(vertices: usize, indices: &[u32]) {
         let base = batch[0];
         assert_eq!(base as usize, group * 64);
         let outputs = batch.len() / 3 * 2;
-        for (face, quad) in batch.chunks_exact(6).enumerate() {
+        for (face, quad) in batch.as_chunks::<6>().0.iter().enumerate() {
             let first = base + face as u32 * 4;
             assert_eq!(quad[0], first);
             for &index in quad {
@@ -727,27 +749,5 @@ mod tests {
             calls,
             [(0, 64, 3, 1), (64, 3, 3, 1), (0, 64, 4, 1), (64, 3, 4, 1)]
         );
-    }
-}
-
-fn log_gpu(store: Res<bevy::diagnostic::DiagnosticsStore>, mut frames: Local<u32>) {
-    *frames += 1;
-    if *frames > 30 && !frames.is_multiple_of(60) {
-        return;
-    }
-    let mut timings: Vec<_> = store
-        .iter()
-        .filter_map(|d| {
-            let stage = d
-                .path()
-                .as_str()
-                .strip_prefix("render/")?
-                .strip_suffix("/elapsed_gpu")?;
-            Some(format!("{stage}={:.3}", d.average()?))
-        })
-        .collect();
-    timings.sort();
-    if !timings.is_empty() {
-        println!("STARFORGE GPU ms (rolling mean) {}", timings.join(" "));
     }
 }

@@ -300,8 +300,8 @@ mod tests {
             && v[2] == z as f32
             && (v[1] - h as f32 - 0.99).abs() < 0.001));
         let indices = m.indices().unwrap().iter().collect::<Vec<_>>();
-        for pair in indices.chunks_exact(6) {
-            let [a, b, c, x, y, z]: [usize; 6] = pair.try_into().unwrap();
+        for &pair in indices.as_chunks::<6>().0 {
+            let [a, b, c, x, y, z] = pair;
             assert!((x == a && y == c) || (x == c && y == b) || (x == b && z == c));
         }
         for (i, group) in indices.chunks(96).enumerate() {
@@ -467,7 +467,7 @@ mod tests {
             };
             let indices = mesh.indices().unwrap().iter().collect::<Vec<_>>();
             let mut faces = Vec::new();
-            for q in indices.chunks_exact(4) {
+            for q in indices.as_chunks::<4>().0 {
                 if q[0] < 32768 || q[0] >= 32774 {
                     continue;
                 }

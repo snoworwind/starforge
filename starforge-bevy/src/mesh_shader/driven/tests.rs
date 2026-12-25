@@ -288,8 +288,10 @@ fn stable_gpu_compaction() {
         dev.poll(PollType::wait_indefinitely()).unwrap();
         let raw = read.slice(..).get_mapped_range().unwrap();
         let vals: Vec<u32> = raw
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| u32::from_le_bytes(b))
             .collect();
         assert_eq!(
             &vals[8 + 88 * 4..8 + 96 * 4],

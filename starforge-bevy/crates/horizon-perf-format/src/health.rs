@@ -360,7 +360,7 @@ impl HealthRecorder {
                 .map(|i| tier.ring.get(i).0[TPS])
                 .filter(|v| !v.is_nan())
                 .fold((0.0f64, 0u32), |(s, n), v| (s + v as f64, n + 1));
-            (n > 0).then(|| (sum / n as f64) as f32)
+            (n > 0).then_some((sum / n as f64) as f32)
         };
         Tps {
             one: over(60),

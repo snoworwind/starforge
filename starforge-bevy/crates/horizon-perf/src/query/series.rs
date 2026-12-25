@@ -241,7 +241,7 @@ impl Field {
                             .iter()
                             .filter(|p| p.0 >= lo && p.0 < hi)
                             .fold((0u64, 0.0), |(u, w), p| (u + u64::from(p.1), w + p.2));
-                        (units > 0).then(|| wall / units as f64)
+                        (units > 0).then_some(wall / units as f64)
                     })
                     .collect();
                 let unit = if side == Side::Client {
@@ -303,7 +303,7 @@ fn counter_value(points: &[(f64, f64)], rate: bool, lo: f64, hi: f64) -> Option<
                 seconds += t1 - t0;
             }
         }
-        (seconds > 0.0).then(|| grown / seconds)
+        (seconds > 0.0).then_some(grown / seconds)
     } else {
         let inside: Vec<f64> = points
             .iter()

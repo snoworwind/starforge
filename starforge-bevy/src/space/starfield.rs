@@ -148,53 +148,6 @@ fn star_mesh(seed: u32) -> Mesh {
     mesh
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bevy::mesh::VertexAttributeValues;
-
-    #[test]
-    fn star_directions_are_seeded_and_faces_point_inward() {
-        let mesh = star_mesh(777);
-        let Some(VertexAttributeValues::Float32x3(vertices)) =
-            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-        else {
-            panic!("star positions missing")
-        };
-        let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
-        else {
-            panic!("star colors missing")
-        };
-        assert_eq!(vertices.len(), colors.len());
-        assert!(vertices.len() >= (FIELD + BELT) * 5);
-        assert!(colors.iter().any(|c| c[2] > 1.0));
-        assert!(colors.iter().any(|c| c[0] > c[2]));
-        for vertex in vertices {
-            let distance = Vec3::from(*vertex).length();
-            assert!((RADIUS - 1.0..CAM_FAR).contains(&distance));
-        }
-        let Some(Indices::U32(indices)) = mesh.indices() else {
-            panic!("star indices missing")
-        };
-        for triangle in indices.as_chunks::<3>().0.iter() {
-            let at = |i: usize| Vec3::from(vertices[triangle[i] as usize]);
-            let normal = (at(1) - at(0)).cross(at(2) - at(0));
-            assert!(normal.dot(at(0)) < 0.0);
-        }
-        let first = |seed| {
-            let mesh = star_mesh(seed);
-            let Some(VertexAttributeValues::Float32x3(v)) =
-                mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-            else {
-                unreachable!()
-            };
-            v[0]
-        };
-        assert_eq!(vertices[0], first(777));
-        assert_ne!(vertices[0], first(778));
-    }
-}
-
 // Use the same seeded sky in the tangent frame before entering orbit.
 #[derive(Component)]
 pub(super) struct UpperSky;
@@ -242,5 +195,52 @@ pub(super) fn upper_sky(
             .entity(e)
             .remove::<SpaceStars>()
             .insert((UpperSky, Visibility::Hidden));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::mesh::VertexAttributeValues;
+
+    #[test]
+    fn star_directions_are_seeded_and_faces_point_inward() {
+        let mesh = star_mesh(777);
+        let Some(VertexAttributeValues::Float32x3(vertices)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("star positions missing")
+        };
+        let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("star colors missing")
+        };
+        assert_eq!(vertices.len(), colors.len());
+        assert!(vertices.len() >= (FIELD + BELT) * 5);
+        assert!(colors.iter().any(|c| c[2] > 1.0));
+        assert!(colors.iter().any(|c| c[0] > c[2]));
+        for vertex in vertices {
+            let distance = Vec3::from(*vertex).length();
+            assert!((RADIUS - 1.0..CAM_FAR).contains(&distance));
+        }
+        let Some(Indices::U32(indices)) = mesh.indices() else {
+            panic!("star indices missing")
+        };
+        for triangle in indices.as_chunks::<3>().0.iter() {
+            let at = |i: usize| Vec3::from(vertices[triangle[i] as usize]);
+            let normal = (at(1) - at(0)).cross(at(2) - at(0));
+            assert!(normal.dot(at(0)) < 0.0);
+        }
+        let first = |seed| {
+            let mesh = star_mesh(seed);
+            let Some(VertexAttributeValues::Float32x3(v)) =
+                mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                unreachable!()
+            };
+            v[0]
+        };
+        assert_eq!(vertices[0], first(777));
+        assert_ne!(vertices[0], first(778));
     }
 }

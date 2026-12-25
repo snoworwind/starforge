@@ -176,7 +176,7 @@ impl Series {
             covered.extend(taken);
             covered = merge(covered);
         }
-        (length > 0.0 && length >= min_covered).then(|| weighted / length)
+        (length > 0.0 && length >= min_covered).then_some(weighted / length)
     }
 }
 

@@ -123,7 +123,7 @@ pub struct Row {
 impl Row {
     pub fn pct(&self) -> Option<f64> {
         let (a, effect) = (self.a?, self.effect?);
-        (a != 0.0).then(|| 100.0 * effect / a)
+        (a != 0.0).then_some(100.0 * effect / a)
     }
 
     pub(crate) fn wire(&self) -> DiffRow {

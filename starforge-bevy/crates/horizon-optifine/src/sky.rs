@@ -332,7 +332,7 @@ fn axis(value: &str) -> Option<[f32; 3]> {
         .ok()?;
     let [x, y, z] = v[..] else { return None };
     let len = (x * x + y * y + z * z).sqrt();
-    (len > 1e-6 && len.is_finite()).then(|| [x / len, y / len, z / len])
+    (len > 1e-6 && len.is_finite()).then_some([x / len, y / len, z / len])
 }
 
 /// A layer's brightness as it eases toward the target its conditions set: over `transition`

@@ -114,6 +114,35 @@ impl Batch {
         self.face(&b, color);
     }
 
+    // Bake soft overhead illumination into the static cabin so that terrain
+    // shadows and the day/night cycle cannot extinguish its internal lights.
+    pub fn finish_interior(mut self) -> Mesh {
+        for (([x, y, z], normal), c) in self
+            .vertices
+            .iter()
+            .zip(&self.normals)
+            .zip(&mut self.colors)
+        {
+            if c[0].max(c[1]).max(c[2]) > 0.97 {
+                continue;
+            }
+            // Soft pools from the overhead strips, instrument spill at
+            // the bow, green grow light to starboard and warm hatch lights.
+            let n = Vec3::from(*normal);
+            let overhead = n.dot(Vec3::new(-x.signum() * 0.46, 0.78, 0.21));
+            let base = (0.69 + 0.39 * overhead) * (0.95 + 0.16 * y);
+            let pool = |dx: f32, dy: f32, dz: f32| 1. / (1. + dx * dx + dy * dy + dz * dz);
+            let strip = pool((x.abs() - 1.28) * 2., (y - 0.91) * 1.65, 0.);
+            let screen = pool(x * 0.94, (y + 0.24) * 3., (z + 0.86) * 2.);
+            let garden = pool((x - 1.64) * 3., (y - 0.52) * 2., (z - 3.) * 1.4);
+            let hatch = pool(x.abs() - 1., *y, (z - 5.42) * 2.);
+            c[0] *= base + 0.36 * strip + 0.11 * screen + 0.13 * garden + 0.68 * hatch;
+            c[1] *= base * 1.06 + 0.61 * strip + 0.55 * screen + 0.93 * garden + 0.33 * hatch;
+            c[2] *= base * 1.18 + 0.83 * strip + 0.92 * screen + 0.44 * garden + 0.09 * hatch;
+        }
+        self.finish()
+    }
+
     pub fn finish(self) -> Mesh {
         let mut mesh = Mesh::new(
             PrimitiveTopology::TriangleList,

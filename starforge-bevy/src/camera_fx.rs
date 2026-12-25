@@ -25,7 +25,6 @@ pub mod shake {
     pub const WARP: f32 = 0.7;
     pub const THUNDER: f32 = 0.45;
     pub const METEOR: f32 = 0.6;
-    pub const DRILL: f32 = 0.06;
 }
 
 #[derive(Resource)]
@@ -185,14 +184,14 @@ pub fn ground_feel_system(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mut feel: ResMut<CameraFeel>,
-    player: Query<&Player>,
+    player: Query<(&Player, &crate::player::MotionEffects)>,
     mut fx: crate::particles::ParticleSystem,
     horizon_input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
     ui: Option<Res<crate::ui::UiState>>,
     console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
-    let Ok(p) = player.single() else {
+    let Ok((p, motion)) = player.single() else {
         return;
     };
     let paused = p.dead
@@ -213,20 +212,15 @@ pub fn ground_feel_system(
                 keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight)
             });
 
-    // Distance-driven head bob: the phase advances with actual travel so the
-    // bob never runs while standing still, even on a laggy frame.
-    let moved = speed * dt;
-    feel.travel += moved;
-    if p.on_ground && !p.in_liquid {
-        let stride_rate = if sprint { 0.115 } else { 0.16 };
-        feel.bob_phase = (feel.bob_phase + moved * std::f32::consts::TAU * stride_rate)
-            .rem_euclid(std::f32::consts::TAU);
-    } else {
-        // Ease the phase back to neutral in the air so landings start clean.
-        feel.bob_phase = exp_approach(feel.bob_phase % std::f32::consts::TAU, 0.0, 3.0, dt);
+    // Consume the collision-resolved stride used by the sound and dust.
+    // Freeze phase on stopping and let the amplitude settle independently.
+    let moved = if paused { 0.0 } else { motion.ground_distance };
+    if moved > 0.0 {
+        feel.travel += moved;
+        feel.bob_phase = motion.stride_phase;
     }
     let speed_factor = (speed / 7.2).clamp(0.0, 1.2);
-    let target_amp = if p.on_ground && !p.dead && speed > 0.35 {
+    let target_amp = if moved > 0.0 && speed > 0.35 {
         (0.028 + speed_factor * 0.035)
             * (if p.precision_walk {
                 0.15
@@ -314,11 +308,12 @@ pub fn camera_shake_system(
         let up = rotation * Vec3::Y;
         let right = rotation * Vec3::X;
         let bob = if mode.third_person { 0.45 } else { 1.0 };
-        let lateral = (feel.bob_phase).sin() * feel.bob_amp * 0.65 * bob;
-        let vertical = (feel.bob_phase * 2.0).sin() * feel.bob_amp * 0.42 * bob;
-        tf.translation += right * lateral + up * vertical + Vec3::Y * feel.dip.value;
-        let roll = feel.roll.value * if mode.third_person { 1.4 } else { 1.0 };
-        tf.rotation = rotation * Quat::from_rotation_z(roll);
+        let sway = feel.bob_phase.cos() * feel.bob_amp * bob;
+        let lift = -(feel.bob_phase * 2.0).cos() * feel.bob_amp * bob;
+        tf.translation += right * (0.68 * sway) + up * (0.76 * lift) + Vec3::Y * feel.dip.value;
+        let roll = feel.roll.value + sway * 0.135;
+        let pitch = -lift * 0.067 + feel.dip.value * 0.11 * bob;
+        tf.rotation = rotation * Quat::from_rotation_z(roll) * Quat::from_rotation_x(pitch);
     }
     if feel.trauma > 0.0 {
         let offset = feel.shake_offset();

@@ -15,6 +15,7 @@ use bevy::{
 pub(super) struct SurfaceUniform {
     pub sun_wet: Vec4,
     pub tint_strength: Vec4,
+    pub terrain_sky: Vec4,
 }
 
 #[derive(Resource, Default, Clone, ExtractResource)]

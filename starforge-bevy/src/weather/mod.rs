@@ -1067,7 +1067,6 @@ mod tests {
             FlightMode::Planet,
             FlightMode::Seated,
             FlightMode::Atmo,
-            FlightMode::AtmoLand,
         ] {
             assert!(local_clouds_visible(
                 true,

@@ -74,61 +74,118 @@ fn shelter_coverage(world: Option<&World>, position: Vec3) -> f32 {
     coverage.clamp(0.0, 1.0)
 }
 
-/// Estimates how deeply enclosed the camera is inside an underground cave (0 = open/porch, 1 = sealed cavern).
-/// Requires thick non-foliage solid rock overhead (>= 3 blocks) AND enclosing walls around the camera
-/// so outdoor doorways, trees, or single-layer roofs stay unaffected while sealed caves block outdoor daylight.
-fn underground_enclosure(world: Option<&World>, position: Vec3) -> f32 {
-    use crate::data::{WORLD_H, block_by_id};
-    let Some(world) = world else { return 0.0 };
-    let px = position.x.floor() as i32;
-    let py = position.y.floor() as i32;
-    let pz = position.z.floor() as i32;
-    if !(0..WORLD_H - 3).contains(&py) {
-        return 0.0;
+/// Trace indirect sky light back through face-connected air and glass.
+/// Search in increasing path length so even a bent passage admits light,
+/// while a single opaque wall or ceiling can seal a room at any altitude.
+fn sky_light_at(world: &World, eye: Vec3) -> f32 {
+    const R: i32 = 12;
+    const SIDE: usize = (2 * R + 1) as usize;
+    if eye.y >= crate::data::WORLD_H as f32 {
+        return 1.0;
     }
-    // Count solid non-tree rock overhead across a 3x3 column above the camera
-    let mut covered_cols = 0u32;
-    let mut total_rock_layers = 0u32;
-    for dx in -1..=1 {
-        for dz in -1..=1 {
-            let mut rock = 0u32;
-            let top = (py + 48).min(WORLD_H - 1);
-            for y in (py + 1)..=top {
-                let b = block_by_id(world.get(px + dx, y, pz + dz));
-                if b.solid && !b.transparent && !b.liquid && !crate::data::is_tree(b.id) {
-                    rock += 1;
-                    if rock >= 4 {
-                        break;
-                    }
+    let origin = eye.floor().as_ivec3();
+    const HORIZON: i32 = 6;
+    const WIDTH: usize = SIDE + 2 * HORIZON as usize;
+    let mut heights = [[-1; WIDTH]; WIDTH];
+    let mut height = |p: IVec3| {
+        let i = p - origin + IVec3::splat(R + HORIZON);
+        let h = &mut heights[i.x as usize][i.z as usize];
+        if *h < 0 {
+            *h = world.sky_floor(p.x, p.z);
+        }
+        *h
+    };
+    let mut visited = [[[false; SIDE]; SIDE]; SIDE];
+    let mut queue = std::collections::VecDeque::new();
+    let mut best = 0.0_f32;
+    queue.push_back((origin, 0));
+    visited[R as usize][R as usize][R as usize] = true;
+    while let Some((p, distance)) = queue.pop_front() {
+        let transmission = (1.0 - distance as f32 / R as f32).powi(2);
+        if transmission <= best {
+            break;
+        }
+        if p.y >= height(p) {
+            // Estimate visible sky angle from the rim of a narrow shaft.
+            // Preserve sub-cell vertical motion while descending.
+            let y = p.y as f32 + eye.y.fract();
+            let mut aperture = 0.0;
+            for dir in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
+                // A wide shaft can have air on all four adjacent cells.
+                // The steepest rim in each direction limits that slice of sky.
+                let mut slope = 0.0_f32;
+                for step in 1..=HORIZON {
+                    let rise = height(p + dir * step) as f32 - y;
+                    slope = slope.max(rise / step as f32);
                 }
+                aperture += 0.25 / (1.0 + (slope / 3.0).powi(2));
             }
-            if rock >= 3 {
-                covered_cols += 1;
-            }
-            total_rock_layers += rock;
-        }
-    }
-    if covered_cols < 7 {
-        return 0.0;
-    }
-    // Check horizontal enclosure in 4 cardinal directions (within 14 blocks)
-    let mut blocked_dirs = 0u32;
-    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-        for step in 1..=14 {
-            let b = block_by_id(world.get(px + dx * step, py, pz + dz * step));
-            if b.solid && !b.transparent && !b.liquid && !crate::data::is_tree(b.id) {
-                blocked_dirs += 1;
-                break;
+            best = best.max(aperture * transmission);
+            if best >= 1.0 {
+                return 1.0;
             }
         }
+        if distance + 1 >= R {
+            continue;
+        }
+        for dir in [
+            IVec3::X,
+            IVec3::NEG_X,
+            IVec3::Y,
+            IVec3::NEG_Y,
+            IVec3::Z,
+            IVec3::NEG_Z,
+        ] {
+            let next = p + dir;
+            let i = next - origin + IVec3::splat(R);
+            let seen = &mut visited[i.x as usize][i.y as usize][i.z as usize];
+            if *seen || next.y < 0 {
+                continue;
+            }
+            *seen = true;
+            let b = crate::data::block_by_id(world.get(next.x, next.y, next.z));
+            if !b.solid || b.transparent || b.liquid {
+                queue.push_back((next, distance + 1));
+            }
+        }
     }
-    let roof_factor = ((total_rock_layers as f32) / 27.0).clamp(0.0, 1.0);
-    let wall_factor = (blocked_dirs as f32 / 3.0).clamp(0.0, 1.0);
-    // Smoothly ramp to 1.0 when >= 3 walls + thick stone roof enclose the player
-    if blocked_dirs < 3 {
-        return (roof_factor * wall_factor * 0.5).clamp(0.0, 1.0);
+    best
+}
+
+/// Limit the voxel search to 15 Hz when standing still. Re-sample after
+/// edits even if the camera never moves, and blend every rendered frame.
+#[derive(Default)]
+pub(crate) struct SkyProbe {
+    sample: Option<(IVec3, f32)>,
+    elapsed: f32,
+    enclosure: f32,
+}
+
+impl SkyProbe {
+    fn update(&mut self, world: &World, eye: Vec3, dt: f32) -> f32 {
+        let cell = eye.floor().as_ivec3();
+        self.elapsed += dt;
+        let target = match self.sample {
+            Some((last, target)) if last == cell && self.elapsed < 1.0 / 15.0 => target,
+            _ => {
+                let target = 1.0 - sky_light_at(world, eye);
+                if self.sample.is_none() {
+                    self.enclosure = target;
+                }
+                self.sample = Some((cell, target));
+                self.elapsed = 0.0;
+                target
+            }
+        };
+        self.enclosure += (target - self.enclosure) * (1.0 - (-6.0 * dt).exp());
+        self.enclosure
     }
-    (roof_factor * wall_factor).clamp(0.0, 1.0)
+}
+
+/// Camera gain doubles per stop. Cancel that gain on outdoor light so
+/// adapting to the cave cannot brighten the shaft halfway down.
+fn sky_transmission(enclosure: f32, stops: f32) -> f32 {
+    (1.0 - enclosure) * (-stops).exp2()
 }
 
 /// Eyes adapt more slowly to shade than to a sudden burst of sunlight.
@@ -154,6 +211,8 @@ pub struct LightingTuning {
     pub ambient_multiplier: f32,
     /// Atmosphere environment fill used by the orbital scene.
     pub space_atmosphere_fill: f32,
+    pub local_exposure: f32,
+    pub sharpening: f32,
     /// Bloom spill strength applied to the HDR camera.
     pub bloom_intensity: f32,
     /// Brightness threshold at which Bloom starts contributing.
@@ -172,6 +231,8 @@ impl Default for LightingTuning {
             atmosphere_fill: 1.0,
             ambient_multiplier: 1.0,
             space_atmosphere_fill: 1.0,
+            local_exposure: 0.72,
+            sharpening: 0.45,
             bloom_intensity: 0.07,
             bloom_threshold: 1.5,
             bloom_threshold_softness: 0.2,
@@ -395,7 +456,7 @@ pub fn daynight_system(
     frame: Res<crate::visual::VisualFrame>,
     mut celestial: ResMut<crate::visual::CelestialLighting>,
     mut clear: ResMut<ClearColor>,
-    world: Option<Res<World>>,
+    (world, mut probe_sky): (Option<Res<World>>, Local<SkyProbe>),
     mut ambient: ResMut<GlobalAmbientLight>,
     // Capability fallback and QA NoPost remove individual components. A missing
     // environment map or Bloom must not freeze fog, exposure or the other pass.
@@ -430,7 +491,7 @@ pub fn daynight_system(
     let xz = weather
         .3
         .as_deref()
-        .filter(|_| matches!(*mode, FlightMode::Atmo | FlightMode::AtmoLand))
+        .filter(|_| matches!(*mode, FlightMode::Atmo))
         .map_or(frame.eye.xz().as_dvec2(), |ship| ship.pos.xz());
     let basis = crate::cube::frame(xz);
     let sun_direction = -(basis.inverse() * body_sun(day.0));
@@ -458,12 +519,35 @@ pub fn daynight_system(
     let (sun_scale, ambient_scale, environment_scale) =
         probe_scales(probe.as_deref().map(|probe| probe.mode).unwrap_or_default());
 
-    let underground = if mode.ground_scene() {
-        underground_enclosure(world.as_deref(), frame.eye)
+    let enclosure = if let Some(w) = world.as_deref().filter(|_| mode.ground_scene()) {
+        probe_sky.update(w, frame.eye, time.delta_secs())
+    } else {
+        *probe_sky = SkyProbe::default();
+        0.0
+    };
+    let sheltered = if mode.ground_scene() {
+        shelter_coverage(world.as_deref(), frame.eye)
     } else {
         0.0
     };
-    let sky_vis = 1.0 - underground;
+    let outdoor_exposure = target_ev100(f, sf, sheltered);
+    let cave_exposure = GROUND_DAY_EXPOSURE_EV100 - GROUND_NIGHT_EXPOSURE_BIAS;
+    let target_exposure = outdoor_exposure + (cave_exposure - outdoor_exposure) * enclosure;
+    // Compensate the gain actually applied this frame. Using the destination
+    // EV here causes a flash when emerging from a dark room into daylight.
+    let mut exposure_ev100 = target_exposure;
+    for (_, _, _, exposure, _) in &mut cameras {
+        if let Some(mut exposure) = exposure {
+            exposure.ev100 = adapt_exposure(exposure.ev100, target_exposure, time.delta_secs());
+            exposure_ev100 = exposure.ev100;
+        }
+    }
+    let extra_gain = if mode.ground_scene() {
+        (target_ev100(f, sf, 0.0) - exposure_ev100).max(0.0)
+    } else {
+        0.0
+    };
+    let sky_vis = sky_transmission(enclosure, extra_gain);
     let sunlight_boost = tuning.sunlight_boost.max(0.0);
     let power = solar_power(f) * (1.0 - 0.52 * overcast) * sky_vis;
     // Broad diffuse return from sunlit rock and snow. Exchange a fraction
@@ -505,7 +589,21 @@ pub fn daynight_system(
             light.shadow_depth_bias = 0.012;
             // Leave highlight headroom on sand and snow without changing the
             // orbital light, night exposure or indirect light in the shade.
-            light.illuminance = key_lux * sun_scale * (1. - alpine_fill);
+            // Bevy also uses this light for the atmosphere seen through
+            // openings. Keep a shadow-tested key outside even in a dark room.
+            // Without cascades the fallback must not shine through ceilings.
+            let exterior = if light.shadow_maps_enabled {
+                0.22 * enclosure
+                    * sky_transmission(0.0, extra_gain)
+                    * solar_power(f)
+                    * (1.0 - 0.52 * overcast)
+                    * lux::RAW_SUNLIGHT
+                    * sunlight_boost
+                    * 0.64
+            } else {
+                0.0
+            };
+            light.illuminance = (key_lux + exterior) * sun_scale * (1. - alpine_fill);
             light.color = lerp_color(
                 Color::srgb(1.0, 0.55, 0.28),
                 Color::srgb(1.0, 0.97, 0.9),
@@ -566,9 +664,10 @@ pub fn daynight_system(
         local_clock(day.0, basis * Vec3::Y) >= 0.5,
     );
     let cave_dark = Color::srgb(0.012, 0.015, 0.022);
-    clear.0 = lerp_color(sky, cave_dark, underground);
+    // An unobstructed line of sight to the sky stays bright at any depth.
+    clear.0 = sky;
     celestial.zenith = clear.0.to_linear();
-    let horizon = lerp_color(fog_color, cave_dark, underground);
+    let horizon = lerp_color(fog_color, cave_dark, enclosure);
     celestial.horizon = horizon.to_linear();
     let grazing = (1.0 - smoothstep(0.50, 0.76, f)) * (1.0 - overcast) * (1.0 - sf);
     let (start, end) = fog_range(cam_y, mode.space_scene(), overcast);
@@ -582,18 +681,9 @@ pub fn daynight_system(
     } else {
         GROUND_ATMOSPHERE_FILL_BASE * tuning.atmosphere_fill.max(0.0) * sky_vis
     } * environment_scale;
-    let mut exposure_ev100 = GROUND_DAY_EXPOSURE_EV100;
-    let sheltered = if mode.ground_scene() {
-        shelter_coverage(world.as_deref(), frame.eye)
-    } else {
-        0.0
-    };
-    let outdoor_exposure = target_ev100(f, sf, sheltered);
-    let cave_exposure = GROUND_DAY_EXPOSURE_EV100 - GROUND_NIGHT_EXPOSURE_BIAS;
-    let target_exposure = outdoor_exposure + (cave_exposure - outdoor_exposure) * underground;
     let mut effective_fill = 0.0;
     let mut has_environment = false;
-    for (fill, bloom, fog, exposure, contacts) in &mut cameras {
+    for (fill, bloom, fog, _, contacts) in &mut cameras {
         // A long screen-space trace double-counts cast shadows between
         // successive steps. Trace less than one voxel on the home planet.
         if let Some(mut trace) = contacts {
@@ -613,7 +703,7 @@ pub fn daynight_system(
             fog.color = horizon;
             // Bevy multiplies this by the exposed light energy. A white alpha
             // of 1 wipes out the horizon and samples shadows even in orbit.
-            // Zero out solar fog scatter inside sealed underground caves.
+            // Block solar fog scatter in sealed spaces.
             let scatter =
                 0.035 * (1.0 - sf) * (1.0 - overcast) * smoothstep(0.38, 0.52, f) * sky_vis;
             // Broaden the forward lobe through the longer optical path at dusk.
@@ -636,10 +726,6 @@ pub fn daynight_system(
             bloom.prefilter.threshold = tuning.bloom_threshold.max(0.0);
             bloom.prefilter.threshold_softness = tuning.bloom_threshold_softness.clamp(0.0, 1.0);
         }
-        if let Some(mut exposure) = exposure {
-            exposure.ev100 = adapt_exposure(exposure.ev100, target_exposure, time.delta_secs());
-            exposure_ev100 = exposure.ev100;
-        }
     }
 
     let day_amb = Color::srgb(0.80, 0.86, 0.96);
@@ -649,22 +735,31 @@ pub fn daynight_system(
     let bounce = lerp_color(bounce, Color::srgb(0.55, 0.69, 0.98), 0.42 * grazing);
     let outdoor_amb_color = lerp_color(night_amb, bounce, fill_day);
     let cave_amb_color = Color::srgb(0.32, 0.38, 0.50);
-    ambient.color = lerp_color(outdoor_amb_color, cave_amb_color, underground);
+    ambient.color = lerp_color(outdoor_amb_color, cave_amb_color, enclosure);
     // 夜间保留暗部层次，并为阴影中的地形留出可辨识的亮度；
     // 深入封闭地下洞穴时与地表昼夜脱钩，收敛至恒定微弱洞穴底光，避免日光穿墙和昼夜漂移。
     // Reserve part of the daylight fill for directional voxel bounce.
     let sky_budget = 1.0 - 0.32 * (1.0 - sf) * smoothstep(0.28, 0.76, f);
-    let outdoor_amb_lux =
-        ambient_reference_lux(f, sf, has_environment) * sky_budget + alpine_fill * key_lux;
+    let outdoor_amb_lux = ambient_reference_lux(f, sf, has_environment) * sky_budget;
     let cave_amb_lux = 0.045
         / (Exposure {
             ev100: cave_exposure,
         })
         .exposure();
-    ambient.brightness = (outdoor_amb_lux + (cave_amb_lux - outdoor_amb_lux) * underground)
+    ambient.brightness =
+        (outdoor_amb_lux * sky_vis + cave_amb_lux * enclosure + alpine_fill * key_lux)
+            * tuning.ambient_multiplier.max(0.0)
+            * ambient_scale;
+
+    // Terrain has its own sky access. Supply only the missing diffuse
+    // component in the shader, after camera exposure, before fog/tonemapping.
+    let outdoor = outdoor_amb_color.to_linear();
+    let diffuse = (0.055 + 0.58 * f)
+        * (1.0 - 0.48 * overcast)
         * tuning.ambient_multiplier.max(0.0)
         * ambient_scale;
-
+    celestial.terrain_sky =
+        (Vec3::new(outdoor.red, outdoor.green, outdoor.blue) * diffuse).extend(1.0 - enclosure);
     celestial.ambient_color = ambient.color.to_linear();
     celestial.ambient_brightness = ambient.brightness;
     celestial.environment_fill = effective_fill;
@@ -1051,6 +1146,134 @@ mod tests {
         println!("SOLAR_HANDOFF cases={checked}");
     }
 
+    fn sealed_room() -> (World, i32) {
+        use crate::data::ids;
+        let mut world = World::new(4, "lush", 1);
+        let y = crate::data::WORLD_H - 8;
+        for x in 1..=7 {
+            for z in 1..=7 {
+                for h in 0..=4 {
+                    let wall = x == 1 || x == 7 || z == 1 || z == 7 || h == 0 || h == 4;
+                    world.set(x, y + h, z, if wall { ids::PLANKS } else { ids::AIR });
+                }
+            }
+        }
+        (world, y)
+    }
+
+    #[test]
+    fn sealed_surface_room_only_receives_sky_light_through_openings() {
+        use crate::data::ids;
+        let (mut world, y) = sealed_room();
+        let eye = Vec3::new(4.5, y as f32 + 2.5, 4.5);
+        assert_eq!(sky_light_at(&world, eye), 0.0);
+        let mut probe = SkyProbe::default();
+        assert_eq!(probe.update(&world, eye, 0.0), 1.0);
+        world.set(1, y + 2, 4, ids::GLASS);
+        let window = sky_light_at(&world, eye);
+        assert!(window > 0.0 && window < sky_light_at(&world, eye - Vec3::X * 2.0));
+        let opening = probe.update(&world, eye, 0.1);
+        assert!(opening > 1.0 - window && opening < 1.0);
+        world.set(1, y + 2, 4, ids::PLANKS);
+        assert!(probe.update(&world, eye, 0.1) > opening);
+        assert_eq!(sky_light_at(&world, eye), 0.0);
+        world.set(4, y + 4, 4, ids::AIR);
+        assert!(sky_light_at(&world, eye) > window);
+    }
+
+    #[test]
+    fn a_lamp_can_light_a_sealed_room_without_admitting_daylight() {
+        use crate::data::ids;
+        use crate::materials::{LampPool, lamp_pool_system};
+        let (mut world, y) = sealed_room();
+        world.set(4, y + 3, 4, ids::LAMP);
+        let eye = Vec3::new(4.5, y as f32 + 2.0, 4.5);
+        assert_eq!(sky_light_at(&world, eye), 0.0);
+        let mut app = App::new();
+        let mut player = Player::new(crate::data::Difficulty::Normal);
+        player.pos = eye.as_dvec3();
+        app.world_mut().spawn(player);
+        let lamp = app.world_mut().spawn(PointLight::default()).id();
+        app.insert_resource(world)
+            .insert_resource(LampPool {
+                entities: vec![lamp],
+                timer: 0.0,
+            })
+            .init_resource::<Time>()
+            .init_resource::<crate::visual::ResolvedQuality>()
+            .init_resource::<crate::visual::WorldEpoch>()
+            .insert_resource(FlightMode::Planet)
+            .add_systems(Update, lamp_pool_system);
+        app.update();
+        let light = app.world().get::<PointLight>(lamp).unwrap();
+        let source = app.world().get::<Transform>(lamp).unwrap().translation;
+        assert!(light.intensity > 0.0 && source.distance(eye) < light.range);
+        assert!(source.y > eye.y && source.y < (y + 3) as f32);
+        app.world_mut()
+            .resource_mut::<World>()
+            .set(4, y + 3, 4, ids::AIR);
+        app.world_mut().resource_mut::<LampPool>().timer = 0.0;
+        app.update();
+        assert_eq!(app.world().get::<PointLight>(lamp).unwrap().intensity, 0.0);
+    }
+
+    #[test]
+    fn shaft_light_fades_without_cutting_off_open_sky() {
+        let mut world = World::new(4, "lush", 1);
+        let top = crate::data::WORLD_H - 2;
+        for x in -1..=1 {
+            for z in -1..=1 {
+                // Keep the bottom opening beyond the indirect light search radius.
+                for y in top - 26..top {
+                    world.set(
+                        x,
+                        y,
+                        z,
+                        if x == 0 && z == 0 {
+                            crate::data::ids::AIR
+                        } else {
+                            crate::data::ids::STONE
+                        },
+                    );
+                }
+            }
+        }
+        let mut last = 0.0;
+        for i in 0..=48 {
+            let depth = i as f32 * 0.25;
+            let e = 1.0 - sky_light_at(&world, Vec3::new(0.5, top as f32 - depth, 0.5));
+            assert!(
+                e >= last && e - last < 0.06,
+                "depth={depth}, previous={last}, current={e}"
+            );
+            assert!(sky_transmission(e, 5.5) > 0.0);
+            last = e;
+        }
+        assert!(last > 0.9 && last < 1.0);
+        assert_eq!(sky_transmission(1.0, 5.5), 0.0);
+    }
+
+    #[test]
+    fn wider_shafts_admit_more_light_but_still_dim_with_depth() {
+        use crate::data::ids;
+        let mut world = World::new(4, "lush", 1);
+        let top = crate::data::WORLD_H - 2;
+        let mut previous = 0.0;
+        for radius in 1..=3 {
+            for x in -radius..=radius {
+                for z in -radius..=radius {
+                    let wall = i32::abs(x) == radius || i32::abs(z) == radius;
+                    for y in top - 26..top {
+                        world.set(x, y, z, if wall { ids::STONE } else { ids::AIR });
+                    }
+                }
+            }
+            let at = |d| sky_light_at(&world, Vec3::new(0.5, top as f32 - d, 0.5));
+            assert!(at(12.0) > previous && at(12.0) < at(6.0) && at(6.0) < at(1.0));
+            previous = at(12.0);
+        }
+    }
+
     #[test]
     fn saved_clock_twilight_and_exposure_keep_their_reference_points() {
         for (t, expected) in [(0.0, 0.0), (0.25, 0.5), (0.5, 1.0), (0.75, 0.5), (1.0, 0.0)] {
@@ -1104,6 +1327,37 @@ mod tests {
         assert!(bright - 11.0 > 13.0 - dim);
         assert!((11.0..13.0).contains(&dim) && (11.0..13.0).contains(&bright));
         assert!((adapt_exposure(dim, 11.0, 0.1) - adapt_exposure(13.0, 11.0, 0.2)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn emerging_into_daylight_does_not_overexpose_the_sky() {
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(16));
+        let mut app = App::new();
+        app.insert_resource(time)
+            .insert_resource(DayTime(0.5))
+            .insert_resource(FlightMode::Planet)
+            .init_resource::<crate::visual::VisualFrame>()
+            .init_resource::<crate::visual::CelestialLighting>()
+            .init_resource::<GlobalAmbientLight>()
+            .init_resource::<LightingTuning>()
+            .init_resource::<ClearColor>()
+            .init_resource::<SpaceFactor>()
+            .add_systems(Update, daynight_system);
+        // Simulate a camera still adapted to a sealed room at noon.
+        let camera = app
+            .world_mut()
+            .spawn((Camera3d::default(), Exposure { ev100: 7.5 }))
+            .id();
+        let mut first = None;
+        for _ in 0..48 {
+            app.update();
+            let exposure = app.world().get::<Exposure>(camera).unwrap();
+            let brightness =
+                app.world().resource::<GlobalAmbientLight>().brightness * exposure.exposure();
+            let baseline = *first.get_or_insert(brightness);
+            assert!(brightness > 0.0 && (brightness - baseline).abs() < 0.001);
+        }
     }
 
     #[test]
@@ -1202,7 +1456,7 @@ mod tests {
             matches!(&app.world().get::<DistanceFog>(camera).unwrap().falloff,
             FogFalloff::Linear { start, end } if *start > crate::space::CAM_FAR && end > start)
         );
-        *app.world_mut().resource_mut::<FlightMode>() = FlightMode::AtmoLand;
+        *app.world_mut().resource_mut::<FlightMode>() = FlightMode::Atmo;
         app.world_mut().resource_mut::<DayTime>().0 = 0.5;
         app.update();
         assert_eq!(
@@ -1269,7 +1523,7 @@ mod tests {
             (FlightMode::Planet, 0.0, 0.0, Visibility::Visible),
             (FlightMode::Planet, 0.5, 0.0, Visibility::Hidden),
             (FlightMode::Atmo, 0.25, 0.8, Visibility::Visible),
-            (FlightMode::AtmoLand, 0.25, 0.0, Visibility::Hidden),
+            (FlightMode::Atmo, 0.25, 0.0, Visibility::Hidden),
             (FlightMode::Space, 0.0, 1.0, Visibility::Hidden),
             (FlightMode::Warping, 0.0, 1.0, Visibility::Hidden),
             (FlightMode::Station, 0.0, 1.0, Visibility::Hidden),
@@ -1297,7 +1551,7 @@ mod tests {
             );
         }
         // At the same global dawn, a western location still sees stars.
-        *app.world_mut().resource_mut::<FlightMode>() = FlightMode::AtmoLand;
+        *app.world_mut().resource_mut::<FlightMode>() = FlightMode::Atmo;
         app.world_mut().resource_mut::<DayTime>().0 = 0.25;
         app.world_mut()
             .resource_mut::<crate::visual::VisualFrame>()

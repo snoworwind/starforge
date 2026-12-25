@@ -118,6 +118,8 @@ impl Appearance {
 /// 飞船存档（playerShip / shipGarage 条目）。
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ShipSave {
+    #[serde(default)]
+    pub beds: [Option<Crop>; 4],
     #[serde(default = "d_model")]
     pub model: String,
     #[serde(default = "d_cls")]
@@ -126,6 +128,42 @@ pub struct ShipSave {
     pub name: String,
     #[serde(default)]
     pub inv: Vec<Option<Slot>>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub enum Cultivar {
+    Greens,
+    Fiber,
+}
+impl Cultivar {
+    pub fn cycle(self) -> f32 {
+        match self {
+            Self::Greens => 90.,
+            Self::Fiber => 180.,
+        }
+    }
+    pub fn harvest(self) -> (&'static str, i32) {
+        match self {
+            Self::Greens => ("greens", 3),
+            Self::Fiber => ("biofiber", 1),
+        }
+    }
+    pub fn cost(self) -> &'static [(&'static str, i32)] {
+        match self {
+            Self::Greens => &[("carbon", 2), ("oxygen", 1)],
+            Self::Fiber => &[("greens", 2), ("carbon", 4)],
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Crop {
+    pub kind: Cultivar,
+    pub seconds: f32,
+}
+impl Crop {
+    pub fn progress(self) -> f32 {
+        (self.seconds / self.kind.cycle()).clamp(0., 1.)
+    }
 }
 
 fn d_model() -> String {
@@ -151,6 +189,12 @@ pub struct ShipStateSave {
     pub roll: f32,
     #[serde(default)]
     pub speed: f32,
+    #[serde(default)]
+    pub engine_on: Option<bool>,
+    #[serde(default)]
+    pub gear_down: bool,
+    #[serde(default)]
+    pub gear_extension: f32,
     /// 当前船体生命；旧存档缺失时按船级上限恢复。
     #[serde(default)]
     pub hp: Option<f32>,
@@ -549,6 +593,13 @@ fn sanitize_char(mut data: CharData) -> CharData {
 }
 
 fn sanitize_ship_save(ship: &mut ShipSave) {
+    for crop in ship.beds.iter_mut().flatten() {
+        crop.seconds = if crop.seconds.is_finite() {
+            crop.seconds.clamp(0., crop.kind.cycle())
+        } else {
+            0.
+        };
+    }
     ship.cls = crate::data::ship_class_by_key(&ship.cls).key.to_string();
     if !crate::data::SHIP_MODEL_NAMES
         .iter()
@@ -1323,6 +1374,7 @@ mod tests {
     #[test]
     fn ship_save_sanitizer_canonicalizes_untrusted_identity() {
         let mut ship = ShipSave {
+            beds: [None; 4],
             model: "../../unknown".into(),
             cls: "unknown".into(),
             name: format!("{}\0", "x".repeat(100)),

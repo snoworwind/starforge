@@ -394,7 +394,7 @@ pub fn ambience_director_system(
         match *mode {
             FlightMode::Station => kind = AmbienceKind::Station,
             FlightMode::Space | FlightMode::Warping => {}
-            FlightMode::Atmo | FlightMode::AtmoLand => {
+            FlightMode::Atmo => {
                 kind = AmbienceKind::Wind;
                 intensity = ship
                     .as_deref()

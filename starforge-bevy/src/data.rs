@@ -3261,7 +3261,7 @@ pub const QUESTS: &[Quest] = &[
     Quest {
         id: "q_launch",
         title: "起飞！",
-        desc: "为飞船加注燃料并起飞（对飞船按 E，机上再按 E 可随处降落）",
+        desc: "为飞船加注燃料并起飞（入座后 G 启动、W 起飞，U 放起落架，Ctrl 下降）",
         qtype: QuestType::Event,
         flag: Some("launched"),
         item: None,

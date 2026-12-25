@@ -130,7 +130,7 @@ impl PendingSounds {
     fn flight_edge(&mut self, previous: FlightMode, current: FlightMode, sfx: &Sfx) {
         let (old, new) = match (previous, current) {
             (FlightMode::Seated, FlightMode::Atmo) => (&sfx.laser_hit, &sfx.takeoff),
-            (FlightMode::AtmoLand, FlightMode::Seated) => (&sfx.jump, &sfx.land_ship),
+            (FlightMode::Atmo, FlightMode::Seated) => (&sfx.jump, &sfx.land_ship),
             (FlightMode::Space, FlightMode::Warping) => (&sfx.laser_hit, &sfx.warp),
             _ => return,
         };

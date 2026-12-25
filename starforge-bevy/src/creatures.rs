@@ -2013,7 +2013,7 @@ mod tests {
         use crate::space::FlightMode;
         assert!(can_melee_player(FlightMode::Planet, Vec3::X, 1.5));
         assert!(!can_melee_player(FlightMode::Planet, Vec3::Y * 20.0, 1.5));
-        for mode in [FlightMode::Seated, FlightMode::Atmo, FlightMode::AtmoLand] {
+        for mode in [FlightMode::Seated, FlightMode::Atmo] {
             assert!(!can_melee_player(mode, Vec3::X, 1.5));
         }
     }

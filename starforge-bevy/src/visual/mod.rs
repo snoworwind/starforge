@@ -10,6 +10,7 @@
 //! documented contract, and `prev_view_proj` supports reprojection history).
 
 mod antialias;
+mod shadows;
 pub use antialias::AntiAlias;
 mod capabilities;
 mod diagnostics;
@@ -426,6 +427,7 @@ pub struct VisualPlugin;
 impl Plugin for VisualPlugin {
     fn build(&self, app: &mut App) {
         antialias::install(app);
+        shadows::install(app);
         app.add_systems(PreUpdate, stabilize_contacts)
             .add_systems(Update, apply_ground_budget);
         app.init_resource::<WorldEpoch>()

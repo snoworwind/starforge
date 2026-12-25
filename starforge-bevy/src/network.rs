@@ -1192,7 +1192,7 @@ fn begin_connection(
 fn mode_code(mode: FlightMode) -> u8 {
     match mode {
         FlightMode::Planet | FlightMode::Seated => 0,
-        FlightMode::Atmo | FlightMode::AtmoLand => 1,
+        FlightMode::Atmo => 1,
         FlightMode::Space | FlightMode::Warping => 2,
         FlightMode::Station => 3,
     }
@@ -1513,7 +1513,7 @@ pub fn network_system(
         net.seq = net.seq.wrapping_add(1);
         let Ok(player) = player.single() else { return };
         let pos = match *mode {
-            FlightMode::Atmo | FlightMode::AtmoLand | FlightMode::Space | FlightMode::Warping => {
+            FlightMode::Atmo | FlightMode::Space | FlightMode::Warping => {
                 ship.pos
             }
             _ => player.pos,

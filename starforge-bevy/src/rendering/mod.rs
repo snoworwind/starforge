@@ -2,6 +2,7 @@
 //! a copy of opaque HDR colour for water reflections. The lighting probe
 //! and pass inventory support isolated QA captures.
 
+mod detail;
 mod indirect;
 mod inventory;
 mod probe;
@@ -75,6 +76,7 @@ pub struct RenderingPlugin;
 
 impl Plugin for RenderingPlugin {
     fn build(&self, app: &mut App) {
+        detail::install(app);
         reflections::install(app);
         app.init_resource::<InitialBouncePending>();
         app.add_systems(

@@ -101,6 +101,11 @@ pub fn builtin_manifest() -> Vec<ArtAsset> {
             "volumetric cloud shell",
         ),
         (
+            "shader.local_exposure",
+            "shaders/visual/local_exposure.wesl",
+            "edge-aware local exposure before tone mapping",
+        ),
+        (
             "shader.exposure_probe",
             "shaders/visual/exposure_probe.wesl",
             "D01 exposure/clipping fullscreen probe",

@@ -23,6 +23,7 @@ pub const EYE: f32 = 1.62;
 pub const JETPACK_CEILING: f64 = data::WORLD_H as f64 + 32.0;
 const COYOTE_TIME: f32 = 0.12;
 const JUMP_BUFFER: f32 = 0.15;
+const MINING_PERIOD: f32 = 0.22;
 const MAX_PHYSICS_DT: f32 = 0.1;
 
 /// Test launches keep the desktop cursor available instead of capturing it
@@ -82,6 +83,36 @@ pub struct Mining {
     pub target: [i32; 3],
     pub prog: f32,
     pub dig_sound_t: f32,
+    normal: Vec3,
+}
+
+impl Mining {
+    /// Changing the target resets block damage, but the tool keeps its beat.
+    fn advance(
+        active: &mut Option<Self>,
+        target: [i32; 3],
+        normal: Vec3,
+        damage: f32,
+        dt: f32,
+    ) -> (f32, bool) {
+        let first = active.is_none();
+        let m = active.get_or_insert(Self {
+            target,
+            normal,
+            prog: 0.0,
+            dig_sound_t: 0.0,
+        });
+        if m.target != target {
+            m.target = target;
+            m.prog = 0.0;
+        }
+        m.normal = normal;
+        m.prog = (m.prog + damage).min(1.0);
+        m.dig_sound_t += dt;
+        let strike = first || m.dig_sound_t >= MINING_PERIOD;
+        m.dig_sound_t %= MINING_PERIOD;
+        (m.prog, strike)
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -210,6 +241,9 @@ pub(crate) struct MotionEffects {
     jet_fx_t: f32,
     water_fx_t: f32,
     step_t: f32,
+    left_step: bool,
+    pub(crate) stride_phase: f32,
+    pub(crate) ground_distance: f32,
 }
 #[derive(Component, Default)]
 pub(crate) struct ToolFeedback {
@@ -882,19 +916,52 @@ fn contact(pos: DVec3, voxel: &impl Fn(i32, i32, i32) -> u8) -> Option<Contact> 
 /// Resolve to the actual contacted face rather than undoing whole substeps.
 /// Return whether a queued jump was spent on touchdown. Its effects are
 /// emitted exactly once by the caller, independently of the substep count.
+#[cfg(test)]
 fn move_body(
     p: &mut Player,
     dt: f32,
     fall_damage: bool,
     voxel: impl Fn(i32, i32, i32) -> u8,
 ) -> bool {
+    move_with_ship(p, dt, fall_damage, voxel, None)
+}
+
+fn move_with_ship(
+    p: &mut Player,
+    dt: f32,
+    fall_damage: bool,
+    voxel: impl Fn(i32, i32, i32) -> u8,
+    hull: Option<crate::space::hull::Hull>,
+) -> bool {
+    let hull_at = |pos| {
+        hull.as_ref()
+            .and_then(|h| h.contact(pos, W.into(), H.into()))
+    };
+    let touch = |pos| {
+        let solid = contact(pos, &voxel);
+        let Some((bottom, top)) = hull_at(pos) else {
+            return solid;
+        };
+        Some(match solid {
+            None => Contact {
+                bottom,
+                top,
+                id: ids::METAL,
+            },
+            Some(hit) => Contact {
+                bottom: bottom.min(hit.bottom),
+                top: top.max(hit.top),
+                id: if top > hit.top { ids::METAL } else { hit.id },
+            },
+        })
+    };
     let dt = dt.clamp(0.0, MAX_PHYSICS_DT);
     p.was_ground = p.on_ground;
     p.last_fall_speed = 0.0;
     // Saved worlds or a remote placement may start us inside a solid. A
     // recovery iteration skips a whole occupied layer, not a 0.05m nudge.
     for _ in 0..data::WORLD_H {
-        let Some(hit) = contact(p.pos, &voxel) else {
+        let Some(hit) = touch(p.pos) else {
             break;
         };
         p.pos.y = hit.top;
@@ -912,22 +979,37 @@ fn move_body(
             }
             let mut next = p.pos;
             next[axis] += travel;
-            if let Some(hit) = contact(next, &voxel) {
+            if let Some(hit) = touch(next) {
                 // Low machinery, belts and half slabs are walkable only with
                 // headroom along BOTH parts of the step, never in mid-air.
                 let lift = DVec3::Y * (hit.top - p.pos.y);
                 if p.on_ground
                     && lift.y <= 0.51
-                    && contact(p.pos + lift, &voxel).is_none()
-                    && contact(next + lift, &voxel).is_none()
+                    && touch(p.pos + lift).is_none()
+                    && touch(next + lift).is_none()
                 {
                     next.y = hit.top;
                 } else {
-                    next[axis] = if travel > 0.0 {
-                        (next[axis] + width).floor() - width
+                    if hull_at(next).is_some() {
+                        // Oblique wings don't end on a voxel boundary. Resolve
+                        // this substep to the last free point on the moving axis.
+                        let mut free = p.pos;
+                        for _ in 0..10 {
+                            let mid = free.lerp(next, 0.5);
+                            if touch(mid).is_some() {
+                                next = mid
+                            } else {
+                                free = mid
+                            }
+                        }
+                        next = free;
                     } else {
-                        (next[axis] - width).ceil() + width
-                    };
+                        next[axis] = if travel > 0.0 {
+                            (next[axis] + width).floor() - width
+                        } else {
+                            (next[axis] - width).ceil() + width
+                        };
+                    }
                     p.vel[axis] = 0.0;
                 }
             }
@@ -937,7 +1019,7 @@ fn move_body(
                 && p.on_ground
                 && !p.in_liquid
                 && p.vel.y <= 0.0
-                && contact(next - DVec3::Y * 0.51, &voxel).is_none()
+                && touch(next - DVec3::Y * 0.51).is_none()
             {
                 p.vel[axis] = 0.0;
                 continue;
@@ -957,7 +1039,7 @@ fn move_body(
             target_y
         };
         let probe = DVec3::new(p.pos.x, probe_y, p.pos.z);
-        if let Some(hit) = contact(probe, &voxel) {
+        if let Some(hit) = touch(probe) {
             if p.vel.y > 0.0 {
                 p.pos.y = hit.bottom - height;
             } else {
@@ -1014,6 +1096,7 @@ fn move_body(
 }
 
 pub fn collision_system(
+    parked: crate::space::hull::ParkedShip,
     time: Res<Time>,
     mut q: Query<(&mut Player, &mut MotionEffects)>,
     world: Res<World>,
@@ -1041,9 +1124,13 @@ pub fn collision_system(
             continue;
         }
         let before = p.pos;
-        let jumped = move_body(&mut p, time.delta_secs(), fall_damage, |x, y, z| {
-            world.get(x, y, z)
-        });
+        let jumped = move_with_ship(
+            &mut p,
+            time.delta_secs(),
+            fall_damage,
+            |x, y, z| world.get(x, y, z),
+            parked.near(before),
+        );
         if p.last_fall_speed > 5.5 {
             let impact = ((p.last_fall_speed - 5.5) / 22.0).clamp(0.0, 1.0);
             audio::play(
@@ -1070,10 +1157,13 @@ pub fn collision_system(
             p.yaw = crate::tween::wrap_angle(p.yaw + angle);
             p.vel = Quat::from_rotation_y(angle) * p.vel;
         }
+        timers.ground_distance = 0.0;
         if p.on_ground && p.was_ground && moved > 0.0001 {
             let sprint = sprint && !p.precision_walk;
-            timers.step_t += moved / if sprint { 7.2 } else { 4.5 };
-            let stride = if sprint { 0.28 } else { 0.38 };
+            timers.ground_distance = moved;
+            // One full gait cycle spans two alternating foot contacts.
+            timers.step_t += moved / if sprint { 7.2 * 0.28 } else { 4.5 * 0.38 };
+            let stride = 1.0;
             if timers.step_t >= stride {
                 timers.step_t %= stride;
                 let jitter =
@@ -1091,8 +1181,11 @@ pub fn collision_system(
                         }),
                     Some(p.surface.pitch() * jitter as f32),
                 );
-                fx.footstep(p.pos.as_vec3(), p.vel, p.surface, sprint);
+                timers.left_step = !timers.left_step;
+                fx.footstep(p.pos.as_vec3(), p.vel, p.surface, sprint, timers.left_step);
             }
+            timers.stride_phase =
+                (timers.step_t + if timers.left_step { 1.0 } else { 0.0 }) * std::f32::consts::PI;
         } else {
             timers.step_t = 0.0;
         }
@@ -1523,51 +1616,27 @@ pub fn mining_system(
             if !p.creative() {
                 p.stats.laser = (p.stats.laser - laser_drain * dt).max(0.0);
             }
-        } else if let Some((cell, _normal, dist)) = block_hit.filter(|(_, _, d)| *d <= 6.0) {
+        } else if let Some((cell, face_normal, dist)) = block_hit.filter(|(_, _, d)| *d <= 6.0) {
             let def = data::block_by_id(world.get(cell[0], cell[1], cell[2]));
             let hard = def.hard;
             // machines are mineable too (they drop their machine item)
             if hard.is_finite() && hard > 0.0 {
-                let same = p.mining.as_ref().map(|m| m.target == cell).unwrap_or(false);
-                if !same {
-                    p.mining = Some(Mining {
-                        target: cell,
-                        prog: 0.0,
-                        dig_sound_t: 0.0,
-                    });
+                let normal = IVec3::from_array(face_normal).as_vec3();
+                let damage = dt / hard * if p.creative() { 6.0 } else { laser_mul };
+                let (progress, strike) = Mining::advance(&mut p.mining, cell, normal, damage, dt);
+                if strike && progress < 1.0 {
+                    audio::play(&mut commands, sfx.dig.clone(), 0.5, None);
                 }
-                // Impact sparks and a tiny amount of block dust at the contact
-                // point; the palette follows the block family so stone, metal
-                // and alien crystal read differently. Emission is limited to
-                // the slow contact tick (plus the first touch) so mining up
-                // close never strobes the screen.
-                let hit_point = origin + dir * dist;
-                let normal = Vec3::new(_normal[0] as f32, _normal[1] as f32, _normal[2] as f32);
-                let tint = match def.key {
-                    "iron_ore" | "titanium_ore" | "gold_ore" | "metal" => (0.75, 0.78, 0.82),
-                    "crystal" | "ice" | "glass" | "amber" => (0.55, 0.9, 1.0),
-                    "uranium_ore" => (0.5, 1.0, 0.5),
-                    "copper_ore" => (0.85, 0.55, 0.35),
-                    _ => (0.62, 0.55, 0.45),
-                };
-                let creative = p.creative();
-                let mult = p.difficulty.drop_mult();
-                if !same {
-                    fx.mining(hit_point, normal, tint);
+                if strike || progress >= 1.0 {
+                    let color = crate::feedback::block_palette(def.key).1.to_srgba();
+                    let tint = (color.red, color.green, color.blue);
+                    fx.mining(origin + dir * dist, normal, tint, progress);
                 }
-                if let Some(m) = p.mining.as_mut() {
-                    m.prog += dt / hard * if creative { 6.0 } else { laser_mul };
-                    m.dig_sound_t += dt;
-                    if m.dig_sound_t >= 0.22 {
-                        m.dig_sound_t -= 0.22;
-                        audio::play(&mut commands, sfx.dig.clone(), 0.5, None);
-                        fx.mining(hit_point, normal, tint);
-                    }
-                    if m.prog >= 1.0 {
-                        p.mining = None;
-                        let drops = def.drops.to_vec();
-                        queue.0.push((pe, cell, drops, mult));
-                    }
+                if progress >= 1.0 {
+                    p.mining = None;
+                    queue
+                        .0
+                        .push((pe, cell, def.drops.to_vec(), p.difficulty.drop_mult()));
                 }
                 if !p.creative() {
                     p.stats.laser = (p.stats.laser - laser_drain * dt).max(0.0);
@@ -1601,6 +1670,7 @@ fn placement_clear(pos: DVec3, cell: [i32; 3], height: f32) -> bool {
 }
 
 pub fn placement_system(
+    parked: crate::space::hull::ParkedShip,
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut commands: Commands,
@@ -1673,7 +1743,15 @@ pub fn placement_system(
         let clear = normal != [0; 3]
             && (0..data::WORLD_H).contains(&t[1])
             && world.get(t[0], t[1], t[2]) == ids::AIR
-            && placement_clear(p.pos, t, height);
+            && placement_clear(p.pos, t, height)
+            && parked.near(p.pos).is_none_or(|h| {
+                h.contact(
+                    DVec3::new(t[0] as f64 + 0.5, t[1] as f64, t[2] as f64 + 0.5),
+                    0.5,
+                    height.into(),
+                )
+                .is_none()
+            });
         if !place_triggered || !clear || !stocked {
             if let Ok(mut preview) = ghost.single_mut() {
                 preview.active = normal != [0; 3];
@@ -2045,11 +2123,17 @@ fn suspend_controls(
 /// Ground-scene visibility can re-show every ground mesh during takeoff.
 /// Explicitly hide tool visuals after the final mode switch, even in atmo.
 fn hide_ground_tools(
-    mut tools: Query<(&mut Visibility, Option<&mut Ghost>), Or<(With<Beam>, With<Ghost>)>>,
+    mut tools: Query<
+        (&mut Visibility, Option<&mut Ghost>, Option<&mut PointLight>),
+        Or<(With<Beam>, With<Ghost>)>,
+    >,
     mode: Res<FlightMode>,
     mut ui: ResMut<UiState>,
 ) {
-    for (mut visibility, ghost) in &mut tools {
+    for (mut visibility, ghost, light) in &mut tools {
+        if let Some(mut l) = light {
+            l.intensity = 0.0;
+        }
         *visibility = Visibility::Hidden;
         if let Some(mut ghost) = ghost {
             ghost.active = false;
@@ -2093,33 +2177,149 @@ pub fn cursor_system(
 // ---------- Laser beam & interact prompt (former main.rs gameplay HUD) ----------
 
 #[derive(Component)]
-pub struct Beam;
+pub enum Beam {
+    Core,
+    Halo,
+    Pulse(f32),
+    Focus,
+    Hotspot,
+    Light,
+}
+
+/// Reuse these meshes for the entire session. Every part participates in
+/// the same visibility cleanup as the placement ghost during flight.
+pub fn spawn_beam(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let tube = meshes.add(Cylinder::new(1.0, 1.0));
+    let bead = meshes.add(Sphere::new(1.0).mesh().uv(12, 8));
+    let ring = meshes.add(Torus::new(0.93, 1.0));
+    let mut glow = |r, g, b, a| {
+        materials.add(StandardMaterial {
+            base_color: Color::linear_rgba(r, g, b, a),
+            unlit: true,
+            alpha_mode: AlphaMode::Add,
+            fog_enabled: false,
+            ..default()
+        })
+    };
+    let core = glow(3.4, 1.85, 0.78, 0.94);
+    let halo = glow(1.65, 0.31, 0.045, 0.22);
+    let accent = glow(2.6, 0.78, 0.12, 0.66);
+    for (part, mesh, material) in [
+        (Beam::Core, tube.clone(), core.clone()),
+        (Beam::Halo, tube, halo),
+        (Beam::Pulse(0.0), bead.clone(), accent.clone()),
+        (Beam::Pulse(0.5), bead.clone(), accent.clone()),
+        (Beam::Focus, ring, accent),
+        (Beam::Hotspot, bead, core),
+    ] {
+        commands.spawn((
+            part,
+            Mesh3d(mesh),
+            MeshMaterial3d(material),
+            bevy::light::NotShadowCaster,
+            Visibility::Hidden,
+            crate::InGame,
+        ));
+    }
+    commands.spawn((
+        Beam::Light,
+        PointLight {
+            color: Color::srgb(1.0, 0.42, 0.12),
+            intensity: 0.0,
+            range: 1.45,
+            radius: 0.065,
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Visibility::Hidden,
+        crate::InGame,
+    ));
+}
 
 pub fn beam_system(
-    mut q: Query<(&mut Transform, &mut Visibility), With<Beam>>,
+    mut q: Query<(
+        &Beam,
+        &mut Transform,
+        &mut Visibility,
+        Option<&mut PointLight>,
+    )>,
     player: Query<&Player>,
+    time: Res<Time>,
 ) {
-    for (mut tf, mut vis) in &mut q {
-        let Some((p, reach)) = player
-            .single()
-            .ok()
-            .and_then(|p| p.laser_reach.map(|r| (p, r)))
-        else {
+    let active = player
+        .single()
+        .ok()
+        .and_then(|p| p.laser_reach.map(|r| (p, r)));
+    let Some((p, reach)) = active else {
+        for (_, _, mut vis, mut light) in &mut q {
             *vis = Visibility::Hidden;
-            continue;
-        };
-        let origin = p.eye();
-        let dir = p.look_dir();
-        let dist = reach.max(0.03);
-        // Offset the muzzle, not the raycast: the beam should converge on
-        // the reticle rather than filling the middle of the near plane.
-        let right = Vec3::Y.cross(-p.forward());
-        let muzzle = origin + (right * 0.24 - right.cross(dir) * 0.19) * dist.min(1.0);
-        let beam = origin + dir * dist - muzzle;
-        tf.translation = muzzle + beam * 0.5;
-        tf.rotation = Quat::from_rotation_arc(Vec3::Z, beam.normalize());
-        tf.scale = Vec3::new(1.0, 1.0, beam.length());
+            if let Some(l) = light.as_mut() {
+                l.intensity = 0.0;
+            }
+        }
+        return;
+    };
+    let dir = p.look_dir();
+    let dist = reach.max(0.03);
+    let right = Vec3::Y.cross(-p.forward());
+    let muzzle = p.eye() + (right * 0.24 - right.cross(dir) * 0.19) * dist.min(1.0);
+    let end = p.eye() + dir * dist;
+    let beam = end - muzzle;
+    let rotation = Quat::from_rotation_arc(Vec3::Y, beam.normalize_or(dir));
+    let progress = p.mining.as_ref().map_or(0.0, |m| m.prog);
+    let t = time.elapsed_secs_wrapped();
+    let phase = p
+        .mining
+        .as_ref()
+        .map_or(t / MINING_PERIOD, |m| m.dig_sound_t / MINING_PERIOD);
+    let width = (1.0 + 0.24 * progress + 0.07 * (phase * std::f32::consts::TAU).cos())
+        * dist.clamp(0.15, 1.0);
+    for (part, mut tf, mut vis, light) in &mut q {
         *vis = Visibility::Visible;
+        tf.rotation = rotation;
+        match part {
+            Beam::Core | Beam::Halo => {
+                let radius = width
+                    * if matches!(part, Beam::Core) {
+                        0.009
+                    } else {
+                        0.033
+                    };
+                tf.translation = muzzle + beam * 0.5;
+                tf.scale = Vec3::new(radius, beam.length(), radius);
+            }
+            Beam::Pulse(offset) => {
+                let u = (phase * 0.5 + offset).fract();
+                let radius = width * 0.026 * (std::f32::consts::PI * u).sin();
+                tf.translation = muzzle + beam * u;
+                tf.scale = Vec3::new(radius, (beam.length() * u.min(1.0 - u)).min(0.17), radius)
+                    .max(Vec3::splat(0.0001));
+            }
+            Beam::Focus | Beam::Hotspot | Beam::Light => {
+                let Some(m) = &p.mining else {
+                    *vis = Visibility::Hidden;
+                    if let Some(mut l) = light {
+                        l.intensity = 0.0;
+                    }
+                    continue;
+                };
+                let normal = m.normal.normalize_or(-dir);
+                tf.rotation = Quat::from_rotation_arc(Vec3::Y, normal);
+                tf.translation = end + normal * 0.012;
+                if let Some(mut l) = light {
+                    tf.translation += normal * 0.23;
+                    l.intensity = 360.0 * width * width;
+                } else if matches!(part, Beam::Focus) {
+                    tf.scale = Vec3::splat((0.18 - 0.13 * progress) * dist.min(1.0));
+                } else {
+                    tf.scale = Vec3::new(0.043, 0.018, 0.043) * width;
+                }
+            }
+        }
     }
 }
 
@@ -2278,6 +2478,35 @@ mod control_tests {
     }
 
     #[test]
+    fn sprint_stops_at_hull_and_pilot_can_stand_on_canopy() {
+        use crate::space::{ShipAsset, ShipState, hull::Hull};
+        let ship = ShipState {
+            pos: DVec3::new(96., 41.25, 96.),
+            ..default()
+        };
+        let asset = ShipAsset {
+            entity: Some(Entity::PLACEHOLDER),
+            data: default(),
+        };
+        let hull = Hull::new(ship.pos, &ship, &asset).unwrap();
+        let mut p = player(40.);
+        p.pos = DVec3::new(96., 40., 91.);
+        p.vel.z = 65.;
+        let grid = |_, y, _| if y < 40 { ids::STONE } else { 0 };
+        move_with_ship(&mut p, 0.1, false, grid, Some(hull));
+        assert_eq!(p.vel.z, 0.);
+        assert!(p.pos.z < 93.2 && p.pos.z > 92.);
+        assert!(hull.contact(p.pos, W.into(), H.into()).is_none());
+        p.pos = ship.pos + DVec3::new(0., 3., -0.7);
+        p.vel = Vec3::NEG_Y * 35.;
+        move_with_ship(&mut p, 0.1, false, grid, Some(hull));
+        assert!(p.on_ground);
+        assert!(
+            (p.pos.y - (41.25 + f64::from(crate::space::roof_height(&asset.data)))).abs() < 1e-6
+        );
+    }
+
+    #[test]
     fn view_tracks_motion_without_rounding_the_simulation() {
         let mut app = App::new();
         app.add_systems(Update, publish_view);
@@ -2355,6 +2584,87 @@ mod control_tests {
             p.vel.x = 4.;
             move_body(&mut p, dt, true, floor);
             assert!(!p.on_ground && p.pos.x > 1.3 && p.pos.y > 1.);
+        }
+    }
+
+    #[test]
+    fn sweeping_across_blocks_resets_damage_without_retriggering_every_frame() {
+        for fps in [30, 60, 144] {
+            let mut active = None;
+            let mut strikes = 0;
+            for frame in 0..fps {
+                let (progress, strike) =
+                    Mining::advance(&mut active, [frame, 0, 0], Vec3::Y, 0.1, 1.0 / fps as f32);
+                assert_eq!(progress, 0.1);
+                strikes += i32::from(strike);
+            }
+            assert_eq!(strikes, 5);
+            let (progress, _) = Mining::advance(&mut active, [fps - 1, 0, 0], Vec3::Z, 0.2, 0.01);
+            assert!((progress - 0.3).abs() < 1e-6);
+            assert_eq!(active.unwrap().normal, Vec3::Z);
+        }
+    }
+
+    #[test]
+    fn beam_tracks_the_hit_and_releases_the_contact_light() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_systems(
+                Startup,
+                |mut commands: Commands,
+                 mut meshes: ResMut<Assets<Mesh>>,
+                 mut mats: ResMut<Assets<StandardMaterial>>| {
+                    spawn_beam(&mut commands, &mut meshes, &mut mats);
+                },
+            )
+            .init_resource::<UiState>()
+            .insert_resource(FlightMode::Planet)
+            .add_systems(
+                Update,
+                (beam_system, hide_ground_tools.run_if(not(ground_mode))).chain(),
+            );
+        let mut p = player(1.0);
+        p.laser_reach = Some(3.0);
+        p.mining = Some(Mining {
+            target: [0; 3],
+            normal: Vec3::Z,
+            prog: 0.5,
+            dig_sound_t: 0.0,
+        });
+        let hit = p.eye() + p.look_dir() * 3.0;
+        let id = app.world_mut().spawn(p).id();
+        for stage in 0..4 {
+            if stage == 3 {
+                *app.world_mut().resource_mut::<FlightMode>() = FlightMode::Space;
+            }
+            app.update();
+            let w = app.world_mut();
+            let mut shown = 0;
+            for (part, tf, vis, light) in w
+                .query::<(&Beam, &Transform, &Visibility, Option<&PointLight>)>()
+                .iter(w)
+            {
+                if *vis == Visibility::Visible {
+                    shown += 1;
+                }
+                if matches!(part, Beam::Core) {
+                    assert!(tf.transform_point(Vec3::Y * 0.5).distance(hit) < 0.001);
+                }
+                if let Some(l) = light {
+                    assert_eq!(l.intensity > 0.0, stage == 0);
+                }
+            }
+            assert_eq!(shown, [7, 4, 0, 0][stage]);
+            let mut p = w.get_mut::<Player>(id).unwrap();
+            p.mining = None;
+            if stage == 1 {
+                p.laser_reach = None;
+            } else if stage == 2 {
+                p.laser_reach = Some(3.0);
+                Mining::advance(&mut p.mining, [0; 3], Vec3::Z, 0.1, 0.016);
+            }
         }
     }
 

@@ -224,6 +224,28 @@ pub const VISUAL_SETTING_SPECS: &[SettingSpec] = &[
         default: 1.0,
     },
     SettingSpec {
+        key: "sharpening",
+        label: "自适应锐化",
+        unit: "",
+        group: SettingGroup::Lighting,
+        apply: ApplyMode::Immediate,
+        kind: SettingValueKind::Float,
+        min: 0.0,
+        max: 1.0,
+        default: 0.45,
+    },
+    SettingSpec {
+        key: "local_exposure",
+        label: "局部曝光",
+        unit: "",
+        group: SettingGroup::Lighting,
+        apply: ApplyMode::Immediate,
+        kind: SettingValueKind::Float,
+        min: 0.0,
+        max: 1.0,
+        default: 0.72,
+    },
+    SettingSpec {
         key: "bloom_intensity",
         label: "Bloom 溢出强度",
         unit: "",
@@ -565,6 +587,8 @@ pub fn sanitize_lighting_tuning(tuning: &mut LightingTuning, report: Option<&mut
         tuning.space_atmosphere_fill,
         report,
     );
+    tuning.local_exposure = sanitize_f32("local_exposure", tuning.local_exposure, report);
+    tuning.sharpening = sanitize_f32("sharpening", tuning.sharpening, report);
     tuning.bloom_intensity = sanitize_f32("bloom_intensity", tuning.bloom_intensity, report);
     tuning.bloom_threshold = sanitize_f32("bloom_threshold", tuning.bloom_threshold, report);
     tuning.bloom_threshold_softness = sanitize_f32(
@@ -764,6 +788,8 @@ pub fn numeric_value(settings: &Settings, key: &str) -> Option<f64> {
         "atmosphere_fill" => settings.lighting.atmosphere_fill as f64,
         "ambient_multiplier" => settings.lighting.ambient_multiplier as f64,
         "space_atmosphere_fill" => settings.lighting.space_atmosphere_fill as f64,
+        "local_exposure" => settings.lighting.local_exposure as f64,
+        "sharpening" => settings.lighting.sharpening as f64,
         "bloom_intensity" => settings.lighting.bloom_intensity as f64,
         "bloom_threshold" => settings.lighting.bloom_threshold as f64,
         "bloom_threshold_softness" => settings.lighting.bloom_threshold_softness as f64,
@@ -949,11 +975,15 @@ mod tests {
     fn tuning_helpers_share_the_registry_ranges() {
         let mut lighting = LightingTuning {
             sunlight_boost: -4.0,
+            local_exposure: f32::INFINITY,
+            sharpening: 1.8,
             bloom_threshold: f32::NAN,
             ..Default::default()
         };
         sanitize_lighting_tuning(&mut lighting, None);
         assert_eq!(lighting.sunlight_boost, 0.0);
+        assert_eq!(lighting.local_exposure, 0.72);
+        assert_eq!(lighting.sharpening, 1.0);
         assert_eq!(lighting.bloom_threshold, 1.5);
 
         let mut cloud = CloudTuning {

@@ -551,6 +551,7 @@ pub(crate) fn panel_label(panel: crate::ui::Panel) -> &'static str {
         Panel::Lighting => "Lighting",
         Panel::Trade => "Trade",
         Panel::Garage => "Garage",
+        Panel::Facility(_) => "Facility",
         Panel::GalaxyMap => "GalaxyMap",
         Panel::Network => "Network",
         Panel::Creative => "Creative",

@@ -85,6 +85,7 @@ fn update_surfaces(
     lighting.surface = SurfaceUniform {
         sun_wet: sun,
         tint_strength: tint,
+        terrain_sky: sky.terrain_sky,
     };
 }
 
@@ -441,6 +442,16 @@ pub struct LampPool {
     pub timer: f32,
 }
 
+// Reserve a half-block margin when two fixtures compete for the last
+// shadow map. The same margin applies at the 24-block shadow boundary.
+fn lamp_rank(distance2: f32, retained: bool) -> f32 {
+    if retained {
+        (distance2.sqrt() - 0.5).max(0.).powi(2)
+    } else {
+        distance2
+    }
+}
+
 pub fn lamp_pool_system(
     time: Res<Time>,
     mut pool: ResMut<LampPool>,
@@ -451,6 +462,7 @@ pub fn lamp_pool_system(
     mode: Res<crate::space::FlightMode>,
     epoch: Res<crate::visual::WorldEpoch>,
     mut nearest: Local<Vec<(bool, f32, [i32; 3], u8)>>,
+    mut casters: Local<Vec<[i32; 3]>>,
 ) {
     use crate::data::ids;
     pool.timer -= time.delta_secs();
@@ -460,6 +472,9 @@ pub fn lamp_pool_system(
     pool.timer = 0.20;
     let Ok(p) = player.single() else { return };
     nearest.clear();
+    if epoch.is_changed() {
+        casters.clear();
+    }
     if mode.ground_scene() {
         // Probe only chunks in range, independent of the render distance.
         let cx = (p.pos.x.floor() as i32).div_euclid(crate::data::CHUNK);
@@ -476,7 +491,12 @@ pub fn lamp_pool_system(
                         continue;
                     }
                     let built = matches!(id, ids::LAMP | ids::CRYSTAL_LAMP) && d2 < 1600.0;
-                    let candidate = (!built, d2, cell, id);
+                    let candidate = (
+                        !built,
+                        lamp_rank(d2, built && casters.contains(&cell)),
+                        cell,
+                        id,
+                    );
                     let slot = nearest.partition_point(|v| *v < candidate);
                     if slot >= pool.entities.len() {
                         continue;
@@ -489,11 +509,12 @@ pub fn lamp_pool_system(
             }
         }
     }
+    casters.clear();
     for (i, e) in pool.entities.iter().enumerate() {
         let Ok((mut l, mut tf)) = lights.get_mut(*e) else {
             continue;
         };
-        if let Some(&(_, d2, cell, id)) = nearest.get(i) {
+        if let Some(&(_, rank, cell, id)) = nearest.get(i) {
             // JS: l.position.set(x+0.5, y+0.9, z+0.5) —— 光必须跟随灯块
             // A ceiling fixture needs to shine from below its block, into the
             // room. Ground and exposed fixtures keep the source near center.
@@ -534,13 +555,22 @@ pub fn lamp_pool_system(
             // Keep local fixtures from lighting the far side of walls. Only
             // the two nearest lamps need cubemap shadows around the player.
             l.shadow_maps_enabled = matches!(id, ids::LAMP | ids::CRYSTAL_LAMP)
-                && d2 < 24.0 * 24.0
+                && rank < 24. * 24.
                 && i < quality.fixture_shadow_budget();
+            if l.shadow_maps_enabled {
+                casters.push(cell);
+            }
         } else {
             l.intensity = 0.0;
             l.shadow_maps_enabled = false;
         }
     }
+}
+
+#[test]
+fn lamp_shadow_slot_does_not_chatter_across_a_distance_tie() {
+    assert!(lamp_rank(5.1 * 5.1, true) < lamp_rank(4.9 * 4.9, false));
+    assert!(lamp_rank(5.4 * 5.4, true) > lamp_rank(4.6 * 4.6, false));
 }
 
 /// Terrain materials & lamp pool plugin: runtime light-follow system only;

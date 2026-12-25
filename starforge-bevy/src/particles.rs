@@ -128,11 +128,23 @@ pub enum ParticleStyle {
     Debris,
     Frost,
     Rainbow,
+    Powder,
 }
 
 impl ParticleStyle {
     pub fn spec(self) -> StyleSpec {
         match self {
+            Self::Powder => StyleSpec {
+                billboard: true,
+                alpha: 0.36,
+                fade_in: 0.12,
+                turbulence: 0.45,
+                drag: 3.2,
+                gravity: 0.38,
+                life: (0.32, 0.58),
+                size: (0.12, 0.48),
+                ..StyleSpec::base(Shape::Quad, (0.7, 0.64, 0.55))
+            },
             Self::Dust => StyleSpec::base(Shape::Cube, (0.58, 0.51, 0.42))
                 .blurred(0.5)
                 .rising(5.5, (0.5, 1.0), (0.07, 0.14)),
@@ -539,6 +551,7 @@ pub struct ParticleCache {
     pub soft_texture: Option<Handle<Image>>,
     pub materials: HashMap<u32, Handle<StandardMaterial>>,
     creation_order: VecDeque<u32>,
+    emission: u32,
     pub active: usize,
 }
 
@@ -660,7 +673,15 @@ impl ParticleCache {
         base.alpha = a;
         let mut material = StandardMaterial {
             base_color: Color::Srgba(base),
-            unlit: true,
+            unlit: !matches!(
+                style,
+                ParticleStyle::Powder
+                    | ParticleStyle::Debris
+                    | ParticleStyle::Leaf
+                    | ParticleStyle::Sand
+                    | ParticleStyle::Snow
+                    | ParticleStyle::Dust
+            ),
             alpha_mode: if additive {
                 AlphaMode::Add
             } else {
@@ -737,7 +758,11 @@ impl ParticleSystem<'_, '_> {
             return 0;
         }
         let spec = style.spec();
-        let mut rng = Rng::new(hash_position(pos) ^ (style as u32).wrapping_mul(0x9E37_79B9));
+        // Repeated strikes at one point should not replay identical trajectories.
+        cache.emission = cache.emission.wrapping_add(0x85EB_CA6B);
+        let mut rng = Rng::new(
+            hash_position(pos) ^ (style as u32).wrapping_mul(0x9E37_79B9) ^ cache.emission,
+        );
         let speed = if options.speed.0 >= 0.0 {
             options.speed
         } else {
@@ -845,44 +870,66 @@ impl ParticleSystem<'_, '_> {
         )
     }
 
-    pub fn footstep(&mut self, pos: Vec3, velocity: Vec3, surface: FootSurface, sprint: bool) {
-        let style = match surface {
-            FootSurface::Grass => ParticleStyle::Dust,
-            FootSurface::Sand => ParticleStyle::Sand,
-            FootSurface::Snow => ParticleStyle::Snow,
-            FootSurface::Stone => ParticleStyle::Dust,
-            // Metal floors produce small chips rather than bright sparks: the
-            // spark glow at the player's feet was visually noisy.
-            FootSurface::Metal => ParticleStyle::Debris,
-            FootSurface::Water => ParticleStyle::Splash,
-            FootSurface::Lava => ParticleStyle::Ember,
-            FootSurface::Alien => ParticleStyle::Spore,
-            FootSurface::Wood => ParticleStyle::Leaf,
+    pub fn footstep(
+        &mut self,
+        pos: Vec3,
+        velocity: Vec3,
+        surface: FootSurface,
+        sprint: bool,
+        left: bool,
+    ) {
+        let forward = velocity.with_y(0.0).normalize_or_zero();
+        let side = forward.cross(Vec3::Y) * if left { -1.0 } else { 1.0 };
+        let heel = pos + side * 0.14 - forward * 0.13 + Vec3::Y * 0.06;
+        let kick = Vec3::Y * 0.72 - forward + side * 0.28;
+        let (style, count, size) = match surface {
+            FootSurface::Grass => (ParticleStyle::Leaf, 2, 0.85),
+            FootSurface::Sand => (ParticleStyle::Sand, 3, 0.72),
+            FootSurface::Snow => (ParticleStyle::Snow, 3, 0.72),
+            FootSurface::Stone => (ParticleStyle::Debris, 2, 0.42),
+            FootSurface::Metal => (ParticleStyle::Debris, 1, 0.32),
+            FootSurface::Water => (ParticleStyle::Splash, 4, 1.1),
+            FootSurface::Lava => (ParticleStyle::Ember, 3, 0.9),
+            FootSurface::Alien => (ParticleStyle::Spore, 2, 0.85),
+            FootSurface::Wood => (ParticleStyle::Debris, 2, 0.4),
         };
-        let (count, size) = match surface {
-            FootSurface::Snow | FootSurface::Sand => (3, 1.0),
-            FootSurface::Water => (4, 1.1),
-            FootSurface::Lava => (3, 0.9),
-            FootSurface::Metal => (2, 0.55),
-            _ => (3, 0.9),
-        };
-        let count = if sprint { count + 1 } else { count };
-        let horizontal = Vec3::new(velocity.x, 0.0, velocity.z);
-        let dir = if horizontal.length_squared() > 0.01 {
-            -horizontal.normalize()
-        } else {
-            Vec3::Y
-        };
+        let force = if sprint { 1.45 } else { 1.0 };
         let mut options = EmitOptions::default()
-            .count(count)
-            .dir(dir)
-            .velocity(horizontal * 0.18)
+            .count(count + u32::from(sprint))
+            .dir(kick)
+            .spread(1.0)
+            .speed(0.65 * force, 1.65 * force)
             .size_scale(size)
-            .life_scale(0.9);
-        if surface == FootSurface::Metal {
-            options = options.color(0.72, 0.75, 0.8);
+            .life_scale(if surface == FootSurface::Snow {
+                0.32
+            } else {
+                0.75
+            });
+        if surface == FootSurface::Metal || surface == FootSurface::Stone {
+            options = options.color(0.62, 0.65, 0.69);
         }
-        self.emit(style, pos + Vec3::Y * 0.06, options);
+        self.emit(style, heel, options);
+        let tint = match surface {
+            FootSurface::Snow => (0.9, 0.95, 1.0),
+            FootSurface::Sand => (0.89, 0.77, 0.52),
+            FootSurface::Grass => (0.63, 0.66, 0.4),
+            FootSurface::Stone => (0.55, 0.56, 0.6),
+            _ => return,
+        };
+        self.powder(heel, kick, tint, force * 0.74);
+    }
+
+    fn powder(&mut self, pos: Vec3, dir: Vec3, tint: (f32, f32, f32), scale: f32) {
+        self.emit(
+            ParticleStyle::Powder,
+            pos,
+            EmitOptions::default()
+                .count(if scale > 1.0 { 2 } else { 1 })
+                .dir(dir)
+                .speed(0.36, 0.92)
+                .color(tint.0, tint.1, tint.2)
+                .size_scale(scale),
+        );
     }
 
     pub fn landing(&mut self, pos: Vec3, impact: f32) {
@@ -956,21 +1003,24 @@ impl ParticleSystem<'_, '_> {
         );
     }
 
-    pub fn mining(&mut self, pos: Vec3, normal: Vec3, tint: (f32, f32, f32)) {
-        // Physical chips only. The previous additive spark burst read as bright
-        // white flecks flying around the screen while mining, which was tiring
-        // to look at; block-coloured chips stay informative but calm.
+    pub fn mining(&mut self, pos: Vec3, normal: Vec3, tint: (f32, f32, f32), progress: f32) {
+        // Start just outside the struck face. Slow, expanding dust lingers
+        // behind fast chips. The break system supplies the final large shards.
+        let contact = pos + normal * 0.045;
+        let dir = normal + Vec3::Y * 0.32;
+        let scale = 0.66 + 0.52 * progress;
         self.emit(
             ParticleStyle::Debris,
-            pos,
+            contact,
             EmitOptions::default()
-                .count(2)
-                .dir(normal + Vec3::Y * 0.2)
-                .speed(1.0, 2.6)
-                .spread(1.1)
+                .count(2 + (progress * 2.0) as u32)
+                .dir(dir)
+                .speed(0.9, 2.1 + progress)
+                .spread(1.0)
                 .color(tint.0, tint.1, tint.2)
-                .size_scale(0.6),
+                .size_scale(scale * 0.72),
         );
+        self.powder(contact, dir, tint, scale);
     }
 
     pub fn machine_smoke(&mut self, pos: Vec3, intensity: f32) {
@@ -1316,6 +1366,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn steps_alternate_and_mining_ejects_lit_chips_and_powder() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<ParticleCache>()
+            .add_systems(Update, |mut fx: ParticleSystem| {
+                for left in [true, false] {
+                    fx.footstep(Vec3::ZERO, Vec3::NEG_Z, FootSurface::Sand, false, left);
+                }
+                for _ in 0..2 {
+                    fx.mining(Vec3::X, Vec3::X, (0.7, 0.5, 0.3), 1.0);
+                }
+            });
+        app.update();
+        let world = app.world_mut();
+        let mut feet = [false; 2];
+        let mut counts = [0; 2];
+        let mut velocities = Vec::new();
+        for (p, tf, mat) in world
+            .query::<(&Particle, &Transform, &MeshMaterial3d<StandardMaterial>)>()
+            .iter(world)
+        {
+            if tf.translation.x > 1.0 {
+                assert!(p.velocity.x > 0.0);
+                assert!(!velocities.contains(&p.velocity));
+                velocities.push(p.velocity);
+                assert!(
+                    !world
+                        .resource::<Assets<StandardMaterial>>()
+                        .get(&mat.0)
+                        .unwrap()
+                        .unlit
+                );
+                counts[usize::from(p.style == ParticleStyle::Powder)] += 1;
+            } else if p.style == ParticleStyle::Powder {
+                assert!(p.velocity.z > 0.0);
+                feet[usize::from(tf.translation.x > 0.0)] = true;
+            }
+        }
+        assert_eq!(feet, [true, true]);
+        assert_eq!(counts, [8, 4]);
+    }
+
+    #[test]
     fn every_style_has_sane_parameters() {
         let styles = [
             ParticleStyle::Dust,
@@ -1341,6 +1436,7 @@ mod tests {
             ParticleStyle::Debris,
             ParticleStyle::Frost,
             ParticleStyle::Rainbow,
+            ParticleStyle::Powder,
         ];
         for style in styles {
             let spec = style.spec();

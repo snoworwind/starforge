@@ -666,6 +666,12 @@ fn spawn_scene(
             "warping" => FlightMode::Warping,
             _ => FlightMode::Planet,
         };
+        if start_mode == FlightMode::Atmo {
+            let saved = wd.ship_state.as_ref();
+            ship_state.engine_on = saved.and_then(|s| s.engine_on).unwrap_or(true);
+            ship_state.gear_down = saved.is_some_and(|s| s.gear_down);
+            ship_state.gear_extension = saved.map_or(0., |s| s.gear_extension.clamp(0., 1.));
+        }
         if matches!(
             start_mode,
             FlightMode::Atmo | FlightMode::Space | FlightMode::Warping
@@ -752,6 +758,7 @@ fn spawn_scene(
         p.pos = ship_state.pos;
     }
     let mut ship_data = save::ShipSave {
+        beds: [None; 4],
         model: "ship".into(),
         cls: "C".into(),
         name: "拓荒者号".into(),
@@ -836,21 +843,7 @@ fn spawn_scene(
         },
         InGame,
     ));
-    // laser beam
-    let beam_mat = stdmats.add(StandardMaterial {
-        base_color: Color::srgb(2.0, 0.6, 0.3),
-        emissive: LinearRgba::new(1.0, 0.4, 0.15, 1.0) * 2.0,
-        unlit: true,
-        ..default()
-    });
-    commands.spawn((
-        Mesh3d(meshes.add(Cuboid::new(0.03, 0.03, 1.0))),
-        MeshMaterial3d(beam_mat),
-        Transform::default(),
-        Visibility::Hidden,
-        Beam,
-        InGame,
-    ));
+    player::spawn_beam(commands, meshes, stdmats);
     // state resources
     commands.insert_resource(UiState::default());
     commands.insert_resource(ui::MapState::default());
@@ -881,7 +874,6 @@ fn spawn_scene(
     commands.insert_resource(FlightCamera::default());
     commands.insert_resource(station::StationState::default());
     commands.insert_resource(factory::Power::default());
-    commands.insert_resource(space::AtmoLand::default());
     commands.insert_resource(start_mode);
     let _ = biome;
 }
@@ -1116,7 +1108,7 @@ fn save_system(
             ui_state.cursor = None;
         }
         let state_str = match *mode {
-            FlightMode::Atmo | FlightMode::AtmoLand => "atmo",
+            FlightMode::Atmo => "atmo",
             FlightMode::Space | FlightMode::Station => "space",
             FlightMode::Warping => "warping",
             FlightMode::Planet | FlightMode::Seated => "planet",
@@ -1140,7 +1132,7 @@ fn save_system(
         );
         let ship_pos = if matches!(
             *mode,
-            FlightMode::Planet | FlightMode::Seated | FlightMode::Atmo | FlightMode::AtmoLand
+            FlightMode::Planet | FlightMode::Seated | FlightMode::Atmo
         ) {
             Some([game.ship_pos.x, game.ship_pos.y, game.ship_pos.z])
         } else {
@@ -1246,7 +1238,6 @@ fn cleanup_playing(mut commands: Commands, in_game: Query<Entity, With<InGame>>)
     commands.remove_resource::<FlightCamera>();
     commands.remove_resource::<station::StationState>();
     commands.remove_resource::<factory::Power>();
-    commands.remove_resource::<space::AtmoLand>();
     commands.remove_resource::<space::SpaceScene>();
     commands.remove_resource::<ui::ScanState>();
     commands.insert_resource(creatures::SentinelSpawner::default());

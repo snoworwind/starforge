@@ -14,6 +14,7 @@ use bevy_egui::{EguiContexts, egui};
 use std::collections::HashMap;
 
 pub(crate) mod cartography;
+mod facilities;
 mod hud;
 mod panels;
 mod slots;
@@ -53,6 +54,7 @@ pub(crate) struct HudCamera<'w, 's> {
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct HudRuntime<'w, 's> {
+    ship_cam: Option<Res<'w, crate::space::ShipCam>>,
     state: Res<'w, State<GameState>>,
     markers: Query<'w, 's, &'static ScanMarker>,
     day: Option<Res<'w, crate::daynight::DayTime>>,
@@ -78,6 +80,7 @@ pub enum Panel {
     Trade,
     Garage,
     GalaxyMap,
+    Facility(crate::space::deck::Facility),
     /// Bevy 原生联机（O）
     Network,
     /// 创造物品库（P）
@@ -392,6 +395,12 @@ pub fn lighting_panel_system(
                     egui::Slider::new(&mut lighting.space_atmosphere_fill, 0.0..=2.0)
                         .text("太空环境补光"),
                 )
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut lighting.sharpening, 0.0..=1.0).text("自适应锐化"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut lighting.local_exposure, 0.0..=1.0).text("局部曝光"))
                 .changed();
             changed |= ui
                 .add(
@@ -3613,7 +3622,7 @@ pub fn galaxy_map_system(
     if ui_state.panel != Panel::GalaxyMap {
         return;
     }
-    if *mode != crate::space::FlightMode::Space {
+    if !mode.allows_cabin() {
         ui_state.panel = Panel::None;
         return;
     }
@@ -3990,6 +3999,8 @@ impl Plugin for UiPlugin {
                     (
                         buy_ship_panel_system
                             .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::BuyShip)),
+                        facilities::panel
+                            .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::Facility(_))),
                         galaxy_map_system
                             .run_if(|ui: Res<UiState>| matches!(ui.panel, Panel::GalaxyMap)),
                     )

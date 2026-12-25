@@ -9,6 +9,7 @@ import bevy_pbr::render::{
 struct SurfaceUniform {
     sun_wet: vec4<f32>,
     tint_strength: vec4<f32>,
+    terrain_sky: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> lighting: SurfaceUniform;
 
@@ -51,6 +52,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let sun_wet = lighting.sun_wet;
     let tint_strength = lighting.tint_strength;
     var surface = in;
+    var local_sky = 0.0;
+    @if(VERTEX_COLORS) {
+        // Only opaque terrain stores sky access above alpha 1. Glass
+        // and alpha-tested foliage retain their original coverage.
+        local_sky = clamp(in.color.a - 1.0, 0.0, 1.0);
+        surface.color = vec4<f32>(in.color.rgb, min(in.color.a, 1.0));
+    }
     var side = vec3<f32>(0.0);
     var properties = vec4<f32>(0.0, 1.0, 0.0, 0.0);
     @if(VERTEX_UVS_A && VERTEX_TANGENTS) {
@@ -95,6 +103,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Thin foliage and ice transmit a small, tinted fraction of backlight.
     let back = max(0.0, -dot(pbr.world_normal, sun_wet.xyz));
     let scatter = albedo * tint_strength.rgb * tint_strength.w * properties.a * back * 0.29;
-    out.color = main_pass_post_lighting_processing(pbr, vec4<f32>(lit.rgb + scatter, lit.a));
+    let sky_access = max(0.0, local_sky - lighting.terrain_sky.w);
+    let skylight = albedo * lighting.terrain_sky.rgb * sky_access * properties.g;
+    out.color = main_pass_post_lighting_processing(pbr, vec4<f32>(lit.rgb + scatter + skylight, lit.a));
     return out;
 }

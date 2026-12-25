@@ -682,40 +682,73 @@ fn flight(
     screen: Rect,
     supplies: &crate::player::SupplyView,
     mode: FlightMode,
+    cockpit: bool,
     ship: &ShipState,
     game: Option<&SpaceGame>,
     world: Option<&World>,
     camera: Option<(&Camera, &GlobalTransform)>,
 ) {
     let center = screen.center();
-    let width = (screen.width() - 24.0).min(760.0);
+    let width = (screen.width() - 24.0).min(if cockpit {
+        (screen.height() * 0.52).clamp(244., 420.)
+    } else {
+        760.
+    });
     let origin = pos2(center.x, screen.bottom() - 12.0);
     let compact = width < 580.0;
     let mut top = origin.y;
     let hint = match mode {
-        FlightMode::Atmo => "W/S 油门 · Shift 加力 · A/D 滚转 · E 降落 · 拉升离开大气层",
-        FlightMode::Space => {
-            "W/S 油门 · Shift 加力 · J 脉冲 · C 扫描 · M 星系图 · 左键开火 · 靠近空间站自动泊入"
+        FlightMode::Atmo => {
+            "G 主引擎 · U 起落架 · Ctrl 下降 · 空格爬升 · W/S 油门 · E 离座 · F 视角"
         }
-        FlightMode::AtmoLand => "正在降落",
+        FlightMode::Space => {
+            "E 离座 · F 视角 · W/S 油门 · Shift 加力 · J 脉冲 · C 扫描 · M 星系图 · 左键开火 · 靠近空间站自动泊入"
+        }
         FlightMode::Warping => "曲速跃迁中",
         _ => "",
     };
-    if !hint.is_empty() {
+    if cockpit && !hint.is_empty() {
+        let available = (screen.width() - 530.).max(160.);
+        if available >= 330. {
+            badge(
+                paint,
+                screen.center_top() + vec2(0., 18.),
+                available,
+                hint.to_string(),
+                12.,
+                DIM,
+            );
+        }
+    } else if !hint.is_empty() {
         let label = paint.layout(hint.into(), FontId::proportional(13.0), DIM, width - 16.0);
         let r = Align2::CENTER_BOTTOM.anchor_size(origin, label.size() + vec2(16.0, 8.0));
         paint.rect_filled(r, 3, glass());
         paint.galley(r.min + vec2(8.0, 4.0), label, DIM);
         top = r.top() - 5.0;
     }
-    let altitude = if matches!(mode, FlightMode::Atmo | FlightMode::AtmoLand) {
+    let altitude = if matches!(mode, FlightMode::Atmo) {
         let gh = world.map_or(32.0, |w| {
             w.top_at(ship.pos.x.floor() as i32, ship.pos.z.floor() as i32) as f32
         });
         format!(
-            "高度 {:.0} m · 距大气层顶 {:.0} m",
-            (ship.pos.as_vec3().y - gh).max(0.0),
-            (space::EXIT_Y - ship.pos.as_vec3().y).max(0.0)
+            "{} · {} · 离地 {:.1} m",
+            if ship.engine_on {
+                "主引擎开"
+            } else {
+                "主引擎关 · G 启动"
+            },
+            if !ship.gear_down {
+                "起落架收起"
+            } else if ship.gear_extension < 1. {
+                "放架中"
+            } else if ship.speed.abs() > 3. {
+                "请减速至 3 以下"
+            } else if ship.pitch.abs() > 0.24 || ship.cam_roll.abs() > 0.24 {
+                "请调平机身"
+            } else {
+                "起落架已放下"
+            },
+            (ship.pos.as_vec3().y - gh - 1. - space::SHIP_BOX[1]).max(0.)
         )
     } else if let Some(game) = game {
         let planet = game.planet();
@@ -728,21 +761,32 @@ fn flight(
     let fuel = format!("氚 {}   曲率电池 {}", supplies.tritium, cells);
     let rect = Align2::CENTER_BOTTOM.anchor_size(
         pos2(center.x, top),
-        vec2(width, if compact { 72.0 } else { 50.0 }),
+        vec2(
+            width,
+            if cockpit && ship.speed.abs() < 999.5 {
+                44.
+            } else if compact {
+                72.0
+            } else {
+                50.0
+            },
+        ),
     );
     paint.rect(rect, 4, glass(), Stroke::new(1.0, RULE), StrokeKind::Inside);
-    let speed_y = if compact {
-        rect.top() + 16.0
-    } else {
-        rect.center().y
-    };
-    paint.text(
-        pos2(center.x, speed_y),
-        Align2::CENTER_CENTER,
-        format!("{:.0} u/s", ship.speed),
-        FontId::monospace(21.0),
-        MINT,
-    );
+    if !cockpit || ship.speed.abs() >= 999.5 {
+        let speed_y = if compact {
+            rect.top() + 16.0
+        } else {
+            rect.center().y
+        };
+        paint.text(
+            pos2(center.x, speed_y),
+            Align2::CENTER_CENTER,
+            format!("{:.0} u/s", ship.speed),
+            FontId::monospace(21.0),
+            MINT,
+        );
+    }
     if compact {
         paint.text(
             rect.center_bottom() - vec2(0.0, 31.0),
@@ -1026,19 +1070,60 @@ pub fn hud_system(
         }
         if ground {
             hotbar(&paint, screen, p, &cache, map);
+        } else if let Some(s) = ship.as_deref()
+            && let Some(w) = s.deck
+            && s.boarding.is_none()
+            && mode.allows_cabin()
+        {
+            let airborne = mode.flight_input();
+            badge(
+                &paint,
+                screen.center() + vec2(0., screen.height() * 0.15),
+                screen.width() - 32.,
+                w.prompt(airborne),
+                14.,
+                MINT,
+            );
+            if airborne {
+                badge(
+                    &paint,
+                    screen.center_bottom() - vec2(0., 30.),
+                    screen.width() - 32.,
+                    format!(
+                        "{} · {:.0} u/s · 船体 {:.0}/{:.0}",
+                        if *mode == FlightMode::Atmo {
+                            "悬停"
+                        } else {
+                            "航向保持"
+                        },
+                        s.speed,
+                        s.hp,
+                        s.hp_max
+                    ),
+                    14.,
+                    AMBER,
+                );
+            }
         } else if *mode == FlightMode::Seated {
-            let ignition = if p.creative() {
-                "W 点火起飞".to_owned()
+            let ignition = if !ship.as_deref().is_some_and(|s| s.engine_on) {
+                "G 启动主引擎".to_owned()
+            } else if p.creative() {
+                "G 关机 · W 起飞".to_owned()
             } else if game.as_deref().is_some_and(|g| g.fuel_loaded > 0) {
-                "已加注 · W 点火起飞".to_owned()
+                "已加注 · G 关机 · W 起飞".to_owned()
             } else {
-                format!("W 加注 / 起飞   ·   背包燃料 ×{}", supplies.fuel)
+                format!("G 关机 · W 加注 / 起飞   ·   背包燃料 ×{}", supplies.fuel)
             };
             badge(
                 &paint,
-                screen.center() + vec2(0.0, 46.0),
+                screen.center() + vec2(0.0, screen.height() * 0.15),
                 screen.width() - 32.0,
-                format!("{ignition}   ·   E 离开座舱"),
+                ship.as_deref()
+                    .and_then(ShipState::boarding_hint)
+                    .map_or_else(
+                        || format!("{ignition} · F 切换视角 · 右键环视 · E 离座"),
+                        str::to_owned,
+                    ),
                 14.0,
                 MINT,
             );
@@ -1050,6 +1135,7 @@ pub fn hud_system(
                 screen,
                 supplies,
                 *mode,
+                runtime.ship_cam.as_deref().is_some_and(|cam| !cam.third),
                 ship,
                 game.as_deref(),
                 world.as_deref(),
@@ -1084,6 +1170,23 @@ pub fn hud_system(
         } else if *mode != FlightMode::Station && *mode != FlightMode::Seated {
             let prompt = ground
                 .then(|| {
+                    if let (Some(s), Some(g)) = (ship.as_deref(), game.as_deref())
+                        && (crate::cube::relative(p.pos, g.ship_pos)
+                            .0
+                            .distance_squared(p.pos)
+                            <= 20.25
+                            || space::at_stern(p, g.ship_pos, s.yaw))
+                        && (p.creative()
+                            || quests
+                                .as_deref()
+                                .is_some_and(|q| q.flags.get("shipRepaired") == Some(&true)))
+                    {
+                        return Some(if space::at_stern(p, g.ship_pos, s.yaw) {
+                            "[E] 开门，沿舷梯走入"
+                        } else {
+                            "绕至船尾双引擎之间登船"
+                        });
+                    }
                     super::nearby_prompt(
                         p.pos.as_vec3(),
                         game.as_deref().map(|g| g.ship_pos.as_vec3()),

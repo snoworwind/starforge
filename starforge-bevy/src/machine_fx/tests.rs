@@ -200,7 +200,7 @@ fn cargo_is_reused_and_body_lifetime_follows_its_chunk() {
     app.insert_resource(FlightMode::Space);
     app.update();
     assert!(!app.world().resource::<MachineFx>().visible);
-    app.insert_resource(FlightMode::AtmoLand);
+    app.insert_resource(FlightMode::Atmo);
     app.world_mut().entity_mut(owner).insert(state("copper"));
     app.update();
     assert!(app.world().resource::<MachineFx>().visible);

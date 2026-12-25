@@ -620,7 +620,7 @@ impl Plugin for SuitPlugin {
                 suit_hud_system
                     .in_set(crate::schedule::GameSet::HudMain)
                     .run_if(in_state(GameState::Playing))
-                    .run_if(in_planet_mode),
+                    .run_if(crate::schedule::ground_mode),
             );
     }
 }

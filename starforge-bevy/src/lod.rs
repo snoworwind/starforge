@@ -2462,7 +2462,7 @@ pub fn hierarchical_lod_system(
         return;
     }
     let Ok(player) = player.single() else { return };
-    let player_xz = if matches!(*mode, FlightMode::Atmo | FlightMode::AtmoLand) {
+    let player_xz = if matches!(*mode, FlightMode::Atmo) {
         ship.pos
     } else {
         player.pos

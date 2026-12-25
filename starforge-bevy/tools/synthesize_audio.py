@@ -78,10 +78,25 @@ class Cue:
 
     def strike(self, at, gain, hz, decay=.03):
         """An inharmonic plate, its housing and a brief contact transient."""
-        self.tone(at, gain, hz, decay, start=hz * 1.15, bend=.004)
-        self.tone(at, .45 * gain, hz * 2.71, decay * .84, attack=.001)
-        self.tone(at, .22 * gain, hz * 4.68, decay * .42, attack=.001)
-        self.brush(at, .62 * gain, 980, 7200, .006, .0008)
+        # Excite the case, then the smaller flexing components. Detune
+        # each strike independently so a debris cloud never phase-locks.
+        hz *= self.rng.uniform(.96, 1.04)
+        for mode, weight, sustain in ((1, .79, 1.), (1.57, .37, .77),
+                                       (2.83, .24, .54), (4.42, .13, .36)):
+            if hz * mode < 9700:
+                self.tone(at, gain * weight, hz * mode, decay * sustain,
+                          start=hz * mode * 1.09, bend=.003, attack=.0009)
+        self.brush(at, .54 * gain, 820, 6200, .005, .0006)
+        self.brush(at + .003, .25 * gain, 150, 650, decay * .63)
+
+    def grit(self, at, duration, density, gain, low, high):
+        """Small dry grains sliding under pressure, then losing energy."""
+        for _ in range(density):
+            u = self.rng.random()
+            f = self.rng.uniform(low, high)
+            level = gain * self.rng.uniform(.4, 1.) * (1. - .8 * u)
+            self.brush(at + duration * u, level, .58 * f, 1.53 * f,
+                       self.rng.uniform(.001, .006), .0005)
 
     def chips(self, at, count, gain, hz, seconds):
         """Scatter falling shards with gradually decreasing energy."""
@@ -91,13 +106,25 @@ class Cue:
                         hz * self.rng.uniform(.63, 1.7), self.rng.uniform(.003, .015))
 
     def glass(self, at, gain, hz, decay):
-        self.tone(at, gain, hz, decay, fm=.74, ratio=2.013, attack=.004)
+        # Two slightly split modes give the UI a soft glass edge.
+        self.tone(at, gain * .72, hz, decay, fm=.41, ratio=2.013, attack=.003)
+        self.tone(at + .003, gain * .31, hz * 1.006, decay * .94, attack=.009)
+        self.brush(at, gain * .12, 2100, 6700, .016)
         self.tone(at, gain * .24, hz * 2.005, decay * .84, attack=.003)
         self.tone(at, gain * .16, hz * 3.98, decay * .16)
 
     def render(self, room=.0, peak=.79):
         # Sparse early reflections off helmet, bulkheads or cave walls.
+        # Scatter early returns, then absorb treble in the diffuse tail.
         wet = self.sound.copy()
+        if room:
+            t = self.t[:round(.184 * RATE)]
+            ir = noise(self.rng, len(t), 140, 3700)
+            ir *= ramp(t - .011, .024) * np.exp(-t / .042)
+            ir /= np.linalg.norm(ir)
+            n = len(wet) + len(ir) - 1
+            tail = np.fft.irfft(np.fft.rfft(self.sound, n) * np.fft.rfft(ir, n), n)
+            wet += room * .72 * tail[:len(wet)]
         for delay, scale in ((.023, .75), (.038, -.49), (.061, .42),
                              (.092, -.34), (.148, .22), (.217, .15)):
             k = round(delay * RATE)
@@ -170,13 +197,16 @@ def interface():
 
 
 def tools():
-    c = Cue("step", .205)
-    c.brush(0, .32, 88, 330, .025)
-    c.tone(.003, .33, 89, .022, start=157)
-    c.brush(.029, .12, 590, 2650, .024, .006)
-    c.brush(.061, .21, 186, 515, .017)
-    c.chips(.046, 6, .047, 610, .043)
-    yield c.render(.085, .68)
+    # Heel compression, rolling weight, toe and a fabric release.
+    # The live material layer provides the actual floor texture.
+    c = Cue("step", .265)
+    c.brush(0, .35, 65, 255, .024, .004)
+    c.tone(.002, .29, 76, .032, start=173, bend=.008)
+    c.brush(.009, .14, 240, 1250, .026)
+    c.brush(.047, .19, 115, 425, .032, .009)
+    c.grit(.033, .073, 17, .063, 550, 2800)
+    c.brush(.087, .069, 740, 4100, .037, .019)
+    yield c.render(.063, .64)
 
     c = Cue("jump", .37)
     c.brush(0, .29, 110, 330, .037)
@@ -193,20 +223,28 @@ def tools():
     c.chips(.048, 13, .073, 630, .197)
     yield c.render(.16)
 
-    c = Cue("dig", .188)
-    c.strike(0, .39, 238, .026)
-    c.tone(0, .34, 266, .033, start=980, bend=.022, fm=1.2)
-    c.brush(.011, .174, 340, 3900, .031)
-    c.chips(.024, 8, .09, 712, .09)
-    yield c.render(.11, .72)
+    # A short coil discharge sits inside the 220 ms mining cycle.
+    c = Cue("dig", .215)
+    c.tone(0, .28, 165, .032, start=1180, bend=.008, fm=.65)
+    c.brush(.002, .22, 570, 3900, .023)
+    c.tone(.007, .42, 97, .037, start=230, bend=.013)
+    c.brush(.009, .19, 95, 640, .031)
+    c.grit(.018, .086, 22, .092, 780, 4400)
+    c.tone(.024, .085, 765, .051, start=320, bend=.059, attack=.014)
+    yield c.render(.10, .68)
 
-    c = Cue("break-block", .48)
-    c.brush(0, .49, 170, 2200, .048, .001)
-    c.tone(0, .45, 72, .079, start=290)
-    c.strike(.008, .32, 318, .049)
-    c.brush(.026, .31, 90, 410, .042)
-    c.chips(.02, 36, .13, 803, .35)
-    yield c.render(.24)
+    c = Cue("break-block", .64)
+    # Hairline cracks precede a lower, broader collapse. Stagger the
+    # fragment rebounds to keep the main fracture intelligible.
+    for at, strength in ((0, .34), (.014, .25), (.032, .45)):
+        c.brush(at, strength, 440, 4500, .012, .0007)
+        c.strike(at, strength * .6, 285, .024)
+    c.tone(.026, .56, 61, .085, start=233, bend=.017)
+    c.brush(.028, .43, 75, 490, .069)
+    c.grit(.034, .18, 65, .118, 450, 4100)
+    for at, count, level in ((.069, 12, .16), (.18, 8, .098), (.31, 6, .07)):
+        c.chips(at, count, level, 661, .17)
+    yield c.render(.21)
 
     c = Cue("place", .22)
     c.strike(0, .44, 250)
@@ -262,6 +300,9 @@ def creatures():
             voice += np.sin(k * phase) * (.22 + envelope) / k
         if name == "creature-die":
             voice += .41 * np.sin(.51 * phase) * ramp(t, .29)
+        # Breath follows the opening and closing of the throat.
+        breath = noise(c.rng, len(t), 520, 3020)
+        voice += .16 * breath * (.6 + .4 * np.sin(phase))
         voice *= .78 + .22 * np.sin(TAU * t * 31)
         c.layer(0, voice * ramp(t, .018) * (1 - u) ** 1.75)
         c.brush(.004, .082, 840, 3510, .21 * duration, .012)
@@ -360,7 +401,11 @@ def turbine(rng, jet):
              .13 * np.sin(phi * 3 + np.sin(TAU * t)) + .08 * np.sin(phi * 9))
     buffeting = noise(rng, n, 34, 244)
     whine = np.sin(TAU * base * 6 * t + 1.7 * np.sin(TAU * 2 * t))
-    centre = motor + .34 * buffeting + .087 * whine
+    # A slower counter-rotor and pressure flutter share the loop period.
+    pressure = noise(rng, n, .65, 3.5)
+    casing = np.sin(TAU * (base - 3) * t + .32 * pressure)
+    centre = (.78 * motor + .15 * casing + .41 * buffeting + .059 * whine)
+    centre *= 1.0 + .052 * pressure
     if jet:
         centre *= .45
     sides = []
@@ -379,7 +424,8 @@ def storm(rng):
     wind = noise(rng, n, 70, 560)
     mist = noise(rng, n, 870, 7300)
     swell = .95 + .13 * np.sin(TAU * t * .2) + .061 * np.sin(TAU * t * .7)
-    bed = .36 * wind + .14 * mist
+    gust = noise(rng, n, 28, 170) * (.5 + .5 * np.sin(TAU * .3 * t))
+    bed = .29 * wind + .12 * mist + .15 * gust
     sides = []
     for _ in range(2):
         side = bed + .3 * noise(rng, n, 280, 1460) + .22 * noise(rng, n, 2100, 8100)

@@ -98,7 +98,7 @@ pub fn tutorial_system(
     } else if tip_unseen(&tutorial, &quests, "ship")
         && quests.flags.get("shipRepaired").copied().unwrap_or(false)
     {
-        tip = Some("飞船已修复：靠近按 E 登船，舱内按 W 点火起飞");
+        tip = Some("飞船已修复：船尾 E 开门，沿舷梯走入后 E 入座，G 启动、W 起飞");
     } else if tip_unseen(&tutorial, &quests, "space") && *mode == crate::space::FlightMode::Space {
         tip = Some("太空飞行：鼠标转向 · W 加速 · J 脉冲引擎 · M 星系图");
     } else if tip_unseen(&tutorial, &quests, "codex")

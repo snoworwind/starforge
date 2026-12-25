@@ -670,7 +670,7 @@ fn startup(
     // The player camera system drives it during Playing.
     let cam = commands
         .spawn((
-            Camera3d::default(),
+            (Camera3d::default(), Visibility::Inherited),
             Hdr,
             AtmosphereSettings {
                 rendering_method: AtmosphereMode::Raymarched,

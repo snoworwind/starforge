@@ -22,6 +22,23 @@ pub struct BreakShard {
     bounce: f32,
 }
 
+pub(crate) fn block_palette(key: &str) -> (usize, Color) {
+    match key {
+        "water" | "ice" | "glass" => (0, Color::srgb(0.28, 0.78, 1.0)),
+        "leaves" | "fern" | "sodium_plant" | "oxygen_plant" => (1, Color::srgb(0.35, 0.9, 0.42)),
+        "crystal" | "amber" | "glow_shroom" => (2, Color::srgb(0.55, 0.92, 1.0)),
+        "metal" | "iron_ore" | "titanium_ore" | "rust" => (3, Color::srgb(0.65, 0.72, 0.78)),
+        "sand" | "salt" => (4, Color::srgb(0.9, 0.82, 0.58)),
+        "stone" | "gravel" | "concrete" => (6, Color::srgb(0.54, 0.56, 0.60)),
+        "snow" => (7, Color::srgb(0.90, 0.95, 1.0)),
+        "copper_ore" => (8, Color::srgb(0.85, 0.55, 0.35)),
+        "gold_ore" => (9, Color::srgb(0.92, 0.74, 0.34)),
+        "uranium_ore" => (10, Color::srgb(0.5, 0.95, 0.5)),
+        "grass" | "meadow" | "prairie" => (11, Color::srgb(0.48, 0.67, 0.32)),
+        _ => (5, Color::srgb(0.64, 0.55, 0.43)),
+    }
+}
+
 /// Spawn a compact burst whose palette follows the broken block family.
 pub fn spawn_block_burst(
     commands: &mut Commands,
@@ -33,19 +50,12 @@ pub fn spawn_block_burst(
     seed: u32,
 ) {
     let key = crate::data::block_by_id(block_id).key;
-    let (palette, color) = match key {
-        "water" | "ice" | "glass" => (0, Color::srgb(0.28, 0.78, 1.0)),
-        "leaves" | "fern" | "sodium_plant" | "oxygen_plant" => (1, Color::srgb(0.35, 0.9, 0.42)),
-        "crystal" | "amber" | "glow_shroom" => (2, Color::srgb(0.55, 0.92, 1.0)),
-        "metal" | "iron_ore" | "titanium_ore" | "rust" => (3, Color::srgb(0.65, 0.72, 0.78)),
-        "sand" | "snow" | "salt" => (4, Color::srgb(0.9, 0.82, 0.58)),
-        _ => (5, Color::srgb(0.64, 0.55, 0.43)),
-    };
+    let (palette, color) = block_palette(key);
     if cache.shard_mesh.is_none() {
         cache.shard_mesh = Some(meshes.add(Cuboid::new(0.12, 0.12, 0.12)));
     }
-    if cache.shard_materials.len() < 6 {
-        cache.shard_materials.resize_with(6, || None);
+    if cache.shard_materials.len() <= palette {
+        cache.shard_materials.resize_with(palette + 1, || None);
     }
     if cache.shard_materials[palette].is_none() {
         cache.shard_materials[palette] = Some(materials.add(StandardMaterial {
@@ -66,8 +76,8 @@ pub fn spawn_block_burst(
     let (shape, bounce) = match palette {
         0 | 2 => (Vec3::new(0.46, 1.36, 0.6), 0.25),
         1 => (Vec3::new(1.15, 0.16, 0.72), 0.0),
-        3 => (Vec3::new(1.10, 0.55, 0.78), 0.42),
-        4 => (Vec3::splat(0.62), 0.05),
+        3 | 8..=10 => (Vec3::new(1.10, 0.55, 0.78), 0.42),
+        4 | 7 => (Vec3::splat(0.62), 0.05),
         _ => (Vec3::new(1.0, 0.75, 0.85), 0.28),
     };
     for _ in 0..10 {

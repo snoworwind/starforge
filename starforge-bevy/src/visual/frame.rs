@@ -154,6 +154,9 @@ pub struct CelestialLighting {
     pub ambient_brightness: f32,
     /// Environment-map fill intensity applied to the camera.
     pub environment_fill: f32,
+    /// Exposed outdoor diffuse budget (RGB) and the fraction already
+    /// supplied by camera-wide sky lighting (W).
+    pub terrain_sky: Vec4,
     /// Active exposure in EV100.
     pub exposure_ev100: f32,
     /// Whether the ground (non-orbital) sun drives the scene.
@@ -175,6 +178,7 @@ impl Default for CelestialLighting {
             ambient_color: LinearRgba::new(0.75, 0.8, 0.9, 1.0),
             ambient_brightness: (12.0 + 68.0) * 0.75,
             environment_fill: 0.75,
+            terrain_sky: Vec4::W,
             exposure_ev100: 13.0,
             ground_sun_visible: false,
         }

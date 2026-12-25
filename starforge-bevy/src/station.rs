@@ -396,6 +396,7 @@ pub fn ship_switch_system(
                     .map(|(_, n)| n.to_string())
                     .unwrap_or_else(|| "新飞船".into());
                 let fresh = crate::save::ShipSave {
+                    beds: [None; 4],
                     model: e.model.clone(),
                     cls: e.cls.clone(),
                     name,

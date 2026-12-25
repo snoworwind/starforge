@@ -21,7 +21,15 @@ use crate::save;
 use crate::ui::{Panel, UiState};
 use crate::world::World as VoxelWorld;
 
+mod cabin;
+pub(crate) use cabin::at_stern;
+#[cfg(test)]
+pub(crate) fn roof_height(data: &ShipData) -> f32 {
+    ship_mesh::Bay::new(data).roof()
+}
+pub(crate) mod deck;
 mod geometry;
+pub(crate) mod hull;
 mod planet;
 mod rocks;
 mod ship_mesh;
@@ -106,8 +114,6 @@ pub enum FlightMode {
     Seated,
     /// 大气层飞行
     Atmo,
-    /// 降落动画
-    AtmoLand,
     /// 太空
     Space,
     /// 曲速跃迁
@@ -121,17 +127,15 @@ impl FlightMode {
     pub fn ship_cam(&self) -> bool {
         matches!(
             self,
-            Self::Seated
-                | Self::Atmo
-                | Self::AtmoLand
-                | Self::Space
-                | Self::Warping
-                | Self::Station
+            Self::Seated | Self::Atmo | Self::Space | Self::Warping | Self::Station
         )
     }
     /// 需要飞船飞行输入的模式
     pub fn flight_input(&self) -> bool {
         matches!(self, Self::Atmo | Self::Space)
+    }
+    pub(crate) fn allows_cabin(self) -> bool {
+        self == Self::Seated || self.flight_input()
     }
     /// 太空场景需要存在的模式
     pub fn space_scene(&self) -> bool {
@@ -139,10 +143,7 @@ impl FlightMode {
     }
     /// 地面体素场景可见的模式
     pub fn ground_scene(&self) -> bool {
-        matches!(
-            self,
-            Self::Planet | Self::Seated | Self::Atmo | Self::AtmoLand
-        )
+        matches!(self, Self::Planet | Self::Seated | Self::Atmo)
     }
 }
 
@@ -192,6 +193,7 @@ pub fn flight_respawn_system(
 
 #[derive(Resource, Default)]
 pub struct SpaceInput {
+    pub lift: f32,
     pub thrust: bool,
     pub brake: bool,
     pub boost: bool,
@@ -205,6 +207,7 @@ pub struct SpaceInput {
 impl SpaceInput {
     /// 失焦清空全部输入（JS window.blur 移植，防 Alt-Tab 卡键）。
     pub fn clear(&mut self) {
+        self.lift = 0.;
         self.thrust = false;
         self.brake = false;
         self.boost = false;
@@ -231,8 +234,12 @@ pub struct ShipState {
     pub pulse_charge: f32,
     pub pulsing: bool,
     pub tritium_drain: f32,
+    pub engine_on: bool,
+    pub gear_down: bool,
+    pub gear_extension: f32,
     pub board_yaw: f32,
-    /// 座舱第三人称镜头累计时间。
+    pub(crate) deck: Option<deck::Walker>,
+    pub(crate) boarding: Option<cabin::Boarding>,
     pub seated_t: f32,
     pub presaved: bool,
     /// 船体生命（JS VIS_HP：C20/B34/A52/S80）
@@ -261,7 +268,12 @@ impl Default for ShipState {
             pulse_charge: 0.0,
             pulsing: false,
             tritium_drain: 0.0,
+            engine_on: false,
+            gear_down: true,
+            gear_extension: 1.,
             board_yaw: 0.0,
+            boarding: None,
+            deck: None,
             seated_t: 0.0,
             presaved: false,
             hp: 20.0,
@@ -335,8 +347,8 @@ impl Default for ShipCam {
 fn ship_camera_pose(cam: &ShipCam, ship_pos: Vec3, ship_q: Quat) -> (Vec3, Quat) {
     if !cam.third {
         // 第一人称：座舱内
-        let pos = ship_pos + ship_q * Vec3::new(0.0, 2.2, 4.2);
-        return (pos, ship_q);
+        let pos = ship_pos + ship_q * cabin::EYE;
+        return (pos, ship_q * cabin::look(cam));
     }
     if cam.free_yaw != 0.0 || cam.free_pitch != 0.0 {
         // 右键自由视角：相机绕飞船旋转（飞船偏航不变）
@@ -351,6 +363,7 @@ fn ship_camera_pose(cam: &ShipCam, ship_pos: Vec3, ship_q: Quat) -> (Vec3, Quat)
 
 /// 飞船镜头输入：F 切换第一/第三人称；第三人称下滚轮缩放、右键自由视角。
 pub fn ship_cam_input_system(
+    time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut wheel: MessageReader<MouseWheel>,
@@ -360,12 +373,15 @@ pub fn ship_cam_input_system(
     ui: Res<UiState>,
     settings: Option<Res<crate::save::Settings>>,
     mode: Res<FlightMode>,
+    ship: Res<ShipState>,
     mut player: Query<&mut Player>,
 ) {
     if ui.locked()
+        || ship.deck.is_some()
+        || ship.boarding.is_some()
         || !matches!(
             *mode,
-            FlightMode::Atmo | FlightMode::Space | FlightMode::Warping
+            FlightMode::Seated | FlightMode::Atmo | FlightMode::Space | FlightMode::Warping
         )
     {
         wheel.clear();
@@ -395,17 +411,26 @@ pub fn ship_cam_input_system(
                 cam.dist = (cam.dist - lines * 2.5).clamp(6.0, 60.0);
             }
         }
-        if mouse.pressed(MouseButton::Right) {
-            let sens = crate::player::effective_mouse_sens(settings.as_deref());
-            cam.free_yaw -= motion.delta.x * 0.0035 * sens;
-            cam.free_pitch = (cam.free_pitch - motion.delta.y * 0.0035 * sens).clamp(-1.35, 1.35);
-        } else {
-            cam.free_yaw = 0.0;
-            cam.free_pitch = 0.0;
+    } else {
+        wheel.clear();
+    }
+    if mouse.pressed(MouseButton::Right) {
+        let sens = crate::player::effective_mouse_sens(settings.as_deref());
+        cam.free_yaw -= motion.delta.x * 0.0035 * sens;
+        cam.free_pitch = (cam.free_pitch - motion.delta.y * 0.0035 * sens).clamp(-1.35, 1.35);
+        if !cam.third {
+            cam.free_yaw = cam.free_yaw.clamp(-0.86, 0.86);
+            cam.free_pitch = cam.free_pitch.clamp(-0.48, 0.50);
         }
+    } else if cam.third {
+        cam.free_yaw = 0.;
+        cam.free_pitch = 0.;
+    } else {
+        let decay = (-14. * time.delta_secs()).exp();
+        cam.free_yaw *= decay;
+        cam.free_pitch *= decay;
     }
 }
-
 // ---------- 星球档案 / 星系 ----------
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -748,7 +773,11 @@ pub fn bolt_system(
         return;
     };
     // 开火（JS shoot：双发 ±0.9 偏移，聚向准星）
-    if !aux.ui.locked() && mouse.pressed(MouseButton::Left) && ship.fire_cd <= 0.0 {
+    if ship.deck.is_none()
+        && !aux.ui.locked()
+        && mouse.pressed(MouseButton::Left)
+        && ship.fire_cd <= 0.0
+    {
         let (cooldown, offsets): (f32, &[f32]) = match ship_asset.data.cls.as_str() {
             "B" => (0.12, &[-0.55, 0.55]),      // rapid twin cannons
             "A" => (0.20, &[-0.95, 0.0, 0.95]), // tri-beam burst
@@ -1300,6 +1329,7 @@ pub fn visitor_system(
                 );
             }
         }
+        let before = transform.translation;
         match visitor.phase {
             VisitorPhase::Cruise => {
                 visitor.timer -= dt;
@@ -1383,6 +1413,19 @@ pub fn visitor_system(
                 }
             }
         }
+        if *mode == FlightMode::Space
+            && visitor.phase == VisitorPhase::Cruise
+            && let Some(hit) = hull::traffic_hit(
+                before.as_dvec3(),
+                transform.translation.as_dvec3(),
+                ship.pos,
+            )
+        {
+            transform.translation = hit.as_vec3();
+            if !visitor.hostile {
+                visitor.timer = 0.;
+            }
+        }
     }
 }
 
@@ -1426,15 +1469,6 @@ pub struct LandPlanetEvent {
     /// False after a cross-galaxy warp: the still-loaded voxel world belongs
     /// to the galaxy that was already archived at warp completion.
     pub archive_current: bool,
-}
-
-// ---------- 降落动画 ----------
-
-#[derive(Resource, Default)]
-pub struct AtmoLand {
-    pub t: f32,
-    pub from: DVec3,
-    pub to: DVec3,
 }
 
 // ---------- 邻域星系 ----------
@@ -1626,6 +1660,7 @@ pub fn asteroid_spin_system(
 // ---------- 输入 ----------
 
 pub fn space_input_system(
+    ship: Res<ShipState>,
     mouse: Res<AccumulatedMouseMotion>,
     mouse_btn: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -1633,10 +1668,11 @@ pub fn space_input_system(
     mode: Res<FlightMode>,
     ui: Res<UiState>,
 ) {
-    let flight = mode.flight_input();
+    let flight = mode.flight_input() && ship.deck.is_none();
     if ui.locked() || !flight {
         input.mouse_dx = 0.0;
         input.mouse_dy = 0.0;
+        input.lift = 0.;
         input.thrust = false;
         input.brake = false;
         input.boost = false;
@@ -1655,6 +1691,13 @@ pub fn space_input_system(
         input.mouse_dx += delta.x;
         input.mouse_dy += delta.y;
     }
+    input.lift = if *mode == FlightMode::Atmo {
+        (keys.pressed(KeyCode::Space) as i32
+            - (keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight)) as i32)
+            as f32
+    } else {
+        0.
+    };
     input.thrust = keys.pressed(KeyCode::KeyW);
     input.brake = keys.pressed(KeyCode::KeyS);
     input.boost = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
@@ -1761,6 +1804,9 @@ pub fn ship_recall_system(
 
 #[allow(clippy::too_many_arguments)]
 pub fn ship_interact_system(
+    asset: Res<ShipAsset>,
+    world: Res<VoxelWorld>,
+    recall: Option<Res<ShipRecall>>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut next_mode: ResMut<FlightMode>,
     mut player: Query<&mut Player>,
@@ -1770,7 +1816,6 @@ pub fn ship_interact_system(
     mut flag_ev: MessageWriter<FlagEvent>,
     mut big_ev: MessageWriter<BigMessageEvent>,
     ui: Res<UiState>,
-    world: Res<VoxelWorld>,
     mut commands: Commands,
     sfx: Res<crate::audio::Sfx>,
 ) {
@@ -1787,8 +1832,16 @@ pub fn ship_interact_system(
     let dx = p.pos.x - ship.x;
     let dy = p.pos.y - ship.y;
     let dz = p.pos.z - ship.z;
-    // JS: distanceTo(shipPos) < 4.5
-    if dx * dx + dy * dy + dz * dz > 20.25 {
+    if recall.is_some_and(|r| r.active) {
+        return;
+    }
+    let ready = p.creative() || quests.flags.get("shipRepaired").copied().unwrap_or(false);
+    let stern = ready && at_stern(&p, game.ship_pos, ship_state.yaw);
+    if !stern && dx * dx + dy * dy + dz * dz > 20.25 {
+        return;
+    }
+    if !hull::clear_path(&world, p.eye64(), ship) {
+        p.toast("通往驾驶舱的路径被挡住了");
         return;
     }
     if !quests.flags.get("checkedShip").copied().unwrap_or(false) {
@@ -1797,22 +1850,11 @@ pub fn ship_interact_system(
             flag: "checkedShip".into(),
         });
     }
-    if p.creative() {
-        board_ship(
-            &mut next_mode,
-            &mut p,
-            &mut ship_state,
-            &game,
-            &world,
-            &mut commands,
-            &sfx,
-        );
-        // 本次 E 已被登船消费：同帧链内 seated_system 不能再触发下船
-        keys.clear_just_pressed(KeyCode::KeyE);
+    if ready && !stern {
+        p.toast("请绕到船尾，在两个推进器之间对准气闸登船");
         return;
     }
-    let repaired = quests.flags.get("shipRepaired").copied().unwrap_or(false);
-    if !repaired {
+    if !ready {
         if quests.idx >= 6 && p.inv.count_item("iron") >= 10 && p.inv.count_item("carbon") >= 20 {
             p.inv.remove_item("iron", 10);
             p.inv.remove_item("carbon", 20);
@@ -1822,7 +1864,7 @@ pub fn ship_interact_system(
             });
             big_ev.write(BigMessageEvent {
                 title: "推进器修复完毕".into(),
-                sub: "按 E 登船 → W 点火起飞（需发射燃料）".into(),
+                sub: "船尾 E 开门 → 沿舷梯走进船舱 → E 入座 → G 启动 → W 起飞（需燃料）".into(),
                 dur: 3.0,
             });
             crate::audio::play(&mut commands, sfx.craft.clone(), 0.6, None);
@@ -1837,11 +1879,11 @@ pub fn ship_interact_system(
         return;
     }
     board_ship(
+        ship_mesh::Bay::new(&asset.data),
         &mut next_mode,
         &mut p,
         &mut ship_state,
         &game,
-        &world,
         &mut commands,
         &sfx,
     );
@@ -1850,24 +1892,21 @@ pub fn ship_interact_system(
 }
 
 fn board_ship(
+    bay: ship_mesh::Bay,
     next_mode: &mut FlightMode,
     p: &mut Player,
     ship_state: &mut ShipState,
     game: &SpaceGame,
-    world: &VoxelWorld,
     commands: &mut Commands,
     sfx: &crate::audio::Sfx,
 ) {
     *next_mode = FlightMode::Seated;
     ship_state.seated_t = 0.0;
     ship_state.board_yaw = ship_state.yaw;
-    let ex = game.ship_pos.x;
-    let ez = game.ship_pos.z;
-    p.pos = DVec3::new(
-        ex,
-        world.top_at(ex.floor() as i32, ez.floor() as i32) as f64 + 1.2,
-        ez,
-    );
+    ship_state.pos = game.ship_pos;
+    let (entry, walker) = cabin::Boarding::start(p, ship_state, bay);
+    ship_state.deck = Some(walker);
+    ship_state.boarding = Some(entry);
     p.vel = Vec3::ZERO;
     p.mining = None;
     // Ground movement stops running in the cockpit, so it cannot stop a
@@ -1876,12 +1915,12 @@ fn board_ship(
         commands.entity(entity).despawn();
     }
     crate::audio::play(commands, sfx.click.clone(), 0.5, None);
-    p.toast("已登船：W 点火起飞 · E 下船");
 }
 
-/// 座椅内：W 起飞 / E 下船。
+/// 停泊时 E 操作附近的座椅或舱门，只有入座后才能点火。
 #[allow(clippy::too_many_arguments)]
 pub fn seated_system(
+    asset: Option<Res<ShipAsset>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut next_mode: ResMut<FlightMode>,
     mut player: Query<&mut Player>,
@@ -1903,22 +1942,68 @@ pub fn seated_system(
     let Ok(mut p) = player.single_mut() else {
         return;
     };
+    if let Some(trip) = ship_state.boarding {
+        if trip.closing && ship_state.seated_t <= 0. {
+            ship_state.boarding = None;
+            if trip.leaving {
+                let walker = ship_state.deck.take().unwrap();
+                *next_mode = FlightMode::Planet;
+                ship_state.engine_on = false;
+                p.pos = trip.site;
+                p.vel = Vec3::ZERO;
+                let turn = crate::cube::cross(&mut p.pos);
+                p.yaw = ship_state.board_yaw + walker.yaw + crate::cube::yaw(turn);
+                p.pitch = walker.pitch;
+            } else {
+                p.pos = game.ship_pos;
+            }
+            crate::audio::play(&mut commands, sfx.click.clone(), 0.46, Some(0.75));
+        }
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyE) {
-        *next_mode = FlightMode::Planet;
-        let ex = game.ship_pos.x + 2.5;
-        let ez = game.ship_pos.z;
-        p.pos = DVec3::new(
-            ex,
-            world.top_at(ex.floor() as i32, ez.floor() as i32) as f64 + 1.2,
-            ez,
-        );
-        p.vel = Vec3::ZERO;
-        let t = crate::cube::cross(&mut p.pos);
-        p.yaw = ship_state.board_yaw + std::f32::consts::FRAC_PI_2 + crate::cube::yaw(t);
-        crate::audio::play(&mut commands, sfx.jump.clone(), 0.6, None);
+        let Some(w) = ship_state.deck.as_mut() else {
+            ship_state.deck = Some(deck::Walker::rise());
+            return;
+        };
+        if w.busy() {
+            return;
+        }
+        if w.near_chair() {
+            w.sit();
+            return;
+        }
+        if !w.at_exit() {
+            p.toast("靠近驾驶座入座，或走到后舱气闸开门");
+            return;
+        }
+        let Some(site) = asset
+            .as_deref()
+            .and_then(|a| hull::exit_site(&ship_state, a, &world))
+        else {
+            p.toast("舱外没有安全落脚点，请移动飞船");
+            return;
+        };
+        if let Some(w) = ship_state.deck {
+            ship_state.boarding = Some(cabin::Boarding::exit(site, &ship_state, w));
+            ship_state.seated_t = 0.;
+            crate::audio::play(&mut commands, sfx.click.clone(), 0.45, None);
+        }
+        return;
+    }
+    if ship_state.deck.is_some() {
+        return;
+    }
+    if keys.just_pressed(KeyCode::KeyG) {
+        ship_state.engine_on = !ship_state.engine_on;
+        crate::audio::play(&mut commands, sfx.click.clone(), 0.45, None);
         return;
     }
     if keys.just_pressed(KeyCode::KeyW) {
+        if !ship_state.engine_on {
+            p.toast("先按 G 启动主引擎");
+            return;
+        }
         attempt_takeoff(
             &mut next_mode,
             &mut p,
@@ -1951,7 +2036,7 @@ fn attempt_takeoff(
     }
     let on_pad = data::block_by_id(world.get(
         game.ship_pos.x.floor() as i32,
-        game.ship_pos.y.floor() as i32 - 1,
+        (game.ship_pos.y - f64::from(SHIP_BOX[1])).round() as i32 - 1,
         game.ship_pos.z.floor() as i32,
     ))
     .key == "launchpad";
@@ -1962,7 +2047,7 @@ fn attempt_takeoff(
             crate::audio::play(commands, sfx.pickup.clone(), 0.5, None);
             big_ev.write(BigMessageEvent {
                 title: "燃料已加注".into(),
-                sub: "再次按 W 点火起飞".into(),
+                sub: "再次按 W 起飞".into(),
                 dur: 2.0,
             });
             return;
@@ -2000,6 +2085,9 @@ fn launch(
 
 /// 进入大气飞行（from_space: 太空再入）。
 pub fn start_atmo(from_space: bool, ship: &mut ShipState, game: &SpaceGame, world: &VoxelWorld) {
+    ship.engine_on = true;
+    ship.gear_down = false;
+    ship.gear_extension = if from_space { 0. } else { 1. };
     if from_space {
         let gy = world.top_at(ship.pos.x.floor() as i32, ship.pos.z.floor() as i32);
         ship.pos.y = f64::from(HANDOFF_Y.max(gy as f32 + 40.0));
@@ -2098,7 +2186,7 @@ fn ship_voxel_collision(ship: &mut ShipState, world: &VoxelWorld, _dt: f32) -> b
         // A correction without cancelling the component that entered the
         // block produces the classic one-frame forward/backward jitter.  Stop
         // at the contact plane; the pilot can turn away and resume smoothly.
-        if fwd.dot(normal) < -0.05 {
+        if fwd.dot(normal) * ship.speed.signum() < -0.05 {
             ship.speed = 0.0;
             if hit_below && ship.pitch < 0.0 {
                 ship.pitch = 0.0;
@@ -2245,40 +2333,123 @@ fn decay_cam_roll(cam_roll: &mut f32, dt: f32, steer: f32, strong: bool) {
     }
 }
 
-/// E 键触发就地降落。
-pub fn atmo_land_trigger_system(
+// The same extension drives the visual struts and the touchdown interlock.
+fn atmo_controls(
     keys: Res<ButtonInput<KeyCode>>,
-    mut next_mode: ResMut<FlightMode>,
-    ship: Res<ShipState>,
-    mut land: ResMut<AtmoLand>,
-    mut big_ev: MessageWriter<BigMessageEvent>,
+    mode: Res<FlightMode>,
+    mut ship: ResMut<ShipState>,
     ui: Res<UiState>,
-    world: Option<Res<VoxelWorld>>,
+    time: Res<Time>,
     mut commands: Commands,
     sfx: Res<crate::audio::Sfx>,
 ) {
-    if *next_mode != FlightMode::Atmo || !keys.just_pressed(KeyCode::KeyE) || ui.locked() {
+    if *mode != FlightMode::Atmo {
         return;
     }
-    let Some(world) = world else { return };
-    let x = ship.pos.x.floor() as i32;
-    let z = ship.pos.z.floor() as i32;
-    let gy = world.top_at(x, z);
-    if data::block_by_id(world.get(x, gy, z)).liquid {
-        big_ev.write(BigMessageEvent {
-            title: "无法降落".into(),
-            sub: "下方是液体表面，请寻找陆地".into(),
-            dur: 2.2,
-        });
-        crate::audio::play(&mut commands, sfx.error.clone(), 0.5, None);
-        return;
+    if ship.deck.is_none() && !ui.locked() {
+        if keys.just_pressed(KeyCode::KeyG) {
+            ship.engine_on = !ship.engine_on;
+            crate::audio::play(&mut commands, sfx.click.clone(), 0.45, None);
+        }
+        if keys.just_pressed(KeyCode::KeyU) {
+            ship.gear_down = !ship.gear_down;
+            crate::audio::play(&mut commands, sfx.click.clone(), 0.5, Some(0.75));
+        }
     }
-    let landing_y = parked_y_at(&world, ship.pos.x, ship.pos.z);
-    land.t = 0.0;
-    land.from = ship.pos;
-    land.to = DVec3::new(ship.pos.x, landing_y, ship.pos.z);
-    *next_mode = FlightMode::AtmoLand;
-    crate::audio::play(&mut commands, sfx.jump.clone(), 0.7, None);
+    let step = time.delta_secs() / 0.68;
+    ship.gear_extension =
+        (ship.gear_extension + if ship.gear_down { step } else { -step }).clamp(0., 1.);
+}
+
+// Resolve the swept bottom face before the generic minimum-penetration
+// solver. At a tile edge its shortest axis can be sideways even for a
+// perfectly vertical approach. Each flight substep crosses at most one layer.
+fn floor_contact(pos: DVec3, next: DVec3, world: &VoxelWorld) -> Option<f64> {
+    let [hx, hy, hz] = SHIP_BOX.map(f64::from);
+    let plane = (pos.y - hy).floor();
+    if next.y >= pos.y || next.y - hy > plane {
+        return None;
+    }
+    let y = plane as i32 - 1;
+    if !(0..data::WORLD_H).contains(&y) {
+        return None;
+    }
+    for x in (next.x - hx).floor() as i32..(next.x + hx).ceil() as i32 {
+        for z in (next.z - hz).floor() as i32..(next.z + hz).ceil() as i32 {
+            let block = data::block_by_id(world.get(x, y, z));
+            if block.liquid
+                || (block.solid
+                    && !block.cross
+                    && !block.fancy
+                    && (block.lowbox.is_none() || block.key == "launchpad"))
+            {
+                return Some(plane + hy);
+            }
+        }
+    }
+    None
+}
+
+// Test a downward crossing of the actual support plane. Never choose a
+// destination from altitude or snap the ship sideways to a nearby site.
+fn touchdown_y(ship: &ShipState, world: &VoxelWorld, next: DVec3) -> Option<f64> {
+    if !ship.engine_on
+        || !ship.gear_down
+        || ship.gear_extension < 1.
+        || ship.deck.is_some()
+        || ship.speed.abs() > 3.
+        || ship.pitch.abs() > 0.24
+        || ship.cam_roll.abs() > 0.24
+        || next.y >= ship.pos.y
+    {
+        return None;
+    }
+    let feet = ship.pos.y - f64::from(SHIP_BOX[1]);
+    let plane = feet.floor();
+    if next.y - f64::from(SHIP_BOX[1]) > plane {
+        return None;
+    }
+    let floor = plane as i32 - 1;
+    let x = next.x.floor() as i32;
+    let z = next.z.floor() as i32;
+    let ground = data::block_by_id(world.get(x, floor, z));
+    if !ground.solid || ground.liquid || data::is_tree(ground.id) || world.top_at(x, z) != floor {
+        return None;
+    }
+    // The launch pad is a dedicated support surface even when raised.
+    if ground.key != "launchpad" {
+        let q = Quat::from_rotation_y(ship.yaw);
+        for side in [-1., 1.] {
+            for end in [-1.12, 1.06] {
+                let foot = next + (q * Vec3::new(1.11 * side, 0., end)).as_dvec3();
+                let (x, z) = (foot.x.floor() as i32, foot.z.floor() as i32);
+                let support = world.top_at(x, z);
+                let block = data::block_by_id(world.get(x, support, z));
+                if !(floor - 1..=floor).contains(&support)
+                    || !block.solid
+                    || block.liquid
+                    || data::is_tree(block.id)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    let y = plane + f64::from(SHIP_BOX[1]);
+    (parked_y_at(world, next.x, next.z) <= y).then_some(y)
+}
+
+fn settle(ship: &mut ShipState, game: &mut SpaceGame, mode: &mut FlightMode) {
+    ship.speed = 0.;
+    ship.pitch = 0.;
+    ship.roll = 0.;
+    ship.cam_roll = 0.;
+    ship.vis_bank = 0.;
+    ship.board_yaw = ship.yaw;
+    ship.seated_t = 0.;
+    game.ship_pos = ship.pos;
+    game.landed_planet = game.current_planet as i32;
+    *mode = FlightMode::Seated;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2288,7 +2459,9 @@ pub fn atmo_system(
     mut next_mode: ResMut<FlightMode>,
     mut ship: ResMut<ShipState>,
     mut input: ResMut<SpaceInput>,
-    game: Res<SpaceGame>,
+    mut game: ResMut<SpaceGame>,
+    mut ship_fx: crate::particles::ParticleSystem,
+    mut big_ev: MessageWriter<BigMessageEvent>,
     world: Option<Res<VoxelWorld>>,
     settings: Res<save::Settings>,
     mut player: Query<&mut Player>,
@@ -2343,7 +2516,9 @@ pub fn atmo_system(
     input.mouse_dy = 0.0;
     // 速度：油门→满速；刹车→0（可完全停下）；松键→缓速滑行至停止
     let max_s = crate::planet_scale::atmospheric_max_speed(ship.pos.y as f32, input.boost);
-    let (target, k) = if input.thrust {
+    let (target, k) = if !ship.engine_on {
+        (0., 4.)
+    } else if input.thrust {
         (max_s, 2.2)
     } else if input.brake {
         (0.0, 3.0)
@@ -2354,13 +2529,36 @@ pub fn atmo_system(
     if target == 0.0 && ship.speed.abs() < 0.06 {
         ship.speed = 0.0;
     }
-    // 位移：细分步进防高速穿墙（单步 ≤ 0.5 格）。船体 AABB 半宽 1.6/1.1/1.9，
+    // 位移：细分步进防高速穿墙（单步 ≤ 0.5 格）。
     // 高速（Boost 110 格/秒）单帧位移可达 1.8+ 格，终点碰撞检测会跳过 1 格厚的墙。
     let fwd = ship_forward(ship.yaw, ship.pitch);
-    let dist = ship.speed * dt;
-    let steps = (dist / 0.5).ceil().max(1.0) as u32;
+    let lift = if ship.engine_on && ship.deck.is_none() {
+        input.lift
+    } else {
+        0.
+    };
+    let vertical = if ship.gear_down { 3.0 } else { 8.0 };
+    let mut motion = (fwd * ship.speed + Vec3::Y * lift * vertical) * dt;
+    // Independent hover jets maintain altitude while the main engine coasts down.
+    if !ship.engine_on {
+        motion.y = 0.;
+    }
+    let dist = motion.length();
+    let mut landed = false;
+    let steps = (dist.abs() / 0.5).ceil().max(1.0) as u32;
     for _ in 0..steps {
-        ship.pos += fwd.as_dvec3() * (f64::from(dist) / f64::from(steps));
+        let next = ship.pos + motion.as_dvec3() / f64::from(steps);
+        if let Some(y) = touchdown_y(&ship, &world, next) {
+            ship.pos = next.with_y(y);
+            landed = true;
+            break;
+        }
+        if let Some(y) = floor_contact(ship.pos, next, &world) {
+            ship.pos.y = y;
+            ship.speed = 0.;
+            break;
+        }
+        ship.pos = next;
         if ship_voxel_collision(&mut ship, &world, dt) && ship.speed <= 0.0 {
             break;
         }
@@ -2368,6 +2566,21 @@ pub fn atmo_system(
     let turn = crate::cube::cross(&mut ship.pos);
     ship.yaw = crate::tween::wrap_angle(ship.yaw + crate::cube::yaw(turn));
     ship_voxel_collision(&mut ship, &world, dt);
+    if landed {
+        settle(&mut ship, &mut game, &mut next_mode);
+        if let Ok(mut p) = player.single_mut() {
+            p.pos = ship.pos;
+            p.vel = Vec3::ZERO;
+        }
+        crate::audio::play(&mut commands, sfx.jump.clone(), 0.6, None);
+        ship_fx.landing(ship.pos.as_vec3(), 0.85);
+        big_ev.write(BigMessageEvent {
+            title: "起落架已接地".into(),
+            sub: "G 主引擎开关 · E 离座 · 后舱开门下船".into(),
+            dur: 2.2,
+        });
+        return;
+    }
     // 相机：携带 A/D 滚转微调（模型与镜头整体横滚，缓慢自动回正——JS camQ * trim 同口径）
     let cam_q = ship_quat(ship.yaw, ship.pitch, 0.0) * Quat::from_rotation_z(ship.cam_roll);
     let (mut cam_pos, cam_rot) = ship_camera_pose(&cam, ship.pos.as_vec3(), cam_q);
@@ -2454,6 +2667,8 @@ pub struct SpaceSysParams<'w, 's> {
     pub warp_anim: ResMut<'w, WarpAnim>,
     pub station_defense: ResMut<'w, crate::station::StationDefense>,
     pub ship_cam: Res<'w, ShipCam>,
+    pub traffic: Query<'w, 's, (&'static Transform, &'static VisitorShip)>,
+    pub rocks: Query<'w, 's, &'static Transform, With<Asteroid>>,
 }
 
 pub fn space_system(mut p: SpaceSysParams) {
@@ -2509,7 +2724,9 @@ pub fn space_system(mut p: SpaceSysParams) {
         MAX_SPEED
     };
     // 油门→满速；刹车→0（可完全停下）；松键→缓速滑行至停止
-    let (mut target, k) = if p.input.thrust {
+    let (mut target, k) = if p.ship.deck.is_some() {
+        (p.ship.speed.clamp(0., MAX_SPEED), 3.2)
+    } else if p.input.thrust {
         (max_s, 2.5)
     } else if p.input.brake {
         (0.0, 3.2)
@@ -2584,6 +2801,28 @@ pub fn space_system(mut p: SpaceSysParams) {
             // shield boundary, otherwise high-speed flight visibly jitters.
             p.ship.speed = 0.0;
         }
+        let impact = p
+            .rocks
+            .iter()
+            .filter_map(|tf| hull::rock_hit(previous_pos, p.ship.pos, tf))
+            .chain(
+                p.traffic
+                    .iter()
+                    .filter(|(_, v)| v.phase == VisitorPhase::Cruise)
+                    .filter_map(|(tf, _)| {
+                        hull::traffic_hit(previous_pos, p.ship.pos, tf.translation.as_dvec3())
+                    }),
+            )
+            .min_by(|a, b| {
+                a.distance_squared(previous_pos)
+                    .total_cmp(&b.distance_squared(previous_pos))
+            });
+        if let Some(point) = impact {
+            p.ship.pos = point;
+            p.ship.speed = 0.;
+            p.ship.pulsing = false;
+            p.ship.pulse_charge = 0.;
+        }
         let sun_d = p.ship.pos.distance(SUN_POS.as_dvec3()) as f32;
         if sun_d < SUN_R + 40.0 {
             let mut v = p.ship.pos - SUN_POS.as_dvec3();
@@ -2640,6 +2879,7 @@ pub fn space_system(mut p: SpaceSysParams) {
             .min_by(|a, b| a.0.total_cmp(&b.0))
     });
     if let Some((_, pid, hit)) = entering {
+        deck::return_to_controls(&mut p.ship, &mut p.ui_state);
         p.ship.pos = hit;
         enter_planet(
             crate::daynight::body_from_orbit(p.clock.as_deref().map_or(0.5, |t| t.0)),
@@ -2684,6 +2924,7 @@ pub fn space_system(mut p: SpaceSysParams) {
             }
             return;
         }
+        deck::return_to_controls(&mut p.ship, &mut p.ui_state);
         let st = crate::station::begin_dock(
             &mut p.next_mode,
             &p.ship.pos.as_vec3(),
@@ -2695,6 +2936,9 @@ pub fn space_system(mut p: SpaceSysParams) {
         p.game.dock_cd = 8.0;
         p.commands.insert_resource(st);
         crate::audio::play(&mut p.commands, p.sfx.click.clone(), 0.6, None);
+        return;
+    }
+    if p.ship.deck.is_some() || p.ui_state.locked() {
         return;
     }
     // 星系地图
@@ -3113,6 +3357,9 @@ fn enter_planet(
     ship.presaved = false;
     ship.pulsing = false;
     ship.pulse_charge = 0.0;
+    ship.engine_on = true;
+    ship.gear_down = false;
+    ship.gear_extension = 0.;
     ship.reentry_t = 2.6;
     if was_new {
         flag_ev.write(FlagEvent {
@@ -3136,7 +3383,7 @@ fn enter_planet(
     let b = data::biome_by_key(pd.biome);
     big_ev.write(BigMessageEvent {
         title: pd.name.to_string(),
-        sub: format!("{} — E 就地降落", b.name),
+        sub: format!("{} — E 离座 · U 起落架 · Ctrl 下降 · G 主引擎", b.name),
         dur: 4.0,
     });
     crate::audio::play(commands, sfx.laser_hit.clone(), 0.5, None);
@@ -3153,78 +3400,6 @@ fn planet_switch_policy(current_planet: usize, landed_planet: i32, target: usize
     }
 }
 
-// ---------- 降落动画 ----------
-
-#[allow(clippy::too_many_arguments)]
-pub fn atmoland_system(
-    time: Res<Time>,
-    mut next_mode: ResMut<FlightMode>,
-    mut ship: ResMut<ShipState>,
-    mut land: ResMut<AtmoLand>,
-    mut game: ResMut<SpaceGame>,
-    mut flight_cam: ResMut<FlightCamera>,
-    mut big_ev: MessageWriter<BigMessageEvent>,
-    mut commands: Commands,
-    sfx: Res<crate::audio::Sfx>,
-    mut player: Query<&mut Player>,
-    mut ship_fx: crate::particles::ParticleSystem,
-) {
-    if *next_mode != FlightMode::AtmoLand {
-        return;
-    }
-    let dt = time.delta_secs();
-    land.t += dt / 1.6;
-    let t = land.t.min(1.0);
-    let ease = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
-    ship.pos = land.from.lerp(land.to, ease.into());
-    // Descent thruster plume follows the ship down.
-    let descent_dir = (land.to - land.from).normalize_or_zero();
-    if t < 0.95 {
-        ship_fx.emit(
-            crate::particles::ParticleStyle::Thruster,
-            (ship.pos + descent_dir * 1.6).as_vec3(),
-            crate::particles::EmitOptions::default()
-                .count(2)
-                .dir(-descent_dir.as_vec3())
-                .speed(4.0, 9.0)
-                .spread(0.4)
-                .size_scale(1.2),
-        );
-    }
-    // 让地面玩家实体与降落中的飞船保持同一坐标；否则流式中心和相机在
-    // AtmoLand → Seated 的交接帧仍使用登船前的旧位置。
-    if let Ok(mut p) = player.single_mut() {
-        p.pos = ship.pos;
-        p.vel = Vec3::ZERO;
-    }
-    ship.pitch = 0.0;
-    ship.roll = 0.0;
-    ship.cam_roll = 0.0;
-    // 环绕镜头
-    let cam_pos = Vec3::new(
-        ship.pos.as_vec3().x + ship.yaw.sin() * 8.0,
-        ship.pos.as_vec3().y + 4.0,
-        ship.pos.as_vec3().z + ship.yaw.cos() * 8.0,
-    );
-    let cam_q = Quat::from_rotation_arc(Vec3::NEG_Z, (ship.pos.as_vec3() - cam_pos).normalize());
-    *flight_cam = FlightCamera::set(cam_pos, cam_q, 75.0);
-    if t >= 1.0 {
-        game.ship_pos = land.to;
-        game.landed_planet = game.current_planet as i32;
-        // JS: atmoLandStart 提前 boardYaw = atmo.yaw（下船朝向与降落航向一致）
-        ship.board_yaw = ship.yaw;
-        ship.seated_t = 0.0;
-        *next_mode = FlightMode::Seated;
-        big_ev.write(BigMessageEvent {
-            title: "降落完成".into(),
-            sub: "E 下船 · W 再次起飞".into(),
-            dur: 2.2,
-        });
-        crate::audio::play(&mut commands, sfx.jump.clone(), 0.6, None);
-        ship_fx.landing(land.to.as_vec3(), 0.85);
-    }
-}
-
 /// Engine exhaust, reentry sparks and in-flight rumble. Runs in the space
 /// presentation set so it always sees the final ship pose for the frame.
 pub fn ship_fx_system(
@@ -3235,18 +3410,14 @@ pub fn ship_fx_system(
     mut feel: ResMut<crate::camera_fx::CameraFeel>,
     mut fx: crate::particles::ParticleSystem,
 ) {
-    if !matches!(
-        *mode,
-        FlightMode::Atmo | FlightMode::Space | FlightMode::AtmoLand
-    ) {
+    if !matches!(*mode, FlightMode::Atmo | FlightMode::Space) {
         return;
     }
     let q = ship_quat(ship.yaw, ship.pitch, ship.roll);
     let fwd = ship_forward(ship.yaw, ship.pitch);
     let speed_ratio = (ship.speed.abs() / 130.0).clamp(0.0, 1.8);
     let warm = ship.hp < ship.hp_max * 0.35;
-    if matches!(*mode, FlightMode::Atmo | FlightMode::Space) && (speed_ratio > 0.05 || ship.pulsing)
-    {
+    if (*mode == FlightMode::Space || ship.engine_on) && (speed_ratio > 0.05 || ship.pulsing) {
         let power = speed_ratio * 0.85 + if ship.pulsing { 0.7 } else { 0.0 };
         if let Some((nozzles, pose)) = ship_asset.entity.and_then(|e| procedural.get(e).ok()) {
             // Use the actual ship transform, including visual banking, not the unbanked aim.
@@ -3287,22 +3458,30 @@ pub fn ship_fx_system(
     }
 }
 
-/// 降落完成后保持 JS 版的座舱第三人称镜头，直到玩家按 E 下船。
-/// 不能让 Planet/Seated 的第一人称相机系统在交接期间抢写相机，否则会出现
-/// 一帧落地镜头、一帧玩家镜头来回切换的抖动。
 pub fn seated_camera_system(
-    time: Res<Time>,
-    mode: Res<FlightMode>,
-    mut ship: ResMut<ShipState>,
+    asset: Res<ShipAsset>,
+    ship: Res<ShipState>,
+    mut view: ResMut<ShipCam>,
     mut flight_cam: ResMut<FlightCamera>,
 ) {
-    if *mode != FlightMode::Seated {
-        return;
+    let q = Quat::from_rotation_y(ship.board_yaw);
+    if let Some(entry) = ship.boarding {
+        view.third = false;
+        view.free_yaw = 0.;
+        view.free_pitch = 0.;
+        *flight_cam = entry.camera(&ship, ship_mesh::Bay::new(&asset.data));
+    } else if let Some(w) = ship.deck {
+        view.third = false;
+        let (eye, rot) = w.pose();
+        *flight_cam = FlightCamera::set(
+            ship.pos.as_vec3() + q * ship_mesh::Bay::new(&asset.data).point(eye),
+            q * rot,
+            75.,
+        );
+    } else {
+        let (pos, rot) = ship_camera_pose(&view, ship.pos.as_vec3(), q);
+        *flight_cam = FlightCamera::set(pos, rot, 75.);
     }
-    ship.seated_t += time.delta_secs();
-    let cam_q = ship_quat(ship.board_yaw, -0.12, 0.0);
-    let cam_off = cam_q * Vec3::new(0.0, 2.9 + (ship.seated_t * 1.4).sin() * 0.05, 9.2);
-    *flight_cam = FlightCamera::set(ship.pos.as_vec3() + cam_off, cam_q, 75.0);
 }
 
 // ---------- 相机驱动 ----------
@@ -3312,6 +3491,7 @@ pub fn seated_camera_system(
 /// teleporting. Snaps on mode changes to avoid cross-scene swoops.
 #[derive(Resource)]
 pub struct FlightCameraFeel {
+    was_rigid: bool,
     pos: crate::tween::SpringVec3,
     anchor: DVec3,
     rot: Quat,
@@ -3323,6 +3503,7 @@ pub struct FlightCameraFeel {
 impl Default for FlightCameraFeel {
     fn default() -> Self {
         Self {
+            was_rigid: false,
             anchor: DVec3::ZERO,
             pos: crate::tween::SpringVec3::new(Vec3::ZERO, 90.0, 0.95),
             rot: Quat::IDENTITY,
@@ -3334,6 +3515,8 @@ impl Default for FlightCameraFeel {
 }
 
 pub fn flight_camera_system(
+    asset: Res<ShipAsset>,
+    view: Res<ShipCam>,
     clock: Option<Res<crate::daynight::DayTime>>,
     ship: Res<ShipState>,
     game: Res<SpaceGame>,
@@ -3383,6 +3566,31 @@ pub fn flight_camera_system(
             feel.last_mode = *mode;
         }
     }
+    // Never let the trailing spring fly through the canopy on F or lag
+    // behind the pilot during boost. Docking uses its own station camera.
+    let rigid = cabin::inside(*mode, &view) || ship.boarding.is_some();
+    let target = if mode.flight_input()
+        && let Some(w) = ship.deck
+    {
+        let (eye, rot) = w.pose();
+        let q = cabin::attitude(*mode, &ship);
+        FlightCamera::set(
+            ship.pos.as_vec3() + q * ship_mesh::Bay::new(&asset.data).point(eye),
+            q * rot,
+            75.,
+        )
+    } else if rigid && ship.boarding.is_none() && ship.deck.is_none() {
+        let q = cabin::attitude(*mode, &ship);
+        let (pos, rot) = ship_camera_pose(&view, ship.pos.as_vec3(), q);
+        FlightCamera::set(pos, rot, 75.)
+    } else {
+        FlightCamera::set(flight_cam.pos, flight_cam.rot, flight_cam.fov)
+    };
+    let flight_cam = &target;
+    if rigid || feel.was_rigid != rigid {
+        feel.initialized = false;
+    }
+    feel.was_rigid = rigid;
     if !feel.initialized || feel.last_mode != *mode {
         feel.pos.jump(flight_cam.pos);
         feel.rot = flight_cam.rot;
@@ -3399,6 +3607,7 @@ pub fn flight_camera_system(
         tf.rotation = feel.rot;
         *proj = Projection::Perspective(PerspectiveProjection {
             fov: feel.fov.to_radians(),
+            near: if rigid { 0.035 } else { 0.1 },
             far: CAM_FAR,
             ..default()
         });
@@ -3487,20 +3696,7 @@ pub fn ship_sync_system(
     // 太空：真实滚转 + 转向银行 + 换系滚转微调。
     // 注：JS 原版 atmo 模型对 roll 取反（Euler z = -atmo.roll），导致大气层内转向时
     // 机身朝转弯反方向侧倾（太空模式却不取反，朝转弯方向侧倾）——移植版修正为与太空一致。
-    tf.rotation = match *mode {
-        FlightMode::Atmo | FlightMode::AtmoLand => {
-            ship_quat(ship.yaw, ship.pitch, ship.roll) * Quat::from_rotation_z(ship.cam_roll)
-        }
-        FlightMode::Space | FlightMode::Warping => {
-            ship_quat(ship.yaw, ship.pitch, ship.roll)
-                * Quat::from_rotation_z(ship.cam_roll + ship.vis_bank)
-        }
-        FlightMode::Seated => {
-            let base = ship_quat(ship.board_yaw, -0.12, 0.0);
-            base * Quat::from_rotation_z((ship.seated_t * 2.2).sin() * 0.006)
-        }
-        _ => ship_quat(ship.yaw, ship.pitch, ship.roll),
-    };
+    tf.rotation = cabin::attitude(*mode, &ship);
     if *mode == FlightMode::Planet
         && let Ok(p) = player.single()
     {
@@ -3601,10 +3797,8 @@ pub fn engine_loop_system(
     mut commands: Commands,
     sfx: Res<crate::audio::Sfx>,
 ) {
-    let flying = matches!(
-        *mode,
-        FlightMode::Atmo | FlightMode::AtmoLand | FlightMode::Space | FlightMode::Warping
-    );
+    let flying = matches!(*mode, FlightMode::Space | FlightMode::Warping)
+        || (matches!(*mode, FlightMode::Atmo | FlightMode::Seated) && ship.engine_on);
     if flying && ship.engine_snd.is_none() {
         // This is the player's own engine, so keep it centered and reliable
         // instead of attenuating it as a distant world emitter.
@@ -3625,6 +3819,9 @@ pub fn serialize_ship_state(ship: &ShipState) -> save::ShipStateSave {
         roll: ship.roll,
         speed: ship.speed,
         hp: Some(ship.hp),
+        engine_on: Some(ship.engine_on),
+        gear_down: ship.gear_down,
+        gear_extension: ship.gear_extension,
     }
 }
 
@@ -3661,12 +3858,15 @@ impl Plugin for SpacePlugin {
             .add_systems(
                 Update,
                 (
+                    deck::interact,
+                    deck::grow,
                     space_input_system,
                     ship_cam_input_system,
                     ship_interact_system,
                     ship_recall_system,
+                    deck::walk,
                     seated_system.run_if(|m: Res<FlightMode>| matches!(*m, FlightMode::Seated)),
-                    atmo_land_trigger_system,
+                    atmo_controls,
                 )
                     .chain()
                     .in_set(crate::schedule::GameSet::LateSpaceInput)
@@ -3679,7 +3879,6 @@ impl Plugin for SpacePlugin {
                     // A single condition on the chain would miss transitions.
                     flight_respawn_system,
                     atmo_system.run_if(|m: Res<FlightMode>| matches!(*m, FlightMode::Atmo)),
-                    atmoland_system.run_if(|m: Res<FlightMode>| matches!(*m, FlightMode::AtmoLand)),
                     seated_camera_system
                         .run_if(|m: Res<FlightMode>| matches!(*m, FlightMode::Seated)),
                     space_system.run_if(|m: Res<FlightMode>| matches!(*m, FlightMode::Space)),
@@ -3722,6 +3921,7 @@ impl Plugin for SpacePlugin {
                     ship_mesh::undercarriage,
                     ship_fx_system,
                     flight_camera_system,
+                    cabin::present,
                     starfield::upper_sky,
                     space_stars_follow_system,
                 )
@@ -3735,6 +3935,185 @@ impl Plugin for SpacePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn airborne_switches_require_the_pilot_and_do_not_land() {
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        let mut world = VoxelWorld::new(11, "lush", 3);
+        world.set(96, 180, 96, data::ids::STONE);
+        let pos = DVec3::new(96.5, 195., 96.5);
+        app.insert_resource(time)
+            .insert_resource(world)
+            .insert_resource(ShipState {
+                speed: 32.,
+                pos,
+                ..default()
+            })
+            .insert_resource(FlightMode::Atmo)
+            .insert_resource(crate::audio::Sfx::build(&mut Assets::default(), 1.))
+            .init_resource::<ShipCam>()
+            .init_resource::<UiState>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .add_message::<BigMessageEvent>()
+            .add_systems(Update, (deck::interact, deck::walk, atmo_controls).chain());
+        app.world_mut().spawn(Player::new(data::Difficulty::Normal));
+        let tick = |app: &mut App, key: KeyCode| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(key);
+            app.update();
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .reset_all();
+            for _ in 0..9 {
+                app.update();
+            }
+        };
+        tick(&mut app, KeyCode::KeyE);
+        assert_eq!(*app.world().resource::<FlightMode>(), FlightMode::Atmo);
+        let ship = app.world().resource::<ShipState>();
+        assert_eq!(ship.speed, 0.);
+        assert!(ship.deck.unwrap().near_chair());
+        tick(&mut app, KeyCode::KeyG);
+        assert_eq!(*app.world().resource::<FlightMode>(), FlightMode::Atmo);
+        tick(&mut app, KeyCode::KeyE);
+        assert!(app.world().resource::<ShipState>().deck.is_none());
+        assert_eq!(*app.world().resource::<FlightMode>(), FlightMode::Atmo);
+        tick(&mut app, KeyCode::KeyG);
+        assert!(app.world().resource::<ShipState>().engine_on);
+        tick(&mut app, KeyCode::KeyU);
+        let ship = app.world().resource::<ShipState>();
+        assert!(!ship.gear_down);
+        assert_eq!(ship.gear_extension, 0.);
+        assert_eq!(ship.pos, pos);
+        assert_eq!(*app.world().resource::<FlightMode>(), FlightMode::Atmo);
+    }
+
+    #[test]
+    fn manual_descent_stops_on_release_and_touchdown_preserves_the_pilot() {
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        let mut world = VoxelWorld::new(11, "lush", 3);
+        for x in 90..103 {
+            for z in 90..103 {
+                world.set(x, 180, z, data::ids::STONE);
+            }
+        }
+        let pos = DVec3::new(96.5, 186., 96.5);
+        app.insert_resource(time)
+            .insert_resource(world)
+            .insert_resource(ShipState {
+                pos,
+                engine_on: true,
+                gear_down: false,
+                gear_extension: 0.,
+                yaw: 0.7,
+                ..default()
+            })
+            .insert_resource(FlightMode::Atmo)
+            .insert_resource(SpaceGame::new(data::home_galaxy()))
+            .insert_resource(crate::audio::Sfx::build(&mut Assets::default(), 1.))
+            .init_resource::<ShipCam>()
+            .init_resource::<FlightCamera>()
+            .init_resource::<save::Settings>()
+            .init_resource::<UiState>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<SpaceInput>()
+            .add_message::<BigMessageEvent>()
+            .add_message::<FlagEvent>()
+            .add_systems(
+                Update,
+                (
+                    space_input_system,
+                    seated_system,
+                    atmo_controls,
+                    atmo_system.run_if(|m: Res<FlightMode>| *m == FlightMode::Atmo),
+                )
+                    .chain(),
+            );
+        let pilot = app
+            .world_mut()
+            .spawn(Player::new(data::Difficulty::Normal))
+            .id();
+        let hold = |app: &mut App, key: Option<KeyCode>, n: usize| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            if let Some(k) = key {
+                keys.press(k);
+            }
+            for _ in 0..n {
+                app.update();
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .clear();
+            }
+        };
+        hold(&mut app, Some(KeyCode::KeyG), 1);
+        hold(&mut app, Some(KeyCode::ControlLeft), 10);
+        assert_eq!(app.world().resource::<ShipState>().pos, pos);
+        hold(&mut app, Some(KeyCode::KeyG), 1);
+        hold(&mut app, Some(KeyCode::ControlLeft), 10);
+        assert_eq!(*app.world().resource::<FlightMode>(), FlightMode::Atmo);
+        assert_eq!(app.world().resource::<ShipState>().pos, pos.with_y(182.25));
+        hold(&mut app, Some(KeyCode::Space), 5);
+        hold(&mut app, Some(KeyCode::KeyU), 8);
+        let altitude = app.world().resource::<ShipState>().pos.y;
+        assert!(altitude > 185.);
+        hold(&mut app, Some(KeyCode::ControlLeft), 4);
+        let mid = app.world().resource::<ShipState>().pos.y;
+        assert!(mid < altitude && mid > 183.);
+        hold(&mut app, None, 12);
+        assert_eq!(app.world().resource::<ShipState>().pos.y, mid);
+        hold(&mut app, Some(KeyCode::ControlLeft), 15);
+        assert_eq!(*app.world().resource::<FlightMode>(), FlightMode::Seated);
+        let ship = app.world().resource::<ShipState>();
+        assert!(ship.deck.is_none() && ship.boarding.is_none() && ship.engine_on);
+        assert_eq!(ship.pos, pos.with_y(182.25));
+        assert_eq!(ship.board_yaw, ship.yaw);
+        assert_eq!(ship.pos, app.world().resource::<SpaceGame>().ship_pos);
+        assert_eq!(ship.pos, app.world().get::<Player>(pilot).unwrap().pos);
+        app.world_mut().resource_mut::<SpaceGame>().fuel_loaded = 1;
+        hold(&mut app, Some(KeyCode::KeyG), 1);
+        hold(&mut app, Some(KeyCode::KeyW), 1);
+        assert_eq!(*app.world().resource::<FlightMode>(), FlightMode::Seated);
+        assert_eq!(app.world().resource::<SpaceGame>().fuel_loaded, 1);
+        hold(&mut app, Some(KeyCode::KeyE), 1);
+        assert!(app.world().resource::<ShipState>().deck.is_some());
+    }
+
+    #[test]
+    fn touchdown_rejects_unsafe_approaches() {
+        let mut world = VoxelWorld::new(11, "lush", 3);
+        for x in 94..99 {
+            for z in 94..99 {
+                world.set(x, 180, z, data::ids::STONE);
+            }
+        }
+        let mut ship = ShipState {
+            pos: DVec3::new(96.5, 182.35, 96.5),
+            engine_on: true,
+            ..default()
+        };
+        let next = ship.pos - DVec3::Y * 0.2;
+        assert_eq!(touchdown_y(&ship, &world, next), Some(182.25));
+        ship.gear_extension = 0.99;
+        assert!(touchdown_y(&ship, &world, next).is_none());
+        ship.gear_extension = 1.;
+        ship.speed = 5.;
+        assert!(touchdown_y(&ship, &world, next).is_none());
+        ship.speed = 0.;
+        ship.pitch = -0.6;
+        assert!(touchdown_y(&ship, &world, next).is_none());
+        ship.pitch = 0.;
+        world.set(96, 180, 96, data::ids::WATER);
+        assert!(touchdown_y(&ship, &world, next).is_none());
+    }
 
     // Exercise the actual teardown, refill and camera systems without loading
     // production assets, generating planet textures or starting a renderer.
@@ -3866,35 +4245,42 @@ mod tests {
                 let sfx = crate::audio::Sfx::build(&mut audio_assets, 1.0);
                 let mut game = SpaceGame::new(data::home_galaxy());
                 game.ship_pos = DVec3::new(96.0, 40.0, 96.0);
+                game.fuel_loaded = 1;
                 let mut player = Player::new(difficulty);
-                player.pos = game.ship_pos;
+                player.pos = game.ship_pos + DVec3::new(0., -1.25, 3.75);
                 let mut quests = crate::quests::Quests::default();
                 quests.flags.insert("shipRepaired".into(), true);
                 let mut keys = ButtonInput::<KeyCode>::default();
                 if jetting {
                     keys.press(KeyCode::Space);
                 }
-                app.insert_resource(time)
-                    .insert_resource(sfx)
-                    .insert_resource(game)
-                    .insert_resource(quests)
-                    .insert_resource(keys)
-                    .insert_resource(UiState::default())
-                    .insert_resource(VoxelWorld::new(42, "lush", 3))
-                    .insert_resource(FlightMode::Planet)
-                    .insert_resource(ShipState::default())
-                    .init_resource::<crate::achievements::PlayerStats>()
-                    .add_message::<FlagEvent>()
-                    .add_message::<BigMessageEvent>()
-                    .add_systems(
-                        Update,
-                        (
-                            crate::player::movement_system.run_if(crate::schedule::ground_mode),
-                            ship_interact_system,
-                            seated_system,
-                        )
-                            .chain(),
-                    );
+                app.insert_resource(ShipAsset {
+                    entity: None,
+                    data: default(),
+                })
+                .init_resource::<AccumulatedMouseMotion>()
+                .insert_resource(time)
+                .insert_resource(sfx)
+                .insert_resource(game)
+                .insert_resource(quests)
+                .insert_resource(keys)
+                .insert_resource(UiState::default())
+                .insert_resource(VoxelWorld::new(42, "lush", 3))
+                .insert_resource(FlightMode::Planet)
+                .insert_resource(ShipState::default())
+                .init_resource::<crate::achievements::PlayerStats>()
+                .add_message::<FlagEvent>()
+                .add_message::<BigMessageEvent>()
+                .add_systems(
+                    Update,
+                    (
+                        crate::player::movement_system.run_if(crate::schedule::ground_mode),
+                        ship_interact_system,
+                        deck::walk,
+                        seated_system,
+                    )
+                        .chain(),
+                );
                 let entity = app.world_mut().spawn(player).id();
                 app.update();
                 let jet = app.world().get::<Player>(entity).unwrap().jet_entity;
@@ -3921,9 +4307,27 @@ mod tests {
                         .jet_entity
                         .is_none()
                 );
+                let outside = app.world().get::<Player>(entity).unwrap().pos;
+                for _ in 0..120 {
+                    app.update();
+                }
+                assert_eq!(app.world().get::<Player>(entity).unwrap().pos, outside);
+                assert_eq!(app.world().resource::<ShipState>().seated_t, cabin::OPEN);
+                assert!(app.world().resource::<ShipState>().boarding.is_some());
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .press(KeyCode::KeyW);
+                for _ in 0..160 {
+                    app.update();
+                }
+                let ship = app.world().resource::<ShipState>();
+                assert!(ship.boarding.is_none());
+                assert!(ship.deck.is_some());
                 // Ground movement no longer runs in the cockpit, so boarding
                 // must finish cleanup without waiting for another ground frame.
                 app.update();
+                assert_eq!(*app.world().resource::<FlightMode>(), FlightMode::Seated);
+                assert_eq!(app.world().resource::<SpaceGame>().fuel_loaded, 1);
                 assert!(
                     app.world()
                         .get::<Player>(entity)

@@ -33,6 +33,16 @@ const MATERIALS: [Contact; 8] = [
     Contact::Water,
 ];
 
+#[derive(Clone, Copy, PartialEq)]
+enum Gesture {
+    Boot,
+    Tool,
+    Fracture,
+}
+
+const GESTURES: [Gesture; 3] = [Gesture::Boot, Gesture::Tool, Gesture::Fracture];
+const TAKES: usize = 4;
+
 impl Contact {
     fn from_surface(surface: FootSurface) -> Self {
         match surface {
@@ -89,8 +99,8 @@ impl Contact {
 
     /// A filtered scrape plus two inharmonic resonances. The quieter second
     /// burst is the sole releasing, or a few grains falling after impact.
-    fn render(self, alternate: bool) -> SamplesBuffer {
-        const RATE: u32 = 22_050;
+    fn render(self, gesture: Gesture, take: usize) -> SamplesBuffer {
+        const RATE: u32 = 32_000;
         let (tone, ring, grit, decay) = match self {
             Self::Rock => (360.0, 0.40, 1_650.0, 0.022),
             Self::Metal => (730.0, 0.72, 3_100.0, 0.050),
@@ -101,11 +111,21 @@ impl Contact {
             Self::Leaf => (280.0, 0.09, 4_100.0, 0.034),
             Self::Water => (440.0, 0.25, 1_150.0, 0.055),
         };
-        let seed = if alternate { 0x9A7B_5374 } else { 0x539D_31CE };
-        let mut rng = NoiseRng::new(seed ^ self as u32);
-        let release_time = 0.052 + 0.011 * rng.next_bipolar();
-        let mut filter = Biquad::band_pass(RATE as f32, grit, 0.75);
-        let frames = RATE as usize / 6;
+        // One seed per material, gesture and take. Render off the playback
+        // path so overlapping contacts only need a shared buffer handle.
+        let seed = ((self as u32 * 3 + gesture as u32) * TAKES as u32 + take as u32 + 1)
+            .wrapping_mul(0x9E37_79B9);
+        let mut rng = NoiseRng::new(seed);
+        let (length, pitch, sustain, release_time, scatter) = match gesture {
+            Gesture::Boot => (0.19, 0.83, 0.78, 0.075, 0.105),
+            Gesture::Tool => (0.21, 1.26, 1.04, 0.029, 0.075),
+            Gesture::Fracture => (0.39, 0.95, 1.48, 0.048, 0.29),
+        };
+        let release_time = release_time + 0.011 * rng.next_bipolar();
+        let tone = tone * pitch * (1.0 + 0.055 * rng.next_bipolar());
+        let decay = decay * sustain;
+        let mut filter = Biquad::band_pass(RATE as f32, grit * pitch, 0.75);
+        let frames = (RATE as f32 * length) as usize;
         let mut samples: Vec<f32> = (0..frames)
             .map(|i| {
                 let t = i as f32 / RATE as f32;
@@ -113,9 +133,17 @@ impl Contact {
                 let env = (-t / decay).exp();
                 let scuff = (-(t - release_time).abs() * 75.0).exp();
                 let phase = std::f32::consts::TAU * t * tone;
-                let resonance = phase.sin() * 0.66 + (phase * 2.71).sin() * 0.34;
+                let resonance =
+                    phase.sin() * 0.58 + (phase * 2.71).sin() * 0.27 + (phase * 1.49).sin() * 0.15;
+                let release = match gesture {
+                    Gesture::Boot => 0.6 * scuff,
+                    Gesture::Tool => 0.33 * scuff * (phase * 1.73).sin(),
+                    Gesture::Fracture => 0.48 * scuff + 0.28 * (-(t - 0.096).abs() * 62.0).exp(),
+                };
                 let noise = filter.process(rng.next_bipolar());
-                let value = resonance * ring * env + noise * (1.0 - ring) * (env + scuff * 0.46);
+                let value = resonance * ring * env
+                    + noise * (1.0 - ring) * (env + release)
+                    + resonance * ring * release;
                 value * attack
             })
             .collect();
@@ -131,12 +159,17 @@ impl Contact {
             Self::Leaf => (19, 3_100.0, -0.14, 0.008, 0.11),
             Self::Water => (11, 760.0, 0.78, 0.028, 0.14),
         };
+        let count = if gesture == Gesture::Fracture {
+            count * 3
+        } else {
+            count
+        };
         for _ in 0..count {
-            let offset = 0.006 + rng.next01() * 0.094;
+            let offset = 0.006 + rng.next01().powi(2) * scatter;
             let start = (offset * RATE as f32) as usize;
             let len = (duration * RATE as f32) as usize;
             let cycles = hz * duration * (1.0 + 0.41 * rng.next_bipolar());
-            let level = gain * (1.0 - 4.0 * offset);
+            let level = gain * (1.0 - 0.8 * offset / scatter);
             for (i, sample) in samples[start..start + len].iter_mut().enumerate() {
                 let u = i as f32 / len as f32;
                 let phase = std::f32::consts::TAU * cycles * u * (1.0 + 0.5 * bend * u);
@@ -168,7 +201,7 @@ impl Decodable for ContactSound {
 }
 
 #[derive(Resource)]
-pub struct Contacts([[Handle<ContactSound>; 2]; MATERIALS.len()]);
+pub struct Contacts([[[Handle<ContactSound>; TAKES]; GESTURES.len()]; MATERIALS.len()]);
 
 pub(super) fn build_contacts(mut commands: Commands, mut assets: ResMut<Assets<ContactSound>>) {
     commands.insert_resource(Contacts::build(&mut assets));
@@ -203,7 +236,11 @@ pub(super) struct Accent {
 
 impl Contacts {
     fn build(assets: &mut Assets<ContactSound>) -> Self {
-        Self(MATERIALS.map(|m| [false, true].map(|alt| assets.add(ContactSound(m.render(alt))))))
+        Self(MATERIALS.map(|m| {
+            GESTURES.map(|gesture| {
+                std::array::from_fn(|take| assets.add(ContactSound(m.render(gesture, take))))
+            })
+        }))
     }
 
     pub(super) fn accent(
@@ -246,8 +283,16 @@ impl Contacts {
         } else {
             return None;
         };
+        let gesture = if clip == &sfx.break_block {
+            Gesture::Fracture
+        } else if clip == &sfx.dig || clip == &sfx.place {
+            Gesture::Tool
+        } else {
+            Gesture::Boot
+        };
+        let take = usize::from(variation < 0.0) + 2 * usize::from(variation.abs() > 0.65);
         Some(Accent {
-            clip: self.0[material as usize][usize::from(variation < 0.0)].clone(),
+            clip: self.0[material as usize][gesture as usize][take].clone(),
             speed: speed * (1.0 + variation * 0.064),
             level,
             base_pitch: pitch * (1.0 + variation * 0.026),
@@ -281,7 +326,10 @@ mod tests {
         let hit = contacts
             .accent(&sfx, &sfx.dig, &player, None, &broken, None, 0.0)
             .unwrap();
-        assert_eq!(hit.clip, contacts.0[Contact::Glass as usize][0]);
+        assert_eq!(
+            hit.clip,
+            contacts.0[Contact::Glass as usize][Gesture::Tool as usize][0]
+        );
         assert!(hit.base_pitch > Contact::Glass.tool_pitch());
         let placed = contacts
             .accent(
@@ -294,7 +342,10 @@ mod tests {
                 0.0,
             )
             .unwrap();
-        assert_eq!(placed.clip, contacts.0[Contact::Metal as usize][0]);
+        assert_eq!(
+            placed.clip,
+            contacts.0[Contact::Metal as usize][Gesture::Tool as usize][0]
+        );
         assert!(
             contacts
                 .accent(&sfx, &sfx.click, &player, None, &broken, None, 0.0)
@@ -306,15 +357,18 @@ mod tests {
     fn contact_buffers_are_bounded_deterministic_and_fade_out() {
         for (index, material) in MATERIALS.into_iter().enumerate() {
             assert_eq!(material as usize, index);
-            let pair =
-                [false, true].map(|alternate| material.render(alternate).collect::<Vec<_>>());
-            assert_ne!(pair[0], pair[1]);
-            for (alternate, samples) in [false, true].into_iter().zip(pair) {
-                assert_eq!(samples, material.render(alternate).collect::<Vec<_>>());
-                assert_eq!(samples[0], 0.0);
-                assert_eq!(*samples.last().unwrap(), 0.0);
-                assert!(samples.iter().all(|x| x.is_finite() && x.abs() <= 0.94));
-                assert!(samples.iter().any(|x| x.abs() > 0.05));
+            let mut previous = Vec::new();
+            for gesture in GESTURES {
+                for take in 0..TAKES {
+                    let samples = material.render(gesture, take).collect::<Vec<_>>();
+                    assert_ne!(samples, previous);
+                    assert_eq!(samples, material.render(gesture, take).collect::<Vec<_>>());
+                    assert_eq!(samples[0], 0.0);
+                    assert_eq!(*samples.last().unwrap(), 0.0);
+                    assert!(samples.iter().all(|x| x.is_finite() && x.abs() <= 0.94));
+                    assert!(samples.iter().any(|x| x.abs() > 0.05));
+                    previous = samples;
+                }
             }
         }
     }

@@ -44,6 +44,7 @@ fn sync_detail(
     tuning: Res<LightingTuning>,
     probe: Res<ProbeRequest>,
     pixel: Option<Res<PixelTarget>>,
+    state: Option<Res<State<crate::GameState>>>,
     cameras: Query<
         (
             Entity,
@@ -55,7 +56,8 @@ fn sync_detail(
     >,
 ) {
     // Leave pixel art and diagnostic luminance readings unmodified.
-    let enabled = pixel.is_none() && !probe.is_active();
+    let voyage = state.is_some_and(|s| *s.get() == crate::GameState::Voyage);
+    let enabled = (pixel.is_none() || voyage) && !probe.is_active();
     for (entity, hdr, local, cas) in &cameras {
         let strength = tuning.local_exposure;
         if enabled && hdr && strength > 0.0 {

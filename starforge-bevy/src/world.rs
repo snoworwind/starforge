@@ -1,13 +1,16 @@
 //! Voxel world: chunk storage, deterministic terrain generation, meshing, raycasting.
+mod caverns;
 pub(crate) mod ecology;
 mod foliage;
 mod geology;
+mod landforms;
 pub(crate) mod lod_cache;
+mod minerals;
 mod settlement;
 
 use crate::art::catalog::{self, SurfaceMaterialId};
 use crate::data::{self, Biome, CHUNK, SEA, WORLD_H, ids};
-use crate::rng::{Noise2, Rng, hash2, vnoise3};
+use crate::rng::{Noise2, Rng, hash2};
 use crate::schedule::{GameSet, GameState, ground_scene_mode};
 use crate::space::FlightMode;
 use crate::structures::{
@@ -156,286 +159,6 @@ impl WorldGen {
         )
     }
 
-    fn crater_field(
-        &self,
-        wx: f32,
-        wz: f32,
-        cell: i32,
-        chance: f32,
-        r0: f32,
-        r1: f32,
-        rim: f32,
-        floor: f32,
-    ) -> f32 {
-        let cx = (wx / cell as f32).floor();
-        let cz = (wz / cell as f32).floor();
-        let mut rnd = hash2(cx as i32, cz as i32, 0xCEA7, self.seed);
-        if rnd.next() > chance {
-            return 0.0;
-        }
-        let dx = (wx - (cx + 0.15 + rnd.next() * 0.7) * cell as f32) / cell as f32;
-        let dz = (wz - (cz + 0.15 + rnd.next() * 0.7) * cell as f32) / cell as f32;
-        let r0 = r0 * (0.6 + rnd.next() * 0.8);
-        let r1 = r1 * (0.6 + rnd.next() * 0.8);
-        let d = (dx * dx + dz * dz).sqrt();
-        if d > r1 {
-            return 0.0;
-        }
-        if d < r0 {
-            return -floor * (1.0 - (d / r0) * 0.25);
-        }
-        let t = (d - r0) / (r1 - r0).max(1e-4);
-        rim * (t * std::f32::consts::PI).sin()
-    }
-
-    fn spire_field(&self, wx: f32, wz: f32, freq: f32, th: f32, gain: f32, cap: f32) -> f32 {
-        let b = self.noise.fbm2(wx * freq, wz * freq, 4, 2.0, 0.5);
-        let m = (b - th).max(0.0);
-        (m * m * gain).min(cap)
-    }
-
-    fn hex_dome(&self, wx: f32, wz: f32, cell: f32) -> f32 {
-        let q = (0.577_350_26 * wx - wz / 3.0) / cell;
-        let r = (0.666_666_7 * wz) / cell;
-        let hq = q.round();
-        let hr = r.round();
-        let d = (q - hq)
-            .abs()
-            .max((r - hr).abs())
-            .max(((q - hq) + (r - hr)).abs());
-        let b = (1.0 - d * 1.35).max(0.0);
-        b * b * 18.0
-    }
-
-    pub(crate) fn float_island_at(&self, wx: f32, wz: f32) -> Option<(i32, i32)> {
-        let (wx, wz) = crate::cube::sample(wx, wz);
-        let n = &self.noise;
-        let mask = n.fbm2(wx * 0.0045, wz * 0.0045, 4, 2.0, 0.5) * 0.5 + 0.5;
-        if !(0.62..=0.78).contains(&mask) {
-            return None;
-        }
-        let body = n.fbm2(wx * 0.011 + 31.0, wz * 0.011 - 17.0, 4, 2.0, 0.5) * 0.5 + 0.5;
-        let thick = ((body - 0.35).max(0.0) * 14.0 + 3.0) as i32;
-        Some(((54.0 + mask * 20.0) as i32, thick))
-    }
-
-    /// Terrain height (blocks) at (wx, wz), with headroom for trees.
-    pub fn height_at(&self, wx: f32, wz: f32) -> i32 {
-        let (wx, wz) = crate::cube::sample(wx, wz);
-        if self.biome.key == "lush" {
-            return self.origin(wx, wz).0;
-        }
-        let ch = self.axes;
-        let rugged = ch.rugged;
-        let t = self.biome.terrain;
-        let n = &self.noise;
-        let h = match t {
-            "dunes" => {
-                let (q0, q1) = self.warp_xz(wx, wz, 210.0);
-                let base = n.fbm2(q0 * 0.0052, q1 * 0.0052, 5, 2.0, 0.5) * 0.5 + 0.5;
-                let ripple = (wx * 0.016 + n.fbm2(wx * 0.004, wz * 0.004, 3, 2.0, 0.5) * 2.6).sin();
-                SEA as f32 - 2.0
-                    + base * 24.0 * rugged
-                    + ripple * ripple * 7.0 * rugged
-                    + self.crater_field(wx, wz, 90, 0.12, 0.16, 0.38, 10.0, 10.0)
-            }
-            "mesa" => {
-                let (q0, q1) = self.warp_xz(wx, wz, 150.0);
-                let steps = 3.0 + (ch.temp * 2.0).floor();
-                let mut v = n.fbm2(q0 * 0.0042, q1 * 0.0042, 5, 2.0, 0.5) * 0.5 + 0.5;
-                v = (v * steps).round() / steps;
-                SEA as f32 - 8.0
-                    + v * 44.0 * rugged
-                    + n.fbm2(wx * 0.05, wz * 0.05, 3, 2.0, 0.5) * 2.0
-            }
-            "volcanic" => {
-                let (q0, q1) = self.warp_xz(wx, wz, 130.0);
-                let b = n.fbm2(q0 * 0.0065, q1 * 0.0065, 5, 2.0, 0.5);
-                let ridge =
-                    (1.0 - n.fbm2(q0 * 0.0105 + 40.0, q1 * 0.0105, 4, 2.0, 0.5).abs() * 1.7 - 0.18)
-                        .max(0.0);
-                let basin = n.fbm2(wx * 0.006 + 55.0, wz * 0.006 - 21.0, 2, 2.0, 0.5) * 0.5 + 0.5;
-                SEA as f32 - 10.0
-                    + ridge * 26.0 * rugged
-                    + b * 10.0
-                    + (basin - 0.5) * 20.0
-                    + self.spire_field(wx, wz, 0.008, 0.58, 37.0, 24.0) * rugged
-                    + self.crater_field(wx, wz, 110, 0.3, 0.14, 0.34, 13.0, 16.0)
-            }
-            "archipelago" => {
-                // Signed shelf height. Keep the shoreline slope continuous and
-                // reserve the steeper relief for the interior of large islands.
-                let (qx, qz) = self.warp_xz(wx, wz, 48.0);
-                let shelf = n.fbm2(qx * 0.0038, qz * 0.0038, 4, 2.0, 0.46);
-                let coast = n.fbm2(wx * 0.014, wz * 0.014, 3, 2.0, 0.48);
-                let d = shelf - 0.155;
-                let inland = d.max(0.0);
-                let terrain = d * 33.0 + inland * inland * 28.0 * rugged + coast * 4.0;
-                // Ensure the landing search around (96,96) has dry ground.
-                // Blend the headland into the noise field below the shoreline.
-                let r2 = ((wx - 96.0) / 56.0).powi(2) + ((wz - 96.0) / 44.0).powi(2);
-                let headland = 8.0 - 12.0 * r2 + coast * 6.0;
-                self.sea() as f32 + terrain.max(headland)
-            }
-            "glacial" => {
-                let b = n.fbm2(wx * 0.0042, wz * 0.0042, 4, 2.0, 0.5) * 0.5 + 0.5;
-                let ridge = 1.0 - n.fbm2(wx * 0.008 + 9.0, wz * 0.008, 4, 2.0, 0.5).abs();
-                SEA as f32 - 2.0 + b * 14.0 * rugged + ridge.powf(3.0) * 26.0 * rugged
-            }
-            "flats" => {
-                let b = n.fbm2(wx * 0.004, wz * 0.004, 4, 2.0, 0.5) * 0.5 + 0.5;
-                SEA as f32 - 1.0
-                    + (b - 0.5) * 10.0 * rugged
-                    + self.crater_field(wx, wz, 120, 0.22, 0.12, 0.3, 7.0, 9.0)
-            }
-            "swamp" => {
-                let (q0, q1) = self.warp_xz(wx, wz, 180.0);
-                let b = n.fbm2(q0 * 0.0038, q1 * 0.0038, 4, 2.0, 0.5) * 0.5 + 0.5;
-                let v = n.fbm2(wx * 0.004 + 9.0, wz * 0.004, 2, 2.0, 0.5) * 0.5 + 0.5;
-                let m = ((v - 0.48) / 0.19).max(0.0);
-                SEA as f32 - 1.0
-                    + (b - 0.5) * 10.0 * rugged
-                    + (wx * 0.013 + wz * 0.021).sin() * 1.6
-                    + m.powf(1.5) * 20.0 * rugged
-            }
-            "shatter" => {
-                let (q0, q1) = self.warp_xz(wx, wz, 90.0);
-                let ridge = 1.0 - n.fbm2(q0 * 0.009 + 17.0, q1 * 0.009, 4, 2.0, 0.5).abs();
-                let mut v = ridge.powf(1.4) * 40.0 * rugged;
-                v = (v / 7.0).round() * 7.0;
-                SEA as f32 - 6.0 + v + n.fbm2(wx * 0.05, wz * 0.05, 3, 2.0, 0.5) * 2.0
-            }
-            "hive" => {
-                let b = n.fbm2(wx * 0.004, wz * 0.004, 4, 2.0, 0.5) * 0.5 + 0.5;
-                SEA as f32 - 2.0
-                    + (b - 0.5) * 12.0 * rugged
-                    + self.hex_dome(wx, wz, 34.0) * (0.8 + ch.wet * 0.5)
-            }
-            "alien" => {
-                let (q0, q1) = self.warp_xz(wx, wz, 160.0);
-                let b = n.fbm2(q0 * 0.0055, q1 * 0.0055, 5, 2.0, 0.5);
-                let spire = (n.fbm2(q0 * 0.012, q1 * 0.012, 4, 2.0, 0.5) - 0.45)
-                    .max(0.0)
-                    .powf(1.6);
-                SEA as f32 - 6.0 + (b * 0.5 + 0.5) * 18.0 * rugged + spire * 44.0 * rugged
-            }
-            _ => {
-                // continental
-                let (q0, q1) = self.warp_xz(wx, wz, 72.0);
-                let b = n.fbm2(q0 * 0.005, q1 * 0.005, 5, 2.0, 0.5);
-                SEA as f32 - 5.0
-                    + (b * 0.5 + 0.5) * 30.0 * rugged
-                    + n.fbm2(wx * 0.05, wz * 0.05, 3, 2.0, 0.5) * 3.5
-            }
-        };
-        let amp: f32 = match t {
-            "continental" => 12.0,
-            "dunes" => 8.0,
-            "mesa" => 8.0,
-            "volcanic" => 4.0,
-            "glacial" => 8.0,
-            "flats" => 4.0,
-            "shatter" => 6.0,
-            "hive" => 6.0,
-            "alien" => 6.0,
-            "archipelago" => 0.0,
-            "swamp" => 3.0,
-            _ => 12.0,
-        };
-        let h = h + n.fbm2(wx * 0.0028, wz * 0.0028, 2, 2.0, 0.5) * amp * rugged;
-        (crate::cube::elevation(wx, wz, self.relief(wx, wz, h), self.sea(), self.seed) as i32)
-            .clamp(3, TERRAIN_H - 9)
-    }
-
-    /// Sub-biome index + definition for a column.
-    pub fn sub_at(&self, wx: f32, wz: f32) -> Option<(&'static str, f32, f32)> {
-        let (wx, wz) = crate::cube::sample(wx, wz);
-        if self.biome.key == "lush" {
-            return Some(self.origin(wx, wz).1.profile());
-        }
-        if self.biome.key == "volcanic" {
-            // Wind-stretched ash deposits broken by narrower cooled flows.
-            // Use the same world field for voxel, map and horizon samples.
-            let dust = self.noise.fbm2(
-                wx * 0.010 + wz * 0.004,
-                wz * 0.018 - wx * 0.008,
-                3,
-                2.02,
-                0.46,
-            );
-            return Some(if dust > 0.20 {
-                ("ash", 0., 0.22)
-            } else if dust < -0.29 {
-                ("obsidian", 0., 0.)
-            } else {
-                ("basalt", 0., 0.35)
-            });
-        }
-        let sub = self.biome.sub;
-        if sub.is_empty() {
-            return None;
-        }
-        let ch = self.axes;
-        let m = self.noise.fbm2(
-            wx * 0.0016 + ch.temp * 91.0,
-            wz * 0.0016 - ch.wet * 57.0,
-            3,
-            2.0,
-            0.5,
-        ) * 0.5
-            + 0.5;
-        let idx = ((m * sub.len() as f32) as usize).clamp(0, sub.len() - 1);
-        let s = sub[idx];
-        if s.0.is_empty() && s.1 == 0.0 && s.2 == 0.0 {
-            return None;
-        }
-        Some(s)
-    }
-
-    /// Cave test. `cave_type` = biome.caves or default "standard".
-    pub fn is_cave(&self, wx: f32, y: f32, wz: f32) -> bool {
-        let t = self.biome.caves.unwrap_or("standard");
-        match t {
-            "lava_tubes" => {
-                let a = vnoise3(wx * 0.07, y * 0.11, wz * 0.07, 0xCAFE11, self.seed);
-                let b = vnoise3(wx * 0.07, y * 0.11, wz * 0.07, 0xCAFE12, self.seed);
-                (a - 0.5).abs() < 0.07 && (b - 0.5).abs() < 0.07
-                    || vnoise3(wx * 0.03, y * 0.06, wz * 0.03, 0xCAFE13, self.seed) > 0.88
-            }
-            "ice" => {
-                let a = vnoise3(wx * 0.04, y * 0.06, wz * 0.04, 0xCAFE21, self.seed);
-                let b = vnoise3(wx * 0.04, y * 0.06, wz * 0.04, 0xCAFE22, self.seed);
-                (a - 0.5).abs() < 0.055 && (b - 0.5).abs() < 0.055
-            }
-            "geodes" => {
-                let cell = 26.0;
-                let gx = (wx / cell).floor();
-                let gz = (wz / cell).floor();
-                let mut rnd = hash2(gx as i32, gz as i32, 0x6E0D, self.seed);
-                if rnd.next() > 0.55 {
-                    return false;
-                }
-                let cx = gx * cell + 13.0;
-                let cz = gz * cell + 13.0;
-                let cy = 18.0 + rnd.next() * 26.0;
-                let rad = 3.0 + rnd.next() * 4.0;
-                let dx = wx - cx;
-                let dy = y - cy;
-                let dz = wz - cz;
-                dx * dx + dy * dy + dz * dz < rad * rad
-            }
-            "swamp_caves" => vnoise3(wx * 0.05, y * 0.09, wz * 0.05, 0xCAFE31, self.seed) > 0.8,
-            _ => {
-                let a = vnoise3(wx * 0.045, y * 0.075, wz * 0.045, 0xCAFE01, self.seed);
-                // Sample the second tunnel field only within the first band.
-                (a - 0.5).abs() < 0.05
-                    && (vnoise3(wx * 0.045, y * 0.075, wz * 0.045, 0xCAFE02, self.seed) - 0.5).abs()
-                        < 0.05
-                    || vnoise3(wx * 0.024, y * 0.045, wz * 0.024, 0xCAFE03, self.seed) > 0.855
-            }
-        }
-    }
-
     /// Tree test for a column. Returns (ground h, trunk height, rng) if a tree grows here.
     pub fn tree_at(&self, wx: i32, wz: i32, tree_mul: f32) -> Option<(i32, i32, Rng)> {
         self.tree_sample(wx, wz, tree_mul, None)
@@ -500,54 +223,54 @@ impl WorldGen {
     /// meet at the same elevations on both sides of a streaming boundary.
     pub(crate) fn surface_block(&self, h: i32, sub: Option<&str>) -> u8 {
         let b = self.biome;
-        if b.key == "lush" {
-            // Hot path for horizon tiles: avoid scanning all block definitions.
-            return match sub.unwrap_or("grass") {
-                "sand" => ids::SAND,
-                "gravel" => ids::GRAVEL,
-                "peat" => ids::PEAT,
-                "meadow" => ids::MEADOW,
-                "gneiss" => ids::GNEISS,
-                "shell_sand" => ids::SHELL_SAND,
-                "coralstone" => ids::CORALSTONE,
-                "tidal_mud" => ids::TIDAL_MUD,
-                "silt" => ids::SILT,
-                "dune_sand" => ids::DUNE_SAND,
-                "redbed" => ids::REDBED,
-                "steppe" => ids::STEPPE,
-                "scrub" => ids::SCRUB,
-                "heath" => ids::HEATH,
-                "cedar_duff" => ids::CEDAR_DUFF,
-                "moss" => ids::MOSS,
-                "humus" => ids::HUMUS,
-                "karst" => ids::KARST,
-                "fell" => ids::FELL,
-                "till" => ids::TILL,
-                "blue_ice" => ids::BLUE_ICE,
-                "larch_duff" => ids::LARCH_DUFF,
-                "beach_sand" => ids::BEACH_SAND,
-                "chalk" => ids::CHALK,
+        // Hot path for horizon tiles. Both chart types resolve one stable material ID.
+        let key = sub.filter(|key| !key.is_empty()).unwrap_or(b.grass);
+        match key {
+            "sand" => ids::SAND,
+            "gravel" => ids::GRAVEL,
+            "peat" => ids::PEAT,
+            "meadow" => ids::MEADOW,
+            "gneiss" => ids::GNEISS,
+            "shell_sand" => ids::SHELL_SAND,
+            "coralstone" => ids::CORALSTONE,
+            "tidal_mud" => ids::TIDAL_MUD,
+            "silt" => ids::SILT,
+            "dune_sand" => ids::DUNE_SAND,
+            "redbed" => ids::REDBED,
+            "steppe" => ids::STEPPE,
+            "scrub" => ids::SCRUB,
+            "heath" => ids::HEATH,
+            "cedar_duff" => ids::CEDAR_DUFF,
+            "moss" => ids::MOSS,
+            "humus" => ids::HUMUS,
+            "karst" => ids::KARST,
+            "fell" => ids::FELL,
+            "till" => ids::TILL,
+            "blue_ice" => ids::BLUE_ICE,
+            "larch_duff" => ids::LARCH_DUFF,
+            "beach_sand" => ids::BEACH_SAND,
+            "chalk" => ids::CHALK,
 
-                "prairie" => ids::PRAIRIE,
-                "clay" => ids::CLAY,
-                "loam" => ids::LOAM,
-                "podzol" => ids::PODZOL,
-                "granite" => ids::GRANITE,
-                "snow" => ids::SNOW,
-                _ => ids::GRASS,
-            };
-        }
-        if h <= self.sea()
-            && !matches!(
-                b.grass,
-                "sand" | "basalt" | "ash" | "salt" | "obsidian" | "rust" | "hive" | "amber"
-            )
-        {
-            return ids::SAND;
-        }
-        match sub {
-            Some(key) if !key.is_empty() => data::block_by_key(key).id,
-            _ => data::block_by_key(b.grass).id,
+            "prairie" => ids::PRAIRIE,
+            "clay" => ids::CLAY,
+            "loam" => ids::LOAM,
+            "podzol" => ids::PODZOL,
+            "granite" => ids::GRANITE,
+            "snow" => ids::SNOW,
+            "grass" => ids::GRASS,
+            "ice" => ids::ICE,
+            "basalt" => ids::BASALT,
+            "ash" => ids::ASH,
+            "obsidian" => ids::OBSIDIAN,
+            "amber" => ids::AMBER,
+            "hive" => ids::HIVE,
+            "salt" => ids::SALT,
+            "rust" => ids::RUST,
+            "alien" | "murk" | "redmoss" if h <= self.sea() => ids::SAND,
+            "alien" => ids::ALIEN,
+            "murk" => ids::MURK,
+            "redmoss" => ids::REDMOSS,
+            _ => data::block_by_key(key).id,
         }
     }
 
@@ -570,15 +293,22 @@ impl WorldGen {
         let x0 = cx * CHUNK;
         let z0 = cz * CHUNK;
         let seab = self.sea();
-        let flora_list: &[&str] = match b.key {
-            "murk" => &["glow_shroom", "glow_shroom", "oxygen_plant"],
-            "salt" => &["sodium_plant", "sodium_plant", "fern"],
-            _ => &["sodium_plant", "oxygen_plant", "fern"],
+        let flora_list = match b.key {
+            "murk" => [ids::GLOW_SHROOM, ids::GLOW_SHROOM, ids::OXYGEN_PLANT],
+            "salt" => [ids::SODIUM_PLANT, ids::SODIUM_PLANT, ids::FERN],
+            _ => [ids::SODIUM_PLANT, ids::OXYGEN_PLANT, ids::FERN],
         };
 
         // Include neighbouring anchors so a canopy is identical whichever
         // chunk is generated first. Reuse the field in all three passes.
-        let margin = if b.key == "lush" { 3 } else { 2 };
+        let use_ecology = matches!(b.key, "lush" | "ocean");
+        let margin = if b.trees == 0. {
+            0
+        } else if use_ecology {
+            3
+        } else {
+            2
+        };
         let span = CHUNK + 2 * margin;
         let mut columns = Vec::with_capacity((span * span) as usize);
         for z in -margin..CHUNK + margin {
@@ -586,8 +316,7 @@ impl WorldGen {
                 let (ax, az, _) = crate::cube::cell(x0 + x, z0 + z);
                 // Border columns contribute only foliage. Reject impossible
                 // anchors using the same roll before evaluating climate.
-                if b.key == "lush"
-                    && (!(0..CHUNK).contains(&x) || !(0..CHUNK).contains(&z))
+                if (!(0..CHUNK).contains(&x) || !(0..CHUNK).contains(&z))
                     && hash2(ax, az, 0xABCD, self.seed).next()
                         >= self.tree_probability(ecology::MAX_TREE_MULTIPLIER)
                 {
@@ -612,7 +341,8 @@ impl WorldGen {
                 let wx = x0 + lx;
                 let h = h_row[lx as usize];
                 let (_, surf_id, tree_mul, flower_mul) = column(lx, lz);
-                let can_cave = h > seab + 1;
+                let mut cave = (h > seab + 1)
+                    .then(|| caverns::Column::new(b.caves, wx as f32, wz as f32, self.seed));
                 let fold = (wx as f32 * 0.058 + wz as f32 * 0.035).floor() as i32;
                 let gallery = self.galleries(wx, wz, h);
                 let mut cr = hash2(wx, wz, 0x51CA, self.seed);
@@ -632,6 +362,8 @@ impl WorldGen {
                             _ if matches!(surf_id, ids::KARST | ids::CHALK) => ids::LIMESTONE,
                             _ => ids::GNEISS,
                         }
+                    } else if y > 10 && y >= h - 8 && b.key != "lush" {
+                        geology::stratum(b.key, surf_id, h - y, y + fold, dirt_id)
                     } else if y > h - 3 {
                         dirt_id
                     } else if y < 10 {
@@ -641,10 +373,9 @@ impl WorldGen {
                     };
                     if y >= 3
                         && (gallery.contains(y)
-                            || (can_cave
-                                && y <= h - 3
+                            || (y <= h - 3
                                 && (y < 72 || y > h - 18)
-                                && self.is_cave(wx as f32, y as f32, wz as f32)))
+                                && cave.as_mut().is_some_and(|c| c.contains(y as f32))))
                     {
                         id = ids::AIR;
                     }
@@ -683,10 +414,14 @@ impl WorldGen {
                                 .is_none()
                             && data[lidx(lx, h, lz)] == surf_id
                         {
-                            data[lidx(lx, h + 1, lz)] = if b.key == "lush" {
-                                ecology::plant(surf_id, h - seab, &mut cr)
-                            } else {
-                                data::block_by_key(flora_list[cr.range(flora_list.len())]).id
+                            data[lidx(lx, h + 1, lz)] = match b.key {
+                                "lush" | "ocean" => ecology::plant(surf_id, h - seab, &mut cr),
+                                "desert" if cr.next() < 0.75 => {
+                                    ecology::plant(surf_id, h - seab, &mut cr)
+                                }
+                                "frozen" if cr.next() < 0.65 => ids::LICHEN,
+                                "alien" | "fungal" if cr.next() < 0.55 => ids::GLOW_SHROOM,
+                                _ => flora_list[cr.range(flora_list.len())],
                             };
                         }
                     }
@@ -694,82 +429,35 @@ impl WorldGen {
                 } else if b.key == "ocean" && h == seab && cr.next() < 0.045 {
                     // Crossed plants displace a voxel. Keep them on the beach
                     // so shallow water never acquires square air pockets.
-                    let pick = if cr.next() < 0.5 {
-                        "glow_shroom"
+                    data[lidx(lx, h + 1, lz)] = if cr.next() < 0.5 {
+                        ids::SEA_OATS
                     } else if cr.next() < 0.5 {
-                        "sodium_plant"
+                        ids::SODIUM_PLANT
                     } else {
-                        "fern"
+                        ids::SEA_LAVENDER
                     };
-                    data[lidx(lx, h + 1, lz)] = data::block_by_key(pick).id;
                 }
                 // floating islands (alien only)
-                if b.key == "alien"
-                    && let Some((base, thick)) = self.float_island_at(wx as f32, wz as f32)
-                {
-                    let gh = self.height_at(wx as f32, wz as f32);
-                    if gh + 6 <= base {
-                        for y in base..base + thick {
-                            if y >= TERRAIN_H {
-                                break;
-                            }
-                            let id = if y == base {
-                                ids::ALIEN
-                            } else if y < base + 3 {
-                                dirt_id
-                            } else {
-                                stone_id
-                            };
-                            data[lidx(lx, y, lz)] = id;
-                        }
-                        if base + thick < TERRAIN_H && hash2(wx, wz, 0xF10A, self.seed).next() < 0.4
-                        {
-                            data[lidx(lx, base + thick, lz)] = ids::ALIEN;
-                        }
+                if let Some((base, top)) = self.island_span(wx as f32, wz as f32, h) {
+                    for y in base..=top {
+                        data[lidx(lx, y, lz)] = match top - y {
+                            0 => ids::ALIEN,
+                            1 => ids::MURK,
+                            _ if y < base + 2 => ids::OBSIDIAN,
+                            _ => ids::BASALT,
+                        };
+                    }
+                    let roll = hash2(wx, wz, 0xF10A, self.seed).next();
+                    if roll < 0.012 {
+                        data[lidx(lx, base - 1, lz)] = ids::CRYSTAL;
+                    } else if roll < 0.06 {
+                        data[lidx(lx, top + 1, lz)] = ids::GLOW_SHROOM;
                     }
                 }
             }
         }
 
-        // ore veins
-        let mut rng = hash2(cx, cz, 0x0DE5, self.seed);
-        let ores: [(u8, f32, f32, i32, i32); 6] = [
-            (ids::COAL_ORE, 0.7, 8.0, 4, 40),
-            (ids::IRON_ORE, 0.62, 7.0, 3, 34),
-            (ids::COPPER_ORE, 0.62, 7.0, 3, 34),
-            (ids::TITANIUM_ORE, 0.26, 5.0, 2, 20),
-            (ids::GOLD_ORE, 0.17, 4.0, 2, 16),
-            (ids::URANIUM_ORE, 0.11, 4.0, 2, 12),
-        ];
-        for (oid, exp, size, y_min, y_max) in ores {
-            let expc = exp * b.ore_mul;
-            let mut n = expc.floor() as i32;
-            if rng.next() < expc.fract() {
-                n += 1;
-            }
-            while n > 0 {
-                n -= 1;
-                let mut lx = (rng.next() * 16.0) as i32;
-                let mut lz = (rng.next() * 16.0) as i32;
-                let mut y = y_min + (rng.next() * (y_max - y_min) as f32) as i32;
-                let vein = 3 + (rng.next() * size) as i32;
-                for _ in 0..vein {
-                    if (0..CHUNK).contains(&lx)
-                        && (0..CHUNK).contains(&lz)
-                        && (0..TERRAIN_H).contains(&y)
-                    {
-                        let idx = lidx(lx, y, lz);
-                        let cur = data[idx];
-                        if cur == stone_id || cur == deep_id {
-                            data[idx] = oid;
-                        }
-                    }
-                    lx += (rng.next() * 3.0 - 1.0) as i32; // JS: (rng()*3-1)|0 向零截断
-                    y += (rng.next() * 3.0 - 1.0) as i32;
-                    lz += (rng.next() * 3.0 - 1.0) as i32;
-                }
-            }
-        }
+        minerals::stamp(self, cx, cz, &mut data);
 
         // trees / giant mushrooms (extended range so cross-chunk canopies write into existing neighbors)
         for lz in -margin..CHUNK + margin {
@@ -780,7 +468,7 @@ impl WorldGen {
                 if let Some((h, th, mut tr)) =
                     self.tree_sample(wx, wz, mul, Some((ground, surface)))
                 {
-                    if b.key == "lush" {
+                    if use_ecology {
                         ecology::tree(
                             &mut data,
                             lx,
@@ -3135,31 +2823,29 @@ fn fill_far_rows(
         let wz = cz - half + iz as f32 * FAR_STEP;
         for ix in 0..FAR_N {
             let wx = cx - half + ix as f32 * FAR_STEP;
-            let (height, sub) = g.column(wx.floor(), wz.floor());
-            let mut h = height as f32;
-            // alien 浮岛（JS mapHeightAt：h+6 <= fl.base → fl.base+fl.thick）
-            let mut island_h = None;
-            if b.key == "alien"
-                && let Some((base, thick)) = g.float_island_at(wx, wz)
-                && h + 6.0 <= base as f32
-            {
-                island_h = Some((base, thick));
-                h = base as f32 + thick as f32;
-            }
-            let (y, col) = if h < seab && (!b.dry || b.lava) && island_h.is_none() {
+            // The stored height is a voxel index. Align its upper face with
+            // the terrain and water meshes, including negative coordinates.
+            let (sx, sz, _) = crate::cube::cell(wx.floor() as i32, wz.floor() as i32);
+            let (height, sub) = g.skyward_column(sx as f32, sz as f32);
+            let h = height as f32;
+            let (y, col) = if h < seab && (!b.dry || b.lava) {
                 let depth = (seab - h).max(0.0);
                 let sh = (0.78 - depth * 0.008).clamp(0.0, 1.0);
                 (
-                    seab + WATER_HEIGHT - 1.0,
+                    seab + WATER_HEIGHT - 0.01,
                     [water_rgb[0] * sh, water_rgb[1] * sh, water_rgb[2] * sh, 1.0],
                 )
             } else {
-                let block = g.surface_block(h as i32, sub.map(|s| s.0));
+                let block = g.surface_block(height, sub.map(|s| s.0));
                 let material = catalog::face_material(block, 2);
                 let avg = *material_cache
                     .entry(material)
                     .or_insert_with(|| far_material_avg(atlas, material));
-                (h, [avg[0], avg[1], avg[2], 1.0])
+                let tint = ecology::landscape_tint(block, sx, height, sz);
+                (
+                    h + 0.99,
+                    [avg[0] * tint[0], avg[1] * tint[1], avg[2] * tint[2], 1.0],
+                )
             };
             let i = iz * FAR_N + ix;
             // 高度写入原始噪声高度（不下沉）；下沉量由 update_far_hole_alpha
@@ -4757,30 +4443,29 @@ mod tests {
             }
             hash
         }
-        // Terrain fingerprints for the 512-layer terrain generator. These cover
-        // the guaranteed origin village, negative coordinates, far cells and a
-        // hazard biome; they must not change when plans/streams are introduced.
+        // Save v10: anchor the crossed mineral seams, impact basins and
+        // layered deposits at positive, negative and remote coordinates.
         let expected: [(u32, &str, i32, i32, u64); 20] = [
-            (11, "lush", 0, 0, 0x00c8466afe7b71c9),
-            (11, "lush", 1, -1, 0x46977bae07063f91),
-            (11, "lush", -2, 3, 0x8a16e95a761936c6),
-            (11, "lush", 100, 50, 0x03ac53868c17c56a),
-            (11, "lush", 40, 20, 0xfd45e2ab380ceea4),
-            (11, "lush", -55, 23, 0x2a91c98aab210a9c),
-            (11, "lush", 30, 7, 0xa1185dbf73d8a778),
-            (11, "lush", -1, -1, 0xe68f1743d6fedae3),
-            (11, "ashen", 0, 0, 0x2502f82f5e390880),
-            (11, "ashen", 1, -1, 0x5172fd207b88e1a7),
-            (11, "ashen", -2, 3, 0x32d973d110acd871),
-            (11, "ashen", 100, 50, 0x9ec9afb66af4f5fd),
-            (11, "ashen", 40, 20, 0x878d2887597f6c28),
-            (11, "ashen", -1, -1, 0x55b8dc80a71940a2),
-            (7777, "volcanic", 0, 0, 0xd82c900da09596af),
-            (7777, "volcanic", 1, -1, 0xd6f92b6f5939a170),
-            (7777, "volcanic", -2, 3, 0x1081b4fc39278a21),
-            (7777, "volcanic", 100, 50, 0x4f1e5b3aeb1fa018),
-            (7777, "volcanic", 40, 20, 0x1d4d665c1b92de38),
-            (7777, "volcanic", -1, -1, 0x3c68f44ef4261153),
+            (11, "lush", 0, 0, 0x8344a71a43d32003),
+            (11, "lush", 1, -1, 0x110509824ca6b391),
+            (11, "lush", -2, 3, 0x63401ffeb66c0f7e),
+            (11, "lush", 100, 50, 0x720872ca4f2adeec),
+            (11, "lush", 40, 20, 0xea1f9245320a014d),
+            (11, "lush", -55, 23, 0xbef3ad10ea54a293),
+            (11, "lush", 30, 7, 0x9fedd05498633755),
+            (11, "lush", -1, -1, 0x05e2c13e3a1b5d40),
+            (11, "ashen", 0, 0, 0xedb9d6cb18f67ad7),
+            (11, "ashen", 1, -1, 0x17c929fe3d4cdb23),
+            (11, "ashen", -2, 3, 0x5d8e6698111e5985),
+            (11, "ashen", 100, 50, 0x58caa745cd5757eb),
+            (11, "ashen", 40, 20, 0x18f02725c1abfec0),
+            (11, "ashen", -1, -1, 0xf8bca330aa7a5e10),
+            (7777, "volcanic", 0, 0, 0x48614780a644989f),
+            (7777, "volcanic", 1, -1, 0xb2bb91d0eec27793),
+            (7777, "volcanic", -2, 3, 0xb7099bc93586f135),
+            (7777, "volcanic", 100, 50, 0xa5ae542beed2c0b1),
+            (7777, "volcanic", 40, 20, 0x258bbf7ec9922845),
+            (7777, "volcanic", -1, -1, 0x0e88f02310534180),
         ];
         for (seed, biome, cx, cz, hash) in expected {
             let g = WorldGen::new(seed, data::biome_by_key(biome));
@@ -4934,9 +4619,9 @@ mod tests {
                 0,
                 0,
                 "ruin",
-                0x6652_1676_6eb5_4537,
+                0x3859_1199_25a8_9d9b,
                 0xaa83_bcb4_bdf5_57da,
-                0x0794_27b6_2e44_7ff1,
+                0x69c4_5d1e_8af5_cb5a,
             ),
             (
                 2,
@@ -5796,7 +5481,7 @@ mod tests {
             water.signature(),
             water.positions.len(),
         );
-        assert_eq!(water.signature(), 0x84e3_b1ae_bc1d_6db9);
+        assert_eq!(water.signature(), 0x2f46_8c91_7421_f2f6);
         assert_eq!(water.positions.len(), 16 * 16 * 4);
         assert!(
             water

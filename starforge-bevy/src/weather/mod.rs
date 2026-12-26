@@ -436,6 +436,7 @@ fn particle_position(
 
 #[derive(SystemParam)]
 pub struct ClimateAssets<'w> {
+    pacing: Option<Res<'w, crate::visual::FramePacing>>,
     lifecycle: ResMut<'w, VisualLifecycle>,
     qa: Option<Res<'w, crate::visual_qa::VisualQaConfig>>,
     meshes: ResMut<'w, Assets<Mesh>>,
@@ -577,6 +578,12 @@ pub fn climate_system(
         // Fixed-frame diagnostic captures need deterministic first-frame
         // density. Interactive world loads fade the finished field in.
         let capture = assets.qa.is_some();
+        if !capture
+            && debug.mode == CloudDebugMode::Off
+            && let Some(pacing) = assets.pacing.as_deref()
+        {
+            params.quality.z = pacing.cloud_steps(params.quality.z as u32) as f32;
+        }
         if runtime.material.is_some() {
             runtime.fade = (runtime.fade + dt * 2.0).min(1.0);
         }

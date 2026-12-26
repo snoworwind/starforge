@@ -32,7 +32,19 @@ ZIP 名称为 `starforge-v<版本>-x86_64-pc-windows-msvc.zip`，解压结构为
 ```text
 starforge-v0.1.1-x86_64-pc-windows-msvc/
 ├── starforge-bevy.exe
+├── Play.cmd
+├── Earth.cmd
+├── Coast.cmd
+├── Surface.cmd
+├── Diagnose.cmd
+├── Art-Audit.cmd
+├── START-HERE.txt
 ├── assets/
+├── docs/voyage/
+├── src/voyage/dem/SOURCES.md
+├── GPL-3
+├── LGPL-3
+├── CC0-1.0
 ├── README.md
 ├── CREDITS.md
 ├── THIRD_PARTY_NOTICES.md
@@ -41,13 +53,35 @@ starforge-v0.1.1-x86_64-pc-windows-msvc/
 └── RELEASING.md
 ```
 
-完整解压后运行 `starforge-bevy.exe`；必须保留旁边的 `assets/`。
+完整解压到可写文件夹后，双击 `Play.cmd` 打开主菜单。保留 `starforge-bevy.exe` 和旁边的 `assets/`。启动器在未指定后端时选择 Vulkan。双击 `Surface.cmd` 可从喜马拉雅山地表开始，`Earth.cmd` 从地球轨道开始，`Coast.cmd` 从科西嘉西岸低空开始。三个试航入口都不会写入航程。遇到启动问题请先看 `START-HERE.txt`。
 仅打包 Git 跟踪的素材和说明。模型与音效均已包含，不需要单独下载。若有旧安装，请在新目录解压，避免混入已退役文件。请保留字体许可和软件组件声明。
 
 在源码目录按 [素材登记簿](CREDITS.md) 复核生成器并执行 `--art-audit` 和 `--texture-audit`。原生画面可用 `--capture-tour target/tour` 采集。
 
 可用 PowerShell 的 `Get-FileHash <ZIP路径> -Algorithm SHA256` 核对下载文件与
 `SHA256SUMS.txt` 中的哈希。
+
+## 从 Linux 本地构建 Windows x64 试玩包
+
+安装 Rust 稳定版和 MinGW-w64 的 x86-64 GCC、G++ 与 binutils。下面的命令在仓库根目录运行，适用于 Debian 的 POSIX 线程工具链。打包脚本会将目标标成 `x86_64-pc-windows-gnu`。本地打包不会推送标签或发布 GitHub Release。
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc-posix
+export CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++-posix
+export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$CC_x86_64_pc_windows_gnu"
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C link-arg=-static -C target-feature=+crt-static"
+export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=2
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64 CARGO_PROFILE_RELEASE_STRIP=symbols
+target=x86_64-pc-windows-gnu
+cargo build --locked --release --manifest-path starforge-bevy/Cargo.toml --target "$target" --bin starforge-bevy
+exe="starforge-bevy/target/$target/release/starforge-bevy.exe"
+python3 -B .github/scripts/package_release.py --tag v0.1.0-alpha.3 --target "$target" --binary "$exe" --output dist
+x86_64-w64-mingw32-objdump -p "$exe" | grep "DLL Name"
+```
+
+确认导入表只含 Windows 系统组件，解压并运行 `Art-Audit.cmd` 检查资源。再使用支持网格着色器的显卡验证游戏界面。分发时应同时提供对应版本的完整源代码，便于替换 LGPL 组件后重新构建。
 
 ## 失败与重跑
 

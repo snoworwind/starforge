@@ -51,7 +51,9 @@ pub struct Creature {
     pub vel: Vec3,
     pub grounded: bool,
     pub home: Vec3,
-    pub jump_t: f32,
+    /// Brief flight response, distinct from aggression and its cooldown.
+    pub(crate) startled: f32,
+    surface: Option<SurfaceContact>,
     pub kind: &'static str,
     /// 模型基准缩放。出场、卸载与受击反馈在此基础上叠加。
     pub scale: f32,
@@ -215,7 +217,7 @@ pub fn creature_animation_system(
             if creature.kind == "sentinel" {
                 d2 < 16.0 * 16.0
             } else {
-                d2 < crate::wildlife::STARTLE_RADIUS.powi(2) && p.vel.length_squared() > 5.5 * 5.5
+                creature.startled > 0.
             }
         });
         let hurt = creature.hit_t > target.previous_hit;
@@ -233,7 +235,11 @@ pub fn creature_animation_system(
         });
         if attack || (!acting && (hurt || startled)) {
             let action = if attack { target.strike } else { target.react };
-            transitions.play(&mut player, action, Duration::from_millis(60));
+            let clip = transitions.play(&mut player, action, Duration::from_millis(60));
+            if attack && creature.windup > 0. {
+                // Strike contacts at 40% of the authored .56 second clip.
+                clip.set_speed((0.224 / creature.windup).clamp(0.5, 1.4));
+            }
             continue;
         }
         if acting {
@@ -288,7 +294,8 @@ impl Creature {
             vel: Vec3::ZERO,
             grounded: false,
             home,
-            jump_t: 0.0,
+            startled: 0.0,
+            surface: None,
             kind: "strider",
             scale: 1.0,
             foot: 0.0,
@@ -646,6 +653,40 @@ fn register_cell(spawner: &mut CreatureSpawner, world: &World, cx: i32, cz: i32,
     }
 }
 
+/// A stationary herd should not scan every column from the sky on every
+/// tick. Never use cached support for an absent chunk or after a block edit.
+#[derive(Clone, Copy)]
+struct SurfaceContact {
+    at: IVec2,
+    revision: u64,
+    floor: Option<i32>,
+}
+
+impl Creature {
+    fn support(&mut self, world: &World, pos: Vec3) -> Option<i32> {
+        let at = pos.xz().floor().as_ivec2();
+        let Some(chunk) =
+            world.get_chunk(at.x.div_euclid(data::CHUNK), at.y.div_euclid(data::CHUNK))
+        else {
+            self.surface = None;
+            return None;
+        };
+        if let Some(cache) = self.surface
+            && cache.at == at
+            && cache.revision == chunk.mesh_revision
+        {
+            return cache.floor;
+        }
+        let floor = faunal_surface(world, at.x, at.y, self.kind == "skiff");
+        self.surface = Some(SurfaceContact {
+            at,
+            revision: chunk.mesh_revision,
+            floor,
+        });
+        floor
+    }
+}
+
 // Only the electric ray can clear an open water column, never lava or canopy.
 fn faunal_surface(world: &World, x: i32, z: i32, marine: bool) -> Option<i32> {
     if marine && world.biome().key == "ocean" {
@@ -697,6 +738,31 @@ enum Strike {
     Shards,
     Bite,
 }
+impl Strike {
+    fn windup(self) -> f32 {
+        match self {
+            Self::Bite => 0.21,
+            Self::Pounce => 0.28,
+            Self::Ram => 0.38,
+            Self::Shards => 0.35,
+            Self::Discharge => 0.4,
+        }
+    }
+
+    fn connects(self, locked: Vec3, delta: Vec3) -> bool {
+        if self == Self::Discharge {
+            return true;
+        }
+        let cone = match self {
+            Self::Shards => 0.98,
+            Self::Ram => 0.88,
+            _ => 0.51,
+        };
+        let offset = delta.xz();
+        offset.length_squared() < 0.16 || locked.xz().dot(offset.normalize_or_zero()) >= cone
+    }
+}
+
 fn tactic(kind: &str, provoked: bool, dist: f32, creative: bool) -> Option<Strike> {
     if creative {
         return None;
@@ -773,7 +839,8 @@ fn materialize_herd(
                 vel: Vec3::ZERO,
                 grounded: false,
                 home: Vec3::new(h.home_x, gy as f32 + 1.0, h.home_z),
-                jump_t: 0.0,
+                startled: 0.0,
+                surface: None,
                 kind,
                 scale,
                 foot: y_off,
@@ -991,7 +1058,7 @@ pub fn creature_system(
         // 散步/休息状态机（JS tickOne 同口径）：walk 2~7s → idle 1.5~4.5s 循环，
         // 每次开始散步只做小角度转向（±0.75 rad），不再每 1~4s 乱转
         c.ai_t -= dt;
-        if c.ai_t <= 0.0 {
+        if c.ai_t <= 0.0 && c.windup <= 0. && c.startled <= 0. {
             let mut rng = Rng::new(
                 (c.home.x.floor() as i32 as u32).wrapping_mul(31)
                     ^ (c.home.z.floor() as i32 as u32).wrapping_mul(79)
@@ -1017,9 +1084,7 @@ pub fn creature_system(
             }
         }
         let mut pos = tf.translation;
-        let glide = c.kind == "skiff";
-        let current_ground =
-            faunal_surface(&world, pos.x.floor() as i32, pos.z.floor() as i32, glide);
+        let current_ground = c.support(&world, pos);
         let mut ground = current_ground;
         if c.walking {
             // Horizontal movement is accepted only when the destination is a
@@ -1034,12 +1099,7 @@ pub fn creature_system(
                 .dot(horizontal.normalize_or_zero());
             let step = dt * alignment.clamp(0.12, 1.);
             let candidate = pos + Vec3::new(c.vel.x * step, 0.0, c.vel.z * step);
-            let next_ground = faunal_surface(
-                &world,
-                candidate.x.floor() as i32,
-                candidate.z.floor() as i32,
-                glide,
-            );
+            let next_ground = c.support(&world, candidate);
             let step_ok = match (current_ground, next_ground) {
                 (Some(from), Some(to)) => (to - from).abs() <= 1,
                 _ => false,
@@ -1086,8 +1146,11 @@ pub fn creature_system(
                     c.aggro_t = 3.;
                 }
                 let dir = Vec3::new(player_delta.x, 0., player_delta.z).normalize_or_zero();
-                c.dir = dir;
-                let chase = player_dist > reach * 0.78;
+                if c.windup <= 0. {
+                    c.dir = dir;
+                }
+                // A visible commitment leaves a real sidestep window.
+                let chase = c.windup <= 0. && player_dist > reach * 0.78;
                 c.walking = chase;
                 let velocity = if chase {
                     c.speed * if action == Ram { 3.2 } else { 1.85 }
@@ -1106,15 +1169,36 @@ pub fn creature_system(
                 }
                 if c.attack_cd <= 0. && can_melee_player(*mode, player_delta, reach) {
                     c.attack_cd = if action == Bite { 1.35 } else { 2.55 };
-                    c.windup = 0.23;
+                    c.windup = action.windup();
+                    c.walking = false;
+                    c.vel.x = 0.;
+                    c.vel.z = 0.;
+                    let flash = match action {
+                        Shards => ParticleStyle::Frost,
+                        Ram | Bite => ParticleStyle::Dust,
+                        Pounce => ParticleStyle::Ember,
+                        Discharge => ParticleStyle::Electric,
+                    };
                     fx.emit(
-                        ParticleStyle::Electric,
+                        flash,
                         muzzle,
-                        EmitOptions::default().count(3).speed(0.4, 1.1),
+                        EmitOptions::default().count(5).dir(dir).speed(0.7, 2.3),
                     );
+                    if action == Shards {
+                        for i in 1..=4 {
+                            fx.emit(
+                                flash,
+                                muzzle + aim * (i as f32 / 5.),
+                                EmitOptions::default().count(1).dir(dir).speed(0.1, 0.25),
+                            );
+                        }
+                    }
                 } else if c.windup > 0. {
                     c.windup = (c.windup - dt).max(0.);
-                    if c.windup == 0. && can_melee_player(*mode, player_delta, reach) {
+                    if c.windup == 0.
+                        && can_melee_player(*mode, player_delta, reach)
+                        && action.connects(c.dir, player_delta)
+                    {
                         match action {
                             Ram => {
                                 p.damage(2.);
@@ -1157,18 +1241,8 @@ pub fn creature_system(
         } else {
             c.windup = 0.;
         }
-        if (matches!(c.kind, "manta" | "blob" | "ibis" | "aurora") && player_dist < 4.)
-            || (matches!(c.kind, "aurora" | "ibis" | "strider") && c.aggro_t > 5.)
-        {
-            // Timid fauna flees rather than sharing the same passive wander AI.
-            c.walking = true;
-            let away = pos - player_pos;
-            c.dir = Vec3::new(away.x, 0.0, away.z).normalize_or_zero();
-            c.vel.x = c.dir.x * c.speed * 1.5;
-            c.vel.z = c.dir.z * c.speed * 1.5;
-        }
         // home 领地（JS 野生生物 26 格外折返）
-        if (pos - c.home).xz().length() > 26.0 {
+        if c.windup <= 0. && (pos - c.home).xz().length_squared() > 26.0 * 26.0 {
             let home = c.home - pos;
             c.dir = Vec3::new(home.x, 0., home.z).normalize_or_zero();
             c.vel.x = c.dir.x * c.speed * 0.8;
@@ -1179,9 +1253,6 @@ pub fn creature_system(
         }
         pos += Vec3::Y * c.vel.y * dt;
         // 所有物种以地表为原点，悬浮、跳动交给骨骼动画。
-        if ground.is_none() {
-            ground = faunal_surface(&world, pos.x.floor() as i32, pos.z.floor() as i32, glide);
-        }
         let Some(ground) = ground else {
             // The streaming ring is still catching up.  Do not snap to an
             // unloaded column (which would otherwise look like a terrain
@@ -1197,9 +1268,13 @@ pub fn creature_system(
         } else {
             c.grounded = false;
         }
-        // avoid walking into player
-        if (pos - player_pos).xz().length() < 1.0 && (pos.y - player_pos.y).abs() < 2.0 {
-            pos -= c.dir * dt * 2.0;
+        // Separate along the actual contact normal, never through cover.
+        if player_dist < 1. && player_delta.y.abs() < 2. {
+            let normal = Vec3::new(player_delta.x, 0., player_delta.z).normalize_or_zero();
+            let next = pos - normal * (1. - player_dist).min(dt * 2.);
+            if c.support(&world, next) == Some(ground) {
+                pos = next;
+            }
         }
         let travelled = pos.xz().distance(tf.translation.xz());
         tf.translation = pos;
@@ -1389,7 +1464,7 @@ pub fn sentinel_system(
     world: Res<World>,
     mut player: Query<&mut Player>,
     mut creatures: Query<(Entity, &mut Creature, &mut Transform)>,
-    mut dmg_cd: Local<f32>,
+    mut fx: crate::particles::ParticleSystem,
 ) {
     let dt = time.delta_secs();
     let ppos = player
@@ -1453,7 +1528,8 @@ pub fn sentinel_system(
                             vel: Vec3::ZERO,
                             grounded: true,
                             home: Vec3::new(x as f32 + 0.5, top as f32 + 1.0, z as f32 + 0.5),
-                            jump_t: 0.0,
+                            startled: 0.0,
+                            surface: None,
                             kind: "sentinel",
                             scale,
                             foot,
@@ -1490,16 +1566,18 @@ pub fn sentinel_system(
             && player.single().is_ok_and(|p| !p.creative() && !p.dead)
             && *mode == crate::space::FlightMode::Planet
         {
-            let dir = (ppos - tf.translation).normalize_or_zero();
+            let delta = ppos - tf.translation;
+            if c.windup <= 0. {
+                c.dir = Vec3::new(delta.x, 0., delta.z).normalize_or_zero();
+            }
+            let dir = c.dir;
             let next = tf.translation + dir * c.speed * dt;
-            let from_ground = world.creature_ground_at(
-                tf.translation.x.floor() as i32,
-                tf.translation.z.floor() as i32,
-            );
-            let to_ground = world.creature_ground_at(next.x.floor() as i32, next.z.floor() as i32);
+            let from_ground = c.support(&world, tf.translation);
+            let to_ground = c.support(&world, next);
             if let (Some(from), Some(to)) = (from_ground, to_ground)
                 && (to - from).abs() <= 1
-                && (ppos - tf.translation).xz().length_squared() > 1.0
+                && c.windup <= 0.
+                && delta.xz().length_squared() > 1.0
             {
                 c.walking = true;
                 c.vel = dir * c.speed;
@@ -1508,19 +1586,41 @@ pub fn sentinel_system(
                 tf.translation.y = to as f32 + 1.0;
             }
             tf.rotation = face_toward(tf.rotation, dir, dt);
-            if can_melee_player(*mode, ppos - tf.translation, 1.9) {
-                *dmg_cd -= dt;
-                if *dmg_cd <= 0.0 {
-                    *dmg_cd = 1.15;
-                    c.attack_cd = 1.15;
-                    if let Ok(mut pp) = player.single_mut() {
-                        pp.damage(2.0);
-                    }
+            let delta = ppos - tf.translation;
+            let clear = can_melee_player(*mode, delta, 1.9)
+                && world
+                    .raycast(
+                        tf.translation + Vec3::Y * 0.9,
+                        delta.normalize_or_zero(),
+                        delta.length(),
+                    )
+                    .is_none();
+            if c.windup > 0. {
+                c.windup = (c.windup - dt).max(0.);
+                if c.windup == 0.
+                    && clear
+                    && Strike::Bite.connects(dir, delta)
+                    && let Ok(mut pp) = player.single_mut()
+                {
+                    pp.damage(2.);
                 }
+            } else if clear && c.attack_cd <= 0. {
+                c.attack_cd = 1.15;
+                c.windup = 0.34;
+                fx.emit(
+                    crate::particles::ParticleStyle::Spark,
+                    tf.translation + Vec3::Y * 1.14 + dir * 0.45,
+                    crate::particles::EmitOptions::default()
+                        .count(5)
+                        .dir(dir)
+                        .speed(0.7, 2.5),
+                );
             }
         } else if dist > 40.0 {
             // Unloading a guard must not grant combat loot or quest credit.
             commands.entity(entity).despawn();
+        } else {
+            c.windup = 0.;
         }
     }
 }
@@ -1946,6 +2046,32 @@ mod tests {
         register_cell(&mut spawner, &world, 2, -1, 10);
         assert_eq!(spawner.cells[&(2, -1)].mask, 4);
         assert!(spawner.herds.is_empty());
+    }
+
+    #[test]
+    fn edits_invalidate_a_stationary_creatures_floor() {
+        let mut world = World::new(11, "lush", 3);
+        let pos = Vec3::new(2.5, 201., 4.5);
+        let mut c = Creature::new(pos);
+        assert_eq!(c.support(&world, pos), None);
+        world.set(2, 200, 4, data::ids::STONE);
+        assert_eq!(c.support(&world, pos), Some(200));
+        assert_eq!(c.support(&world, pos + Vec3::X * 0.25), Some(200));
+        world.set(2, 201, 4, data::ids::WATER);
+        assert_eq!(c.support(&world, pos), None);
+        world.set(2, 201, 4, data::ids::AIR);
+        assert_eq!(c.support(&world, pos), Some(200));
+    }
+
+    #[test]
+    fn sidesteps_interrupt_aimed_but_not_area_attacks() {
+        let forward = Vec3::Z;
+        for action in [Strike::Ram, Strike::Shards, Strike::Pounce, Strike::Bite] {
+            assert!(action.connects(forward, forward));
+            assert!(!action.connects(forward, Vec3::X));
+            assert!(!action.connects(forward, -forward));
+        }
+        assert!(Strike::Discharge.connects(forward, Vec3::X));
     }
 
     #[test]

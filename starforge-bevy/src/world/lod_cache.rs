@@ -74,7 +74,10 @@ impl Sample {
         let mut n = 0;
         if id != ids::WATER {
             for (below, block) in cells {
-                if run.top - run.bottom >= 20 {
+                // Deep floating shelves can be up to 33 blocks thick.
+                // Stopping inside one fills in the air beneath it.
+                let limit = if run.upper == ids::ALIEN { 34 } else { 20 };
+                if run.top - run.bottom >= limit {
                     break;
                 }
                 if below + 1 == run.bottom as usize {

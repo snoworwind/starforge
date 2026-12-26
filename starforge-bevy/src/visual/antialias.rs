@@ -76,6 +76,7 @@ enum Method {
     Off,
     Fast,
     Sharp,
+    Ultra,
     Temporal,
 }
 
@@ -110,6 +111,7 @@ fn update(
     settings: Res<crate::save::Settings>,
     caps: Res<RenderCapabilities>,
     pixel_target: Option<Res<crate::app::PixelTarget>>,
+    state: Option<Res<State<crate::GameState>>>,
     epoch: Res<WorldEpoch>,
     mode: Option<Res<crate::space::FlightMode>>,
     mut cameras: Query<
@@ -143,7 +145,16 @@ fn update(
         },
     };
     let cut = previous.replace(view).is_none_or(|old| view.cut(old));
-    let next = settings.anti_alias.resolve(&caps, pixel_target.is_some());
+    // PixelTarget stays allocated across wormholes. Sol uses the native
+    // window even when its source save has the pixelation option enabled.
+    let voyage = state.is_some_and(|s| *s.get() == crate::GameState::Voyage);
+    let next = match settings
+        .anti_alias
+        .resolve(&caps, pixel_target.is_some() && !voyage)
+    {
+        Method::Sharp if voyage => Method::Ultra,
+        other => other,
+    };
     if current == Some(&next) {
         if cut && let Some(mut taa) = taa {
             taa.reset = true;
@@ -168,9 +179,13 @@ fn update(
             // Keep the native footprint on masked foliage and mineral seams.
             camera.insert((TemporalAntiAliasing::default(), MipBias(0.0)));
         }
-        Method::Sharp => {
+        Method::Sharp | Method::Ultra => {
             camera.insert(Smaa {
-                preset: SmaaPreset::High,
+                preset: if next == Method::Ultra {
+                    SmaaPreset::Ultra
+                } else {
+                    SmaaPreset::High
+                },
             });
         }
         Method::Fast => {
@@ -183,6 +198,7 @@ fn update(
             Method::Temporal => "TAA",
             Method::Fast => "FXAA",
             Method::Sharp => "SMAA High",
+            Method::Ultra => "SMAA Ultra",
             Method::Off => "Off",
         };
         passes.aa.motion_vectors_active = next == Method::Temporal;
@@ -251,6 +267,31 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn a_pixelated_slot_recovers_native_aa_in_sol_only() {
+        use crate::{GameState, app::PixelTarget, save::Settings};
+        let mut app = App::new();
+        app.insert_resource(RenderCapabilities::default())
+            .insert_resource(Settings {
+                anti_alias: AntiAlias::Sharp,
+                ..default()
+            })
+            .insert_resource(PixelTarget(default()))
+            .init_resource::<WorldEpoch>();
+        install(&mut app);
+        let camera = app.world_mut().spawn((Camera3d::default(), Msaa::Off)).id();
+        for mode in [GameState::Playing, GameState::Voyage, GameState::Playing] {
+            app.insert_resource(State::new(mode));
+            app.update();
+            let smaa = app.world().get::<Smaa>(camera);
+            if mode == GameState::Voyage {
+                assert!(smaa.is_some_and(|aa| aa.preset == SmaaPreset::Ultra));
+            } else {
+                assert!(smaa.is_none());
+            }
+        }
+    }
+
     #[test]
     fn auto_keeps_a_fixed_projection_even_with_sampleable_depth() {
         let mut caps = RenderCapabilities::default();

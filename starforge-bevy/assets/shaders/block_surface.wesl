@@ -10,6 +10,8 @@ struct SurfaceUniform {
     sun_wet: vec4<f32>,
     tint_strength: vec4<f32>,
     terrain_sky: vec4<f32>,
+    wave: vec4<f32>,
+    echo: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> lighting: SurfaceUniform;
 
@@ -94,7 +96,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     pbr.material.base_color = alpha_discard(pbr.material.flags, pbr.material.alpha_cutoff, pbr.material.base_color);
     pbr.N = normalize(pbr.N + 1.45 * side);
     pbr.diffuse_occlusion *= properties.g;
-    let wet = sun_wet.w * smoothstep(0.05, 0.88, in.world_normal.y);
+    // Open rock darkens first. Occluded pits keep a rougher, porous
+    // finish than exposed flats. Direct sky access is zero under roofs.
+    let exposure = smoothstep(0.04, 0.92, local_sky);
+    let wet = sun_wet.w * smoothstep(0.05, 0.88, in.world_normal.y)
+        * mix(0.14, 1.0, exposure) * mix(0.53, 1.0, properties.g);
     let albedo = pbr.material.base_color.rgb * (1.0 - 0.30 * wet * properties.b);
     pbr.material.base_color = vec4<f32>(albedo, pbr.material.base_color.a);
     pbr.material.perceptual_roughness = mix(pbr.material.perceptual_roughness, 0.20, wet * (0.84 - 0.42 * properties.b));
@@ -105,6 +111,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let scatter = albedo * tint_strength.rgb * tint_strength.w * properties.a * back * 0.29;
     let sky_access = max(0.0, local_sky - lighting.terrain_sky.w);
     let skylight = albedo * lighting.terrain_sky.rgb * sky_access * properties.g;
-    out.color = main_pass_post_lighting_processing(pbr, vec4<f32>(lit.rgb + scatter + skylight, lit.a));
+    var radiance = lit.rgb + scatter + skylight;
+    // Survey overlays use exposed linear light before distance fog. The
+    // front follows actual geometry, including cliffs and cave walls.
+    if lighting.wave.w > 0.0 {
+        let lag = lighting.wave.z - distance(in.world_position.xz, lighting.wave.xy);
+        let crest = 1.0 - smoothstep(0.04, 0.43, abs(lag));
+        let tail = smoothstep(0.0, 0.45, lag) * (1.0 - smoothstep(0.45, 3.6, lag));
+        radiance += vec3<f32>(0.026, 0.67, 0.86) * (crest + 0.19 * tail) * lighting.wave.w;
+    }
+    if lighting.echo.w > 0.0 {
+        // Only the exposed faces of the actual ore voxel are highlighted.
+        // The HUD carries the bearing when the vein is still underground.
+        let delta = abs(in.world_position.xyz - in.world_normal * 0.02 - lighting.echo.xyz);
+        if max(max(delta.x, delta.y), delta.z) < 0.5 {
+            let border = max(max(delta.x * delta.y, delta.y * delta.z), delta.z * delta.x);
+            let edge = smoothstep(0.195, 0.235, border);
+            radiance += vec3<f32>(1.0, 0.46, 0.08) * (0.09 + 0.83 * edge) * lighting.echo.w;
+        }
+    }
+    out.color = main_pass_post_lighting_processing(pbr, vec4<f32>(radiance, lit.a));
     return out;
 }

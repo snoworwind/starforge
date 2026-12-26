@@ -120,6 +120,7 @@ pub fn key_for_context(context: &str, seed: u32) -> Key {
         "menu" => Mode::Ionian,
         "station" => Mode::Dorian,
         "space" => Mode::Aeolian,
+        "flight" => Mode::Lydian,
         "cave" => Mode::Aeolian,
         "combat" => Mode::Phrygian,
         "warp" => Mode::Locrian,
@@ -435,22 +436,21 @@ pub fn progression_palette(mood: &str) -> &'static [&'static [Chord]] {
 }
 
 /// Choose a progression for a context/mood and seed.
-pub fn choose_progression(mood: &str, seed: u32) -> Vec<Chord> {
+pub fn choose_progression(mood: &str, seed: u32) -> &'static [Chord] {
     let palette = progression_palette(mood);
     let mut rng = Rng::new(seed ^ 0xBEEF_1234);
     let index = rng.range(palette.len());
-    palette[index].to_vec()
+    palette[index]
 }
 
 /// Extend a 4-chord progression to 8 bars by varying the second half; this
 /// keeps long sections interesting without changing the tonal center.
-pub fn extend_progression(chords: &[Chord], seed: u32) -> Vec<Chord> {
+pub fn variations(chords: &[Chord], seed: u32) -> [Chord; 4] {
     let mut rng = Rng::new(seed ^ 0x8BAD_F00D);
-    let mut out = chords.to_vec();
-    for _ in 0..4 {
+    std::array::from_fn(|_| {
         let pick = chords[rng.range(chords.len())];
         // Occasionally substitute a sus/9 color for the repeat.
-        let varied = match (rng.next(), pick.quality) {
+        match (rng.next(), pick.quality) {
             (v, ChordQuality::Major7) if v < 0.4 => Chord {
                 quality: ChordQuality::Major9,
                 ..pick
@@ -464,10 +464,8 @@ pub fn extend_progression(chords: &[Chord], seed: u32) -> Vec<Chord> {
                 ..pick
             },
             _ => pick,
-        };
-        out.push(varied);
-    }
-    out
+        }
+    })
 }
 
 /// Move `notes` into a register close to `previous` (voice leading) and make
@@ -894,7 +892,7 @@ mod tests {
             let b = choose_progression("calm", seed);
             assert_eq!(a, b);
             assert!(!a.is_empty());
-            for chord in &a {
+            for chord in a {
                 let key = Key::new(40, Mode::Aeolian);
                 let notes = chord.notes(&key);
                 assert!(!notes.is_empty());
@@ -1039,8 +1037,8 @@ mod tests {
     #[test]
     fn extend_progression_keeps_palette_material() {
         let chords = choose_progression("hopeful", 5);
-        let extended = extend_progression(&chords, 5);
-        assert_eq!(extended.len(), chords.len() + 4);
+        let extended = variations(chords, 5);
+        assert_eq!(extended.len(), 4);
         for chord in &extended {
             let valid = chords.iter().any(|source| source.degree == chord.degree);
             assert!(valid);

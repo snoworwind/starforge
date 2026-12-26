@@ -45,6 +45,10 @@ impl PlanetScaleProfile {
     pub fn orbit_blend_start(&self) -> f32 {
         1. + self.atmosphere_top / self.local_planet_radius
     }
+    /// Complementary sky-dome opacities during the local-to-orbit handoff.
+    pub fn upper_sky_weight(&self, height: f32) -> f32 {
+        smoothstep(self.upper_sky_start() + 50., self.reentry_altitude, height)
+    }
     pub fn upper_sky_start(&self) -> f32 {
         self.sky_space_fade_start + 180.
     }

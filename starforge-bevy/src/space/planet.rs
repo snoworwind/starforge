@@ -10,11 +10,48 @@ use crate::{
 use bevy::{
     light::NotShadowCaster,
     prelude::*,
-    render::render_resource::AsBindGroup,
+    render::render_resource::{AsBindGroup, ShaderType},
     shader::ShaderRef,
     tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+// Linear-light scattering, night-side magnetic activity and cloud pigment.
+// All properties share the existing material binding and do not require LUTs.
+#[derive(ShaderType, Clone, Copy, Debug)]
+struct PlanetLook {
+    layers: Vec4,
+    air: Vec4,
+    cloud: Vec4,
+}
+
+impl PlanetLook {
+    fn new(key: &str) -> Self {
+        // The fourth cloud channel controls optical depth at the limb.
+        let (air, cloud) = match key {
+            "desert" | "amber" => ([0.91, 0.46, 0.13, 0.], [1., 0.75, 0.49, 0.75]),
+            "volcanic" => ([0.91, 0.20, 0.045, 0.], [0.29, 0.19, 0.16, 1.27]),
+            "frozen" | "crystal" => ([0.15, 0.60, 0.94, 1.], [0.81, 0.94, 1., 0.8]),
+            "alien" | "fungal" => ([0.50, 0.14, 0.94, 0.34], [0.89, 0.62, 1., 1.36]),
+            "ferrous" => ([0.73, 0.20, 0.12, 0.87], [0.81, 0.55, 0.46, 1.]),
+            "ashen" | "obsidian" => ([0.34, 0.22, 0.29, 0.], [0.56, 0.50, 0.48, 1.48]),
+            "murk" => ([0.07, 0.52, 0.40, 0.22], [0.52, 0.86, 0.65, 1.5]),
+            "hive" | "redmoss" => ([0.92, 0.33, 0.12, 0.15], [0.87, 0.69, 0.48, 0.7]),
+            "ocean" | "salt" => ([0.065, 0.53, 0.89, 0.34], [0.87, 0.98, 1., 1.14]),
+            _ => ([0.105, 0.36, 0.98, 0.48], [0.94, 0.97, 1., 1.]),
+        };
+        Self {
+            layers: Vec4::ZERO,
+            air: Vec4::from_array(air),
+            cloud: Vec4::from_array(cloud),
+        }
+    }
+}
+
+/// Night-side activity shared with the ground sky.
+pub(crate) fn aurora_strength(key: &str) -> f32 {
+    PlanetLook::new(key).air.w
+}
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
 pub(super) struct GlobeMaterial {
@@ -31,7 +68,7 @@ pub(super) struct GlobeMaterial {
     #[uniform(6)]
     sun_time: Vec4,
     #[uniform(7)]
-    params: Vec4,
+    params: PlanetLook,
     #[texture(8)]
     detail: Handle<Image>,
     #[uniform(9)]
@@ -326,7 +363,7 @@ pub(super) fn sync(
                             center_radius: Vec4::ZERO,
                             rotation: Vec4::W,
                             sun_time: Vec4::ZERO,
-                            params: Vec4::ZERO,
+                            params: PlanetLook::new(key),
                             patch: Vec4::ZERO,
                             east: Vec4::ZERO,
                         });
@@ -380,7 +417,7 @@ pub(super) fn sync(
                 };
                 mat.rotation = Vec4::from_array(frame.to_array());
                 mat.sun_time = sun.extend(time.elapsed_secs());
-                mat.params = Vec4::new(
+                mat.params.layers = Vec4::new(
                     if space { 1. } else { blend },
                     if quality.clouds.effective {
                         1.42 - crate::weather::cloud_threshold(key)
@@ -462,7 +499,18 @@ fn bake(
     let (land, sea) = match key {
         "lush" => (rgb(0x395e42), rgb(0x092c4d)),
         "ocean" => (rgb(0x398f65), rgb(0x15548a)),
-        _ => (rgb(b.tint), rgb(b.water_tint)),
+        "desert" => (rgb(0xc8844d), rgb(0x246465)),
+        "frozen" => (rgb(0xb6dae8), rgb(0x154065)),
+        "alien" => (rgb(0x79559e), rgb(0x432775)),
+        "volcanic" => (rgb(0x473836), rgb(b.water_tint)),
+        _ => (rgb(b.tint), rgb(b.water_tint) * 0.54),
+    };
+    let shallows = match key {
+        "frozen" | "crystal" => rgb(0x83ccd6),
+        "alien" | "fungal" | "obsidian" => rgb(0xc47df4),
+        "desert" | "amber" => rgb(0x80c7a9),
+        "murk" | "hive" | "ashen" | "redmoss" | "ferrous" => rgb(b.water_tint),
+        _ => rgb(0x44bdb8),
     };
     let noise = Noise2::new(seed);
     let longitudes: Vec<_> = (0..w)
@@ -496,7 +544,7 @@ fn bake(
             let detail = noise.fbm2(9. * z - 2. * s, 10. * x + 5. * s, 3, 2.11, 0.56);
             let fine = noise.fbm2(58. * x - 21. * z + drift, 54. * s + 27. * z, 4, 2.05, 0.55);
             let p = crate::cube::coordinates(Vec3::new(x, s, z).as_dvec3()).floor();
-            let (height, sub) = g.column(p.x as f32, p.y as f32);
+            let (height, sub) = g.skyward_column(p.x as f32, p.y as f32);
             // gen_chunk_data fills liquid strictly below sea level.
             let edit = if tops.is_empty() {
                 None
@@ -538,34 +586,39 @@ fn bake(
 
                     "peat" | "podzol" | "loam" => 0x235b46,
                     "gravel" | "granite" => 0x938a80,
-                    "snow" | "ice" => 0xc2deee,
-                    "basalt" | "ash" | "stone" => 0x746e72,
+                    "snow" => 0xe2f2ff,
+                    "ice" => 0x92bed2,
+                    "basalt" => 0x47454e,
+                    "ash" => 0x876f64,
+                    "stone" => 0x746e72,
+                    "alien" => 0xb873df,
+                    "amber" => 0xe2a63b,
+                    "grass" => 0x598346,
+                    "rust" => 0x995336,
                     "obsidian" => 0x453f5a,
                     "murk" => 0x59764f,
                     "redmoss" => 0xad5048,
                     _ => b.tint,
                 };
-                cover = cover.lerp(rgb(soil), if key == "lush" { 0.33 } else { 0.52 });
+                let pigment = match kind {
+                    "snow" | "blue_ice" | "ice" => 0.9,
+                    "gneiss" | "granite" | "redbed" | "chalk" => 0.78,
+                    "" => 0.,
+                    _ if key == "lush" => 0.52,
+                    _ => 0.64,
+                };
+                cover = cover.lerp(rgb(soil), pigment);
             }
-            let ridge = (1. - (detail * 3.4).abs()).max(0.);
             let mut color = if level < 0. && !b.dry {
+                // Carry the sampled bathymetry and planet-specific pigment all
+                // the way through the shader, including above submerged reefs.
                 let shallow = smoothstep(-0.28, 0., level);
-                let reef = smoothstep(-0.065, 0., level);
-                (sea * (0.52 + shallow * 0.43 + 0.11 * detail)).lerp(rgb(0x37afb8), 0.39 * reef)
+                let reef = smoothstep(-0.10, 0., level);
+                (sea * (0.55 + shallow * 0.46 + 0.11 * detail)).lerp(shallows, 0.64 * reef)
             } else {
-                let rock = cover.lerp(rgb(0x96775d), 0.42);
-                let cliffs = smoothstep(0.07, 0.27, level) * ridge;
-                let mut terrain_color = cover.lerp(rock, cliffs)
-                    * (0.85 + 0.27 * drift + 0.4 * detail + 0.33 * cliffs + 0.37 * fine);
-                if !b.dry && level < 0.009 {
-                    terrain_color = rgb(0xb2a780).lerp(terrain_color, level / 0.009);
-                }
-                terrain_color
+                let light = 0.92 + 0.19 * drift + 0.27 * detail + 0.28 * fine;
+                cover * light.clamp(0.6, 1.27)
             };
-            if !matches!(key, "volcanic" | "desert" | "ashen") {
-                let cap = smoothstep(0.86, 0.97, s.abs() + drift * 0.085);
-                color = color.lerp(rgb(0xe4f2ff), cap);
-            }
             if let Some((y, id)) = edit
                 && id != data::ids::WATER
                 && (y != height || id != g.surface_block(height, sub.map(|s| s.0)))
@@ -640,6 +693,58 @@ fn bake(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn atmospheres_distinguish_the_five_home_planets() {
+        let mut colors = std::collections::HashSet::new();
+        for pd in data::DEFAULT_PLANETS {
+            let look = PlanetLook::new(pd.biome);
+            assert!(look.air.is_finite() && look.cloud.is_finite());
+            assert!((0.0..=1.).contains(&aurora_strength(pd.biome)));
+            assert!(colors.insert(look.air.truncate().to_array().map(f32::to_bits)));
+        }
+        assert!(aurora_strength("frozen") > aurora_strength("lush"));
+        assert_eq!(aurora_strength("volcanic"), 0.);
+    }
+
+    #[test]
+    fn orbital_fragment_and_look_uniform_validate_without_an_adapter() {
+        // Substitute only the three imported view types and the group macro.
+        // Run actual branch, derivative and layout validation on the shader.
+        use wgpu::naga::{
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+        let (_, body) = include_str!("../../assets/shaders/orbital_planet.wesl")
+            .split_once("};")
+            .expect("orbital view imports");
+        let source = String::from(
+            "struct View { world_position: vec3f };
+             @group(0) @binding(0) var<uniform> view: View;
+             struct VertexOutput { @location(0) world_position: vec4f };
+             struct FragmentOutput { @location(0) color: vec4f };",
+        ) + &body.replace("constants::MATERIAL_BIND_GROUP", "2");
+        let module = wgsl::parse_str(&source)
+            .map_err(|error| error.emit_to_string(&source))
+            .unwrap();
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .map_err(|error| error.emit_to_string(&source))
+            .unwrap();
+        let binding = module
+            .global_variables
+            .iter()
+            .find(|(_, var)| {
+                var.binding
+                    .is_some_and(|slot| slot.group == 2 && slot.binding == 7)
+            })
+            .expect("planet look binding")
+            .1;
+        let wgpu::naga::TypeInner::Struct { span, .. } = &module.types[binding.ty].inner else {
+            panic!("expected a planet look uniform");
+        };
+        assert_eq!(u64::from(*span), PlanetLook::min_size().get());
+    }
+
     #[test]
     fn same_limb_and_attitude_on_both_sides_of_handoff() {
         use crate::space::{EXIT_Y, HANDOFF_Y, ship_quat, tangent_frame, voxel_scale};

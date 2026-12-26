@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 const DEFAULT_ADDR: &str = "127.0.0.1:17889";
 // Peers generate untouched chunks locally. A different canopy generator
 // changes harvestable voxels even if seed and biome are identical.
-const PROTOCOL_VERSION: u16 = 7;
+const PROTOCOL_VERSION: u16 = 8;
 const MAX_PACKET: usize = 60_000;
 const MAX_PLAYERS: usize = 32;
 const MAX_BLOCK_LOG: usize = 100_000;

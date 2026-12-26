@@ -10,6 +10,8 @@
 //! documented contract, and `prev_view_proj` supports reprojection history).
 
 mod antialias;
+mod pacing;
+pub(crate) use pacing::{FixedCapture, FramePacing};
 mod shadows;
 pub use antialias::AntiAlias;
 mod capabilities;
@@ -129,6 +131,9 @@ fn refresh_resolved_quality(
     capabilities: Res<RenderCapabilities>,
     mut quality: ResMut<ResolvedQuality>,
 ) {
+    if !settings.is_changed() && !capabilities.is_changed() && !quality.is_added() {
+        return;
+    }
     let profile = QualityProfile::from_settings(&settings);
     let resolved = resolve_quality(&profile, &capabilities);
     if *quality != resolved {
@@ -229,6 +234,7 @@ fn ground_budget(preset: VisualPreset) -> (u32, AoQuality, u32) {
 }
 
 fn apply_ground_budget(
+    pacing: Res<FramePacing>,
     settings: Res<Settings>,
     caps: Res<RenderCapabilities>,
     mut shadow: ResMut<DirectionalLightShadowMap>,
@@ -243,7 +249,11 @@ fn apply_ground_budget(
     mut current: Local<Option<(u32, AoQuality, u32)>>,
 ) {
     if current.is_none() || settings.is_changed() || caps.is_changed() {
-        let next = ground_budget(detect_visual_preset(&settings));
+        let next = ground_budget(match settings.view_dist {
+            ..=7 => VisualPreset::Low,
+            8..=13 => VisualPreset::Medium,
+            _ => VisualPreset::High,
+        });
         if *current != Some(next) && std::env::args().any(|a| a == "--gpu-timings") {
             println!(
                 "STARFORGE ground settings shadow={} ao={:?} fog_steps={}",
@@ -255,6 +265,7 @@ fn apply_ground_budget(
         *current = Some(next);
     }
     let (size, quality, steps) = current.unwrap();
+    let steps = pacing.fog_steps(steps);
     let size = caps.recommended_shadow_map_size(size) as usize;
     if shadow.size != size {
         shadow.size = size;
@@ -422,10 +433,29 @@ fn stabilize_contacts(mut shaders: ResMut<Assets<Shader>>, mut loaded: Local<boo
     }
 }
 
+// Diagnostic snapshots clone capability/settings data and collect task
+// counters. Gameplay reads the live VisualFrame, only the overlay needs
+// these copies. Keep QA captures and transition frames exact.
+fn diagnostic_tick(
+    frame: Res<VisualFrame>,
+    epoch: Res<WorldEpoch>,
+    settings: Res<Settings>,
+    diagnostics: Res<VisualDiagnostics>,
+    capture: Option<Res<FixedCapture>>,
+) -> bool {
+    capture.is_some()
+        || frame.frame_id <= 1
+        || frame.frame_id.is_multiple_of(15)
+        || epoch.0 != diagnostics.camera.world_epoch
+        || settings.is_changed()
+}
+
 pub struct VisualPlugin;
 
 impl Plugin for VisualPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<FramePacing>()
+            .add_systems(PreUpdate, pacing::observe);
         antialias::install(app);
         shadows::install(app);
         app.add_systems(PreUpdate, stabilize_contacts)
@@ -453,8 +483,12 @@ impl Plugin for VisualPlugin {
                 Last,
                 (
                     sample_visual_frame,
-                    lifecycle::collect_lifecycle_diagnostics,
-                    diagnostics::collect_visual_diagnostics,
+                    (
+                        lifecycle::collect_lifecycle_diagnostics,
+                        diagnostics::collect_visual_diagnostics,
+                    )
+                        .chain()
+                        .run_if(diagnostic_tick),
                     log_first_frame,
                 )
                     .chain(),

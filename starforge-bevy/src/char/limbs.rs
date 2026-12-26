@@ -148,7 +148,16 @@ fn arm(p: &Palette, role: NpcRole, side: i32) -> JointMesh {
             NpcRole::Miner => pick(&mut v, p),
             NpcRole::Settler => parcel(&mut v),
             NpcRole::Cartographer => scope(&mut v, p),
-            NpcRole::Traveler => (),
+            NpcRole::Traveler => {
+                // Wrist-mounted mining lens, guarded by two ceramic rails.
+                let ceramic = p.coat.mix(&enamel(0xf4eddb), 0.6);
+                v.fill(p.dark, [-3, -13, -5], [3, -1, -3]);
+                v.fill(ceramic, [-3, -10, -6], [3, -2, -4]);
+                v.fill(p.dark, [-2, -9, -6], [2, -3, -5]);
+                v.fill(p.trim, [-1, -8, -6], [1, -4, -5]);
+                v.fill(p.dark, [-2, -15, -5], [2, -11, -3]);
+                v.fill(p.trim, [-1, -16, -5], [1, -14, -3]);
+            }
         }
     }
     mesh(v)

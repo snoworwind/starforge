@@ -2,15 +2,23 @@
 
 [中文](README.md) · [English](README_EN.md) · [Setup](starforge-bevy/README.md#运行) · [Controls](starforge-bevy/README.md#操作)
 
-STARFORGE is a single-player and multiplayer voxel sandbox built with Rust and Bevy.
+**SOL expedition** · Start in Earth orbit from the main menu or open a wormhole with `I` during solo spaceflight in the voxel universe. Press `M` for the star chart and `J` for transit. Over solid ground, press `L` to land or `X` to abort the descent. The descent from the starting Earth orbit takes about 71 seconds. Watch the clouds give way to ridges, layered rock and scree as you approach the surface.
 
-![A blue and white ship banks over islands, red cliffs and snowy peaks](starforge-bevy/docs/screenshots/coastal-bank.webp)
+Hold `E` to leave the pilot seat, then hold it again at each lift to reach the surface. Hold `R` to survey or collect samples. Back at the controls, hold Space to lift off into an 80 m hover. Climb above 1 km and press `I` to open a return wormhole. [Flight guide and data sources (Chinese)](starforge-bevy/docs/voyage/README.md)
 
-Once you’ve repaired your ship, you can take off from your base, trade at the space station and follow the river back home. All three screenshots show the same planet on world seed `11`.
+![In-game view of the return wormhole from Earth orbit](starforge-bevy/docs/voyage/transit.webp)
+
+STARFORGE combines a voxel sandbox for solo and multiplayer expeditions with a separate solar system for solo or LAN flights. SOL focuses on exploration and has no mining or inventory. Both universes run in Rust and Bevy. The fleet below belongs to the voxel universe.
+
+![Fleet and station preview rendered offline from game meshes](starforge-bevy/docs/expedition/fleet.webp)
+
+[Terrain, crew, wildlife and flight controls](starforge-bevy/docs/expedition/README.md) · The fleet preview uses offline lighting. Start a new character and world for this build. Press `C` to survey and `Y` to cycle resource types. A matching vein within 3 m of an active marker mines 50% faster.
+
+Once you’ve repaired your ship, you can take off from your base, trade at the space station and follow the river back home. The gameplay screenshots below show world seed `11` before the terrain and ship changes.
 
 ## Getting started
 
-Version **0.1.0-alpha.2** uses Bevy 0.20.1. To build from source, install stable Rust 1.97.1 or later and run the following from the repository root.
+Version **0.1.0-alpha.3** uses Bevy 0.20.1. To build from source, install stable Rust 1.97.1 or later and run the following from the repository root.
 
 ```sh
 cd starforge-bevy
@@ -54,7 +62,7 @@ The starting system has five planets and one space station. If you spot a bay fr
 | Launch | Press `E` beside the ship to inspect, repair or board it. Press `W` to launch with fuel or from a launch pad. |
 | Fly | Steer with the mouse. Use `W` for thrust, `S` to brake, `Shift` to boost and `A` / `D` to roll. |
 | Look around | Switch cameras with `F`. In third person, hold the right mouse button to orbit the ship and scroll to adjust the distance. |
-| Navigate | Scan with `C`, open the system map with `M` and hold `J` for the tritium-powered pulse engine. Approach the docking zone above a station to dock automatically. |
+| Navigate | Scan with `C`, open the system map with `M` and hold `J` for the tritium-powered pulse engine. Use Space or Ctrl to dodge incoming fire when out of pulse. Enter the docking zone from above when the shield is down. |
 | Return | Fly towards the planet to enter the atmosphere automatically. Slow down over land and press `E` to land. Press `E` again once parked to disembark. |
 
 ## Planets and rendering
@@ -69,11 +77,14 @@ The native renderer supports voxel indirect lighting, volumetric sunlight and cl
 
 ## Multiplayer and saves
 
-Press `O` to host or join a native UDP session with up to 32 players. Use matching terrain generators and network protocol 7. The host handles world edits. Guild progress is local to each player.
+Press `O` in either universe to host or join a room. Each universe has its own rooms and saves.
 
-Create a character and world on first launch. This build uses version 9 saves and cannot import older formats. Press `F5` to save your character, buildings and machine inventories together with the world.
+- **SOL** supports up to eight pilots including the host on a trusted LAN. Create a room, then share the host’s LAN IPv4 address, UDP port and six-digit code. The default entry `127.0.0.1:17890` works for clients on the same computer. On another computer, replace `127.0.0.1` with the host’s LAN address. There is no public relay. Chat with your group or select “会合” (Rendezvous) during manual flight to move your own ship near a teammate. Each pilot keeps their own ship and progress. Leaving SOL disconnects you. If the host leaves, the room closes.
+- **Voxel** rooms support up to 32 players over UDP. Use matching terrain generators and network protocol 8. The host handles world edits. Guild progress is local to each player.
 
-When backing up a world, copy both `<world>.world.sfw` and the hidden `.<world>.world.sfw.bak` from `saves/worlds/`. If the main file is damaged, the game offers to restore a valid backup.
+Create a character and world on first launch. The voxel universe uses version 10 saves and cannot import older formats. Press `F5` to save your character, buildings and machine inventories together with the world.
+
+When backing up a world, copy both `<world>.world.sfw` and the hidden `.<world>.world.sfw.bak` from `saves/worlds/`. If the main voxel save is damaged, the game offers to restore a valid backup. Back up `saves/voyage/` as well for SOL.
 
 ## Development and releases
 

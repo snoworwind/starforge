@@ -75,6 +75,10 @@ const SPINE: f32 = 21.;
 const RING_WIDTH: f32 = 17.;
 const RING_HEIGHT: f32 = 16.;
 const PAD: f32 = 28.;
+// Paired photovoltaic wings extend beyond the lowest deck, midway between
+// hangars. One tilted frame supplies both the panels and the collision box.
+const PANEL_HALF: Vec3 = Vec3::new(14., 1.1, 12.);
+const PANEL_REACH: f32 = 30.;
 
 impl StationModel {
     pub(crate) fn hover_point(&self, pos: Vec3) -> Vec3 {
@@ -98,10 +102,58 @@ impl StationModel {
         (center, half)
     }
 
+    fn arrays(&self) -> impl Iterator<Item = (Vec3, Quat)> + '_ {
+        let half_step = Quat::from_rotation_y(TAU / (2. * self.spokes as f32));
+        let root = Vec3::new(0., self.rings[0], self.radius + PANEL_REACH - PANEL_HALF.z);
+        self.arms().enumerate().map(move |(i, arm)| {
+            let axis = arm * half_step;
+            let roll = if i % 2 == 0 { 0.22 } else { -0.22 };
+            (axis * root, axis * Quat::from_rotation_z(roll))
+        })
+    }
+
+    fn build_arrays(&self, hull: &mut Batch, lights: &mut Batch) {
+        let v = Vec3::new;
+        for (center, rot) in self.arrays() {
+            let at = |x, y, z| center + rot * v(x, y, z);
+            hull.block(center, v(1.6, 1.9, 24.), rot, STEEL);
+            for z in [-8., 0., 8.] {
+                hull.block(at(0., 0., z), v(27.8, 1.35, 0.48), rot, CERAMIC);
+                hull.block(at(0., 0., z), v(1.95, 2.18, 1.5), rot, self.paint);
+            }
+            for sign in [-1., 1.] {
+                hull.block(at(7.6 * sign, 0., 1.9), v(12.7, 0.46, 19.8), rot, 0x8b908c);
+                hull.block(at(13.7 * sign, 0., 1.9), v(0.45, 0.82, 19.93), rot, AMBER);
+                lights.block(at(13.7 * sign, 0., 11.7), v(0.6, 1.04, 0.48), rot, AMBER);
+                for face in [-1., 1.] {
+                    // The backing is continuous. Only add two triangles per
+                    // cell on each side, omitting all hidden side walls.
+                    for col in 0..3 {
+                        for row in 0..5 {
+                            let x = sign * (3.5 + col as f32 * 4.);
+                            let z = -5.98 + 3.92 * row as f32;
+                            let mut panel = [
+                                at(x - 1.89, face * 0.25, z - 1.83),
+                                at(x - 1.89, face * 0.25, z + 1.83),
+                                at(x + 1.89, face * 0.25, z + 1.83),
+                                at(x + 1.89, face * 0.25, z - 1.83),
+                            ];
+                            if face < 0. {
+                                panel.reverse();
+                            }
+                            let cell = [0x23466e, 0x2e5582, 0x263d63][(col + row * 2) % 3];
+                            hull.face(&panel, cell);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn resolve(&self, p: &mut Vec3, r: f32) -> bool {
         let before = *p;
         let dist = p.xz().length();
-        if dist > self.radius + self.bay().1.z + 1. + r || p.y.abs() > self.tower + r {
+        if dist > self.radius + PANEL_REACH + 2. + r || p.y.abs() > self.tower + r {
             return false;
         }
         let outward = p.with_y(0.).try_normalize().unwrap_or(Vec3::X);
@@ -152,6 +204,21 @@ impl StationModel {
                 }
             }
         }
+        if dist + r > self.radius + PANEL_REACH - 2. * PANEL_HALF.z
+            && (p.y - self.rings[0]).abs() < 5. + r
+        {
+            for (center, rot) in self.arrays() {
+                let local = rot.inverse() * (*p - center);
+                let depth = PANEL_HALF + Vec3::splat(r) - local.abs();
+                if depth.min_element() <= 0. {
+                    continue;
+                }
+                let axis = depth.min_position();
+                let mut correction = Vec3::ZERO;
+                correction[axis] = depth[axis].copysign(local[axis]);
+                *p += rot * correction;
+            }
+        }
         before != *p
     }
 
@@ -160,6 +227,7 @@ impl StationModel {
         let mut lights = Batch::default();
         let mut gate = Batch::default();
         let mut flywheel = Batch::default();
+        self.build_arrays(&mut hull, &mut lights);
         let vertical = Quat::from_rotation_x(-FRAC_PI_2);
         let v = Vec3::new;
         let top = self.tower;
@@ -196,7 +264,26 @@ impl StationModel {
                 v(3.7, 2.8, 2.7),
                 if i % 3 == 0 { AMBER } else { 0x285563 },
             );
+            // Apron markings: radial expansion joints, amber hold lines,
+            // chevrons and rotating chase lights on the inner perimeter.
+            panel(
+                &mut hull,
+                v(0., top + 0.02, 16.),
+                v(0.17, 0.07, 15.3),
+                CARBON,
+            );
             panel(&mut gate, v(0., top, 22.), v(4., 0.36, 1.18), 0xffffff);
+            panel(&mut hull, v(0., top, 9.), v(2.23, 0.18, 0.54), AMBER);
+            if i % 6 == 0 {
+                for sign in [-1., 1.] {
+                    flywheel.block(
+                        rot * v(sign * 0.72, top + 0.15, 6.4),
+                        v(1.97, 0.16, 0.51),
+                        rot * Quat::from_rotation_y(-sign * 0.61),
+                        CYAN,
+                    );
+                }
+            }
             if i % 3 == 0 {
                 panel(&mut gate, v(0., top, 13.5), v(1.2, 0.39, 5.), 0xffffff);
                 panel(
@@ -230,6 +317,27 @@ impl StationModel {
                 ],
             );
             let forward = p + rot * Vec3::Z * half.z;
+            // Two storeys of recessed greenhouse glazing on the bay cheeks.
+            // Opaque light inserts avoid blend sorting around multiple rings.
+            for sign in [-1., 1.] {
+                for level in [-4.4, 3.2] {
+                    let sill = p + rot * v(sign * half.x, level, 0.);
+                    hull.block(sill, v(0.32, 4., depth * 0.47), rot, CARBON);
+                    for window in -2..=2 {
+                        let tint = if (window == 1) == (sign > 0.) {
+                            0xffcc88
+                        } else {
+                            0x589aa7
+                        };
+                        lights.block(
+                            sill + rot * v(sign * 0.18, 0., window as f32 * depth * 0.088),
+                            v(0.19, 2.21, depth * 0.066),
+                            rot,
+                            tint,
+                        );
+                    }
+                }
+            }
             hull.block(forward, v(width * 0.61, 10., 1.6), rot, CARBON);
             lights.block(
                 forward + rot * v(0., 4.25, 0.9),
@@ -239,7 +347,7 @@ impl StationModel {
             );
             for side in [-1., 1.] {
                 lights.block(
-                    forward + rot * v(width * 0.25, -0.45, 0.9),
+                    forward + rot * v(side * width * 0.25, -0.45, 0.9),
                     v(0.48, 8.6, 0.72),
                     rot,
                     CYAN,
@@ -351,7 +459,7 @@ impl StationModel {
             ..default()
         });
         let clearance = mats.add(StandardMaterial {
-            base_color: Color::srgb(0.21, 0.88, 0.91),
+            base_color: Color::linear_rgb(0.08, 1.41, 1.54),
             unlit: true,
             ..default()
         });
@@ -408,6 +516,13 @@ mod tests {
             let station = station_model_for_seed(seed);
             for mesh in station.build() {
                 assert_geometry(&mesh, Vec3::splat(150.));
+            }
+            for (center, rot) in station.arrays() {
+                let mut panel = center + rot * Vec3::X * 7.;
+                assert!(station.resolve(&mut panel, 3.));
+                assert!((panel - center).dot(rot * Vec3::Y).abs() > 4.);
+                let mut clear = center + rot * Vec3::Y * 5.;
+                assert!(!station.resolve(&mut clear, 3.));
             }
             let mut dock = station.hover_point(Vec3::ZERO);
             assert!(!station.resolve(&mut dock, super::super::SHIP_R));

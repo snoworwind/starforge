@@ -10,6 +10,7 @@
 pub mod ambience;
 pub mod dsp;
 pub mod engine;
+pub mod preview;
 pub mod theory;
 
 use bevy::audio::{AddAudioSource, AudioPlayer, Decodable, PlaybackMode, PlaybackSettings};
@@ -208,8 +209,10 @@ pub fn music_director_system(
     // ---------- Scene ----------
     let mut scene = match *state.get() {
         crate::GameState::Menu | crate::GameState::Loading => MusicScene::Menu,
+        crate::GameState::Voyage => MusicScene::Space,
         crate::GameState::Playing => match *mode {
             FlightMode::Warping => MusicScene::Warp,
+            FlightMode::Atmo => MusicScene::Flight,
             FlightMode::Station => MusicScene::Station,
             FlightMode::Space => MusicScene::Space,
             _ => MusicScene::Planet,
@@ -262,18 +265,26 @@ pub fn music_director_system(
     // ---------- Intensity ----------
     let mut target_intensity: f32 = 0.0;
     if matches!(*mode, FlightMode::Planet | FlightMode::Seated) {
-        let hostiles = creatures.iter().map(|(creature, transform)| {
-            (
-                transform.translation,
-                if creature.aggro_t > 0.0 { 1.0 } else { 0.0 },
-                creature.hp,
-            )
-        });
+        let hostiles = creatures
+            .iter()
+            .filter(|(c, _)| {
+                !c.fading
+                    && (c.aggro_t > 0.
+                        || c.windup > 0.
+                        || matches!(c.kind, "sentinel" | "embercat" | "ram" | "halite" | "skiff"))
+            })
+            .map(|(creature, transform)| {
+                (
+                    transform.translation,
+                    if creature.aggro_t > 0.0 { 1.0 } else { 0.0 },
+                    creature.hp,
+                )
+            });
         target_intensity = wildlife_threat(player.pos.as_vec3(), hostiles);
     } else if *mode == FlightMode::Space {
         let hostile_visitors = visitors
             .iter()
-            .filter(|(visitor, _)| visitor.hostile)
+            .filter(|(visitor, _)| visitor.hostile && visitor.hp > 0.)
             .map(|(_, transform)| {
                 let distance = transform.translation.distance(
                     ship.as_ref()
@@ -284,6 +295,18 @@ pub fn music_director_system(
             })
             .fold(0.0f32, f32::max);
         target_intensity = hostile_visitors * 0.9;
+    }
+    if mode.flight_input()
+        && let Some(s) = ship.as_deref()
+    {
+        // Speed adds motion without tripping the combat cue.
+        let cruise = if *mode == FlightMode::Atmo {
+            110.
+        } else {
+            320.
+        };
+        let motion = (s.speed.abs() / cruise).clamp(0., 1.) * 0.42 + s.pulse_charge * 0.12;
+        target_intensity = target_intensity.max(motion.min(0.54));
     }
     // Mining laser and active jetpack add a touch of urgency.
     if *mode == FlightMode::Planet {
@@ -307,13 +330,19 @@ pub fn music_director_system(
     manager.shared.set_intensity(manager.intensity);
 
     // ---------- Danger ----------
-    let danger = danger_level(
+    let mut danger = danger_level(
         player.stats.hp,
         player.stat_max("hp"),
         player.stats.o2,
         player.stats.haz,
         player.dead,
     );
+    if mode.flight_input()
+        && !player.dead
+        && let Some(s) = ship.as_deref()
+    {
+        danger = danger.max((1. - s.hp / s.hp_max.max(1.) * 2.5).clamp(0., 1.));
+    }
     manager.danger = crate::tween::exp_approach(manager.danger, danger, 1.6, dt);
     manager.shared.set_danger(manager.danger);
 
@@ -325,7 +354,11 @@ pub fn music_director_system(
         manager.shared.trigger_stinger(message.0);
     }
     // Automatic accents: entering combat for the first time after a lull.
-    if manager.intensity > 0.6 && manager.combat_cooldown <= 0.0 {
+    if *mode != FlightMode::Warping
+        && target_intensity > 0.6
+        && manager.intensity > 0.6
+        && manager.combat_cooldown <= 0.0
+    {
         manager.combat_cooldown = 12.0;
         manager.shared.trigger_stinger(Stinger::Alert);
     } else {

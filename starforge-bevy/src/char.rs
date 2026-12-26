@@ -24,7 +24,7 @@ impl NpcRole {
         Self::Cartographer,
     ];
 
-    fn from_seed(seed: u32) -> Self {
+    pub(crate) fn from_seed(seed: u32) -> Self {
         match seed % 5 {
             0 => Self::Settler,
             1 => Self::Miner,
@@ -51,7 +51,10 @@ pub struct NpcArt {
     fabric: Handle<StandardMaterial>,
 }
 
-fn setup_npc_art(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
+pub(crate) fn setup_npc_art(
+    mut commands: Commands,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
     commands.insert_resource(NpcArt {
         fabric: materials.add(StandardMaterial {
             perceptual_roughness: 0.74,
@@ -96,6 +99,7 @@ pub struct NpcRig {
     feet_at_rest: bool,
     wave_time: f32,
     near: bool,
+    tool_origin: Option<Vec3>,
 }
 
 impl NpcRig {
@@ -105,6 +109,10 @@ impl NpcRig {
 
     pub fn arm_l_entity(&self) -> Entity {
         self.arm_l
+    }
+
+    pub(crate) fn tool_origin(&self) -> Option<Vec3> {
+        self.tool_origin
     }
 
     pub fn arm_r_entity(&self) -> Entity {
@@ -191,6 +199,8 @@ fn enamel(rgb: u32) -> Color {
 
 mod head;
 mod limbs;
+mod portrait;
+pub(crate) use portrait::Portrait;
 mod torso;
 mod voxel;
 use voxel::Vox;
@@ -307,6 +317,7 @@ pub fn spawn_humanoid(
         feet_at_rest: false,
         wave_time: 2.0,
         near: false,
+        tool_origin: None,
     });
     parts
 }
@@ -336,8 +347,10 @@ pub fn spawn_villager(
 #[derive(Component)]
 pub(crate) struct VillageResident;
 
-const BONE: f32 = 0.3825;
-const SOLE: f32 = 0.085;
+// The boot mesh drops two voxels below its ankle. Solve down to the
+// actual tread, leaving enough extension for the final running toe-off.
+const BONE: f32 = 0.3975;
+const SOLE: f32 = 0.05;
 
 struct Motion {
     last: Vec3,
@@ -348,6 +361,31 @@ struct Motion {
     airborne: f32,
     landing: f32,
     was_airborne: bool,
+    actions: Actions,
+}
+
+#[derive(Default)]
+struct Actions {
+    crouch: f32,
+    thrust: f32,
+    swim: f32,
+    aim: f32,
+    talk: f32,
+}
+
+impl Actions {
+    fn advance(&mut self, local: Option<&crate::player::Player>, talking: bool, dt: f32) {
+        let weight = 1. - (-dt * 14.).exp();
+        let ease = |value: &mut f32, goal: bool| *value += (f32::from(goal) - *value) * weight;
+        ease(&mut self.crouch, local.is_some_and(|p| p.precision_walk));
+        ease(
+            &mut self.thrust,
+            local.is_some_and(|p| p.jet_entity.is_some()),
+        );
+        ease(&mut self.swim, local.is_some_and(|p| p.in_liquid));
+        ease(&mut self.aim, local.is_some_and(|p| p.firing_laser()));
+        ease(&mut self.talk, talking);
+    }
 }
 
 fn smooth(t: f32) -> f32 {
@@ -366,6 +404,7 @@ impl Motion {
             airborne: 0.,
             landing: 0.,
             was_airborne: false,
+            actions: Actions::default(),
         }
     }
 
@@ -409,7 +448,7 @@ impl Motion {
 
     fn hip(&self) -> f32 {
         let compression = (self.cycle * std::f32::consts::TAU).cos().powi(2);
-        0.82 - self.gait * (0.018 + compression * 0.05) - self.landing
+        0.82 - self.gait * (0.018 + compression * 0.05) - self.landing - 0.125 * self.actions.crouch
     }
 
     /// The planted foot moves back by the exact distance covered by the root.
@@ -427,6 +466,7 @@ impl Motion {
         } else {
             Vec3::new(0., 0.183, -0.147)
         };
+        let air = air.lerp(Vec3::new(0., 0.18, -0.29), self.actions.thrust);
         let pitch = (0.47 - swing * 0.65) * lift * self.gait + self.airborne * 0.26;
         (foot.lerp(air, self.airborne), pitch)
     }
@@ -511,8 +551,10 @@ fn greeting(t: f32) -> f32 {
 
 pub fn npc_animation_system(
     time: Res<Time>,
+    quests: Option<Res<crate::quests::Quests>>,
     player: Query<&crate::player::Player>,
     mut rigs: Query<(
+        Entity,
         &mut NpcRig,
         &mut Transform,
         &Visibility,
@@ -526,8 +568,18 @@ pub fn npc_animation_system(
         return;
     }
     let player = player.single().ok().filter(|p| !p.dead);
-    for (mut rig, mut root, visibility, resident, local) in &mut rigs {
+    let speaker = quests
+        .as_deref()
+        .filter(|q| q.side_dialog.is_some())
+        .and_then(|q| q.villager);
+    for (entity, mut rig, mut root, visibility, resident, local) in &mut rigs {
+        let pilot = if local { player } else { None };
+        if let Some(p) = pilot {
+            root.translation = p.pos.as_vec3();
+            root.rotation = Quat::from_rotation_y(p.yaw + std::f32::consts::PI);
+        }
         if *visibility == Visibility::Hidden {
+            rig.tool_origin = None;
             rig.motion.last = root.translation;
             continue;
         }
@@ -542,7 +594,7 @@ pub fn npc_animation_system(
                 let relative = root.rotation.inverse() * offset;
                 let yaw = relative.x.atan2(relative.z);
                 // Turn only the resident's facing, never the interaction point.
-                if distance < 7.5 && yaw.abs() > 0.35 {
+                if distance < 4.5 && yaw.abs() > 0.35 {
                     root.rotate_y((yaw - yaw.signum() * 0.35).clamp(-dt * 2.8, dt * 2.8));
                 }
                 attention = smooth((10.0 - distance) / 3.5);
@@ -563,20 +615,29 @@ pub fn npc_animation_system(
             gaze = Vec2::new(0., (-p.pitch).clamp(-0.56, 0.52));
         }
         rig.wave_time = (rig.wave_time + dt).min(2.0);
-        let wave = greeting(rig.wave_time);
+
         let air = if local {
             player.map(|p| !p.on_ground && !p.in_liquid)
         } else {
             None
         };
         rig.motion.advance(root.translation, root.rotation, dt, air);
+        rig.motion
+            .actions
+            .advance(pilot, speaker == Some(entity), dt);
+        let a = &rig.motion.actions;
+        let wave = greeting(rig.wave_time) * (1. - a.talk);
         // Most village residents stand still. After settling the last stride,
         // preserve both planted legs and skip six transform writes per frame.
-        let at_rest = rig.motion.gait + rig.motion.airborne + rig.motion.landing < 0.0001;
+        let at_rest =
+            rig.motion.gait + rig.motion.airborne + rig.motion.landing + a.crouch + a.swim < 0.0001;
         let solve_legs = !at_rest || !rig.feet_at_rest;
         rig.feet_at_rest = at_rest;
         let motion = &rig.motion;
+        let a = &motion.actions;
         let hip = motion.hip();
+        let stroke = (now * 4.7).sin();
+        let mut tool_origin = None;
         let gait = motion.gait;
         let stride = (motion.cycle * std::f32::consts::TAU).cos() * gait;
         let airborne = motion.airborne;
@@ -586,7 +647,13 @@ pub fn npc_animation_system(
             (1.0 - gait) * (1.0 - attention) * (1.0 - wave),
         );
         let sway = stride * 0.079;
-        let leaning = work.lean + gait * (0.08 + motion.run * 0.09) + motion.landing;
+        let leaning = work.lean
+            + gait * (0.08 + motion.run * 0.09)
+            + motion.landing
+            + 0.18 * a.crouch
+            + 0.13 * a.thrust
+            + 0.42 * a.swim
+            - 0.07 * a.aim;
         let breath = t.sin() * (1.0 - gait) * 0.009;
         let chest = Quat::from_euler(
             EulerRot::YXZ,
@@ -603,7 +670,12 @@ pub fn npc_animation_system(
             let sign = if i == 0 { -1.0 } else { 1.0 };
             if solve_legs {
                 let (foot, pitch) = motion.target(i);
-                let angles = leg_pose(hip, foot, pitch);
+                let kick = Vec3::new(
+                    0.,
+                    0.25 + stroke * sign * 0.11,
+                    -0.27 + sign * stroke * 0.11,
+                );
+                let angles = leg_pose(hip, foot.lerp(kick, a.swim), pitch + 0.56 * a.swim);
                 let thigh = [rig.leg_l, rig.leg_r][i];
                 for (j, bone) in [thigh, rig.knees[i], rig.boots[i]].into_iter().enumerate() {
                     if let Ok(mut tf) = bones.get_mut(bone) {
@@ -615,16 +687,48 @@ pub fn npc_animation_system(
                 }
             }
             let lift = if i == 0 { wave } else { 0. };
-            let shoulder = -sign * stride * 0.57 + work.shoulder[i] - lift * 0.35;
-            let roll = sign * (0.09 + airborne * 0.39 + lift * 1.08) + work.roll[i];
-            if let Ok(mut arm) = bones.get_mut([rig.arm_l, rig.arm_r][i]) {
-                arm.rotation = Quat::from_euler(EulerRot::ZXY, roll, shoulder, 0.);
+            let explain = if i == 0 {
+                a.talk * (0.67 + 0.16 * (t * 3.1).sin())
+            } else {
+                0.
+            };
+            let mut shoulder = -sign * stride * 0.57 + work.shoulder[i] - lift * 0.35
+                + a.thrust * 0.24
+                - explain * 0.34
+                - a.swim * (0.42 + sign * stroke * 0.63);
+            let mut roll = sign
+                * (0.09 + airborne * 0.39 + lift * 1.08 + 0.64 * a.swim + 0.22 * explain)
+                + work.roll[i];
+            let mut flex = 0.17
+                + work.bend[i]
+                + lift * 0.21
+                + gait * 0.43
+                + airborne * 0.37
+                + explain
+                + a.swim * 0.49;
+            if i == 1
+                && let Some(p) = pilot
+            {
+                // Aim the gauntlet down the tool ray while keeping a soft elbow.
+                shoulder += (-1.08 - p.pitch.clamp(-0.96, 0.76) - leaning - shoulder) * a.aim;
+                flex += (0.49 - flex) * a.aim;
+                roll *= 1. - a.aim;
             }
-            let flex = 0.17 + work.bend[i] + lift * 0.21 + gait * 0.43 + airborne * 0.37;
+            let arm_rot = Quat::from_euler(EulerRot::ZXY, roll, shoulder, 0.);
+            let elbow_rot =
+                Quat::from_rotation_z(lift * (-1.78 + (rig.wave_time * 12.).sin() * 0.51))
+                    * Quat::from_rotation_x(-flex);
+            if let Ok(mut arm) = bones.get_mut([rig.arm_l, rig.arm_r][i]) {
+                arm.rotation = arm_rot;
+                if i == 1 && pilot.is_some_and(|p| p.firing_laser()) {
+                    let lens = Vec3::new(0., -0.4, -0.1);
+                    let wrist = arm.translation + arm_rot * (Vec3::NEG_Y * 0.30 + elbow_rot * lens);
+                    tool_origin =
+                        Some(root.translation + root.rotation * (torso_pos + chest * wrist));
+                }
+            }
             if let Ok(mut elbow) = bones.get_mut(rig.elbows[i]) {
-                elbow.rotation =
-                    Quat::from_rotation_z(lift * (-1.78 + (rig.wave_time * 12.).sin() * 0.51))
-                        * Quat::from_rotation_x(-flex);
+                elbow.rotation = elbow_rot;
             }
         }
         let study = match rig.role {
@@ -636,10 +740,11 @@ pub fn npc_animation_system(
         let goal = gaze
             + Vec2::new(
                 -sway * 0.47 + work.nod * study,
-                work.nod + wave * (now * 7.).sin() * 0.065,
+                work.nod + wave * (now * 7.).sin() * 0.065 + a.talk * (t * 3.1).cos() * 0.082,
             );
         let look = rig.gaze.lerp(goal, 1. - (-dt * 9.).exp());
         rig.gaze = look;
+        rig.tool_origin = tool_origin;
         if let Ok(mut head) = bones.get_mut(rig.head) {
             head.translation = torso_pos + chest * (Vec3::Y * 0.534);
             head.rotation = Quat::from_euler(EulerRot::YXZ, look.x, look.y, -wave * 0.09);
@@ -660,7 +765,11 @@ impl Plugin for CharPlugin {
         app.add_systems(Startup, setup_npc_art).add_systems(
             Update,
             npc_animation_system
-                .in_set(crate::schedule::GameSet::CommonNpc)
+                // Resolve the current frame's feet and wrist before drawing the
+                // beam. Emotes still have the final say over the upper body.
+                .after(crate::schedule::GameSet::LateSwitchCursor)
+                .before(crate::schedule::GameSet::HudGhostPlayer)
+                .before(crate::horizon_hud::exosuit_emote_pose_system)
                 .run_if(in_state(crate::schedule::GameState::Playing)),
         );
     }
@@ -849,6 +958,29 @@ mod tests {
         m.advance(Vec3::splat(40.), Quat::IDENTITY, dt, None);
         assert_eq!(m.gait, 0.);
         assert_eq!(m.airborne, 0.);
+    }
+
+    #[test]
+    fn precision_walking_lowers_the_hips_and_preserves_foot_contact() {
+        let mut p = crate::player::Player::new(crate::data::Difficulty::Normal);
+        p.precision_walk = true;
+        let simulate = |fps: u32| {
+            let mut m = Motion::new(Vec3::ZERO);
+            for _ in 0..fps {
+                m.actions.advance(Some(&p), false, 1. / fps as f32);
+            }
+            m
+        };
+        let m = simulate(30);
+        assert!((m.hip() - simulate(144).hip()).abs() < 0.0001);
+        assert!(m.hip() < 0.7);
+        let (foot, pitch) = m.target(0);
+        let [thigh, knee, boot] = leg_pose(m.hip(), foot, pitch);
+        let sole = m.hip() * Vec3::Y
+            + thigh * (Vec3::NEG_Y * BONE)
+            + (thigh * knee) * (Vec3::NEG_Y * BONE)
+            + (thigh * knee * boot) * (Vec3::NEG_Y * SOLE);
+        assert!(sole.length() < 0.0001);
     }
 
     #[test]

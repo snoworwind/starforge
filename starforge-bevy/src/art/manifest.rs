@@ -14,14 +14,16 @@ use serde::Serialize;
 use super::catalog::{MaterialCatalogReport, catalog_report, catalog_snapshot};
 use super::style::ART_STYLE_VERSION;
 
-/// V3 includes every runtime sound. A single self-contained asset set replaces
-/// the former live/reserve/download packs.
-pub const MANIFEST_SCHEMA_VERSION: u32 = 3;
+/// V4 distinguishes embedded Sol maps from files loaded at runtime.
+pub const MANIFEST_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtCategory {
     Creature,
+    Vessel,
+    Suit,
+    Texture,
     Shader,
     Audio,
 }
@@ -31,6 +33,8 @@ pub struct ArtAsset {
     pub key: String,
     pub category: ArtCategory,
     pub path: String,
+    /// Compiled with include_bytes!. Required in a checkout, optional next to the binary.
+    pub embedded: bool,
     pub source: &'static str,
     pub license: &'static str,
     pub style_version: u32,
@@ -44,6 +48,7 @@ fn asset(category: ArtCategory, path: &str, notes: &str) -> ArtAsset {
         key: format!("{:?}.{stem}", category).to_lowercase(),
         category,
         path: path.to_owned(),
+        embedded: false,
         source: "project",
         license: "MIT",
         style_version: ART_STYLE_VERSION,
@@ -51,8 +56,145 @@ fn asset(category: ArtCategory, path: &str, notes: &str) -> ArtAsset {
     }
 }
 
-/// Only assets read from disk belong here. The character and orbital meshes
-/// are built in memory. The font and menu painting are embedded by Rust.
+const NASA_MEDIA: &str = "NASA Image and Media Guidelines";
+
+/// Sol bundles an original flight kit with separately credited sky and
+/// planetary imagery. Keep explicit paths so a missing file cannot silently
+/// drop out of the inventory when the source tree or ZIP is incomplete.
+fn voyage_assets(out: &mut Vec<ArtAsset>) {
+    for name in ["striker", "dispatcher", "insurgent", "prospector"] {
+        out.push(asset(
+            ArtCategory::Vessel,
+            &format!("voyage/ships/{name}.glb"),
+            "tools/voyage_ships.py · flight deck, airframe, gear and engines",
+        ));
+    }
+    for name in [
+        "panels",
+        "coating",
+        "thermal",
+        "instruments",
+        "alloy_base",
+        "alloy_orm",
+        "alloy_normal",
+        "fibre_base",
+        "fibre_orm",
+        "fibre_normal",
+        "upholstery_base",
+        "upholstery_orm",
+        "upholstery_normal",
+        "enamel_base",
+        "enamel_orm",
+        "enamel_normal",
+        "tread_base",
+        "tread_orm",
+        "tread_normal",
+    ] {
+        out.push(asset(
+            ArtCategory::Texture,
+            &format!("voyage/ships/{name}.png"),
+            "tools/voyage_ships.py · shared flight kit atlas",
+        ));
+    }
+    out.push(asset(
+        ArtCategory::Suit,
+        "voyage/suit/sol.glb",
+        "tools/voyage_suit.py · skinned EVA suit and embedded textures",
+    ));
+    for (path, note) in [
+        ("voyage/lens.wesl", "wormhole lens"),
+        (
+            "voyage/planets/globe.wesl",
+            "Sol globe, atmosphere and rings",
+        ),
+        ("voyage/sky/celestial.wesl", "Sol celestial sphere"),
+        ("voyage/sky/low_clouds.wesl", "Sol volumetric weather"),
+        ("voyage/surface/strata.wesl", "Sol multi-scale PBR terrain"),
+    ] {
+        out.push(asset(ArtCategory::Shader, path, note));
+    }
+    out.push(asset(
+        ArtCategory::Texture,
+        "voyage/sky/banks.png",
+        "procedural cloud fields",
+    ));
+    let mut strata = asset(
+        ArtCategory::Texture,
+        "voyage/surface/strata.png",
+        "tools/voyage_strata.py · mineral cover, slope and erosion",
+    );
+    strata.embedded = true;
+    out.push(strata);
+    let mut stars = asset(
+        ArtCategory::Texture,
+        "voyage/sky/catalog.jpg",
+        "Deep Star Maps 2020 · Ernie Wright (USRA) · voyage/sky/SOURCES.md",
+    );
+    stars.source = "NASA SVS";
+    stars.license = NASA_MEDIA;
+    out.push(stars);
+
+    for file in [
+        "mercury.jpg",
+        "venus.jpg",
+        "earth.jpg",
+        "earth_fields.png",
+        "moon.jpg",
+        "mars.jpg",
+        "jupiter.jpg",
+        "saturn.jpg",
+        "rings.png",
+        "uranus.jpg",
+        "neptune.jpg",
+    ] {
+        let mut item = asset(
+            ArtCategory::Texture,
+            &format!("voyage/planets/{file}"),
+            "tools/voyage_planets.py · voyage/planets/SOURCES.md",
+        );
+        item.embedded = true;
+        if file == "earth_fields.png" {
+            item.source = "Natural Earth";
+            item.license = "public domain (Natural Earth)";
+        } else {
+            item.source = "NASA";
+            item.license = NASA_MEDIA;
+        }
+        out.push(item);
+    }
+    for name in [
+        "moon_01",
+        "snow_02",
+        "rock_boulder_dry",
+        "coast_sand_01",
+        "grass_ground",
+        "forest_ground_04",
+        "rock_face_03",
+        "aerial_grass_rock",
+        "fir_tree_01",
+    ] {
+        for map in [
+            "diff",
+            if name == "fir_tree_01" {
+                "alpha"
+            } else {
+                "nor_gl"
+            },
+        ] {
+            let mut item = asset(
+                ArtCategory::Texture,
+                &format!("voyage/surface/{name}_{map}.jpg"),
+                "landing surface · voyage/surface/SOURCES.md",
+            );
+            item.embedded = true;
+            item.source = "Poly Haven";
+            item.license = "CC0-1.0";
+            out.push(item);
+        }
+    }
+}
+
+/// Includes Sol imagery embedded by the compiler as well as runtime files.
 pub fn builtin_manifest() -> Vec<ArtAsset> {
     let mut out = Vec::new();
     for kind in [
@@ -116,6 +258,7 @@ pub fn builtin_manifest() -> Vec<ArtAsset> {
         out.push(candidate);
     }
 
+    voyage_assets(&mut out);
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
@@ -169,12 +312,11 @@ fn exact_case_file(root: &Path, relative: &str) -> bool {
 }
 
 fn runtime_source_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
     [
         ".glb", ".gltf", ".wgsl", ".wesl", ".wav", ".ogg", ".mp3", ".flac",
     ]
     .iter()
-    .any(|ext| lower.ends_with(ext))
+    .any(|ext| name.ends_with(ext))
 }
 
 fn collect_unreferenced(
@@ -192,8 +334,12 @@ fn collect_unreferenced(
             collect_unreferenced(root, &path, referenced, out);
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !runtime_source_file(&name) {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let voyage_map = path.starts_with(root.join("voyage"))
+            && [".png", ".jpg", ".jpeg", ".ktx2"]
+                .iter()
+                .any(|ext| name.ends_with(ext));
+        if !runtime_source_file(&name) && !voyage_map {
             continue;
         }
         let relative = path
@@ -228,12 +374,12 @@ pub fn audit(root: &Path, source_tree: bool) -> ArtAuditReport {
         if present && !exact_case_file(root, &item.path) {
             report.case_mismatches.push(item.path.clone());
         }
-        if !present {
+        if !present && (source_tree || !item.embedded) {
             report.missing_required.push(item.path.clone());
         }
     }
 
-    for directory in ["models", "shaders", "audio"] {
+    for directory in ["models", "shaders", "audio", "voyage"] {
         collect_unreferenced(
             root,
             &root.join(directory),
@@ -348,7 +494,7 @@ mod tests {
             assert!(keys.insert(item.key.clone()), "duplicate key {}", item.key);
             assert!(!item.path.is_empty());
             assert!(
-                ["models/", "shaders/", "audio/"]
+                ["models/", "shaders/", "audio/", "voyage/"]
                     .iter()
                     .any(|prefix| item.path.starts_with(prefix))
             );
@@ -374,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn all_runtime_assets_are_original_and_documented() {
+    fn original_assets_and_external_maps_have_their_declared_licenses() {
         let assets = builtin_manifest();
         assert_eq!(
             assets
@@ -391,9 +537,56 @@ mod tests {
             33
         );
         for item in assets {
-            assert_eq!(item.source, "project");
-            assert_eq!(item.license, "MIT");
+            let expected = match item.path.as_str() {
+                "voyage/sky/catalog.jpg" => ("NASA SVS", NASA_MEDIA, false),
+                "voyage/planets/earth_fields.png" => {
+                    ("Natural Earth", "public domain (Natural Earth)", true)
+                }
+                path if path.starts_with("voyage/planets/")
+                    && item.category == ArtCategory::Texture =>
+                {
+                    ("NASA", NASA_MEDIA, true)
+                }
+                "voyage/surface/strata.png" => ("project", "MIT", true),
+                "voyage/surface/strata.wesl" => ("project", "MIT", false),
+                path if path.starts_with("voyage/surface/") => ("Poly Haven", "CC0-1.0", true),
+                _ => ("project", "MIT", false),
+            };
+            assert_eq!(
+                (item.source, item.license, item.embedded),
+                expected,
+                "{}",
+                item.path
+            );
             assert!(!item.notes.is_empty(), "{}", item.key);
+        }
+    }
+
+    #[test]
+    fn every_external_ship_image_is_a_required_file() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let assets = builtin_manifest();
+        let vessels: Vec<_> = assets
+            .iter()
+            .filter(|a| a.category == ArtCategory::Vessel)
+            .collect();
+        assert_eq!(vessels.len(), 4);
+        for vessel in vessels {
+            let bytes = std::fs::read(root.join(&vessel.path)).unwrap();
+            assert_eq!(&bytes[..4], b"glTF");
+            let size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let doc: serde_json::Value = serde_json::from_slice(&bytes[20..20 + size]).unwrap();
+            for image in doc["images"].as_array().unwrap() {
+                if let Some(uri) = image["uri"].as_str() {
+                    let path = format!("voyage/ships/{uri}");
+                    assert!(
+                        assets
+                            .iter()
+                            .any(|item| item.path == path && !item.embedded),
+                        "{path}"
+                    );
+                }
+            }
         }
     }
 
@@ -460,6 +653,52 @@ mod tests {
             ["audio/orphan.ogg", "models/dead_stray.glb"]
         );
         assert_eq!(report.missing_required, [crate::audio::SFX_PATHS[0]]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn voyage_checks_external_assets_and_distinguishes_embedded_maps() {
+        let root =
+            std::env::temp_dir().join(format!("starforge-voyage-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for item in builtin_manifest().into_iter().filter(|i| !i.embedded) {
+            write_fixture_file(&root, &item.path);
+        }
+        assert_eq!(audit(&root, false).failure_count(), 0);
+        let source = audit(&root, true);
+        assert!(
+            source
+                .missing_required
+                .contains(&"voyage/planets/mars.jpg".to_owned())
+        );
+        assert!(
+            source
+                .missing_required
+                .contains(&"voyage/surface/moon_01_diff.jpg".to_owned())
+        );
+        for file in [
+            "voyage/suit/sol.glb",
+            "voyage/lens.wesl",
+            "voyage/ships/panels.png",
+        ] {
+            std::fs::remove_file(root.join(file)).unwrap();
+        }
+        write_fixture_file(&root, "voyage/sky/unlisted.jpg");
+        write_fixture_file(&root, "voyage/ships/unused.glb");
+        let packaged = audit(&root, false);
+        assert_eq!(
+            packaged.missing_required,
+            [
+                "voyage/lens.wesl",
+                "voyage/ships/panels.png",
+                "voyage/suit/sol.glb"
+            ]
+        );
+        assert_eq!(
+            packaged.unreferenced,
+            ["voyage/ships/unused.glb", "voyage/sky/unlisted.jpg"]
+        );
+        assert_eq!(packaged.failure_count(), 5);
         let _ = std::fs::remove_dir_all(&root);
     }
 

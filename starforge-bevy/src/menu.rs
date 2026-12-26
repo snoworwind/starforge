@@ -2,6 +2,8 @@
 //! landing sequence. No menu scene or additional world camera is needed.
 mod outfit;
 mod panorama;
+mod universe;
+use universe::Universe;
 
 use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
 use bevy::prelude::*;
@@ -11,6 +13,8 @@ use egui::{Color32, Rect, RichText, Stroke, pos2, vec2};
 use crate::data::{self, Difficulty};
 use crate::{GameState, flow::WorldRequest, rng, save};
 
+// data::SHIP_MODEL_NAMES[3] is the standard mining ship.
+const STARTER_SHIP: usize = 3;
 const CYAN: Color32 = Color32::from_rgb(101, 231, 230);
 const INK: Color32 = Color32::from_rgb(7, 20, 35);
 const PALE: Color32 = Color32::from_rgb(228, 245, 255);
@@ -38,14 +42,38 @@ enum Page {
 #[derive(Default)]
 pub(crate) struct Menu {
     page: Page,
+    universe: Universe,
+    initial_ship: usize,
     draft: Option<WorldRequest>,
     seed: String,
     preview: panorama::Preview,
     filter: String,
     // Read once on entering the list, not at frame rate. The actual world
     // and character are only opened on confirmation in on_enter_loading.
-    archive: Vec<(String, u32, String)>,
+    archive: Vec<(String, u32, String, bool)>,
     error: Option<String>,
+    resume_sol: Option<String>,
+}
+
+impl Menu {
+    fn read_archive(&mut self) {
+        self.archive = save::world_summaries()
+            .into_iter()
+            .map(|(name, seed, key)| {
+                let recorded = crate::voyage::reserved(&name);
+                (name, seed, key, recorded)
+            })
+            .collect();
+    }
+
+    fn create(&mut self) {
+        let draft = new_world(rand_seed());
+        self.initial_ship = STARTER_SHIP;
+        self.seed = draft.seed.to_string();
+        self.draft = Some(draft);
+        self.page = Page::Planet;
+        self.error = None;
+    }
 }
 
 fn rand_seed() -> u32 {
@@ -137,9 +165,9 @@ fn backdrop(ctx: &egui::Context, art: &mut Artwork, dim: bool) -> egui::Ui {
     ui
 }
 
-fn action(ui: &mut egui::Ui, label: &str, width: f32, primary: bool) -> bool {
-    let (bg, fg, edge) = if primary {
-        (CYAN, INK, Color32::from_rgb(172, 255, 251))
+fn action(ui: &mut egui::Ui, label: &str, width: f32, accent: Option<Color32>) -> bool {
+    let (bg, fg, edge) = if let Some(tint) = accent {
+        (tint, INK, tint.lerp_to_gamma(Color32::WHITE, 0.4))
     } else {
         (
             Color32::from_rgba_unmultiplied(12, 32, 52, 232),
@@ -159,7 +187,7 @@ fn action(ui: &mut egui::Ui, label: &str, width: f32, primary: bool) -> bool {
         let painter = ui.painter();
         let icon = response.rect.left_center() + vec2(24.0, 0.0);
         let line = Stroke::new(1.7, fg);
-        if primary {
+        if accent.is_some() {
             painter.line_segment([icon - vec2(7.0, 0.0), icon + vec2(7.0, 0.0)], line);
             painter.line_segment([icon - vec2(0.0, 7.0), icon + vec2(0.0, 7.0)], line);
         } else {
@@ -187,9 +215,9 @@ fn action(ui: &mut egui::Ui, label: &str, width: f32, primary: bool) -> bool {
 }
 
 fn title(ui: &mut egui::Ui, menu: &mut Menu, exit: &mut MessageWriter<AppExit>) {
-    let width = (ui.available_width() - 7.0).clamp(1.0, 352.0);
+    let width = (ui.available_width() - 7.0).clamp(1.0, 396.0);
     let scale = (width / 352.0).min(1.0);
-    let compact = ui.available_height() < 450.0;
+    let compact = ui.available_height() < 421.0;
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
         let c = r.center();
@@ -213,29 +241,36 @@ fn title(ui: &mut egui::Ui, menu: &mut Menu, exit: &mut MessageWriter<AppExit>) 
     });
     ui.label(
         RichText::new("STARFORGE")
-            .size(53.0 * scale)
+            .size(if compact { 42.0 * scale } else { 53.0 * scale })
             .extra_letter_spacing(1.9 * scale)
             .strong()
             .color(PALE),
     );
+    let button_width = width;
+    if !compact {
+        ui.add_space(4.);
+    }
+    universe::choose(ui, &mut menu.universe, button_width, compact);
     if !compact {
         ui.label(
-            RichText::new("在陌生星球点亮第一座工厂")
-                .size(16.0)
-                .color(STEEL),
+            RichText::new(menu.universe.description())
+                .size(14.)
+                .color(PALE),
         );
+        ui.add_space(4.);
     }
-    ui.add_space(if compact { 8.0 } else { 30.0 });
-    let button_width = width.min(308.0);
-    if action(ui, "创建新世界", button_width, true) {
-        let draft = new_world(rand_seed());
-        menu.seed = draft.seed.to_string();
-        menu.draft = Some(draft);
-        menu.page = Page::Planet;
+    if action(
+        ui,
+        menu.universe.new_game(),
+        button_width,
+        Some(menu.universe.accent()),
+    ) {
+        menu.create();
     }
-    if action(ui, "读取世界", button_width, false) {
-        menu.archive = save::world_summaries();
+    if action(ui, "继续游戏", button_width, None) {
+        menu.read_archive();
         menu.filter.clear();
+        menu.error = None;
         menu.page = Page::Archive;
     }
     if ui
@@ -384,7 +419,12 @@ fn wizard(ui: &mut egui::Ui, menu: &mut Menu) -> Option<WorldRequest> {
     let draft = menu.draft.as_mut()?;
     let editing_planet = menu.page == Page::Planet;
     if editing_planet {
-        planet(ui, draft, &mut menu.seed, &mut menu.preview);
+        let width = ui.available_width();
+        universe::choose(ui, &mut menu.universe, width, true);
+        match menu.universe {
+            Universe::Sol => universe::departure(ui, draft, &mut menu.initial_ship),
+            Universe::Pixel => planet(ui, draft, &mut menu.seed, &mut menu.preview),
+        }
     } else {
         pilot(ui, draft);
     }
@@ -392,7 +432,7 @@ fn wizard(ui: &mut egui::Ui, menu: &mut Menu) -> Option<WorldRequest> {
     ui.add_space(8.0);
     let mut submit = false;
     ui.horizontal_wrapped(|ui| {
-        if action(ui, "返回", 87.0, false) {
+        if action(ui, "返回", 87.0, None) {
             menu.page = if editing_planet {
                 Page::Title
             } else {
@@ -400,16 +440,12 @@ fn wizard(ui: &mut egui::Ui, menu: &mut Menu) -> Option<WorldRequest> {
             };
             menu.error = None;
         }
-        submit = action(
-            ui,
-            if editing_planet {
-                "下一步"
-            } else {
-                "着陆"
-            },
-            142.0,
-            true,
-        );
+        let (label, width) = match menu.universe {
+            Universe::Sol => ("从地球轨道出发", 166.),
+            Universe::Pixel if editing_planet => ("下一步", 142.),
+            Universe::Pixel => ("着陆", 142.),
+        };
+        submit = action(ui, label, width, Some(menu.universe.accent()));
     });
     if !submit {
         return None;
@@ -419,16 +455,23 @@ fn wizard(ui: &mut egui::Ui, menu: &mut Menu) -> Option<WorldRequest> {
         menu.page = Page::Planet;
         return None;
     }
-    let Ok(seed) = menu.seed.trim().parse::<u32>() else {
-        menu.error = Some("种子应为 0 至 4294967295 的整数".into());
-        return None;
-    };
-    draft.seed = seed;
     draft.world_name = draft.world_name.trim().into();
-    menu.error = None;
-    if editing_planet {
-        menu.page = Page::Pilot;
+    if crate::voyage::reserved(&draft.world_name) {
+        menu.error = Some("同名写实航程或备份已存在，请换一个世界名。".into());
+        menu.page = Page::Planet;
         return None;
+    }
+    menu.error = None;
+    if menu.universe == Universe::Pixel {
+        let Ok(seed) = menu.seed.trim().parse::<u32>() else {
+            menu.error = Some("种子应为 0 至 4294967295 的整数".into());
+            return None;
+        };
+        draft.seed = seed;
+        if editing_planet {
+            menu.page = Page::Pilot;
+            return None;
+        }
     }
     if let Err(error) = save::validate_new_name(&draft.char_name, true) {
         menu.error = Some(error.into());
@@ -439,20 +482,35 @@ fn wizard(ui: &mut egui::Ui, menu: &mut Menu) -> Option<WorldRequest> {
 }
 
 fn archive(ui: &mut egui::Ui, menu: &mut Menu) -> Option<WorldRequest> {
-    heading(ui, "STARFORGE   /   航行档案", "读取世界");
+    heading(ui, "航行档案", "继续游戏");
     ui.horizontal(|ui| {
         if ui.button("返回主页").clicked() {
             menu.page = Page::Title;
             menu.error = None;
         }
         if ui.button("刷新").clicked() {
-            menu.archive = save::world_summaries();
+            menu.read_archive();
             menu.error = None;
         }
     });
     warning(ui, &menu.error);
     if menu.archive.is_empty() {
-        ui.colored_label(STEEL, "尚无可读取的世界。请先创建一个新世界。");
+        ui.colored_label(STEEL, "还没有存档，选择一个宇宙开始。");
+        let width = ui.available_width();
+        universe::choose(ui, &mut menu.universe, width, true);
+        if action(
+            ui,
+            menu.universe.new_game(),
+            196.,
+            Some(menu.universe.accent()),
+        ) {
+            menu.create();
+        }
+    } else {
+        ui.colored_label(
+            STEEL,
+            "首次从地球轨道出发，之后从存档位置继续。航行中按 O 可与朋友联机。",
+        );
     }
     if menu.archive.len() > 1 {
         ui.horizontal_wrapped(|ui| {
@@ -469,7 +527,7 @@ fn archive(ui: &mut egui::Ui, menu: &mut Menu) -> Option<WorldRequest> {
         menu.filter.clear();
     }
     let mut matches = 0;
-    for (name, seed, key) in &menu.archive {
+    for (name, seed, key, recorded) in &menu.archive {
         let filter = menu.filter.trim();
         if !name.contains(filter) && !data::biome_by_key(key).name.contains(filter) {
             continue;
@@ -479,7 +537,25 @@ fn archive(ui: &mut egui::Ui, menu: &mut Menu) -> Option<WorldRequest> {
         ui.label(RichText::new(name).size(18.0).strong().color(PALE));
         let mut launch = false;
         ui.horizontal_wrapped(|ui| {
-            launch = action(ui, "进入", 86.0, true);
+            launch = action(
+                ui,
+                "像素宇宙",
+                102.,
+                (menu.universe == Universe::Pixel).then_some(CYAN),
+            );
+            let label = if *recorded {
+                "继续写实宇宙"
+            } else {
+                "开启写实宇宙"
+            };
+            if action(
+                ui,
+                label,
+                136.,
+                (menu.universe == Universe::Sol).then_some(AMBER),
+            ) {
+                menu.resume_sol = Some(name.clone());
+            }
             ui.colored_label(
                 STEEL,
                 format!("{}   /   种子 {seed}", data::biome_by_key(key).name),
@@ -523,7 +599,7 @@ pub(crate) fn menu_system(
     let menu = &mut *state;
     if let Some(error) = failure {
         menu.page = Page::Archive;
-        menu.archive = save::world_summaries();
+        menu.read_archive();
         menu.error = Some(format!("无法读取「{}」，已保留原存档。", error.0));
         commands.remove_resource::<LoadError>();
     }
@@ -543,18 +619,18 @@ pub(crate) fn menu_system(
     let screen = root.max_rect();
     let panel = if home {
         let margin = (screen.width() * 0.085).clamp(16.0, 175.0);
-        let origin = screen.min + vec2(margin, ((screen.height() - 375.0) * 0.42).max(10.0));
+        let origin = screen.min + vec2(margin, ((screen.height() - 427.0) * 0.42).max(10.0));
         Rect::from_min_size(
             origin,
             vec2(
-                (screen.width() - margin * 2.0).clamp(1.0, 374.0),
+                (screen.width() - margin * 2.0).clamp(1.0, 410.0),
                 (screen.bottom() - origin.y - 10.0).max(1.0),
             ),
         )
     } else {
         let size = vec2(
             (screen.width() - 24.0).clamp(1.0, 568.0),
-            (screen.height() - 24.0).clamp(1.0, 558.0),
+            (screen.height() - 24.0).clamp(1.0, 616.0),
         );
         let r = Rect::from_center_size(screen.center(), size);
         root.painter()
@@ -586,9 +662,28 @@ pub(crate) fn menu_system(
             }
         })
         .inner;
-    if let Some(request) = request {
-        commands.insert_resource(request);
-        next.set(GameState::Loading);
+    if let Some(name) = menu.resume_sol.take() {
+        if crate::voyage::reserved(&name) && !crate::voyage::has_record(&name) {
+            menu.error = Some(
+                "只找到航程备份。请在 saves/voyage 中将对应的 .bak 复制为同名 .json 后继续。"
+                    .into(),
+            );
+        } else if crate::voyage::resume(&mut commands, &name) {
+            *menu = default();
+        } else {
+            menu.error = Some("无法读取太阳系档案或返航坐标，已保留原档。".into());
+        }
+    } else if let Some(request) = request {
+        if !request.load && menu.universe == Universe::Sol {
+            if let Err(reason) = crate::voyage::start(&mut commands, &request, menu.initial_ship) {
+                menu.draft = Some(request);
+                menu.error = Some(reason);
+                return;
+            }
+        } else {
+            commands.insert_resource(request);
+            next.set(GameState::Loading);
+        }
         *menu = default();
     }
 }
@@ -637,7 +732,10 @@ pub(crate) fn loading_screen(
         }
     });
     ui.add_space(6.0);
-    ui.colored_label(PALE, "按 0 选择采矿激光，长按左键采集。按 C 扫描附近矿藏。");
+    ui.colored_label(
+        PALE,
+        "C 扫描矿藏，Y 切换追踪。按 0 选择激光，长按左键开采。",
+    );
 }
 
 #[cfg(test)]

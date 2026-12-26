@@ -39,6 +39,10 @@ impl Default for DetailBudget {
     }
 }
 impl DetailBudget {
+    pub(crate) fn gpu_ratio(&self) -> Option<f32> {
+        (self.age < 60 && self.average > 0.).then_some(self.average)
+    }
+
     fn observe(&mut self, ms: f32, target: f32) {
         if !ms.is_finite() || ms <= 0. || !target.is_finite() || target <= 0. {
             return;

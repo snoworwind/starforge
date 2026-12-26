@@ -11,7 +11,7 @@ use bevy_egui::{EguiContexts, egui};
 use crate::player::PlayerView;
 use crate::schedule::GameState;
 use crate::ui::{
-    ScanMarker, UiState,
+    ScanState, UiState,
     cartography::{Projection, Survey},
 };
 use egui::{Color32, Rect, Stroke, vec2};
@@ -89,7 +89,7 @@ pub fn surface_color(key: &str, height: i32) -> (u8, u8, u8) {
         "acacia_leaf" => (153, 151, 64),
         "jungle_leaf" => (31, 103, 48),
         "limestone" | "gravel" => (173, 165, 142),
-        "red_moss" => (156, 82, 74),
+        "redmoss" => (156, 82, 74),
         "dirt" => (122, 90, 60),
         "stone" => (120, 122, 126),
         "sand" | "sandstone" => (206, 186, 130),
@@ -196,7 +196,7 @@ fn minimap_system(
     player: Query<&PlayerView>,
     creatures: Query<(&crate::creatures::Creature, &Transform)>,
     machines: Query<&crate::factory::Machine>,
-    scans: Query<&ScanMarker>,
+    scans: Res<ScanState>,
     game: Option<Res<crate::space::SpaceGame>>,
 ) {
     if ui_state.locked()
@@ -318,16 +318,25 @@ fn minimap_system(
     }
     // Live resource echoes use hollow diamonds so they remain distinguishable
     // from factory squares even without colour.
-    for scan in &scans {
+    for scan in &scans.echoes {
         let [x, _, z] = scan.cell;
         let p = view.at(x as f32 + 0.5, z as f32 + 0.5);
         if rect.contains(p) {
-            let up = vec2(0.0, 3.0);
-            let right = vec2(3.0, 0.0);
+            let focused = Some(*scan) == scans.focus();
+            let size = if focused { 5.0 } else { 3.0 };
+            let up = vec2(0.0, size);
+            let right = vec2(size, 0.0);
             painter.add(egui::Shape::convex_polygon(
                 vec![p - up, p + right, p + up, p - right],
                 dark,
-                Stroke::new(1.0, teal),
+                Stroke::new(
+                    1.0,
+                    if focused {
+                        Color32::from_rgb(255, 203, 111)
+                    } else {
+                        teal
+                    },
+                ),
             ));
         }
     }

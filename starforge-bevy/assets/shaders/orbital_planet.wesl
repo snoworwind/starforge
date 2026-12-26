@@ -7,7 +7,12 @@ import bevy_pbr::render::{mesh_view_bindings::view,forward_io::{VertexOutput,Fra
 @group(constants::MATERIAL_BIND_GROUP) @binding(4) var<uniform> sphere: vec4<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(5) var<uniform> rotation: vec4<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(6) var<uniform> sun_time: vec4<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(7) var<uniform> params: vec4<f32>;
+struct PlanetLook {
+    layers: vec4<f32>,
+    air: vec4<f32>,
+    cloud: vec4<f32>,
+};
+@group(constants::MATERIAL_BIND_GROUP) @binding(7) var<uniform> look: PlanetLook;
 
 fn surface_at(uv:vec2<f32>,lod:f32)->vec4<f32>{
     let size=vec2<f32>(textureDimensions(terrain));
@@ -67,19 +72,36 @@ fn surface(n:vec3<f32>,footprint:f32)->vec4<f32>{
     return mix(base,fine,weight);
 }
 // Zonal winds and a low frequency curl bend the smaller weather systems.
-fn weather(n:vec3<f32>,time:f32)->f32{
+fn weather(n:vec3<f32>,time:f32,detail:f32)->f32{
     let angle=time*(0.0013-0.0011*n.y*n.y)+0.12*sin(n.y*11.0);
     let c=cos(angle);
     let s=sin(angle);
     let p=vec3<f32>(c*n.x-s*n.z,n.y,s*n.x+c*n.z)*10.0;
     let curl=vec3<f32>(field(p),field(p.zxy+5.2),field(p.yzx-8.7));
     let q=p+curl*0.38;
-    return 0.63*field(q*1.43)+0.36*field(q*4.32)+0.24*field(q*11.7)
-        +0.15*field(q*29.4)+0.09*field(q*70.2)+0.055*field(q*162.0);
+    let deck=0.63*field(q*1.43)+0.36*field(q*4.32)+0.24*field(q*11.7);
+    if detail<=0.0 {return deck;}
+    return deck+detail*(0.15*field(q*29.4)+0.09*field(q*70.2)+0.055*field(q*162.0));
+}
+// The magnetic axis is tilted relative to the spin axis. Field sampling in
+// 3D keeps both auroral ovals closed across the longitude cut and the poles.
+fn aurora(n:vec3<f32>,time:f32,footprint:f32)->vec3<f32>{
+    let pole=abs(dot(n,normalize(vec3<f32>(0.15,0.96,-0.22))));
+    if pole<0.71 || footprint>0.025 {return vec3<f32>(0.);}
+    let phase=n*11.0+time*vec3<f32>(0.012,0.0,-0.017);
+    let shift=0.098*field(phase)+0.032*field(phase.zxy*3.2);
+    let band=pole-0.854+shift;
+    let width=max(footprint,0.004);
+    let arc=1.0-smoothstep(0.001,0.012+width,abs(band));
+    let veil=1.0-smoothstep(0.003,0.04+width,abs(band-0.014));
+    let folds=0.71+0.58*field(phase*8.1);
+    let color=vec3<f32>(0.035,0.56,0.32)*arc+vec3<f32>(0.16,0.09,0.36)*veil;
+    return color*folds*(1.0-smoothstep(0.008,0.025,footprint));
 }
 @fragment
 fn fragment(in:VertexOutput)->FragmentOutput {
     var out:FragmentOutput;
+    let params=look.layers;
     let d=rotate(normalize(in.world_position.xyz-view.world_position));
     let origin=rotate((view.world_position-sphere.xyz)/sphere.w);
     let closest=origin-dot(origin,d)*d;
@@ -100,19 +122,21 @@ fn fragment(in:VertexOutput)->FragmentOutput {
     let slope=vec2<f32>(surface(normalize(n+u*stride),footprint).a,
         surface(normalize(n+v*stride),footprint).a)-ground.aa;
     let fine=1.0-smoothstep(0.0007,0.004,footprint);
-    let grit=relief(n*155.0)*fine;
-    let rock=field(n*1620.0)*fine;
+    var grit=0.0;
+    var rock=0.0;
+    if fine>0.0 {
+        grit=relief(n*155.0)*fine;
+        rock=field(n*1620.0)*fine;
+    }
     // Microtexture affects albedo only. Keep the shoreline tied to voxel heights.
     let h=ground.a-0.5;
     let coast=clamp(footprint*3.5,0.003,0.065);
     let ocean=(1.0-params.w)*(1.0-smoothstep(-coast,coast,h));
     let normal=normalize(n-(u*slope.x+v*slope.y)*min(1.55,0.0032/stride));
     let diffuse=max(0.0,dot(normal,l));
-    let stone=vec3<f32>(0.19,0.155,0.103);
-    var land=mix(ground.rgb,stone,0.32*smoothstep(0.16,0.45,h));
-    land*=clamp(0.92+0.52*grit+0.35*rock,0.53,1.38);
-    let water=mix(vec3<f32>(0.002,0.014,0.049),vec3<f32>(0.008,0.132,0.159),exp(min(0.0,h)*29.0));
-    let glint=pow(max(0.0,dot(reflect(d,n),l)),138.0);
+    let land=ground.rgb*clamp(0.96+0.46*grit+0.28*rock,0.53,1.38);
+    let water=ground.rgb*(0.86+0.16*grit);
+    let glint=pow(clamp(dot(reflect(d,n),l),0.0,1.0),138.0);
     let fresnel=0.021+0.979*pow(1.0-view_cos,5.0);
     var color=land*(0.018+day*(0.12+1.56*diffuse));
     color=mix(color,day*(water*(0.35+max(mu,0.0))+glint*(0.32+fresnel*3.2)),ocean*(1.0-params.z));
@@ -122,30 +146,37 @@ fn fragment(in:VertexOutput)->FragmentOutput {
         let melt=max(1.0-smoothstep(-0.06,0.018,h),fissure);
         color=color*vec3<f32>(0.39,0.27,0.25)+vec3<f32>(1.52,0.16,0.008)*melt*melt;
     }
-    if params.y>0.5 {
+    if params.y>0.5 && mu > -0.38 {
         let base=normalize(closest-d*sqrt(max(0.0,1.0201-impact)));
         let top=normalize(closest-d*sqrt(max(0.0,1.0262-impact)));
-        let low=weather(base,sun_time.w);
-        let high=weather(top,sun_time.w);
+        let detail=1.0-smoothstep(0.00065,0.006,footprint);
+        let low=weather(base,sun_time.w,detail);
+        let high=weather(top,sun_time.w,detail);
         let bias=params.y-1.0;
         let density=smoothstep(0.028,0.285,low*0.56+high*0.44+bias);
         let shadow_dir=normalize(n+l*(0.011/max(mu,0.15)));
-        let shadow=smoothstep(0.025,0.27,weather(shadow_dir,sun_time.w)+bias);
+        let shade=weather(shadow_dir,sun_time.w,0.0);
+        let shadow=smoothstep(0.025,0.27,shade+bias);
         color*=1.0-0.56*shadow*day;
-        let light_dir=normalize(top+l*0.003);
-        let billow=clamp((high-weather(light_dir,sun_time.w))*2.6,-0.4,0.42);
-        let white=mix(mix(vec3<f32>(0.94,0.97,1.0),vec3<f32>(0.29,0.19,0.16),params.z),warm,sunset*0.88);
+        let billow=clamp((high-shade)*1.7,-0.4,0.42);
+        let white=mix(look.cloud.rgb,warm,sunset*0.88);
         let lighting=white*(0.007+day*(0.23+max(0.0,mu)*(1.12+billow)))+vec3<f32>(0.016,0.036,0.081)*day;
         let cirrus=smoothstep(0.12,0.38,field(top*49.0+top.yzx*5.0)+grit*0.2);
-        color=mix(color,lighting,clamp(density+cirrus*0.13,0.0,1.0));
+        let opacity=clamp(density+cirrus*0.13,0.0,1.0)*smoothstep(-0.38,-0.12,mu);
+        color=mix(color,lighting,opacity);
     }
     // Approximate optical depth in an exponential atmosphere along grazing rays.
     let path=inverseSqrt(view_cos*view_cos+0.004);
-    let air=mix(vec3<f32>(0.105,0.36,0.98),warm,params.z*0.84+sunset*0.83*(1.0-params.z));
+    let air=mix(look.air.rgb,warm,sunset*0.83);
     let forward=pow(max(0.0,dot(d,l)),16.0);
     let haze=air*(0.006+day*(0.38+0.32*max(0.0,mu)+0.21*forward)+sunset*0.48);
-    let transmission=exp(-vec3<f32>(0.035,0.065,0.119)*path);
+    let optical=look.cloud.w*(vec3<f32>(0.023)+look.air.rgb*0.098);
+    let transmission=exp(-optical*path);
     color=color*transmission+haze*(1.0-transmission);
+    if look.air.w>0.0 && mu<0.03 {
+        let night=1.0-smoothstep(-0.32,0.03,mu);
+        color+=aurora(n,sun_time.w,footprint)*look.air.w*night;
+    }
     let altitude=max(0.0,sqrt(impact)-1.0);
     let halo=(1.0-exp(-1.55*exp(-altitude*180.0)))*(1.0-smoothstep(0.020,0.03,altitude));
     let disk=1.0-smoothstep(1.0-edge,1.0+edge,impact);

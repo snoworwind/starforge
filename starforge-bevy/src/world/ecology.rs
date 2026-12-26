@@ -305,13 +305,29 @@ impl WorldGen {
             y += badlands * (strata - 0.8 * (strata * 1.12).sin());
         }
         // Tributaries cut into the local grade. The main stem alone reaches sea level.
-        let course = f(0.002, 24.6, -8.1, 3).abs();
+        let stream = f(0.002, 24.6, -8.1, 3);
+        let course = stream.abs();
         let width = 0.018 + 0.012 * humid;
         let gorge = cold * coast;
         let valley = ramp(width, 0.16 + 0.19 * belt + 0.08 * gorge, course);
         // Perched valleys keep minor drainage from bisecting a whole range.
         let bed = sea - 3.7 + local * 1.4 - 12. * gorge + highland * (y - sea).max(0.) * 0.62;
         y = y.min(bed + (y - bed).max(0.) * valley + 4.5 * ramp(0., width * 1.6, course));
+        // Braided deltas. A second thread peels away from the main channel,
+        // leaving elongated alluvial bars. Let tidal water reclaim its outer
+        // reaches, but keep the inhabited saddle and mountain passes dry.
+        let floodplain = (1. - ramp(0.025, 0.38, belt))
+            * (1. - ramp(0.04, 0.21, mass.abs()))
+            * ramp(-0.08, 0.13, rain)
+            * (1. - ramp(0.15, 0.23, course));
+        if floodplain > 0. {
+            let fork = (stream - 0.24 * hills - 0.034 * local).abs();
+            let braid = 1. - ramp(0.006, 0.046, fork);
+            let levee =
+                (1. - ramp(0.002, 0.019, (fork - 0.044).abs())) * ramp(width, width + 0.03, course);
+            let grade = sea - 2.3 + 1.9 * local;
+            y += floodplain * (levee * 1.8 - braid * (y - grade).max(0.));
+        }
         if belt + badlands > 0.05 {
             let branch = f(0.005, 8.5, 11.5, 2).abs();
             y -= (y - sea - 2.).max(0.)
@@ -454,7 +470,8 @@ impl WorldGen {
             let (h, r) = self.origin(x, z);
             (h, Some(r.profile()))
         } else {
-            (self.height_at(x, z), self.sub_at(x, z))
+            let h = self.offworld_height(x, z);
+            (h, self.offworld_profile(x, z, h))
         }
     }
 }

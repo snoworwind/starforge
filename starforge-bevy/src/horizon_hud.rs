@@ -717,8 +717,13 @@ pub fn exosuit_emote_pose_system(
         return;
     };
     let show_avatar = !player.dead
-        && cam_mode.as_deref().is_some_and(|m| m.third_person)
-        && flight_mode.as_deref().is_none_or(|m| m.ground_scene());
+        && cam_mode.as_deref().is_some_and(|m| {
+            m.third_person
+                && (!m.smoothed || m.spring.value.distance_squared(player.eye()) > 0.66 * 0.66)
+        })
+        && flight_mode
+            .as_deref()
+            .is_none_or(|m| *m == crate::space::FlightMode::Planet);
 
     if rigs.is_empty() && show_avatar {
         if let Some(art) = npc_art.as_deref() {
@@ -739,17 +744,16 @@ pub fn exosuit_emote_pose_system(
     let poses = emotes.sample_poses();
     // Map BODY indices [Head(0), Body(1), RightArm(2), LeftArm(3), RightLeg(4), LeftLeg(5)]
     let _ = BODY;
-    for (root_entity, rig, mut vis) in &mut rigs {
+    for (_, rig, mut vis) in &mut rigs {
         *vis = if show_avatar {
             Visibility::Visible
         } else {
             Visibility::Hidden
         };
-        if let Ok(mut root_tf) = transforms.get_mut(root_entity) {
-            root_tf.translation = player.pos.as_vec3();
-            root_tf.rotation = Quat::from_rotation_y(player.yaw + std::f32::consts::PI);
-        }
-        if let Some(poses) = poses {
+        if show_avatar
+            && !player.firing_laser()
+            && let Some(poses) = poses
+        {
             if let Ok(mut tf) = transforms.get_mut(rig.arm_r_entity()) {
                 let p = poses[2];
                 tf.rotation = Quat::from_euler(EulerRot::ZYX, p[5], p[4], p[3]);

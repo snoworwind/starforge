@@ -5,8 +5,11 @@ use bevy::prelude::*;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
-#[derive(Component, Clone)]
-pub struct Nozzles(pub(super) Vec<Vec3>);
+#[derive(Component, Clone, Copy)]
+pub struct Nozzles {
+    pub(super) main: [Vec3; 2],
+    pub(super) lift: [Vec3; 2],
+}
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 pub(super) enum Frame {
@@ -36,7 +39,36 @@ struct Pattern {
 pub struct ShipLibrary {
     patterns: HashMap<(&'static str, Frame), Pattern>,
     materials: Option<[Handle<StandardMaterial>; 3]>,
+    distant: HashMap<(&'static str, Frame), Handle<Mesh>>,
     landing_gear: Option<Handle<Mesh>>,
+}
+
+fn paint_set<'a>(
+    pool: &'a mut Option<[Handle<StandardMaterial>; 3]>,
+    materials: &mut Assets<StandardMaterial>,
+) -> &'a [Handle<StandardMaterial>; 3] {
+    pool.get_or_insert_with(|| {
+        [
+            materials.add(StandardMaterial {
+                perceptual_roughness: 0.44,
+                metallic: 0.24,
+                ..default()
+            }),
+            materials.add(StandardMaterial {
+                base_color: Color::srgba(1., 1., 1., 0.88),
+                alpha_mode: AlphaMode::Blend,
+                emissive: LinearRgba::new(0.005, 0.023, 0.054, 1.0),
+                perceptual_roughness: 0.13,
+                metallic: 0.38,
+                ..default()
+            }),
+            materials.add(StandardMaterial {
+                base_color: Color::linear_rgb(1.6, 1.6, 1.6),
+                unlit: true,
+                ..default()
+            }),
+        ]
+    })
 }
 
 impl ShipLibrary {
@@ -58,28 +90,7 @@ impl ShipLibrary {
                 nozzles,
             }
         });
-        let [hull, glass, light] = self.materials.get_or_insert_with(|| {
-            [
-                materials.add(StandardMaterial {
-                    perceptual_roughness: 0.44,
-                    metallic: 0.24,
-                    ..default()
-                }),
-                materials.add(StandardMaterial {
-                    base_color: Color::srgba(1., 1., 1., 0.88),
-                    alpha_mode: AlphaMode::Blend,
-                    emissive: LinearRgba::new(0.005, 0.023, 0.054, 1.0),
-                    perceptual_roughness: 0.13,
-                    metallic: 0.38,
-                    ..default()
-                }),
-                materials.add(StandardMaterial {
-                    base_color: Color::linear_rgb(1.6, 1.6, 1.6),
-                    unlit: true,
-                    ..default()
-                }),
-            ]
-        });
+        let [hull, glass, light] = paint_set(&mut self.materials, materials);
         let [body, canopy, lamps, door] = &pattern.meshes;
         let skids = self
             .landing_gear
@@ -88,7 +99,7 @@ impl ShipLibrary {
             .spawn((
                 Mesh3d(body.clone()),
                 MeshMaterial3d(hull.clone()),
-                pattern.nozzles.clone(),
+                pattern.nozzles,
                 Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(yaw)),
                 crate::InGame,
             ))
@@ -119,6 +130,81 @@ impl ShipLibrary {
                 ));
             })
             .id()
+    }
+}
+
+/// Keep targeting, path reservations and collision on the persistent root.
+/// Only the display child changes, and only when crossing both thresholds.
+#[derive(Component)]
+pub(super) struct TrafficVisual {
+    model: &'static str,
+    class: &'static str,
+    display: Option<(bool, Entity)>,
+}
+
+impl TrafficVisual {
+    pub(super) fn new(model: &'static str, class: &'static str) -> Self {
+        Self {
+            model,
+            class,
+            display: None,
+        }
+    }
+}
+
+pub(super) fn traffic_lod(
+    mut commands: Commands,
+    ship: Res<super::ShipState>,
+    mut library: ResMut<ShipLibrary>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut traffic: Query<(Entity, &Transform, &mut TrafficVisual)>,
+) {
+    for (root, pose, mut visual) in &mut traffic {
+        let distance = pose.translation.distance_squared(ship.pos.as_vec3());
+        let was_near = visual.display.is_some_and(|(near, _)| near);
+        let near = distance < if was_near { 195. * 195. } else { 155. * 155. };
+        if let Some((previous, entity)) = visual.display {
+            if near == previous {
+                continue;
+            }
+            commands.entity(entity).despawn();
+        }
+        let entity = if near {
+            let child = library.spawn(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                Vec3::ZERO,
+                0.,
+                crate::data::ship_class_by_key(visual.class),
+                visual.model,
+            );
+            // The traffic root owns cleanup on scene exit.
+            commands
+                .entity(child)
+                .remove::<crate::InGame>()
+                .insert(ChildOf(root));
+            child
+        } else {
+            let frame = Frame::from_key(visual.model);
+            let key = (visual.class, frame);
+            let mesh = library
+                .distant
+                .entry(key)
+                .or_insert_with(|| meshes.add(silhouette(Bay::fit(frame, visual.class))))
+                .clone();
+            let paint = paint_set(&mut library.materials, &mut materials)[0].clone();
+            commands
+                .spawn((
+                    ChildOf(root),
+                    Mesh3d(mesh),
+                    MeshMaterial3d(paint),
+                    bevy::light::NotShadowCaster,
+                ))
+                .id()
+        };
+        visual.display = Some((near, entity));
     }
 }
 
@@ -989,6 +1075,49 @@ fn thruster(hull: &mut Batch, lamps: &mut Batch, p: Vec3, stripe: u32) {
     lamps.drum::<12>(p + Vec3::Z * 0.203, flat, 0.127, 0.038, 0xdcffff);
 }
 
+/// Reversible attitude jets sit directly in the wing. Match the hardpoints
+/// to each spar so forward-swept wings retain their distinctive silhouette.
+fn lift_pod(hull: &mut Batch, lamps: &mut Batch, bay: Bay, center: Vec3) {
+    let v = Vec3::new;
+    let flat = Quat::IDENTITY;
+    let (fore, aft) = match bay.frame {
+        Frame::Courier => (0.84, 0.92),
+        Frame::Prospector => (0.75, 0.69),
+        Frame::Striker => (0.96, 0.48),
+        Frame::Insurgent => (0.47, 1.03),
+    };
+    hull.loft(
+        flat,
+        &[
+            (center - Vec3::Z * fore, 0.18, 0.09, STEEL),
+            (center - Vec3::Z * 0.39, 0.54, 0.31, bay.trim),
+            (center - Vec3::Z * 0.32, 0.63, 0.38, bay.armour()),
+            (center + Vec3::Z * 0.30, 0.64, 0.39, bay.paint),
+            (center + Vec3::Z * aft, 0.31, 0.12, STEEL),
+        ],
+    );
+    let vertical = Quat::from_rotation_x(FRAC_PI_2);
+    hull.drum::<12>(center, vertical, 0.3, 0.43, CARBON);
+    hull.drum::<12>(center, vertical, 0.259, 0.46, STEEL);
+    hull.drum::<12>(center, vertical, 0.198, 0.48, CARBON);
+    lamps.drum::<12>(center, vertical, 0.133, 0.501, 0x64cdf5);
+    for i in 0..8 {
+        let turn = Quat::from_rotation_y(std::f32::consts::TAU * i as f32 / 8.);
+        hull.block(
+            center + turn * v(0.238, 0., 0.),
+            v(0.082, 0.51, 0.089),
+            turn,
+            if i % 2 == 0 { bay.trim } else { bay.paint },
+        );
+    }
+    lamps.block(
+        center + Vec3::Z * aft,
+        v(0.19, 0.041, 0.028),
+        flat,
+        0x5cddfb,
+    );
+}
+
 pub(super) fn planform(model: &str) -> (f32, f32, f32, f32) {
     dimensions(Frame::from_key(model))
 }
@@ -1001,6 +1130,66 @@ fn dimensions(frame: Frame) -> (f32, f32, f32, f32) {
         Frame::Prospector => (3.49, 1.47, 1.09, -3.63),
     }
 }
+/// At typical orbital distances the doors and segmented engine nozzles
+/// are subpixel. Keep the wing sweep, painted shell, visor and twin fins
+/// in a single opaque mesh shared by all visitors of this class.
+fn silhouette(bay: Bay) -> Mesh {
+    let (span, sweep, chord, bow) = dimensions(bay.frame);
+    let mut body = Batch::default();
+    let v = Vec3::new;
+    let width = 4.32 * bay.scale.x;
+    let tail = bay.sill().z;
+    body.loft(
+        Quat::IDENTITY,
+        &[
+            (v(0., -0.4, bow), 0.4, 0.16, bay.armour()),
+            (v(0., -0.4, bow + 0.86), width * 0.7, 0.44, 0x0d2537),
+            (v(0., 0., -1.84), width, 1.54, bay.paint),
+            (v(0., 0., -1.36), width + 0.44, 1.87, bay.armour()),
+            (v(0., 0., tail - 0.35), width + 0.6, 1.87, bay.paint),
+            (v(0., 0., tail), width, 1.61, STEEL),
+        ],
+    );
+    for side in [-1., 1.] {
+        let p = |x, y, z| v(side * x, y, z);
+        let engine = width * 0.5 + 0.47;
+        body.loft(
+            Quat::from_rotation_y(side * FRAC_PI_2),
+            &[
+                (
+                    p(width * 0.51, -0.06, bay.wing_center()),
+                    bay.root_chord(),
+                    0.47,
+                    bay.armour(),
+                ),
+                (
+                    p(span - 0.4, 0., sweep * 0.84),
+                    chord + 0.42,
+                    0.24,
+                    bay.trim,
+                ),
+                (p(span + 0.12, 0.17, sweep), chord, 0.12, bay.paint),
+            ],
+        );
+        body.loft(
+            Quat::IDENTITY,
+            &[
+                (p(engine, 0., -1.88), 0.42, 0.44, bay.paint),
+                (p(engine, 0., tail - 0.62), 1.25, 1.14, STEEL),
+                (p(engine, 0., tail + 0.54), 0.84, 0.84, CYAN),
+            ],
+        );
+        body.loft(
+            Quat::from_rotation_x(-FRAC_PI_2),
+            &[
+                (p(engine, 0.22, tail - 1.1), 0.35, 1.39, bay.paint),
+                (p(engine + 0.87, 1.2, tail - 0.4), 0.09, 0.51, bay.trim),
+            ],
+        );
+    }
+    body.finish()
+}
+
 fn build(key: &str, frame: Frame) -> ([Mesh; 4], Nozzles) {
     let bay = Bay::fit(frame, key);
     let (paint, stripe) = (bay.paint, bay.trim);
@@ -1213,8 +1402,14 @@ fn build(key: &str, frame: Frame) -> ([Mesh; 4], Nozzles) {
             beam(&mut hull, skin(t, 0.127), skin(t, 0.231), 0.032, STEEL);
         }
     }
-    let mut exhaust = Vec::new();
-    for side in [-1., 1.] {
+    let lift = [-1., 1.].map(|side| {
+        let root = v(side * width * 0.574, -0.06, bay.wing_center());
+        let tip = v(side * span, 0.02, sweep);
+        let mount = root.lerp(tip, 0.68);
+        lift_pod(&mut hull, &mut lamps, bay, mount);
+        mount
+    });
+    let main = [-1., 1.].map(|side| {
         let p = v(side * (width * 0.5 + 0.47), -0.068, bay.sill().z + 0.16);
         hull.loft(
             flat,
@@ -1229,11 +1424,11 @@ fn build(key: &str, frame: Frame) -> ([Mesh; 4], Nozzles) {
             ],
         );
         thruster(&mut hull, &mut lamps, p, stripe);
-        exhaust.push(p + Vec3::Z * 0.43);
-    }
+        p + Vec3::Z * 0.43
+    });
     (
         [hull.finish(), glass.finish(), lamps.finish(), leaf(bay)],
-        Nozzles(exhaust),
+        Nozzles { main, lift },
     )
 }
 
@@ -1277,6 +1472,46 @@ mod tests {
         assert_eq!(world.query::<&Nozzles>().iter(&world).count(), 6);
     }
 
+    #[test]
+    fn traffic_switches_only_the_display_child_with_hysteresis() {
+        let mut app = App::new();
+        app.init_resource::<super::super::ShipState>()
+            .init_resource::<ShipLibrary>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_systems(Update, traffic_lod);
+        let root = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0., 0., 360.),
+                Visibility::Inherited,
+                TrafficVisual::new("ship", "C"),
+            ))
+            .id();
+        let mut fly = |z| {
+            app.world_mut()
+                .get_mut::<Transform>(root)
+                .unwrap()
+                .translation
+                .z = z;
+            app.update();
+            let world = app.world();
+            let (near, child) = world.get::<TrafficVisual>(root).unwrap().display.unwrap();
+            assert_eq!(world.get::<Children>(root).unwrap().len(), 1);
+            assert_eq!(world.get::<Nozzles>(child).is_some(), near);
+            child
+        };
+        let far = fly(360.);
+        assert_eq!(far, fly(170.));
+        let near = fly(142.);
+        assert_ne!(far, near);
+        assert_eq!(near, fly(170.));
+        let next = fly(210.);
+        assert_ne!(near, next);
+        assert!(app.world().get_entity(near).is_err());
+        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 6);
+    }
+
     // Trace along +Z from the face of the luminous core. A broad wing can
     // obstruct the nozzle even when every vertex is inside SHIP_BOX.
     fn exhaust_is_clear(mesh: &Mesh, socket: Vec3) -> bool {
@@ -1308,10 +1543,17 @@ mod tests {
         assert_geometry(&landing_gear(), Vec3::from(super::super::SHIP_BOX));
         for &(model, _) in crate::data::SHIP_MODEL_NAMES {
             for class in crate::data::SHIP_CLASSES {
-                let (batches, nozzles) = build(class.key, Frame::from_key(model));
-                assert!(nozzles.0.windows(2).all(|pair| pair[0].x < pair[1].x));
-                assert!(nozzles.0.iter().map(|v| v.x).sum::<f32>().abs() < 1e-6);
-                for &socket in &nozzles.0 {
+                let frame = Frame::from_key(model);
+                let (batches, nozzles) = build(class.key, frame);
+                let far = silhouette(Bay::fit(frame, class.key));
+                assert_geometry(&far, Vec3::from(super::super::SHIP_BOX));
+                assert!(far.count_vertices() * 10 < batches[0].count_vertices());
+                assert!(far.indices().unwrap().len() <= 400 * 3);
+                assert!(nozzles.main.windows(2).all(|pair| pair[0].x < pair[1].x));
+                assert!(nozzles.main.iter().map(|v| v.x).sum::<f32>().abs() < 1e-6);
+                assert!(nozzles.lift[0].x < -2.5 && nozzles.lift[1].x > 2.5);
+                assert_eq!(nozzles.lift[0].abs(), nozzles.lift[1].abs());
+                for &socket in &nozzles.main {
                     assert!(
                         exhaust_is_clear(&batches[0], socket),
                         "{model} {}: obstructed exhaust",

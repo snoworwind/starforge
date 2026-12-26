@@ -16,6 +16,7 @@ pub enum GameState {
     Menu,
     Loading,
     Playing,
+    Voyage,
 }
 
 /// Update schedule set labels, ordered via [`configure`].

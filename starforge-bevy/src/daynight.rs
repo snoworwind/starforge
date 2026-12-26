@@ -1,5 +1,7 @@
 //! Day/night cycle, sky color, sun light, stars & space preview.
 
+mod aurora;
+
 use crate::planet_scale::{PLANET_SCALE, smoothstep};
 use crate::player::Player;
 use crate::space::FlightMode;
@@ -913,6 +915,7 @@ pub fn spawn_sky(
         Star,
         crate::InGame,
     ));
+    aurora::spawn(commands, meshes, materials);
     // lamp pool (6 point lights)
     let mut pool = Vec::new();
     for _ in 0..6 {
@@ -992,7 +995,7 @@ impl Plugin for DayNightPlugin {
             )
             .add_systems(
                 Update,
-                (sync_orbital_background, space_sky_sync_system)
+                (sync_orbital_background, space_sky_sync_system, aurora::sync)
                     .chain()
                     .in_set(crate::schedule::GameSet::LateSwitchSky)
                     .run_if(in_state(crate::schedule::GameState::Playing)),
@@ -1022,6 +1025,7 @@ fn sync_orbital_background(
 }
 
 fn space_sky_sync_system(
+    ship: Option<Res<crate::space::ShipState>>,
     mode: Res<crate::space::FlightMode>,
     day: Res<DayTime>,
     space: Res<SpaceFactor>,
@@ -1041,7 +1045,12 @@ fn space_sky_sync_system(
             .as_vec3()
             .dot(body_sun(day.0)),
     );
-    let fade = star_fade(space.0, daylight);
+    let upper = if *mode == FlightMode::Atmo {
+        PLANET_SCALE.upper_sky_weight(ship.map_or(frame.eye.y, |s| s.pos.y as f32))
+    } else {
+        0.
+    };
+    let fade = star_fade(space.0, daylight) * (1. - upper);
     let show = mode.ground_scene() && fade > 0.0;
     for (mut vis, mut transform, handle) in &mut stars {
         let wanted = if show {
@@ -1550,6 +1559,18 @@ mod tests {
                 Visibility::Visible,
             );
         }
+        // The orbital sky is already fully visible at reentry height.
+        *app.world_mut().resource_mut::<FlightMode>() = FlightMode::Atmo;
+        app.world_mut().resource_mut::<DayTime>().0 = 0.;
+        app.world_mut()
+            .resource_mut::<crate::visual::VisualFrame>()
+            .eye
+            .y = PLANET_SCALE.reentry_altitude;
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(star).unwrap(),
+            Visibility::Hidden
+        );
         // At the same global dawn, a western location still sees stars.
         *app.world_mut().resource_mut::<FlightMode>() = FlightMode::Atmo;
         app.world_mut().resource_mut::<DayTime>().0 = 0.25;

@@ -1,4 +1,4 @@
-//! Procedural 16px material tiles for the origin planet.
+//! Procedural 16px vegetation and mineral tiles shared by surface worlds.
 use super::{Pixel, Rng, hex, set, shade_p};
 type Tile = [Pixel; 256];
 
@@ -87,6 +87,24 @@ pub(super) fn flower(b: &mut Tile, r: &mut Rng, key: &str, col: &str) {
     }
 }
 
+// The same periodic field drives pigment, Sobel normals and parallax. Use
+// the distance to the nearest polyp centre for the porous reef limestone.
+fn reef(x: i32, y: i32) -> f32 {
+    let mut nearest = i32::MAX;
+    for (u, v) in [(0, 1), (6, 2), (12, 5), (3, 8), (9, 11), (1, 14), (13, 15)] {
+        let dx = (x - u + 8).rem_euclid(16) - 8;
+        let dy = (y - v + 8).rem_euclid(16) - 8;
+        nearest = nearest.min(dx * dx + dy * dy);
+    }
+    match nearest {
+        0 => -0.17,
+        1..=2 => -0.052,
+        3..=5 => 0.095,
+        6..=9 => 0.028,
+        _ => -0.021,
+    }
+}
+
 // Authored pixel heights shared by the albedo painter and normal atlas.
 // Periodic coordinates keep bedding and bark continuous at tile edges.
 pub(crate) fn height(key: &str, x: i32, y: i32) -> f32 {
@@ -102,9 +120,24 @@ pub(crate) fn height(key: &str, x: i32, y: i32) -> f32 {
             -0.26
         }
         "planks" if y % 4 == 3 || x == [3, 11, 6, 14][y as usize / 4] => -0.15,
-        "redbed" | "slate" | "chalk" | "limestone" | "palm_log" => bed[strata],
-        "gneiss" | "blue_ice" => bed[(strata + x as usize) % 8] * 0.7,
-        "karst" | "granite" | "till" | "coralstone" => {
+        "coralstone" => reef(x, y),
+        "redbed" => bed[strata] * 0.6 + 0.29 * bed[(strata + x as usize / 2) % 8],
+        "dune_sand" => [-0.05, -0.024, 0., 0.022, 0.039, 0.049, 0.054, -0.027][strata],
+        "sand" | "shell_sand" | "beach_sand" => bed[strata] * 0.15,
+        "silt" | "tidal_mud" => bed[strata] * 0.24 + groove[seam] * 0.16,
+        "chalk" => bed[strata] * 0.48,
+        "slate" | "limestone" | "palm_log" => bed[strata],
+        "gneiss" => bed[(strata + x as usize) % 8] * 0.7,
+        "blue_ice" => {
+            // Refractive blue bands through the main body; a narrow bright
+            // ice lip sits beside a darker diagonal fracture.
+            match (x + y + bend[y as usize]).rem_euclid(16) {
+                0 => -0.16,
+                1 => 0.095,
+                _ => 0.21 * bed[strata],
+            }
+        }
+        "karst" | "granite" | "till" => {
             if (seam == 0 && strata <= 5) || (strata == 5 && seam < 6) {
                 -0.18
             } else {
@@ -173,9 +206,70 @@ fn sprays(b: &mut Tile, r: &mut Rng, col: &str, key: &str) {
     }
 }
 
+/// Five-tone ramps follow changes in mineral content across a cut face.
+/// Narrow colours are reserved for cracks, shell edges and polished ridges.
+fn deposit(tile: &mut Tile, rng: &mut Rng, key: &str) -> bool {
+    let palette = match key {
+        "blue_ice" => ["447ea6", "6faecd", "8ac2db", "9ad3e2", "d1f3f9"],
+        "coralstone" => ["78433c", "985c4b", "b67460", "c4876c", "e7b890"],
+        "redbed" => ["773b32", "915036", "b2603e", "be7248", "db9157"],
+        "chalk" => ["9f927d", "bfb499", "d6cdb1", "e3ddc7", "f7eed5"],
+        "dune_sand" => ["b97d43", "ca904e", "daaa61", "e3b972", "ecc981"],
+        "shell_sand" => ["a48463", "bda07e", "d7bd96", "e2ceaa", "fff1d4"],
+        "beach_sand" => ["bb8854", "d3ae78", "e5c996", "ecd6a6", "fff4c9"],
+        "silt" => ["514827", "675c37", "807448", "948559", "b19f64"],
+        "tidal_mud" => ["2e3629", "41472b", "585734", "666643", "92865c"],
+        _ => return false,
+    }
+    .map(hex);
+    let threshold = match key {
+        "blue_ice" | "coralstone" => 0.078,
+        "dune_sand" | "shell_sand" | "beach_sand" => 0.045,
+        "silt" | "tidal_mud" => 0.052,
+        _ => 0.106,
+    };
+    for y in 0..16 {
+        for x in 0..16 {
+            let level = height(key, x, y) + (rng.next() - 0.5) * 0.027;
+            let tone = if level <= -threshold {
+                0
+            } else if level < -threshold * 0.32 {
+                1
+            } else if level < threshold * 0.32 {
+                2
+            } else if level < threshold {
+                3
+            } else {
+                4
+            };
+            set(tile, x, y, palette[tone]);
+        }
+    }
+    match key {
+        "shell_sand" | "beach_sand" => {
+            for (x, y) in [(3, 3), (11, 8), (4, 13)] {
+                set(tile, x, y, palette[4]);
+                set(tile, x + 1, y, palette[3]);
+                set(tile, x, y + 1, palette[1]);
+            }
+        }
+        "blue_ice" => {
+            for (x, y) in [(5, 3), (12, 9), (11, 11), (6, 12)] {
+                set(tile, x, y, palette[4]);
+                set(tile, x, y + 1, palette[1]);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 pub(super) fn relief(b: &mut Tile, r: &mut Rng, kind: &str, col: &str, key: &str) {
     if kind == "leaf" {
         return sprays(b, r, col, key);
+    }
+    if deposit(b, r, key) {
+        return;
     }
     for x in 0..16 {
         // Alpine sod drapes over shallow risers. Vary its torn edge to
@@ -268,6 +362,41 @@ pub(super) fn specimen(b: &mut Tile, r: &mut Rng, form: &str, col: &str) {
                 set(b, 8 + dx + a, tip + c, shade_p(col, 1. - c as f32 * 0.14));
             }
             set(b, 8 + dx, tip, hex("ffc941"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sediment_pigment_matches_cracks_and_highlights() {
+        for key in [
+            "blue_ice",
+            "redbed",
+            "coralstone",
+            "dune_sand",
+            "tidal_mud",
+            "chalk",
+        ] {
+            let mut tile = [[0; 4]; 256];
+            assert!(deposit(&mut tile, &mut Rng::new(11), key));
+            let level = |i: usize| height(key, (i % 16) as i32, (i / 16) as i32);
+            let mean = |crest: bool| {
+                let mut values = 0;
+                let mut sum = 0;
+                for (i, p) in tile.iter().enumerate() {
+                    assert_eq!(p[3], 255);
+                    if level(i).abs() >= 0.025 && (level(i) > 0.) == crest {
+                        values += 1;
+                        sum += i32::from(p[1]);
+                    }
+                }
+                assert!(values > 0, "{key}");
+                sum / values
+            };
+            assert!(mean(true) > mean(false) + 12, "{key}");
         }
     }
 }

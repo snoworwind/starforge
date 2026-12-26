@@ -71,6 +71,8 @@ pub struct QuestDialog {
 pub enum DialogAction {
     /// 主线对话播完：设置旗标并检查任务推进
     Flag(String),
+    /// Esc can decline an offer without changing the active contract.
+    Accept(SideQuest),
     /// 支线对话：交物品领取奖励
     SideReward,
 }
@@ -254,23 +256,38 @@ pub fn quest_tick_system(
 
 /// 殖民地支线：玩家靠近殖民地时若有殖民地联络官 NPC，按 E 领取/交付。
 pub fn side_quest_system(
-    keys: Res<ButtonInput<KeyCode>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
     mut quests: ResMut<Quests>,
     mut player: Query<&mut Player>,
     ui: Res<crate::ui::UiState>,
     mut commands: Commands,
     sfx: Res<crate::audio::Sfx>,
+    console: Option<Res<crate::horizon_bridge::HorizonConsoleUi>>,
+    input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
 ) {
     let Some(d) = quests.side_dialog.as_ref() else {
         return;
     };
     // 主线对话框优先（同帧不应有两个对话框）
-    if quests.dialog.is_some() {
+    if quests.dialog.is_some()
+        || console.is_some_and(|c| c.open)
+        || input.is_some_and(|i| i.radial.open)
+    {
+        return;
+    }
+    if let Some(anchor) = quests.villager_pos
+        && player
+            .single()
+            .ok()
+            .is_none_or(|p| p.dead || p.pos.as_vec3().distance_squared(anchor) > 3.5 * 3.5)
+    {
+        quests.side_dialog = None;
         return;
     }
     let cur = &d.lines[d.idx];
     let fully_shown = d.chars >= cur.chars().count() as f32;
-    let advance = if keys.just_pressed(KeyCode::KeyE) && !ui.locked() {
+    // Closing a dialogue must not also open another contract or board a ship.
+    let advance = if !ui.locked() && keys.clear_just_pressed(KeyCode::KeyE) {
         if fully_shown {
             if d.idx + 1 < d.lines.len() {
                 true
@@ -280,30 +297,38 @@ pub fn side_quest_system(
                 quests.side_dialog = None;
                 if let Some(action) = action {
                     match action {
+                        DialogAction::Accept(sq) => {
+                            if quests.side.as_ref().is_none_or(|active| active.done)
+                                && let Ok(mut p) = player.single_mut()
+                                && !p.dead
+                            {
+                                p.toast(format!(
+                                    "已接单 · {} ×{}  |  ₪{}",
+                                    crate::frontier::item_name(&sq.item),
+                                    sq.need,
+                                    sq.reward
+                                ));
+                                quests.side = Some(sq);
+                            }
+                        }
                         DialogAction::SideReward => {
                             if let Ok(mut p) = player.single_mut()
                                 && let Some(sq) = quests.side.as_ref()
                                 && !sq.done
+                                && !p.dead
+                                && sq.need > 0
+                                && p.inv.remove_item(&sq.item, sq.need)
                             {
-                                let have = p.inv.count_item(&sq.item);
-                                if have >= sq.need {
-                                    p.inv.remove_item(&sq.item, sq.need);
-                                    p.credits = p.credits.saturating_add(sq.reward);
-                                    p.toast(format!("殖民地感谢你！+₪{}", sq.reward));
-                                    if let Some(side) = quests.side.as_mut() {
-                                        side.done = true;
-                                    }
-                                    quests.frontier.village_deliveries =
-                                        quests.frontier.village_deliveries.saturating_add(1);
-                                    quests.frontier.reputation =
-                                        quests.frontier.reputation.saturating_add(4);
-                                    crate::audio::play(
-                                        &mut commands,
-                                        sfx.pickup.clone(),
-                                        0.5,
-                                        None,
-                                    );
+                                p.credits = p.credits.saturating_add(sq.reward);
+                                p.toast(format!("殖民地感谢你！+₪{}", sq.reward));
+                                if let Some(side) = quests.side.as_mut() {
+                                    side.done = true;
                                 }
+                                quests.frontier.village_deliveries =
+                                    quests.frontier.village_deliveries.saturating_add(1);
+                                quests.frontier.reputation =
+                                    quests.frontier.reputation.saturating_add(4);
+                                crate::audio::play(&mut commands, sfx.pickup.clone(), 0.5, None);
                             }
                         }
                         DialogAction::Flag(f) => {
@@ -328,156 +353,8 @@ pub fn side_quest_system(
     }
 }
 
-// ---------- 殖民地支线（NPC 生成 + 领取委托） ----------
-
-/// 靠近殖民地时生成殖民地联络官 NPC；按 E 领取支线委托。
-#[allow(clippy::too_many_arguments)]
-pub fn village_side_quest_system(
-    mode: Res<crate::space::FlightMode>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mut quests: ResMut<Quests>,
-    player: Query<&Player>,
-    world: Option<Res<crate::world::World>>,
-    ui: Res<crate::ui::UiState>,
-    npc_art: Res<crate::char::NpcArt>,
-    mut npc_meshes: ResMut<Assets<Mesh>>,
-    mut commands: Commands,
-) {
-    if *mode != crate::space::FlightMode::Planet {
-        if let Some(entity) = quests.villager.take() {
-            commands.entity(entity).despawn();
-        }
-        quests.villager_pos = None;
-        return;
-    }
-    let Some(world) = world else { return };
-    let Ok(p) = player.single() else { return };
-    // 找最近殖民地（无限地表：按格哈希查玩家附近区域）
-    let mut best: Option<(i32, i32, i32, f32)> = None;
-    let (px, pz) = (p.pos.x as i32, p.pos.z as i32);
-    for s in world
-        .g
-        .structures_in_rect(px - 32, pz - 32, px + 32, pz + 32)
-    {
-        if let crate::world::Structure::Village { x, z, h, .. } = s {
-            let dx = p.pos.as_vec3().x - (x as f32 + 0.5);
-            let dz = p.pos.as_vec3().z - (z as f32 + 0.5);
-            let d = (dx * dx + dz * dz).sqrt();
-            if d < 28.0 && best.map(|b| d < b.3).unwrap_or(true) {
-                best = Some((x, z, h, d));
-            }
-        }
-    }
-    let Some((vx, vz, vh, _d)) = best else {
-        // 远离殖民地：移除殖民地联络官
-        if let Some(e) = quests.villager.take() {
-            commands.entity(e).despawn();
-        }
-        quests.villager_pos = None;
-        return;
-    };
-    // 殖民地联络官生成
-    // The central column holds the beacon. Stand beside it on the plaza.
-    let villager_pos = Vec3::new(vx as f32 + 2.5, vh as f32 + 1.0, vz as f32 + 0.5);
-    if quests.villager.is_none() {
-        let app = crate::save::Appearance::random((vx as u32) ^ (vz as u32));
-        let village_seed = (vx as u32).wrapping_mul(31) ^ (vz as u32).wrapping_mul(57);
-        let human = crate::char::spawn_villager(
-            &mut commands,
-            &npc_art,
-            &mut npc_meshes,
-            &app,
-            villager_pos,
-            std::f32::consts::PI,
-            village_seed,
-        );
-        quests.villager = Some(human.root);
-        quests.villager_pos = Some(villager_pos);
-    }
-    // 星球切换保护：殖民地联络官位置距上次太远（旧星球实体未清理）
-    if let Some(op) = quests.villager_pos
-        && op.distance(villager_pos) > 100.0
-    {
-        if let Some(e) = quests.villager.take() {
-            commands.entity(e).despawn();
-        }
-        quests.villager_pos = None;
-        return;
-    }
-    // 对话进行中：不重复开
-    if quests.dialog.is_some() || quests.side_dialog.is_some() || ui.locked() {
-        return;
-    }
-    let d = p.pos.as_vec3().distance(villager_pos);
-    if d > 3.5 {
-        return;
-    }
-    if !keys.just_pressed(KeyCode::KeyE) {
-        return;
-    }
-    match quests.side.as_ref().map(|s| s.done) {
-        None | Some(true) => {
-            // 生成委托
-            let pool = [
-                "sodium",
-                "carbon",
-                "oxygen",
-                "coal",
-                "iron_ore",
-                "copper_ore",
-                "stone",
-            ];
-            let cycle = quests.frontier.village_deliveries;
-            let item = pool[crate::rng::Rng::new(
-                (vx as u32) ^ 0x5EED ^ (vz as u32) ^ cycle.wrapping_mul(0x9E3779B9),
-            )
-            .range(pool.len())]
-            .to_string();
-            let need = 3 + (crate::rng::Rng::new((vz as u32) ^ 0x77 ^ cycle).next() * 6.0) as i32;
-            let reward = 100 + need * 25;
-            quests.side = Some(SideQuest {
-                item: item.clone(),
-                need,
-                reward,
-                x: vx,
-                z: vz,
-                done: false,
-            });
-            let name = data::item_by_key(&item).map(|i| i.name).unwrap_or(&item);
-            quests.side_dialog = Some(QuestDialog {
-                name: "殖民地联络官".into(),
-                lines: vec![
-                    format!("旅行者！我们殖民地急需 {name} ×{need}。"),
-                    format!("带回来给你 ₪{reward} 报酬和 4 点公会声望。完成后可继续接单。"),
-                    "再按一次 E 交付。".into(),
-                ],
-                idx: 0,
-                chars: 0.0,
-                on_close: Some(DialogAction::SideReward),
-            });
-        }
-        Some(false) => {
-            // 委托进行中：提醒
-            let Some(sq) = quests.side.as_ref() else {
-                return;
-            };
-            quests.side_dialog = Some(QuestDialog {
-                name: "殖民地联络官".into(),
-                lines: vec![
-                    format!(
-                        "还需要 {} ×{}，我在这里等你。",
-                        crate::frontier::item_name(&sq.item),
-                        (sq.need - p.inv.count_item(&sq.item)).max(0)
-                    ),
-                    "采够了再按一次 E 交付。".into(),
-                ],
-                idx: 0,
-                chars: 0.0,
-                on_close: Some(DialogAction::SideReward),
-            });
-        }
-    }
-}
+mod colony;
+use colony::village_side_quest_system;
 
 /// Drain gameplay messages after production/combat/placement, but before UI
 /// claims and saves. Stage baselines must include actions from this very frame.
@@ -514,8 +391,8 @@ impl Plugin for QuestsPlugin {
                 Update,
                 (
                     quest_tick_system,
-                    side_quest_system,
                     village_side_quest_system,
+                    side_quest_system,
                 )
                     .chain()
                     .in_set(GameSet::CommonQuests)

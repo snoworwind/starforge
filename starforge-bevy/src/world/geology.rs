@@ -3,6 +3,43 @@ use super::*;
 use crate::planet_scale::smoothstep as ramp;
 use ids::*;
 
+/// Material exposed by escarpments and mining. The depth of the weathered
+/// rind follows local relief while the compacted beds follow the regional dip.
+pub(super) fn stratum(planet: &str, surface: u8, depth: i32, phase: i32, dirt: u8) -> u8 {
+    match planet {
+        "desert" if depth < 3 && matches!(surface, SAND | DUNE_SAND) => SAND,
+        "desert" | "redmoss" => match phase.rem_euclid(18) {
+            0..=1 => CHALK,
+            2..=5 => CLAY,
+            _ => REDBED,
+        },
+        "frozen" | "crystal" if surface == SNOW && depth == 1 => SNOW,
+        "frozen" | "crystal" => {
+            if phase.rem_euclid(11) < 3 {
+                BLUE_ICE
+            } else {
+                ICE
+            }
+        }
+        "volcanic" | "obsidian" => {
+            if phase.rem_euclid(13) < 3 {
+                OBSIDIAN
+            } else {
+                BASALT
+            }
+        }
+        "ocean" if surface == CORALSTONE => LIMESTONE,
+        "ocean" if surface == LOAM && depth <= 2 => LOAM,
+        "ocean" if depth <= 3 => SAND,
+        "ferrous" if depth <= 3 => RUST,
+        "ashen" if depth <= 3 => ASH,
+        "ferrous" | "ashen" => BASALT,
+        "murk" if depth <= 3 => PEAT,
+        _ if depth <= 2 => dirt,
+        _ => STONE,
+    }
+}
+
 impl WorldGen {
     // One short noise field shared by all local erosion/deposition features.
     pub(super) fn relief(&self, x: f32, z: f32, h: f32) -> f32 {
@@ -14,10 +51,14 @@ impl WorldGen {
         let ridge = (1. - a.abs() * 4.).max(0.);
         let shore = ramp(-6., 4., d);
         let offset = match key {
-            // Transverse dunes with a short, steep slip face.
+            // Wind shadows interrupt the trains of dunes. A shared low
+            // frequency phase curves long crests into short lee-side hooks.
             "desert" => {
-                let t = (x * 0.021 + z * 0.007 + a * 0.32).rem_euclid(1.);
-                9. * (t / 0.77).min((1. - t) / 0.23) - 3.
+                let drift = self.noise.n2(0.0026 * x - 55.24, 0.0037 * z + 4.2);
+                let sand = self.noise.n2(0.0041 * x - 14.2, 0.0024 * z + 6.2);
+                let t = (x * 0.0123 + z * 0.0067 + a * 0.21 + drift * 2.34).rem_euclid(1.);
+                let crest = ramp(0.06, 0.78, t) - ramp(0.78, 1., t);
+                (0.18 + 0.82 * ramp(-0.28, 0.19, sand)) * (8.5 * crest - 2.7)
             }
             // Outwash channels and valley glaciers.
             "frozen" => -ridge.powi(3) * 14. * shore + 2.3 * (z * 0.13 + x * 0.04 + a * 3.).sin(),
@@ -26,7 +67,12 @@ impl WorldGen {
             "alien" => self.hex_dome(x + a * 12., z - a * 9., 23.) * ramp(-0.1, 0.32, a) + 6. * a,
             // Reef lip, shallow lagoon and submerged outer shelf.
             "ocean" => {
-                (1. - ((d + 3.4) / 2.7).abs()).max(0.) * (1.4 + 0.75 * a)
+                // Wave-cut platforms broken by gaps in the reef. Leave a
+                // navigable channel between the barrier and the main island.
+                let crest = 1. - ramp(0.15, 2.7, (d + 4.1).abs());
+                let channel = 1. - ramp(0., 1.85, (d + 1.95).abs());
+                crest * (2.4 + 1.25 * a)
+                    - 1.5 * channel
                     - 2.7 * (1. - ((d + 10.) / 4.).abs()).max(0.)
             }
             "crystal" => 24. * ramp(0.23, 0.51, a) + 7. * ridge.powi(4) - 4.,
@@ -64,15 +110,33 @@ impl WorldGen {
             let range = self
                 .noise
                 .fbm2(x * 0.00165 + 17., z * 0.00165 - 8., 2, 2., 0.28);
-            let uplift = match key {
-                // Two erosion-resistant layers form stepped mesa walls.
-                "desert" => 42. * ramp(0.12, 0.26, range) + 30. * ramp(0.31, 0.41, range),
-                "frozen" => {
-                    140. * ramp(-0.02, 0.64, range) - 18. * ramp(0.08, 0.32, range) * ridge.powi(2)
-                }
-                _ => unreachable!(),
+            // Independent drainage and uplift fields allow rivers to incise
+            // plateaus. The channel centre and eroded flanks share one grade.
+            let axis = self
+                .noise
+                .n2(0.0024 * x + 0.00065 * z + 13., 0.00164 * z - 5.);
+            let across = (axis + 0.055 * a).abs();
+            let sea = self.sea() as f32;
+            let profile = if key == "desert" {
+                let mesa = 42. * ramp(0.12, 0.26, range) + 30. * ramp(0.31, 0.41, range);
+                let canyon = ramp(0.009, 0.13, across);
+                let ledge = ramp(0.055, 0.072, across);
+                let wadi = sea + 1.85 + 8. * range + 1.25 * a;
+                // Wind strips the plateau tops: loose sand persists in
+                // surrounding flats, with a bare cap above the escarpment.
+                let height = rise + mesa - offset * ramp(0., 18., mesa);
+                height.min(wadi + (height - wadi).max(0.) * (0.67 * canyon + 0.33 * ledge))
+            } else {
+                let massif =
+                    140. * ramp(-0.02, 0.64, range) - 18. * ramp(0.08, 0.32, range) * ridge.powi(2);
+                // Drowned U-shaped valleys floor out below sea level. Along
+                // the inland reach they transition into tongues of blue ice.
+                let fjord = sea - 14. + 44. * ramp(-0.14, 0.35, range) + 5. * a;
+                let height = rise + massif;
+                let wall = ramp(0.026, 0.18, across);
+                height.min(fjord + (height - fjord).max(0.) * wall)
             };
-            rise + land * uplift
+            rise + land * (profile - rise)
         }
     }
 

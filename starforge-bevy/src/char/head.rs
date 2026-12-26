@@ -151,7 +151,7 @@ fn helmet(v: &mut Vox, p: &Palette, a: &Appearance, role: NpcRole) {
         Settler => p.coat,
         Botanist => enamel(0xe6c988),
         Cartographer => p.coat.mix(&enamel(0xe5dfd3), 0.45),
-        Traveler => p.trim,
+        Traveler => p.coat.mix(&enamel(0xfff0d9), 0.52),
     };
     let edging = shell.mix(&enamel(0x564034), 0.26);
     let band = p.dark;
@@ -191,7 +191,31 @@ fn helmet(v: &mut Vox, p: &Palette, a: &Appearance, role: NpcRole) {
             v.fill(band, [12, 8, -6], [13, 17, -5]);
             v.fill(p.role, [12, 16, -6], [13, 18, -5]);
         }
-        Engineer | Traveler => goggles(v, p, a),
+        Engineer => goggles(v, p, a),
+        Traveler => {
+            // Open face port. The glass is represented by paired, recessed
+            // edge reflections so the wearer's eyes always read through it.
+            let lens = parse_color(&a.visor, [255, 179, 71]);
+            let shine = lens.mix(&enamel(0xfff9e7), 0.62);
+            pair(v, shell, [10, -5, -4], [12, 7, 9]);
+            pair(v, shell, [9, -4, 8], [11, 6, 11]);
+            pair(v, band, [8, -3, 9], [10, 6, 12]);
+            pair(v, lens, [8, -2, 11], [9, 5, 12]);
+            pair(v, shine, [8, 3, 11], [9, 5, 12]);
+            pair(v, shell, [7, -6, 6], [11, -4, 10]);
+            v.fill(band, [-8, -7, 8], [8, -5, 11]);
+            v.fill(shell, [-7, -7, 9], [7, -6, 12]);
+            v.fill(p.trim, [-3, -7, 11], [3, -6, 12]);
+            v.fill(band, [-9, 5, 10], [9, 7, 12]);
+            v.fill(lens, [-8, 5, 11], [8, 6, 12]);
+            v.fill(shine, [-7, 5, 11], [-3, 6, 12]);
+            v.fill(p.trim, [-2, 12, -11], [2, 13, 11]);
+            v.fill(p.trim, [-2, 13, -10], [2, 15, 10]);
+            v.fill(p.trim, [-2, 15, -8], [2, 16, 8]);
+            pair(v, p.trim, [13, 0, 0], [14, 3, 3]);
+            v.fill(band, [-6, 4, -12], [6, 8, -10]);
+            v.fill(p.trim, [-4, 5, -12], [4, 6, -11]);
+        }
         Settler => {
             v.fill(trim, [-4, 8, 11], [4, 13, 12]);
             pair(v, p.role, [1, 10, 11], [3, 12, 12]);

@@ -21,17 +21,29 @@ pub(super) struct Batch {
 
 impl Batch {
     pub fn face(&mut self, points: &[Vec3], rgb: u32) {
-        let normal = (points[1] - points[0])
-            .cross(points[2] - points[0])
-            .normalize();
         let color = Color::srgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
             .to_linear()
             .to_f32_array();
+        self.colored_face(points, |_| color);
+    }
+
+    /// End colours are already linear HDR. The renderer interpolates the
+    /// falloff along the ribbon, without textures or per-frame vertex writes.
+    pub fn ribbon(&mut self, points: [Vec3; 4], start: Vec3, end: Vec3) {
+        self.colored_face(&points, |i| {
+            if i < 2 { start } else { end }.extend(1.).to_array()
+        });
+    }
+
+    fn colored_face(&mut self, points: &[Vec3], color: impl Fn(usize) -> [f32; 4]) {
+        let normal = (points[1] - points[0])
+            .cross(points[2] - points[0])
+            .normalize();
         let first = self.vertices.len() as u32;
-        for point in points {
+        for (i, point) in points.iter().enumerate() {
             self.vertices.push(point.to_array());
             self.normals.push(normal.to_array());
-            self.colors.push(color);
+            self.colors.push(color(i));
         }
         for i in 2..points.len() as u32 {
             self.indices.extend([first, first + i - 1, first + i]);

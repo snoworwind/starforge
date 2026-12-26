@@ -239,6 +239,7 @@ fn publish_view(mut players: Query<(&Player, &mut PlayerView, &mut SupplyView, &
 pub(crate) struct MotionEffects {
     generation: u64,
     jet_fx_t: f32,
+    left_nozzle: bool,
     water_fx_t: f32,
     step_t: f32,
     left_step: bool,
@@ -372,6 +373,10 @@ impl Player {
 
     pub fn forward(&self) -> Vec3 {
         Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos())
+    }
+
+    pub(crate) fn firing_laser(&self) -> bool {
+        self.laser_reach.is_some()
     }
 
     pub fn look_dir(&self) -> Vec3 {
@@ -838,9 +843,11 @@ pub fn movement_system(
                 // 喷气尾焰粒子
                 timers.jet_fx_t += dt;
                 if timers.jet_fx_t >= 0.035 {
-                    timers.jet_fx_t = 0.0;
+                    timers.jet_fx_t %= 0.035;
+                    timers.left_nozzle = !timers.left_nozzle;
+                    let side = if timers.left_nozzle { -0.1625 } else { 0.1625 };
                     fx.jetpack(
-                        p.pos.as_vec3() + Vec3::Y * 0.35,
+                        p.pos.as_vec3() + Vec3::Y * 0.82 - f * 0.29 + r * side,
                         p.vel,
                         (p.stats.jet / 100.0).clamp(0.2, 1.0),
                     );
@@ -1491,6 +1498,7 @@ fn laser_contact(to_center: Vec3, dir: Vec3, radius: f32, terrain: f32) -> Optio
 
 #[allow(clippy::too_many_arguments)]
 pub fn mining_system(
+    survey: Option<Res<crate::ui::ScanState>>,
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut commands: Commands,
@@ -1622,7 +1630,17 @@ pub fn mining_system(
             // machines are mineable too (they drop their machine item)
             if hard.is_finite() && hard > 0.0 {
                 let normal = IVec3::from_array(face_normal).as_vec3();
-                let damage = dt / hard * if p.creative() { 6.0 } else { laser_mul };
+                let calibrated = survey
+                    .as_deref()
+                    .is_some_and(|s| s.calibrated(cell, def.id));
+                let speed = if p.creative() {
+                    6.0
+                } else if calibrated {
+                    1.5 * laser_mul
+                } else {
+                    laser_mul
+                };
+                let damage = dt / hard * speed;
                 let (progress, strike) = Mining::advance(&mut p.mining, cell, normal, damage, dt);
                 if strike && progress < 1.0 {
                     audio::play(&mut commands, sfx.dig.clone(), 0.5, None);
@@ -2241,6 +2259,10 @@ pub fn spawn_beam(
 }
 
 pub fn beam_system(
+    avatar: Query<
+        (&crate::char::NpcRig, &Visibility),
+        (With<crate::horizon_hud::LocalEmoteTarget>, Without<Beam>),
+    >,
     mut q: Query<(
         &Beam,
         &mut Transform,
@@ -2266,7 +2288,12 @@ pub fn beam_system(
     let dir = p.look_dir();
     let dist = reach.max(0.03);
     let right = Vec3::Y.cross(-p.forward());
-    let muzzle = p.eye() + (right * 0.24 - right.cross(dir) * 0.19) * dist.min(1.0);
+    let muzzle = avatar
+        .single()
+        .ok()
+        .filter(|(_, vis)| **vis != Visibility::Hidden)
+        .and_then(|(rig, _)| rig.tool_origin())
+        .unwrap_or_else(|| p.eye() + (right * 0.24 - right.cross(dir) * 0.19) * dist.min(1.0));
     let end = p.eye() + dir * dist;
     let beam = end - muzzle;
     let rotation = Quat::from_rotation_arc(Vec3::Y, beam.normalize_or(dir));

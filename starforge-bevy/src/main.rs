@@ -61,6 +61,7 @@ mod tween;
 mod ui;
 mod visual;
 mod visual_qa;
+mod voyage;
 mod weather;
 mod wildlife;
 mod world;

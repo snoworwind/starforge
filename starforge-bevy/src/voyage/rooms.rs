@@ -1,0 +1,637 @@
+//! Lower deck. A terminal's screen, walk-up interaction and chart marker
+//! share one ship-local position. No pixel inventory crosses the wormhole.
+use super::{boarding::deck, *};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Manifest {
+    pub observations: u16,
+    pub specimens: u16,
+    probe: Option<Probe>,
+    drive: Drive,
+    pub auxiliary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Probe {
+    body: usize,
+    remaining: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+enum Drive {
+    #[default]
+    Normal,
+    Transit,
+    Precision,
+}
+
+impl Manifest {
+    pub fn valid(&self, log: &Journal) -> bool {
+        self.observations & !log.orbital == 0
+            && self.specimens & !log.samples == 0
+            && self
+                .probe
+                .as_ref()
+                .is_none_or(|p| p.body < BODIES.len() && (0.0..=SURVEY).contains(&p.remaining))
+    }
+    fn files(&self) -> u32 {
+        self.observations.count_ones() + self.specimens.count_ones()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Systems {
+    // Travel multiplier. Zero restores the normal on-foot pace.
+    rest: f32,
+    in_berth: bool,
+}
+
+const SURVEY: f32 = 12.;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Station {
+    Bunk,
+    Lights,
+    Archive,
+    ProbeBay,
+    Reactor,
+    Booster,
+}
+use Station::*;
+
+pub(super) const STATIONS: [Station; 6] = [Bunk, Lights, Archive, ProbeBay, Reactor, Booster];
+
+impl Station {
+    // Centre of the glass in tools/voyage_rooms.py and its outward normal.
+    pub(super) fn face(self) -> (Vec2, Vec2) {
+        match self {
+            Bunk => (Vec2::new(-5.95, -3.), Vec2::X),
+            Lights => (Vec2::new(-5.95, 0.65), Vec2::X),
+            Archive => (Vec2::new(5.95, -3.), Vec2::NEG_X),
+            ProbeBay => (Vec2::new(5.95, 0.65), Vec2::NEG_X),
+            Reactor => (Vec2::new(0., 10.8), Vec2::NEG_Y),
+            Booster => (Vec2::new(5.7, 8.5), Vec2::NEG_Y),
+        }
+    }
+    fn reachable(self, q: Vec2) -> bool {
+        let (centre, normal) = self.face();
+        let delta = q - centre;
+        delta.dot(normal) > 0. && delta.length_squared() < 1.82 * 1.82
+    }
+}
+
+pub(super) fn nearby(q: Vec2) -> Option<Station> {
+    STATIONS.into_iter().find(|s| s.reachable(q))
+}
+
+pub(super) fn position(log: &Journal) -> Option<Vec2> {
+    let p = deck::local(log.ship, log.walker?);
+    ((p.y - ships::LOWER_DECK).abs() < 0.1).then_some(p.xz())
+}
+
+pub(super) fn preview(log: &mut Journal) {
+    let mut p = log.ship;
+    deck::place(log.ship, &mut p, Vec2::new(0., -8.55), ships::LOWER_DECK);
+    p.yaw -= std::f32::consts::PI;
+    p.pitch = -0.09;
+    log.walker = Some(p);
+}
+
+pub(super) fn window_preview(log: &mut Journal) {
+    // A low, level pass puts the horizon inside the aperture. Use exactly
+    // the same globe, ship, walker and camera as a saved expedition.
+    log.ship.altitude = 118_000.;
+    log.ship.pitch = 0.;
+    let mut p = log.ship;
+    deck::place(log.ship, &mut p, Vec2::new(-5.42, 2.55), ships::LOWER_DECK);
+    p.yaw += std::f32::consts::FRAC_PI_2 + 0.15;
+    p.pitch = -0.084;
+    log.walker = Some(p);
+}
+
+pub(super) fn course_rate(log: &Journal, f: &Flight) -> f32 {
+    // Give an unseated crew time to walk a full circuit. The berth and
+    // returning to the controls both advance the existing path in order.
+    let pace = if f.rooms.rest > 0. {
+        f.rooms.rest
+    } else if log.walker.is_some() {
+        0.10
+    } else {
+        1.
+    };
+    if matches!(f.course, Some(Course::Passage { .. })) {
+        pace * match log.cabin.drive {
+            Drive::Transit => 1.5,
+            Drive::Precision => 0.75,
+            Drive::Normal => 1.,
+        }
+    } else {
+        pace
+    }
+}
+
+pub(super) fn thrust(log: &Journal, _f: &Flight) -> f32 {
+    let base = match log.cabin.drive {
+        Drive::Normal => 1.,
+        Drive::Transit => 1.3,
+        Drive::Precision => 0.45,
+    };
+    base * if log.cabin.auxiliary { 1.25 } else { 1. }
+}
+
+pub(super) fn tick(log: &mut Journal, f: &mut Flight, dt: f32) {
+    if f.rooms.rest > 0. {
+        let staying = if f.rooms.in_berth {
+            f.boarding.settled() && f.boarding.place().is_some_and(boarding::Place::berth)
+        } else {
+            position(log).is_some_and(|q| Bunk.reachable(q))
+        };
+        if f.course.is_none() || !staying {
+            f.rooms.rest = 0.;
+        }
+    }
+    if let Some(probe) = log.cabin.probe.as_mut() {
+        probe.remaining -= dt;
+        if probe.remaining <= 0. {
+            let body = probe.body;
+            log.orbital |= 1 << body;
+            log.cabin.probe = None;
+            f.notify(format!(
+                "{}探针回传完成   ·   在货舱归档观测数据",
+                BODIES[body].name
+            ));
+        }
+    }
+}
+
+pub(super) fn hints(log: &Journal, f: &Flight, q: Vec2) -> (&'static str, &'static str) {
+    match nearby(q) {
+        Some(Bunk) if f.rooms.rest > 0. => ("E   结束休整", "离开铺位也会恢复正常航速"),
+        Some(Bunk) if f.course.is_some() => ("E   休整至抵达", "加快当前航程"),
+        Some(Bunk) => ("E   休息至下一时段", "推进值勤计时，天象跟随 UTC"),
+        Some(Lights) => ("E   切换照明", "日间 / 红光夜航 / 应急照明"),
+        Some(Archive) => ("E   封存观测与样本", "M   在星图核对已归档天体"),
+        Some(ProbeBay) => ("E   部署探针", "抵达轨道后采集当前天体数据"),
+        Some(Reactor) => ("E   主机配电", "标准 / 远航 / 精密操纵"),
+        Some(Booster) => ("E   切换辅助推进", "辅助推进提高飞行速度上限"),
+        None if q.y > 6. => (
+            "动力舱   ·   主机配电 / 辅推",
+            "点击屏幕或按键   ·   E 快捷操作",
+        ),
+        None if q.y > -8. && q.x < -1.5 => (
+            "生活舱   ·   铺位 / 照明",
+            "点击屏幕或按键   ·   E 快捷操作",
+        ),
+        None if q.y > -8. && q.x > 1.5 => {
+            ("货舱   ·   归档 / 探针", "点击屏幕或按键   ·   E 快捷操作")
+        }
+        None if q.y < -10. && q.x > 1.5 && !log.ground() => {
+            ("飞行中   ·   外舱门锁定", "返回内梯前往舰桥")
+        }
+        None if q.y < -10. && q.x > 1.5 => ("气闸   ·   右舷外梯通地面", "内梯可返回舰桥"),
+        None => ("左舷生活舱   /   右舷货舱", "船尾动力舱   ·   船首内梯"),
+    }
+}
+
+pub(super) fn interact(pass: &mut Passport, f: &mut Flight, q: Vec2) -> bool {
+    let Some(station) = nearby(q) else {
+        return false;
+    };
+    activate(pass, f, station, None);
+    true
+}
+
+impl Station {
+    pub(super) fn help(self, key: Option<usize>, auto: bool) -> &'static str {
+        let labels = match self {
+            Bunk if auto => [
+                "休整  ·  1 倍航速",
+                "休整  ·  3 倍航速",
+                "休整  ·  6 倍航速",
+                "休整  ·  12 倍航速",
+                "切换自动休整",
+                "休整至抵达 / 结束休整",
+            ],
+            Bunk => [
+                "休息 1 个值勤小时",
+                "休息 3 个值勤小时",
+                "休息 6 个值勤小时",
+                "休息 12 个值勤小时",
+                "查询下次日出",
+                "休息 3 个值勤小时",
+            ],
+            Lights => [
+                "日间照明",
+                "红光夜航",
+                "应急照明",
+                "调暗仪表",
+                "调亮仪表",
+                "切换全舰照明",
+            ],
+            Archive => [
+                "封存轨道观测",
+                "封存地表样本",
+                "归档全部记录",
+                "核对入库清单",
+                "在星图中检查记录",
+                "归档全部记录",
+            ],
+            ProbeBay => [
+                "检查发射条件",
+                "检查探针信号",
+                "查看当前天体",
+                "中止测绘",
+                "释放探针",
+                "部署探针 / 查询进度",
+            ],
+            Reactor => [
+                "标准配电",
+                "远航配电",
+                "精密配电",
+                "降低飞行限速",
+                "提高飞行限速",
+                "切换主机配电",
+            ],
+            Booster => [
+                "断开辅助推进",
+                "接通辅助推进",
+                "限速 25%",
+                "限速 50%",
+                "解除限速",
+                "切换辅助推进",
+            ],
+        };
+        labels[key.unwrap_or(5)]
+    }
+}
+
+fn rest(log: &mut Journal, f: &mut Flight, key: Option<usize>) {
+    if f.course.is_some() {
+        f.rooms.in_berth = f.boarding.settled();
+        f.rooms.rest = match key {
+            Some(i @ 0..=3) => [1., 3., 6., 12.][i],
+            _ if f.rooms.rest > 0. => 0.,
+            _ => 2.,
+        };
+        f.notify(if f.rooms.rest > 0. {
+            format!(
+                "休整中   ·   自动航段 ×{:.0}   ·   起身或离开可取消",
+                f.rooms.rest
+            )
+        } else {
+            "已结束休整".into()
+        });
+        return;
+    }
+    let day = BODIES[log.ship.body].day.abs() * 86400.;
+    let hours = match key {
+        Some(4) => {
+            // Look for the next upward horizon crossing in the same
+            // body-fixed solar model used by the rendered sky.
+            let period = match log.ship.body {
+                0 => 175.94,
+                1 => 116.75,
+                3 => 29.53,
+                _ => day / 86400.,
+            } * 86400.;
+            let light = |dt| nav::sun(log.ship.body, log.utc + dt).dot(log.ship.up);
+            let step = period / 288.;
+            let Some(i) = (1..=290)
+                .find(|&i| light((i - 1) as f64 * step) <= 0. && light(i as f64 * step) > 0.)
+            else {
+                f.notify("当前位置下个昼夜没有日出");
+                return;
+            };
+            let mut hi = i as f64 * step;
+            let mut lo = hi - step;
+            for _ in 0..20 {
+                let mid = (hi + lo) * 0.5;
+                if light(mid) > 0. {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            f.notify(format!(
+                "距当地日出约 {:.2} 小时   ·   天象跟随 UTC",
+                hi / 3600.
+            ));
+            return;
+        }
+        Some(i @ 0..=3) => [1., 3., 6., 12.][i],
+        _ => 3.,
+    };
+    let elapsed = hours * 3600.;
+    log.elapsed += elapsed;
+    tick(log, f, elapsed as f32);
+    f.notify(format!("休整结束   ·   任务计时推进 {hours:.1} 小时"));
+}
+
+/// Shortcut, LCD and individual hardware keys share the same command path.
+pub(super) fn activate(pass: &mut Passport, f: &mut Flight, station: Station, key: Option<usize>) {
+    let log = &mut pass.log;
+    let c = &mut log.cabin;
+    if let Some(i) = key {
+        match (station, i) {
+            (Lights, 3 | 4) => {
+                let dimmer = &mut f.avionics.brightness;
+                *dimmer = (*dimmer + if i == 3 { -0.1 } else { 0.1 }).clamp(0.25, 1.);
+                let level = *dimmer * 100.;
+                f.notify(format!("仪表亮度   {level:.0}%"));
+                return;
+            }
+            (Reactor, 3 | 4) | (Booster, 2..=4) => {
+                let limit = if station == Booster {
+                    [0.25, 0.5, 1.][i - 2]
+                } else {
+                    (f.avionics.limit + if i == 3 { -0.05 } else { 0.05 }).clamp(0.05, 1.)
+                };
+                f.avionics.limit = limit;
+                f.notify(format!("飞行限速   {:.0}%", limit * 100.));
+                return;
+            }
+            (Archive, 4) | (ProbeBay, 2) => {
+                f.target = log.ship.body;
+                f.panel = Panel::Chart;
+                return;
+            }
+            (Archive, 3) => {
+                f.notify(format!(
+                    "已归档轨道观测 {} / 9   ·   地表样本 {} / 5",
+                    c.observations.count_ones(),
+                    c.specimens.count_ones()
+                ));
+                return;
+            }
+            (ProbeBay, 0) => {
+                let p = log.ship;
+                let agl = p.altitude - terrain::height(p.body, p.up);
+                f.notify(if !log.ground() && f.course.is_none() && agl >= 1000. {
+                    "发射许可   ·   检查数据后按 GO 部署"
+                } else {
+                    "发射锁定   ·   需离地 1 km 以上并结束自动航段"
+                });
+                return;
+            }
+            (ProbeBay, 1) => {
+                f.notify(if let Some(p) = &c.probe {
+                    format!(
+                        "{}   ·   测绘回传 {:.0}%",
+                        BODIES[p.body].name,
+                        (1. - p.remaining / SURVEY) * 100.
+                    )
+                } else {
+                    format!(
+                        "无在途探针   ·   已观测 {} 个天体",
+                        log.orbital.count_ones()
+                    )
+                });
+                return;
+            }
+            (ProbeBay, 3) => {
+                f.notify(if c.probe.take().is_some() {
+                    "本次测绘已中止"
+                } else {
+                    "无在途探针"
+                });
+                return;
+            }
+            _ => {}
+        }
+    }
+    match station {
+        Bunk => rest(log, f, key),
+        Lights => {
+            let a = &mut f.avionics;
+            (a.lights, a.night) = match key {
+                Some(i) => [(true, false), (true, true), (false, false)][i],
+                None => match (a.lights, a.night) {
+                    (true, false) => (true, true),
+                    (true, true) => (false, false),
+                    _ => (true, false),
+                },
+            };
+            let message = if a.night {
+                "全舰红光夜航"
+            } else if a.lights {
+                "日间照明已恢复"
+            } else {
+                "全舰仅保留应急照明"
+            };
+            f.notify(message);
+        }
+        Archive => {
+            let before = c.files();
+            if key != Some(1) {
+                c.observations = log.orbital;
+            }
+            if key != Some(0) {
+                c.specimens = log.samples;
+            }
+            f.notify(format!(
+                "新增 {} 份档案   ·   已封存 {} 份观测 / {} 份样本",
+                c.files() - before,
+                c.observations.count_ones(),
+                c.specimens.count_ones()
+            ));
+        }
+        ProbeBay => {
+            let body = log.ship.body;
+            if let Some(probe) = &c.probe {
+                f.notify(format!(
+                    "{}探针正在测绘   ·   剩余 {:.0} 秒",
+                    BODIES[probe.body].name,
+                    probe.remaining.ceil()
+                ));
+            } else if log.orbital & (1 << body) != 0 {
+                f.notify("该天体已有观测记录   ·   前往归档台封存");
+            } else if log.mode != Mode::Flight
+                || f.course.is_some()
+                || log.ship.altitude - terrain::height(body, log.ship.up) < 1000.
+            {
+                f.notify("请在航段结束并且离地超过 1 km 时部署");
+            } else {
+                c.probe = Some(Probe {
+                    body,
+                    remaining: SURVEY,
+                });
+                f.notify(format!(
+                    "{}探针已释放   ·   12 秒后自动回传",
+                    BODIES[body].name
+                ));
+            }
+        }
+        Reactor => {
+            c.drive = match key {
+                Some(i) => [Drive::Normal, Drive::Transit, Drive::Precision][i],
+                None => match c.drive {
+                    Drive::Normal => Drive::Transit,
+                    Drive::Transit => Drive::Precision,
+                    Drive::Precision => Drive::Normal,
+                },
+            };
+            f.notify(match c.drive {
+                Drive::Normal => "标准配电   ·   航程与推力恢复正常",
+                Drive::Transit => "远航配电   ·   转移速度 ×1.50   飞行速度 ×1.30",
+                Drive::Precision => "精密配电   ·   转移速度 ×0.75   飞行速度 ×0.45",
+            });
+        }
+        Booster => {
+            c.auxiliary = key.map_or(!c.auxiliary, |i| i == 1);
+            f.notify(if c.auxiliary {
+                "辅助推进已接入   ·   飞行速度上限 ×1.25"
+            } else {
+                "辅助推进已断开"
+            });
+        }
+    }
+}
+
+/// The lower deck shares one six-panel image. Rounded values let us skip
+/// uploads entirely while the displayed readings are unchanged.
+#[derive(PartialEq, Eq)]
+pub(super) struct Reading {
+    pub title: &'static str,
+    pub value: String,
+    pub detail: String,
+    pub level: u32,
+    pub keys: [Indicator; 5],
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub(super) enum Indicator {
+    Off,
+    Active,
+    Hover,
+    Pressed,
+}
+
+impl Station {
+    fn indicators(self, c: &Manifest, f: &Flight) -> [Indicator; 5] {
+        let a = &f.avionics;
+        std::array::from_fn(|i| {
+            let hit = super::touch::Hit::Panel(self, Some(i));
+            if f.hand.flash.is_some_and(|(button, _)| button == hit) {
+                return Indicator::Pressed;
+            }
+            if f.hand.hover == Some(hit) {
+                return Indicator::Hover;
+            }
+            let active = match self {
+                Bunk => [1., 3., 6., 12., 2.][i] == f.rooms.rest,
+                Lights => i == if !a.lights { 2 } else { usize::from(a.night) },
+                Archive => false,
+                ProbeBay => i == 4 && c.probe.is_some(),
+                Reactor => {
+                    i == match c.drive {
+                        Drive::Normal => 0,
+                        Drive::Transit => 1,
+                        Drive::Precision => 2,
+                    }
+                }
+                Booster if i < 2 => i == usize::from(c.auxiliary),
+                Booster => (a.limit - [0.25, 0.5, 1.][i - 2]).abs() < 0.001,
+            };
+            if active {
+                Indicator::Active
+            } else {
+                Indicator::Off
+            }
+        })
+    }
+}
+
+pub(super) fn readings(log: &Journal, f: &Flight) -> [Reading; 6] {
+    let c = &log.cabin;
+    let body = BODIES[log.ship.body].code;
+    let files = log.orbital.count_ones() + log.samples.count_ones();
+    let gain = (100. * thrust(log, f) * f.avionics.limit).round() as u32;
+    let (value, detail, level) = if let Some(course) = f.course {
+        let eta = (1. - f.progress) * course.duration() / course_rate(log, f);
+        (
+            format!("{:.0} S", eta.ceil()),
+            if f.rooms.rest > 0. {
+                "RESTING"
+            } else {
+                "ETA / AUTO"
+            },
+            (100. * f.progress) as u32,
+        )
+    } else {
+        (body.to_owned(), "REST / 3 LOCAL H", 100)
+    };
+    let lights = &f.avionics;
+    let (mode, light) = if !lights.lights {
+        ("RESERVE", 2)
+    } else if lights.night {
+        ("NIGHT", 56)
+    } else {
+        ("DAY", 100)
+    };
+    let probe = if let Some(p) = &c.probe {
+        (
+            format!("{} S", p.remaining.ceil()),
+            BODIES[p.body].code,
+            (100. * (1. - p.remaining / SURVEY)) as u32,
+        )
+    } else if log.orbital & (1 << log.ship.body) != 0 {
+        ("ON FILE".into(), body, 100)
+    } else if f.course.is_some()
+        || log.ground()
+        || log.ship.altitude - terrain::height(log.ship.body, log.ship.up) < 1000.
+    {
+        ("LOCKED".into(), body, 0)
+    } else {
+        ("READY".into(), body, 100)
+    };
+    [
+        Reading {
+            keys: Bunk.indicators(c, f),
+            title: "01 / BERTH",
+            value,
+            detail: detail.into(),
+            level,
+        },
+        Reading {
+            keys: Lights.indicators(c, f),
+            title: "02 / LIGHTS",
+            value: mode.into(),
+            detail: format!("PANEL   {:.0}%", lights.brightness * 100.),
+            level: light,
+        },
+        Reading {
+            keys: Archive.indicators(c, f),
+            title: "03 / VAULT",
+            value: format!("{:02} / 14", c.files()),
+            detail: format!("{} PENDING", files - c.files()),
+            level: c.files() * 100 / 14,
+        },
+        Reading {
+            keys: ProbeBay.indicators(c, f),
+            title: "04 / PROBE",
+            value: probe.0,
+            detail: probe.1.into(),
+            level: probe.2,
+        },
+        Reading {
+            keys: Reactor.indicators(c, f),
+            title: "05 / DRIVE",
+            value: match c.drive {
+                Drive::Normal => "NORMAL",
+                Drive::Transit => "TRANSIT",
+                Drive::Precision => "PRECISION",
+            }
+            .into(),
+            detail: format!("SPEED    {gain}%"),
+            level: gain * 100 / 163,
+        },
+        Reading {
+            keys: Booster.indicators(c, f),
+            title: "06 / AUX",
+            value: if c.auxiliary { "ONLINE" } else { "OFFLINE" }.into(),
+            detail: format!("LIMIT   {:.0}%", f.avionics.limit * 100.),
+            level: if c.auxiliary { 100 } else { 0 },
+        },
+    ]
+}

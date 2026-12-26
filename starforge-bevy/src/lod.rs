@@ -1440,6 +1440,13 @@ fn mesh_tile(
     let mut blocks = [ids::AIR; (TILE_COLUMNS + 2) * (TILE_COLUMNS + 2)];
     let mut trees = Vec::new();
     let mut spans = Vec::new();
+    // Preserve the halo for culling generated island walls on both sides
+    // of a tile seam without re-evaluating terrain for each of four faces.
+    let mut shelves = if voxel && biome.key == "alien" {
+        vec![world::lod_cache::Layer::default(); grid * grid]
+    } else {
+        Vec::new()
+    };
     for gz in 0..grid {
         let cz = gz as i32 - 1;
         let wz = (origin_z + (cz as f32 + 0.5) * stride).floor();
@@ -1456,7 +1463,7 @@ fn mesh_tile(
                 }
             });
             let (wx, wz) = (sx as f32, sz as f32);
-            let (mut h, sub) = if let Some(sample) = known {
+            let (h, sub) = if let Some(sample) = known {
                 if sample.upper != ids::AIR
                     && (0..cols as i32).contains(&cx)
                     && (0..cols as i32).contains(&cz)
@@ -1470,22 +1477,29 @@ fn mesh_tile(
                 } else {
                     (i32::from(sample.h), None)
                 }
+            } else if !shelves.is_empty() {
+                let ground = g.column(wx, wz);
+                if let Some((base, top)) = g.island_span(wx, wz, ground.0) {
+                    let shelf = world::lod_cache::Layer {
+                        upper: ids::ALIEN,
+                        bottom: base as u16,
+                        top: top as u16,
+                    };
+                    shelves[gz * grid + gx] = shelf;
+                    if (0..cols as i32).contains(&cx) && (0..cols as i32).contains(&cz) {
+                        spans.push((cx, cz, shelf));
+                    }
+                }
+                ground
             } else {
-                g.column(wx, wz)
+                g.skyward_column(wx, wz)
             };
-            if known.is_none()
-                && biome.key == "alien"
-                && let Some((base, thick)) = g.float_island_at(wx, wz)
-                && h + 6 <= base
-            {
-                h = base + thick;
-            }
             let idx = gz * grid + gx;
             if has_water_level && h < g.sea() && known.is_none_or(|s| s.block == ids::WATER) {
                 is_water[idx] = true;
                 let depth = sea_y - h as f32;
                 if !voxel {
-                    let bed = albedo(if biome.lava { ids::BASALT } else { ids::SAND }, 2);
+                    let bed = albedo(g.surface_block(h, sub.map(|s| s.0)), 2);
                     land_col[idx] = [bed[0], bed[1], bed[2], 0.75];
                 }
                 water_depth[idx] = depth.min(15.0) as u8;
@@ -2142,6 +2156,11 @@ fn mesh_tile(
             [wx + dx * stride, h, wz + dz * stride]
         };
         let mut face = |a, b, c, d, n, side, shade| {
+            let id = match side {
+                0 if id == ids::ALIEN && biome.key == "alien" => ids::BASALT,
+                3 if id == ids::ALIEN && biome.key == "alien" => ids::OBSIDIAN,
+                _ => id,
+            };
             let rgb = if textured {
                 uvs.extend(tile_uv(atlas, id, side));
                 [1.; 3]
@@ -2189,6 +2208,14 @@ fn mesh_tile(
             .enumerate()
         {
             let next = (k + 1) % 4;
+            let p = (cz + 1) as usize * grid + (cx + 1) as usize;
+            let q = [p - 1, p + grid, p + 1, p - grid][k];
+            if shelves
+                .get(q)
+                .is_some_and(|r| r.bottom <= span.bottom && r.top >= span.top)
+            {
+                continue;
+            }
             let neighbor = surfaces.get(
                 (wx + dx * stride) as i32,
                 (wz + dz * stride) as i32,
@@ -3214,6 +3241,49 @@ mod tests {
             assert_eq!(shore.project(110., stride), 110.);
             let cliff = Terrace::from_columns([80., 81., 212., 217.], stride);
             assert!((cliff.project(80., stride) - 80.).abs() <= 1.25 * stride);
+        }
+    }
+
+    #[test]
+    fn alien_islands_have_the_same_roof_and_keel_before_and_after_streaming() {
+        use bevy::mesh::VertexAttributeValues;
+        let mut world = World::new(11, "alien", 4);
+        let atlas = crate::textures::Atlas::build();
+        let key = LodSectionKey {
+            x: -1,
+            z: 4,
+            ..Default::default()
+        };
+        let h = world.g.height_at(-11., 72.);
+        let (base, top) = world.g.island_span(-11., 72., h).unwrap();
+        for loaded in [false, true] {
+            if loaded {
+                world.ensure_chunk(-1, 4);
+            }
+            let land = build_horizon_tile_meshes(&world, &atlas, key).0.unwrap();
+            let Some(VertexAttributeValues::Float32x3(vertices)) =
+                land.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!()
+            };
+            let Some(VertexAttributeValues::Float32x2(uv)) = land.attribute(Mesh::ATTRIBUTE_UV_0)
+            else {
+                panic!()
+            };
+            let face = |y: f32, block, side| {
+                vertices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(uv.as_chunks::<4>().0)
+                    .any(|(quad, tex)| {
+                        *tex == tile_uv(&atlas, block, side)
+                            && quad.iter().all(|v| (v[1] - y).abs() < 0.001)
+                            && quad.iter().any(|v| v[0] == -11. && v[2] == 72.)
+                    })
+            };
+            assert!(face(top as f32 + 0.99, ids::ALIEN, 2));
+            assert!(face(base as f32, ids::OBSIDIAN, 3));
         }
     }
 

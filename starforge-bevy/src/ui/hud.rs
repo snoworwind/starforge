@@ -9,7 +9,7 @@ use super::{
 use crate::inventory::HOTBAR;
 use crate::quests::{QuestDialog, Quests};
 use crate::space::{self, FlightMode, ShipState, SpaceGame};
-use bevy::prelude::{Camera, Camera3d, GlobalTransform, Query, Res, Time, Vec3, With};
+use bevy::prelude::{Camera, Camera3d, GlobalTransform, Query, Res, Vec3, With};
 use bevy_egui::{EguiContexts, egui};
 use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2, pos2, vec2,
@@ -241,11 +241,22 @@ fn vitals(ui: &mut egui::Ui, p: &Player, ground: bool, runtime: &HudRuntime) {
     if ground && p.hot_idx == -1 {
         stat("laser", "激光", MINT, p.mining.is_some());
     }
-    if ground
-        && let Some(scan) = runtime.scan.as_deref()
-        && scan.cd > 0.0
-    {
-        ui.colored_label(DIM, format!("C   扫描冷却  {:.1} s", scan.cd));
+    if ground && let Some(scan) = runtime.scan.as_deref() {
+        if scan.busy() {
+            ui.colored_label(MINT, "探测中…");
+        } else if !scan.echoes.is_empty() {
+            ui.separator();
+            let title = scan
+                .focus()
+                .map_or("追踪关闭", |e| data::block_by_id(e.block_id).name);
+            ui.colored_label(AMBER, format!("Y  {title} · 切换资源"));
+            let (bar, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 3.), egui::Sense::hover());
+            meter(ui.painter(), bar, scan.remaining / 25., 1, AMBER);
+        }
+        if scan.cd > 0. {
+            ui.colored_label(DIM, format!("C   扫描冷却  {:.1} s", scan.cd));
+        }
     }
 }
 
@@ -348,62 +359,13 @@ pub(super) fn badge(
     rect
 }
 
-/// Label just the scan return closest to the reticle. Let the minimap show
-/// the other bearings and avoid stacks of 3D text over nearby veins.
-fn scan_focus(
-    paint: &Painter,
-    screen: Rect,
-    player: &Player,
-    runtime: &HudRuntime,
-    camera: (&Camera, &GlobalTransform),
-) {
-    let center = screen.center();
-    let radius = (screen.height() * 0.105).min(80.0);
-    let mut best = radius * radius;
-    let mut focus = None;
-    for echo in &runtime.markers {
-        let cell = Vec3::new(
-            echo.cell[0] as f32,
-            echo.cell[1] as f32,
-            echo.cell[2] as f32,
-        ) + Vec3::splat(0.5);
-        let Some(pos) = projected(camera.0, camera.1, screen, cell) else {
-            continue;
-        };
-        let d = pos.distance_sq(center);
-        if d < best {
-            focus = Some((echo, pos, cell));
-            best = d;
-        }
-    }
-    let Some((echo, pos, cell)) = focus else {
-        return;
-    };
-    let r = if best < 120.0 { 14.0 } else { 7.0 };
-    paint.circle_stroke(pos, r, Stroke::new(3.0, WELL));
-    paint.circle_stroke(pos, r, Stroke::new(1.5, MINT));
-    let delta = cell - player.eye();
-    let name = data::block_by_id(echo.block_id).name;
-    badge(
-        paint,
-        center - vec2(0.0, radius + 14.0),
-        screen.width().min(282.0),
-        format!(
-            "{name}   {:.0} m   ·   高差 {:+.0} m",
-            delta.length(),
-            delta.y
-        ),
-        13.0,
-        MINT,
-    );
-}
-
 fn reticle(
     paint: &Painter,
     center: Pos2,
     player: &Player,
     world: Option<&World>,
     ground: bool,
+    scan: Option<&super::ScanState>,
     prompt: Option<&str>,
 ) {
     if player.dead {
@@ -452,7 +414,11 @@ fn reticle(
         paint.rect_filled(track.expand(2.0), 1, WELL);
         meter(paint, track, progress, 8, AMBER);
         let name = target.map_or("采矿", |b| b.name);
-        let slow = if player.stats.laser <= 0.0 && !player.creative() {
+        let slow = if !player.creative()
+            && target.is_some_and(|b| scan.is_some_and(|s| s.calibrated(m.target, b.id)))
+        {
+            " · 校准 +50%"
+        } else if player.stats.laser <= 0.0 && !player.creative() {
             " · 低功率"
         } else {
             ""
@@ -687,8 +653,17 @@ fn flight(
     game: Option<&SpaceGame>,
     world: Option<&World>,
     camera: Option<(&Camera, &GlobalTransform)>,
+    runtime: &HudRuntime,
 ) {
     let center = screen.center();
+    if mode == FlightMode::Space
+        && let (Some(game), Some(camera)) = (game, camera)
+    {
+        super::navigation::orbital(paint, screen, ship, game, runtime, camera);
+    }
+    if mode == FlightMode::Atmo && ship.gear_down {
+        super::navigation::attitude(paint, screen, ship);
+    }
     let width = (screen.width() - 24.0).min(if cockpit {
         (screen.height() * 0.52).clamp(244., 420.)
     } else {
@@ -702,7 +677,7 @@ fn flight(
             "G 主引擎 · U 起落架 · Ctrl 下降 · 空格爬升 · W/S 油门 · E 离座 · F 视角"
         }
         FlightMode::Space => {
-            "E 离座 · F 视角 · W/S 油门 · Shift 加力 · J 脉冲 · C 扫描 · M 星系图 · 左键开火 · 靠近空间站自动泊入"
+            "I 虫洞 · W/S 油门 · 空格/Ctrl 升降 · Shift 加力 · J 脉冲 · 左键开火 · C 扫描 · M 星图 · F 视角 · E 离座"
         }
         FlightMode::Warping => "曲速跃迁中",
         _ => "",
@@ -726,10 +701,12 @@ fn flight(
         paint.galley(r.min + vec2(8.0, 4.0), label, DIM);
         top = r.top() - 5.0;
     }
+    let mut approach_color = AMBER;
     let altitude = if matches!(mode, FlightMode::Atmo) {
-        let gh = world.map_or(32.0, |w| {
-            w.top_at(ship.pos.x.floor() as i32, ship.pos.z.floor() as i32) as f32
+        let floor = world.map_or(0, |w| {
+            w.top_at(ship.pos.x.floor() as i32, ship.pos.z.floor() as i32)
         });
+        let clearance = ship.pos.as_vec3().y - (floor + 1) as f32 - space::SHIP_BOX[1];
         format!(
             "{} · {} · 离地 {:.1} m",
             if ship.engine_on {
@@ -745,10 +722,20 @@ fn flight(
                 "请减速至 3 以下"
             } else if ship.pitch.abs() > 0.24 || ship.cam_roll.abs() > 0.24 {
                 "请调平机身"
+            } else if clearance <= 35. && ship.engine_on {
+                if clearance >= -0.01
+                    && world.is_some_and(|w| space::landing_site_clear(ship, w, floor))
+                {
+                    approach_color = MINT;
+                    "Ctrl 垂降"
+                } else {
+                    approach_color = ALERT;
+                    "请更换落点"
+                }
             } else {
                 "起落架已放下"
             },
-            (ship.pos.as_vec3().y - gh - 1. - space::SHIP_BOX[1]).max(0.)
+            clearance.max(0.)
         )
     } else if let Some(game) = game {
         let planet = game.planet();
@@ -800,7 +787,7 @@ fn flight(
             Align2::CENTER_CENTER,
             altitude,
             FontId::proportional(13.0),
-            AMBER,
+            approach_color,
         );
     } else {
         paint.text(
@@ -815,7 +802,7 @@ fn flight(
             Align2::RIGHT_CENTER,
             altitude,
             FontId::proportional(14.0),
-            AMBER,
+            approach_color,
         );
     }
     if ship.pulse_charge > 0.0 && ship.pulse_charge < 1.0 {
@@ -868,23 +855,6 @@ fn flight(
             14.0,
             color,
         );
-        if let Some((cam, tf)) = camera
-            && let Some(pos) = projected(cam, tf, screen, ship.pos.as_vec3() + target * 5000.0)
-        {
-            let bounds = screen.shrink(30.0);
-            if bounds.contains(pos) {
-                paint.circle_stroke(pos, 14.0, Stroke::new(2.0, color));
-            } else {
-                let dir = (pos - center).normalized();
-                let edge = ((bounds.width() * 0.5) / dir.x.abs())
-                    .min((bounds.height() * 0.5) / dir.y.abs());
-                paint.arrow(
-                    center + dir * (edge - 16.0),
-                    dir * 18.0,
-                    Stroke::new(3.0, color),
-                );
-            }
-        }
     }
 }
 
@@ -896,7 +866,6 @@ pub fn hud_system(
     world: Option<Res<World>>,
     ui: Res<UiState>,
     research: Res<Research>,
-    time: Res<Time>,
     settings: Res<Settings>,
     space: Res<crate::daynight::SpaceFactor>,
     mode: Res<FlightMode>,
@@ -966,6 +935,26 @@ pub fn hud_system(
                     });
                     ui.separator();
                 }
+                if mode.flight_input()
+                    && let Some(ship) = ship.as_deref()
+                {
+                    let hull = fraction(ship.hp, ship.hp_max);
+                    let ink = if hull < 0.3 { ALERT } else { SKY };
+                    ui.colored_label(ink, format!("船体   {:.0} / {:.0}", ship.hp, ship.hp_max));
+                    let (bar, _) = ui
+                        .allocate_exact_size(vec2(ui.available_width(), 8.), egui::Sense::hover());
+                    meter(ui.painter(), bar, hull, 10, ink);
+                    if *mode == FlightMode::Atmo && ship.gear_down {
+                        ui.colored_label(
+                            AMBER,
+                            format!(
+                                "仰角 {:+.0}°  横滚 {:+.0}°",
+                                ship.pitch.to_degrees(),
+                                ship.cam_roll.to_degrees()
+                            ),
+                        );
+                    }
+                }
                 vitals(ui, p, ground, &runtime);
                 if ground && let Some(w) = world.as_deref() {
                     let b = w.biome();
@@ -1020,14 +1009,43 @@ pub fn hud_system(
                 if settings.show_fps {
                     let s = &runtime.lod.stats;
                     ui.separator();
-                    ui.colored_label(
-                        DIM,
-                        format!(
-                            "{:.0} FPS · 高度 {:.0}",
-                            1.0 / time.delta_secs().max(1e-6),
-                            p.eye().y
-                        ),
-                    );
+                    if let Some(perf) = runtime.pacing.as_deref() {
+                        ui.small(format!("{:.0} FPS  ·  P95 {:.1} ms", perf.fps, perf.p95_ms));
+                        let (plot, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 24.),
+                            egui::Sense::hover(),
+                        );
+                        let painter = ui.painter();
+                        painter.rect_filled(plot, 1, WELL);
+                        let w = plot.width() / 60.;
+                        for (i, ms) in perf.samples().enumerate() {
+                            let x = plot.left() + w * (i as f32 + 0.5);
+                            let tint = if ms > 33.34 {
+                                ALERT
+                            } else if ms > 18. {
+                                AMBER
+                            } else {
+                                MINT
+                            };
+                            painter.vline(
+                                x,
+                                (plot.bottom() - ms.min(50.) * 0.48)..=plot.bottom(),
+                                Stroke::new((w - 0.7).max(1.), tint),
+                            );
+                        }
+                        painter.hline(
+                            plot.x_range(),
+                            plot.bottom() - 8.,
+                            Stroke::new(1., Color32::from_white_alpha(135)),
+                        );
+                        if perf.level > 0 {
+                            ui.small(format!(
+                                "动态减负 {}  ·  反射 {:.0} m",
+                                perf.level,
+                                perf.reflection_range()
+                            ));
+                        }
+                    }
                     ui.small(format!(
                         "LOD 目标/驻留/可见 {}/{}/{}",
                         s.target_sections, s.resident_sections, s.visible_sections
@@ -1140,6 +1158,7 @@ pub fn hud_system(
                 game.as_deref(),
                 world.as_deref(),
                 cam_q.single().ok(),
+                &runtime,
             );
         }
         if radial {
@@ -1170,27 +1189,11 @@ pub fn hud_system(
         } else if *mode != FlightMode::Station && *mode != FlightMode::Seated {
             let prompt = ground
                 .then(|| {
-                    if let (Some(s), Some(g)) = (ship.as_deref(), game.as_deref())
-                        && (crate::cube::relative(p.pos, g.ship_pos)
-                            .0
-                            .distance_squared(p.pos)
-                            <= 20.25
-                            || space::at_stern(p, g.ship_pos, s.yaw))
-                        && (p.creative()
-                            || quests
-                                .as_deref()
-                                .is_some_and(|q| q.flags.get("shipRepaired") == Some(&true)))
-                    {
-                        return Some(if space::at_stern(p, g.ship_pos, s.yaw) {
-                            "[E] 开门，沿舷梯走入"
-                        } else {
-                            "绕至船尾双引擎之间登船"
-                        });
-                    }
-                    super::nearby_prompt(
-                        p.pos.as_vec3(),
-                        game.as_deref().map(|g| g.ship_pos.as_vec3()),
-                        quests.as_deref().and_then(|q| q.villager_pos),
+                    super::interaction_prompt(
+                        p,
+                        game.as_deref(),
+                        ship.as_deref(),
+                        quests.as_deref(),
                     )
                     .or(ui.prompt.as_deref())
                 })
@@ -1199,13 +1202,20 @@ pub fn hud_system(
                 && !p.dead
                 && p.mining.is_none()
                 && prompt.is_none()
-                && !compact
                 && ui.big.is_none()
                 && let Ok(camera) = cam_q.single()
             {
-                scan_focus(&paint, screen, p, &runtime, camera);
+                super::navigation::survey(&paint, screen, p.eye(), &runtime, camera);
             }
-            reticle(&paint, screen.center(), p, world.as_deref(), ground, prompt);
+            reticle(
+                &paint,
+                screen.center(),
+                p,
+                world.as_deref(),
+                ground,
+                runtime.scan.as_deref(),
+                prompt,
+            );
         } else if *mode == FlightMode::Station
             && let Some(prompt) = &ui.prompt
         {
@@ -1281,6 +1291,27 @@ mod tests {
         ] {
             assert_eq!(fraction(value, max), 0.0);
         }
+    }
+
+    #[test]
+    fn extended_ramp_keeps_priority_over_consumables() {
+        let mut p = Player::new(crate::data::Difficulty::Creative);
+        p.pos = bevy::math::DVec3::new(0., 18., 5.1);
+        let mut game = SpaceGame::new(data::home_galaxy());
+        game.ship_pos = bevy::math::DVec3::new(0., 20., 0.);
+        let ship = ShipState {
+            yaw: 0.,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::super::interaction_prompt(&p, Some(&game), Some(&ship), None),
+            Some("[E] 开门，沿舷梯走入")
+        );
+        p.pos.z = 5.5;
+        assert_eq!(
+            super::super::interaction_prompt(&p, Some(&game), Some(&ship), None),
+            None
+        );
     }
 
     #[test]

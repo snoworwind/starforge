@@ -46,7 +46,7 @@ fn column(world: &World, pos: IVec2, revision: Option<u64>) -> Sample {
     } else {
         // Distant land is estimated without generating chunks. Sea level and
         // lava must agree with WorldGen::gen_chunk_data at the streaming edge.
-        let (h, sub) = world.g.column(pos.x as f32, pos.y as f32);
+        let (h, sub) = world.g.skyward_column(pos.x as f32, pos.y as f32);
         let sea = world.g.sea();
         if h < sea && (!biome.dry || biome.lava) {
             (sea, if biome.lava { "lava" } else { "water" })
@@ -236,6 +236,38 @@ impl Survey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn islands_keep_their_altitude_and_pigment_when_streamed_in() {
+        let mut world = World::new(11, "alien", 3);
+        let mut checked = 0;
+        for cz in -8..=8 {
+            for cx in -8..=8 {
+                let pos = IVec2::new(cx * CHUNK + 5, cz * CHUNK + 8);
+                let Some((base, thick)) = world.g.float_island_at(pos.x as f32, pos.y as f32)
+                else {
+                    continue;
+                };
+                if world.g.height_at(pos.x as f32, pos.y as f32) + 6 > base {
+                    continue;
+                }
+                let far = column(&world, pos, None);
+                world.ensure_chunk(cx, cz);
+                let near = column(&world, pos, Some(1));
+                assert_eq!(near.height, base + thick);
+                assert_eq!(
+                    near.color,
+                    crate::minimap::surface_color("alien", near.height)
+                );
+                assert_eq!((far.height, far.color), (near.height, near.color));
+                checked += 1;
+                if checked == 8 {
+                    return;
+                }
+            }
+        }
+        panic!("checked only {checked} suspended columns");
+    }
 
     #[test]
     fn unloaded_uplands_match_the_generated_surface() {

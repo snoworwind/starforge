@@ -1,0 +1,57 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+pushd "%~dp0" || goto badfolder
+if not exist ".\starforge-bevy.exe" goto incomplete
+if not exist ".\assets\" goto incomplete
+set "STARFORGE_ASSET_DIR=%~dp0assets"
+if not defined WGPU_BACKEND set "WGPU_BACKEND=vulkan"
+set "RUST_BACKTRACE=1"
+set "log=logs\last-run.log"
+set "rc="
+if not exist ".\logs\" mkdir ".\logs" >nul 2>&1
+if not exist ".\logs\" goto nolog
+if exist "%log%\" goto nolog
+if exist "logs\previous-run.log\" goto nolog
+if exist "%log%" move /y "%log%" "logs\previous-run.log" >nul 2>&1
+if exist "%log%" goto nolog
+rem Redirection may fail before the subroutine runs. Only retry a missing rc.
+call :run > "%log%" 2>&1
+if defined rc goto finished
+
+:nolog
+set "log="
+echo Cannot write the game log. Starting without logging.
+call :run
+
+:finished
+if "%rc%"=="0" goto success
+echo Game exited with code %rc%.
+if defined log echo See logs\last-run.log for details.
+echo To capture more details, run Diagnose.cmd and reproduce the issue.
+goto done
+
+:run
+echo STARFORGE Windows game log
+set WGPU_BACKEND
+".\starforge-bevy.exe"@ARGS@
+set "rc=%errorlevel%"
+echo Exit code: %rc%
+exit /b %rc%
+
+:success
+popd
+exit /b 0
+
+:incomplete
+echo Missing game files. Extract the complete ZIP to a writable folder.
+set "rc=2"
+
+:done
+popd
+if not defined STARFORGE_NO_PAUSE pause
+exit /b %rc%
+
+:badfolder
+echo Cannot access the package folder. Extract the ZIP before launching.
+if not defined STARFORGE_NO_PAUSE pause
+exit /b 1

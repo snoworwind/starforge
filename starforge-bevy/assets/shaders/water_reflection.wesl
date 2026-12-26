@@ -26,6 +26,7 @@ struct WaterReflectionUniform {
     sun_color_cloud: vec4<f32>,
     cloud_layer: vec4<f32>, // wind offset, repeat width, effective density
     surface: vec4<f32>, // exact radius, cloud base, thickness, normalized solar illuminance
+    reflection_range: vec4<f32>, // SSR fade start/end in metres
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(101)
@@ -44,7 +45,7 @@ var opaque_scene: texture_2d<f32>;
 @if(DEPTH_PREPASS && !MULTISAMPLED)
 fn reflect_scene(start: vec3<f32>, ray: vec3<f32>, distance_to_eye: f32) -> vec4<f32> {
     let size = textureDimensions(opaque_scene);
-    if any(size != textureDimensions(depth_prepass_texture)) || distance_to_eye > 96.0 || ray.y <= 0.01 {
+    if any(size != textureDimensions(depth_prepass_texture)) || distance_to_eye > water_params.reflection_range.y || ray.y <= 0.01 {
         return vec4<f32>(0.0);
     }
     let clip = view.clip_from_world * vec4<f32>(start, 1.0);
@@ -81,7 +82,7 @@ fn reflect_scene(start: vec3<f32>, ray: vec3<f32>, distance_to_eye: f32) -> vec4
     if !refining { return vec4<f32>(0.0); }
     let margin = min(candidate.xy, 1.0 - candidate.xy);
     let confidence = smoothstep(0.0, 0.055, min(margin.x, margin.y))
-        * (1.0 - smoothstep(56.0, 96.0, distance_to_eye))
+        * (1.0 - smoothstep(water_params.reflection_range.x, water_params.reflection_range.y, distance_to_eye))
         * (1.0 - smoothstep(0.10, 0.32 + candidate.w * 0.012, candidate.z))
         * smoothstep(0.015, 0.13, candidate.w);
     if confidence <= 0.0 { return vec4<f32>(0.0); }

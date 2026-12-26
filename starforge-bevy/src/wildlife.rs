@@ -22,7 +22,35 @@ pub fn cohesion_steer(self_pos: Vec3, neighbour: Vec3, strength: f32) -> Vec3 {
     if !(0.000001..=HERD_RADIUS * HERD_RADIUS).contains(&distance) {
         return Vec3::ZERO;
     }
-    offset * (strength / distance.sqrt())
+    let d = distance.sqrt();
+    // Gentle separation within body length, space to graze in the middle,
+    // reunion at long range. Never pull two animals into the same point.
+    let gain = ((d - 2.4) / 1.6).clamp(-2., 1.);
+    offset * (strength * gain / d)
+}
+
+fn timid(kind: &str) -> bool {
+    matches!(kind, "manta" | "blob" | "ibis" | "aurora" | "strider")
+}
+
+fn alarm(kind: &str, distance_sq: f32, speed_sq: f32, quiet: bool, hurt: bool) -> bool {
+    let radius = if speed_sq > 5.5 * 5.5 {
+        STARTLE_RADIUS
+    } else if !timid(kind) {
+        0.
+    } else if quiet {
+        1.55
+    } else {
+        4.
+    };
+    (hurt && timid(kind)) || distance_sq < radius * radius
+}
+
+pub(crate) struct Neighbour {
+    entity: Entity,
+    position: Vec3,
+    kind: &'static str,
+    alarm: bool,
 }
 
 /// Should a passive creature be resting at this time of day?
@@ -66,13 +94,18 @@ pub fn wildlife_system(
     player: Query<&Player>,
     mut creatures: Query<(Entity, &mut Creature, &mut Transform)>,
     mut fx: ParticleSystem,
-    mut positions: Local<Vec<(Entity, Vec3, &'static str)>>,
+    mut positions: Local<Vec<Neighbour>>,
+    mode: Res<crate::space::FlightMode>,
 ) {
     let Ok(player) = player.single() else { return };
     let dt = time.delta_secs().clamp(0.0, 0.1);
     let night = day.as_deref().map(|day| 1.0 - day.daylight).unwrap_or(0.0);
 
-    // Snapshot positions so steering can look at neighbours without aliasing.
+    let on_foot = !player.dead && *mode == crate::space::FlightMode::Planet;
+    let player_pos = player.pos.as_vec3();
+    let speed_sq = player.vel.xz().length_squared();
+    // Snapshot only direct threats. Secondary alarms must never bounce
+    // between neighbours and keep a settled herd scared forever.
     positions.clear();
     positions.extend(
         creatures
@@ -83,18 +116,31 @@ pub fn wildlife_system(
                     && t.translation.distance_squared(player.pos.as_vec3())
                         <= (56.0 + HERD_RADIUS).powi(2)
             })
-            .map(|(e, c, t)| (e, t.translation, c.kind)),
+            .map(|(e, c, t)| Neighbour {
+                entity: e,
+                position: t.translation,
+                kind: c.kind,
+                alarm: on_foot
+                    && c.speed > 0.
+                    && alarm(
+                        c.kind,
+                        t.translation.distance_squared(player_pos),
+                        speed_sq,
+                        player.precision_walk,
+                        c.hit_t > 0.,
+                    ),
+            }),
     );
 
     state.scan_timer -= dt;
     if state.scan_timer <= 0.0 {
         state.scan_timer = 1.5;
         state.near_species.clear();
-        for (_, position, kind) in positions.iter() {
-            if position.distance_squared(player.pos.as_vec3()) < 40.0 * 40.0
-                && !state.near_species.contains(kind)
+        for n in positions.iter() {
+            if n.position.distance_squared(player_pos) < 40.0 * 40.0
+                && !state.near_species.contains(&n.kind)
             {
-                state.near_species.push(*kind);
+                state.near_species.push(n.kind);
             }
         }
     }
@@ -109,69 +155,76 @@ pub fn wildlife_system(
         if distance > 56.0 {
             continue;
         }
-        let is_sentinel = creature.kind == "sentinel";
-        let aggressive_species = matches!(
-            creature.kind,
-            "crab" | "beetle" | "hopper" | "skiff" | "halite" | "embercat" | "ram"
-        );
-        let threatened = creature.aggro_t > 0.0 && creature.hp < 3.0;
+        if creature.kind == "sentinel" || creature.speed <= 0. {
+            continue;
+        }
+        let passive = timid(creature.kind);
+        let fleeing = passive || creature.aggro_t <= 0.;
+        let mut alarmed = false;
+        let mut pull = Vec3::ZERO;
+        let mut count = 0;
+        for other in positions.iter().filter(|n| n.kind == creature.kind) {
+            let d2 = transform.translation.distance_squared(other.position);
+            if d2 > HERD_RADIUS * HERD_RADIUS {
+                continue;
+            }
+            if other.alarm && (other.entity == entity || passive && d2 < 81.) {
+                alarmed = true;
+            }
+            if other.entity != entity {
+                pull += cohesion_steer(transform.translation, other.position, 1.);
+                count += 1;
+            }
+        }
+        if !fleeing || !on_foot {
+            creature.startled = 0.;
+        } else if alarmed {
+            if creature.startled <= 0.
+                && creature.grounded
+                && matches!(creature.kind, "aurora" | "hopper")
+            {
+                creature.vel.y = 4.6;
+                creature.grounded = false;
+            }
+            creature.startled = if passive { 1.65 } else { 0.85 };
+        } else {
+            creature.startled = (creature.startled - dt).max(0.);
+        }
 
-        // ---------- Startle ----------
-        if !is_sentinel
-            && creature.aggro_t <= 0.
-            && distance < STARTLE_RADIUS
-            && player.vel.length_squared() > 5.5 * 5.5
-        {
+        if creature.startled > 0. {
+            let away = transform.translation - player_pos;
+            let desired = Vec3::new(away.x, 0., away.z).normalize_or(creature.dir);
             creature.walking = true;
-            let away = transform.translation - player.pos.as_vec3();
-            if let Some(dir) = away.try_normalize() {
-                creature.vel.x = creature.vel.x * 0.5 + dir.x * creature.speed * 1.6;
-                creature.vel.z = creature.vel.z * 0.5 + dir.z * creature.speed * 1.6;
-            }
-            creature.jump_t = creature.jump_t.min(0.1);
-        }
-
-        // ---------- Night resting (passive species only) ----------
-        if !aggressive_species
-            && !is_sentinel
-            && creature.aggro_t <= 0.0
-            && rests_at(night, distance)
+            creature.dir = desired;
+            creature.ai_t = creature.startled;
+            let pace = creature.speed * (1. + 0.83 * creature.startled.min(1.));
+            creature.vel.x = desired.x * pace;
+            creature.vel.z = desired.z * pace;
+        } else if passive
+            && creature.aggro_t <= 0.
+            && on_foot
+            && player.precision_walk
+            && distance < 5.
         {
+            // Precision walking lets a surveyor watch wildlife at close range.
+            let face = player_pos - transform.translation;
+            creature.dir = Vec3::new(face.x, 0., face.z).normalize_or(creature.dir);
             creature.walking = false;
-            creature.vel.x = 0.0;
-            creature.vel.z = 0.0;
-            // Let the ordinary idle timer wake the herd after sunrise or on
-            // approach. Forced walking with zero velocity froze daytime AI.
+            creature.ai_t = 0.4;
+            creature.vel.x = 0.;
+            creature.vel.z = 0.;
+        } else if passive && creature.aggro_t <= 0. && rests_at(night, distance) {
+            creature.walking = false;
+            creature.vel.x = 0.;
+            creature.vel.z = 0.;
             creature.ai_t = 0.25;
-        }
-
-        // ---------- Herd cohesion ----------
-        if creature.walking && !threatened && !is_sentinel {
-            let mut neighbours = 0.0f32;
-            let mut pull = Vec3::ZERO;
-            for (other, position, kind) in positions.iter() {
-                if *other == entity || *kind != creature.kind {
-                    continue;
-                }
-                let steer = cohesion_steer(transform.translation, *position, 0.25);
-                if steer != Vec3::ZERO {
-                    pull += steer;
-                    neighbours += 1.0;
-                }
-            }
-            if neighbours > 0.0 {
-                pull /= neighbours;
-                creature.vel.x += pull.x * dt;
-                creature.vel.z += pull.z * dt;
-            }
-            // Soft speed cap so cohesion never outruns the base speed.
-            let horizontal = Vec2::new(creature.vel.x, creature.vel.z);
-            let cap = creature.speed * 2.2;
-            if horizontal.length_squared() > cap * cap {
-                let scale = cap / horizontal.length();
-                creature.vel.x *= scale;
-                creature.vel.z *= scale;
-            }
+        } else if creature.walking && count > 0 && creature.aggro_t <= 0. {
+            let pace = creature.vel.xz().length().min(creature.speed * 2.2);
+            let steering = pull.xz() / count as f32;
+            let direction =
+                (creature.vel.xz().normalize_or_zero() + steering * dt * 1.7).normalize_or_zero();
+            creature.vel.x = direction.x * pace;
+            creature.vel.z = direction.y * pace;
         }
 
         // ---------- Footstep dust ----------
@@ -179,19 +232,20 @@ pub fn wildlife_system(
         if creature.grounded
             && creature.walking
             && horizontal_speed > 0.25
+            && distance < 28.
             && !matches!(creature.kind, "skiff" | "manta")
         {
             // anim_t is distance travelled. Faster creatures leave more
             // frequent tracks, with a longer pace for the tall strider.
             let stride = match creature.kind {
                 "strider" | "hopper" => 1.12,
-                "manta" => 1.48,
                 _ => 0.72,
             };
             if creature.anim_t % stride < dt * horizontal_speed {
                 let dust = match creature.kind {
                     "crab" | "beetle" => ParticleStyle::Sand,
-                    "manta" | "blob" => ParticleStyle::Frost,
+                    "blob" | "halite" => ParticleStyle::Frost,
+                    "ram" => ParticleStyle::Snow,
                     _ => ParticleStyle::Dust,
                 };
                 fx.emit(
@@ -296,6 +350,54 @@ mod tests {
         assert!(steer.x > 0.0);
         assert!(cohesion_steer(Vec3::ZERO, Vec3::new(40.0, 0.0, 0.0), 0.25) == Vec3::ZERO);
         assert_eq!(cohesion_steer(Vec3::ZERO, Vec3::ZERO, 0.25), Vec3::ZERO);
+    }
+
+    #[test]
+    fn herd_alarm_is_one_hop_and_expires_without_relaying() {
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        app.insert_resource(time)
+            .insert_resource(crate::space::FlightMode::Planet)
+            .init_resource::<WildlifeState>()
+            .add_systems(Update, wildlife_system);
+        let mut surveyor = Player::new(crate::data::Difficulty::Normal);
+        surveyor.pos = Vec3::ZERO.as_dvec3();
+        let player = app.world_mut().spawn(surveyor).id();
+        let herd = [2., 8., 15.].map(|x| {
+            let pos = Vec3::X * x;
+            let mut animal = Creature::new(pos);
+            animal.kind = "aurora";
+            app.world_mut()
+                .spawn((animal, Transform::from_translation(pos)))
+                .id()
+        });
+        app.update();
+        let fleeing =
+            |app: &App| herd.map(|e| app.world().get::<Creature>(e).unwrap().startled > 0.);
+        assert_eq!(fleeing(&app), [true, true, false]);
+        app.world_mut()
+            .get_mut::<Player>(player)
+            .unwrap()
+            .precision_walk = true;
+        for _ in 0..20 {
+            app.update();
+        }
+        assert_eq!(fleeing(&app), [false; 3]);
+        let nearest = app.world().get::<Creature>(herd[0]).unwrap();
+        assert!(!nearest.walking);
+        assert_eq!(nearest.dir, Vec3::NEG_X);
+    }
+
+    #[test]
+    fn close_animals_separate_and_sneaking_has_a_limit() {
+        assert!(cohesion_steer(Vec3::ZERO, Vec3::X, 1.).x < 0.);
+        assert!(alarm("aurora", 9., 1., false, false));
+        assert!(!alarm("aurora", 9., 1., true, false));
+        assert!(alarm("aurora", 1., 1., true, false));
+        assert!(alarm("aurora", 100., 0., true, true));
+        assert!(alarm("hopper", 20., 40., false, false));
+        assert!(!alarm("hopper", 20., 5., false, false));
     }
 
     #[test]

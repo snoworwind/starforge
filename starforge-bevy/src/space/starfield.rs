@@ -11,11 +11,30 @@ const RADIUS: f32 = CAM_FAR * 0.5;
 const FIELD: usize = 1_280;
 const BELT: usize = 640;
 
+/// The ascent and orbital shells have different transforms and opacity but
+/// the same stars. Retain a single GPU mesh across re-entry and relaunch.
+#[derive(Resource, Default)]
+pub(crate) struct SkyMesh(Option<(u32, Handle<Mesh>)>);
+
+impl SkyMesh {
+    fn get(&mut self, seed: u32, meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
+        if let Some((key, mesh)) = &self.0
+            && *key == seed
+        {
+            return mesh.clone();
+        }
+        let mesh = meshes.add(star_mesh(seed));
+        self.0 = Some((seed, mesh.clone()));
+        mesh
+    }
+}
+
 pub(super) fn spawn(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     seed: u32,
+    cache: &mut SkyMesh,
 ) -> Entity {
     let material = materials.add(StandardMaterial {
         base_color: Color::WHITE,
@@ -29,7 +48,7 @@ pub(super) fn spawn(
     commands
         .spawn((
             SpaceStars,
-            Mesh3d(meshes.add(star_mesh(seed))),
+            Mesh3d(cache.get(seed, meshes)),
             MeshMaterial3d(material),
             NotShadowCaster,
             crate::InGame,
@@ -41,8 +60,8 @@ fn star_mesh(seed: u32) -> Mesh {
     let mut rng = Rng::new(seed ^ 0x5A17_E11A);
     let tilt = Quat::from_rotation_y(rng.range_f(0.0, std::f32::consts::TAU))
         * Quat::from_rotation_x(rng.range_f(0.32, 0.82));
-    const COLUMNS: usize = 160;
-    const ROWS: usize = 30;
+    const COLUMNS: usize = 224;
+    const ROWS: usize = 38;
     let mut positions = Vec::with_capacity((FIELD + BELT) * 6 + COLUMNS * (ROWS + 1));
     let mut normals = Vec::with_capacity(positions.capacity());
     let mut colors = Vec::with_capacity(positions.capacity());
@@ -106,6 +125,9 @@ fn star_mesh(seed: u32) -> Mesh {
     // Sample the same inclined great circle, connecting the final longitude
     // back to zero with indices. No transparent sky texture or second pass.
     let noise = crate::rng::Noise2::new(seed ^ 0x965c_32a4);
+    // Warm star-forming regions interrupt the cold diffuse veil. Measure
+    // longitude using chords, so the clouds and dark lanes cross the seam.
+    let nursery = rng.range_f(0., std::f32::consts::TAU);
     let first = positions.len() as u32;
     let index = |x: usize, y: usize| first + ((x % COLUMNS) * (ROWS + 1) + y) as u32;
     for x in 0..COLUMNS {
@@ -113,8 +135,9 @@ fn star_mesh(seed: u32) -> Mesh {
         let (s, c) = a.sin_cos();
         let center = 0.048 * (3. * a).sin();
         let spread = 0.18 + 0.055 * (5. * a).cos();
-        let hue = 0.5 + 0.5 * (2. * a).sin();
-        let tint = Vec3::new(0.13, 0.45, 0.84).lerp(Vec3::new(0.49, 0.29, 0.84), hue);
+        let hue = 0.5 + 0.5 * (2. * a + nursery).sin();
+        let tint = Vec3::new(0.08, 0.52, 0.84).lerp(Vec3::new(0.41, 0.21, 0.76), hue);
+        let clouds = 11. * ((a - nursery) * 3.).sin().powi(2);
         for row in 0..=ROWS {
             // Densest sampling on the stellar equator.
             let t = 2. * row as f32 / ROWS as f32 - 1.;
@@ -122,12 +145,15 @@ fn star_mesh(seed: u32) -> Mesh {
             let h = (1. - y * y).sqrt();
             let dir = tilt * Vec3::new(h * c, y, h * s);
             let v = noise.fbm2(4. * c + 5. * y, 4. * s - 6. * y, 3, 2.1, 0.53);
-            let ribbon = ((y - center) / spread) + v * 0.58;
-            let density = (-ribbon * ribbon).exp() * (0.42 + 0.85 * v).max(0.);
-            let lane = 1. - 0.69 * (-(ribbon * 5. + 0.47).powi(2)).exp();
+            let detail = noise.n2(15. * c + 18. * y, 15. * s - 11. * y);
+            let ribbon = ((y - center) / spread) + v * 0.74;
+            let density = (-ribbon * ribbon).exp() * (0.44 + 0.96 * v + detail * 0.21).max(0.);
+            let lane = 1. - 0.82 * (-(ribbon * 5. + 0.41 + detail * 0.71).powi(2)).exp();
+            let knots = (-clouds - (ribbon * 2.1 - 0.5 + v).powi(2)).exp();
+            let glow = Vec3::new(0.89, 0.34, 0.27) * (0.09 * knots * (0.61 + detail).max(0.));
             let fade = 1. - crate::planet_scale::smoothstep(0.64, 1., t.abs());
             let base = Vec3::new(0.0015, 0.0032, 0.0080);
-            let color = (base + tint * (0.068 * density * lane)) * fade;
+            let color = (base + (glow + tint * (0.078 * density)) * lane) * fade;
             positions.push((dir * RADIUS).to_array());
             normals.push((-dir).to_array());
             colors.push(color.extend(1.).to_array());
@@ -159,6 +185,7 @@ pub(super) fn upper_sky(
     game: Res<super::SpaceGame>,
     ship: Res<super::ShipState>,
     camera: Res<super::FlightCameraFeel>,
+    mut cache: ResMut<SkyMesh>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut sky: Query<
@@ -182,15 +209,22 @@ pub(super) fn upper_sky(
         tf.translation = camera.pos.value;
         tf.rotation = crate::cube::frame(ship.pos.xz()).inverse()
             * crate::daynight::body_from_orbit(clock.as_deref().map_or(0.5, |t| t.0));
-        if let Some(mut mat) = materials.get_mut(&handle.0) {
-            mat.base_color.set_alpha(crate::planet_scale::smoothstep(
-                crate::planet_scale::PLANET_SCALE.upper_sky_start() + 50.,
-                super::HANDOFF_Y,
-                ship.pos.as_vec3().y,
-            ));
+        let alpha = crate::planet_scale::PLANET_SCALE.upper_sky_weight(ship.pos.as_vec3().y);
+        if materials
+            .get(&handle.0)
+            .is_some_and(|m| m.base_color.alpha() != alpha)
+            && let Some(mut mat) = materials.get_mut(&handle.0)
+        {
+            mat.base_color.set_alpha(alpha);
         }
     } else if show {
-        let e = spawn(&mut commands, &mut meshes, &mut materials, game.galaxy.seed);
+        let e = spawn(
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+            game.galaxy.seed,
+            &mut cache,
+        );
         commands
             .entity(e)
             .remove::<SpaceStars>()
@@ -202,6 +236,16 @@ pub(super) fn upper_sky(
 mod tests {
     use super::*;
     use bevy::mesh::VertexAttributeValues;
+
+    #[test]
+    fn reuse_mesh_across_ascent_and_orbit() {
+        let mut cache = SkyMesh::default();
+        let mut assets = Assets::default();
+        let a = cache.get(114, &mut assets);
+        assert_eq!(a, cache.get(114, &mut assets));
+        assert_eq!(assets.len(), 1);
+        assert_ne!(a, cache.get(115, &mut assets));
+    }
 
     #[test]
     fn star_directions_are_seeded_and_faces_point_inward() {

@@ -9,7 +9,7 @@ Run from anywhere with --check to validate the tracked assets.
 
 import argparse
 from collections import defaultdict
-from math import cos, pi, sin, sqrt, tau
+from math import acos, atan2, cos, hypot, pi, sin, sqrt, tau
 from pathlib import Path
 import json
 import struct
@@ -321,6 +321,10 @@ class Rig:
             step_count = 88 if clip == 'Idle' else 28
             times = [(duration*i/step_count,) for i in range(step_count+1)]
             clock = accessor(times, 'SCALAR', bounds=True)
+            # A planted leg may be still for an entire clip. Preserve its
+            # channels for blending, but store two keys instead of 89 copies.
+            hold_clock = accessor([times[0], times[-1]], 'SCALAR', bounds=True)
+            held = {}
             samplers, channels = [], []
             for joint, path, fn in self.motion:
                 keys = []
@@ -330,7 +334,13 @@ class Rig:
                     keys.append(gesture(self.nodes[joint]['name'], path, value, t, clip, self.name))
                 keys.append(keys[0])
                 channels.append({'sampler': len(samplers), 'target': {'node': joint, 'path': path}})
-                samplers.append({'input': clock, 'output': accessor(keys, 'VEC4' if path == 'rotation' else 'VEC3')})
+                shape = 'VEC4' if path == 'rotation' else 'VEC3'
+                if keys.count(keys[0]) == len(keys):
+                    if keys[0] not in held:
+                        held[keys[0]] = accessor(keys[:2], shape)
+                    samplers.append({'input': hold_clock, 'output': held[keys[0]]})
+                else:
+                    samplers.append({'input': clock, 'output': accessor(keys, shape)})
             animations.append({'name': clip, 'samplers': samplers, 'channels': channels})
         model = {
             'asset': {'version': '2.0', 'generator': 'Starforge forge_fauna.py'},
@@ -970,6 +980,119 @@ def sentinel():
 
 
 
+def leg_gait(r, bones, pivots, phase):
+    """Solve the sagittal chain from a planted paw, preserving its sole angle.
+
+    Paws alternate on diagonal pairs. Contact slides back by exactly the
+    nominal travel of the root. Cubic return cancels any velocity discontinuity
+    at touchdown; the hips settle a few cm on long extensions.
+    """
+    hip, knee, foot = bones
+    a, b, c = pivots
+    u, v = sub(b, a), sub(c, b)
+    l1, l2 = hypot(*u[1:]), hypot(*v[1:])
+    thigh, shin = atan2(u[2], -u[1]), atan2(v[2], -v[1])
+    direction = -1 if shin < thigh else 1
+    # Metres/sec, fraction of the cycle on the ground, peak toe clearance.
+    speed, support, lift = {
+        'aurora': (3.24, .36, .155), 'embercat': (3.24, .245, .135),
+        'ram': (2.25, .45, .134), 'ibis': (1.71, .51, .205),
+        'halite': (1.26, .56, .101),
+    }[r.name]
+
+    def pose(angle, walking):
+        if not walking:
+            return 0, 0, 0
+        t = ((angle + phase) / tau) % 1
+        swing = max(0, (t-support)/(1-support))
+        z = (support*.5 - t + swing*swing*(3-2*swing))*speed*r.pace
+        height = sin(pi*swing)**2*lift
+        y = a[1] - c[1] - height
+        # Match the maximum reach without stretching the leg mesh.
+        settle = min(0, sqrt(max(0, (l1+l2-.003)**2-z*z)) - y)
+        y += settle
+        cosine = (y*y + z*z - l1*l1 - l2*l2)/(2*l1*l2)
+        bend = direction * acos(max(-1, min(1, cosine)))
+        alpha = atan2(z, y) - atan2(l2*sin(bend), l1+l2*cos(bend))
+        # Local +X rotation sends a downward vector backwards.
+        top = thigh - alpha
+        mid = shin - thigh - bend
+        assert abs(l1*sin(thigh-top) + l2*sin(shin-top-mid) - z) < 1e-5
+        assert abs(l1*cos(thigh-top) + l2*cos(shin-top-mid) - y) < 1e-5
+        return top, mid, settle
+
+    r.track(hip, 'rotation', lambda a, w: tilt(pose(a, w)[0]))
+    r.track(knee, 'rotation', lambda a, w: tilt(pose(a, w)[1]))
+    r.track(foot, 'rotation', lambda a, w: tilt(-sum(pose(a, w)[:2])))
+    r.track(hip, 'translation', lambda a, w: (0, pose(a, w)[2], 0))
+
+
+def markings(r, spine, head, s, y, h, width, palette):
+    """Species silhouettes and markings in the existing two draw batches."""
+    coat, dark, pale, signal = palette
+    f = r.facet
+    if r.name == 'aurora':
+        # A fan of translucent-looking neck plumes; scattered fawn spots
+        # follow the ribs instead of being stamped on a flat plane.
+        for j in range(4):
+            root = (s*.114, y+.12+.115*j, .4+.079*j)
+            tip = add(root, (s*.092, -.12, -.41+.022*j))
+            f(spine if j == 0 else head, [dark, coat, '91e4c0', pale][j],
+              root, tip, .12, .14, .11, bevel=0)
+        for x,dy,z in [(.258,.16,-.29),(.293,.11,-.165),(.242,.21,-.109),(.237,.21,.04)]:
+            r.inlay(spine, pale, (s*x,y+dy,z), .052, .069, (s,.65,0), n=6)
+    elif r.name == 'embercat':
+        # Ember stripes wrap from the dorsal ridge down the flanks.
+        for j, (x, z, top) in enumerate([(.28,-.37,.26),(.297,-.18,.29),
+                                         (.31,.016,.32),(.286,.224,.338)]):
+            start = (s*.038, y+top, z)
+            elbow = (s*x*.718, y+top*.777, z+.041)
+            f(spine, dark, start, elbow, .101, .065, .86, bevel=0)
+            f(spine, dark, elbow, (s*x, y+.063, z+.111), .089, .057, .19, bevel=0)
+            if j % 2 == 0:
+                f(spine, signal, add(elbow,(s*.019,.008,0)), (s*x,y+.138,z+.088),
+                  .026, .029, .21, material=1, bevel=0)
+        # Longer tufted cheeks and retractable canine tips.
+        f(head,pale,(s*.174,h-.01,.824),(s*.31,h-.17,.65),.133,.167,.11)
+        f(head,pale,(s*.062,h-.058,.977),(s*.067,h-.158,.988),.053,taper=.1)
+    elif r.name == 'ram':
+        # A layered wool ruff with an iron brow and split chin beard.
+        for j in range(5):
+            z = .094+j*.103
+            f(spine, ['383d5e','646984','9695ad','ded2ba','ffefcf'][j],
+              (s*.172,y+.196,z),(s*(.447-.024*j),y-.265,z-.061),
+              .276,.222,.59)
+        f(head, dark, (s*.043,h-.09,.86),(s*.085,h-.409,.79),.134,.17,.22)
+        f(head, pale, (s*.01,h+.158,.854),(s*.184,h+.216,.699),.109,.106,.7)
+    elif r.name == 'ibis':
+        # Heron throat blade and a swept coral crest.
+        for j in range(3):
+            start = (s*(.03+.042*j), h+.22, .667)
+            f(head, ['ef735d','ffa174',pale][j], start,
+              add(start,(s*.083,.066-.049*j,-.468+.074*j)),.12,.08,.1)
+            base = (s*(.071+.057*j),y+.167,.473-.061*j)
+            f(spine, pale,base,add(base,(s*.044,-.429+.037*j,-.16)),.105,.131,.07)
+        f(head,dark,(s*.034,h-.065,1.38),(s*.009,h-.151,1.547),.065,.056,.08)
+    elif r.name == 'skiff':
+        # Flared gill slits, flexible sensory barbels and luminous tips.
+        for j in range(4):
+            base = (s*(width-.027*j), y+.002, .15-.128*j)
+            f(spine,pale,base,add(base,(-s*.171,-.08,-.136)),.036,taper=.6,bevel=0)
+        a = (s*.128,h-.072,.842)
+        b = (s*.351,h-.063,1.173)
+        c = (s*.528,h+.043,1.275)
+        f(head, dark, a,b,.077,taper=.68)
+        f(head, pale, b,c,.071,taper=.52)
+        f(head, signal,c,add(c,(s*.143,.036,.065)),.111,.069,.08,material=1)
+    else:
+        # Halite grows angular salt rosettes on its shoulders.
+        for j in range(4):
+            base = (s*(.248+.044*(j%2)),y+.143,.31-.188*j)
+            tip = add(base,(s*(.11+.05*j),.274+.093*(j%2),-.119))
+            f(spine, ['d39fbc','e5b9cb'][j%2],base,tip,.176,.143,.45,cut=.22)
+            f(spine, pale, tip, add(tip,(s*.029,.068,-.022)), .085,.081,.05,bevel=0)
+
+
 def frontier(kind):
     """Articulated fauna of the three habitable worlds, dimensions in metres."""
     coat, dark, pale, signal, pace = {
@@ -999,18 +1122,41 @@ def frontier(kind):
     f(neck,coat,(0,y+.05,.32),(0,h,.65),.3 if bird else .42,taper=.44 if bird else .82)
     head = r.bone('Crown',(0,h,.61),neck)
     r.swing(head,(1,.3,0),.04,.08)
-    r.loft(head,[(0,h,.51,.14,.13,dark),(0,h+.05,.67,.26,.225,coat),
-                 (0,h+.02,.86,.226,.16,pale),(0,h-.05,.99,.116,.09,dark)],underside=pale)
+    if ray:
+        r.loft(head,[(0,h,.44,.29,.13,dark),(0,h+.01,.67,.427,.164,coat),
+                     (0,h,.913,.344,.111,pale),(0,h-.041,1.047,.22,.046,dark)],underside=pale)
+    elif bug:
+        r.loft(head,[(0,h,.46,.22,.172,dark),(0,h+.04,.68,.33,.26,coat),
+                     (0,h,.87,.247,.176,dark),(0,h-.034,.965,.15,.103,dark)],n=8)
+    else:
+        r.loft(head,[(0,h,.51,.14,.13,dark),(0,h+.05,.67,.26,.225,coat),
+                     (0,h+.02,.86,.226,.16,pale),(0,h-.05,.99,.116,.09,dark)],underside=pale)
     eyes = r.eyes((0,h+.078,.943),head)
     jaw = r.bone('Jaw',(0,h-.06,.8),head)
     r.swing(jaw,(1,0,0),.04,.075)
-    f(head,dark,(0,h,.91),(0,h-.065,1.48 if bird else 1.05),.204,.11,.13 if bird else .74)
-    f(jaw,signal if bird else pale,(0,h-.11,.8),(0,h-.12,1.44 if bird else 1.01),.167,.066,.2 if bird else .8)
+    if ray:
+        f(jaw,dark,(-.186,h-.076,.987),(.186,h-.076,.987),.091,.054,bevel=0)
+    elif not bug:
+        f(head,dark,(0,h,.91),(0,h-.065,1.48 if bird else 1.05),.204,.11,.13 if bird else .74)
+        f(jaw,signal if bird else pale,(0,h-.11,.8),(0,h-.12,1.44 if bird else 1.01),.167,.066,.2 if bird else .8)
     for s in SIDES:
+        markings(r, spine, head, s, y, h, width, (coat, dark, pale, signal))
         # Keep the orbital rim clear of the tapered cheek even at blink extremes.
-        r.eye(eyes,(s*.147,h+.078,.943),s,.157,signal)
-        f(head,dark,(s*.055,h+.139,.915),(s*.224,h+.167,.823),.053,.056,.61)
-        f(head,coat,(s*.18,h-.009,.87),(s*.28,h-.055,.685),.085,.13,.35)
+        if bug:
+            for i, (x,dy,z,d) in enumerate([(.103,.064,.934,.139),(.225,.043,.868,.094),
+                                            (.158,.146,.842,.072)]):
+                r.inlay(eyes, signal,(s*x,h+dy,z),d,d,(s*.33,.17,1),material=1)
+                r.inlay(eyes, dark,(s*x,h+dy,z+.013),d*.42,d*.63)
+            f(jaw,pale,(s*.103,h-.034,.942),(s*.084,h-.18,1.042),.1,taper=.18)
+        elif ray:
+            r.eye(eyes,(s*.274,h+.062,.937),s,.112,signal)
+            for i in range(3):
+                r.inlay(head,signal,(s*(.045+.059*i),h+.064,.966),.037,.058,
+                        (0,.91,.4), n=6,material=1)
+        else:
+            r.eye(eyes,(s*.147,h+.078,.943),s,.123 if bird else .157,signal)
+            f(head,dark,(s*.055,h+.139,.915),(s*.224,h+.167,.823),.053,.056,.61)
+            f(head,coat,(s*.18,h-.009,.87),(s*.28,h-.055,.685),.085,.13,.35)
         if cat:
             for j in range(3):
                 f(head,pale,(s*.096,h-.032-j*.022,.98),(s*(.32-.014*j),h-.06*j,.915),.015,taper=.16,bevel=0)
@@ -1044,6 +1190,16 @@ def frontier(kind):
                 for j in range(3):
                     base = add(end,(-s*.067*j,.026,0))
                     f(wing,[dark,pale,coat][j],base,add(base,(s*.137,-.09,-.58-.052*j)),.14,.08,.13,bevel=0)
+                # Broad, overlapping primary feathers fill the leading edge.
+                vane = .458 if ray else .282
+                for j in range(3):
+                    start = add(end, (-s*vane*j/3,.084,.056))
+                    tip = add(start, (s*.191,-.09,-.793+.054*j+.055*i))
+                    f(wing, ['367ca7',pale,coat][j] if ray else [pale,'f38f79',coat][j],
+                      start,tip,vane*.54,.075,.19,bevel=0)
+                if ray:
+                    f(wing,signal,add(end,(-s*.35,.087,.099)),add(end,(0,.083,.083)),
+                      .044,.031,.62,material=1,bevel=0)
                 parent = wing
         if bug:
             arm = r.bone(f'Pincer{s}',(s*.33,y,.26),spine)
@@ -1058,22 +1214,33 @@ def frontier(kind):
             phase = pi*(i+(s>0))
             x = s*width*.66
             a = (x,y-.065,z)
-            b = (x*(2.13 if bug else 1.08),y*(1.07 if bug else .53),z+(.128 if z>0 else -.146))
+            b = (x*(2.13 if bug else 1.08),y*(.84 if bug else .53),z+(.128 if z>0 else -.146))
             c = (x*(2.56 if bug else 1.08),.105,z)
             hip = r.bone(f'Hip{s}.{i}',a)
             knee = r.bone(f'Knee{s}.{i}',b,hip)
             foot = r.bone(f'Paw{s}.{i}',c,knee)
-            stride=.29 if bird else .39
-            r.track(hip,'rotation',lambda a,w,p=phase:tilt(w*stride*sin(a+p)))
-            r.track(knee,'rotation',lambda a,w,p=phase:tilt(w*.48*max(0,cos(a+p))))
-            r.track(foot,'rotation',lambda a,w,p=phase:tilt(-w*(stride*sin(a+p)+.48*max(0,cos(a+p)))))
-            r.track(hip,'translation',lambda a,w,p=phase:(0,w*.102*max(0,cos(a+p)),0))
+            leg_gait(r, (hip, knee, foot), (a,b,c), phase)
             f(hip,coat,a,b,.082 if bird else .233,taper=.6)
             f(knee,dark,b,c,.068 if bird else .145,taper=.64)
             f(knee,signal,c,add(c,(0,.044,0)),.111,bevel=0)
-            r.plate(foot,dark,(c[0],.059,z+.04),(.173,.118,.259))
-            for j in SIDES:
-                r.plate(foot,pale,(c[0]+j*.041,.035,z+.172),(.06,.05,.083))
+            if bird:
+                f(foot,dark,(c[0],.102,z),(c[0],.033,z+.02),.084,taper=.94)
+                for j in [-1,0,1]:
+                    f(foot,signal,(c[0],.037,z+.005),(c[0]+.091*j,.021,z+.273-.082*abs(j)),
+                      .072,.074,.32,bevel=0)
+                f(foot,dark,(c[0],.058,z),(c[0],.028,z-.089),.064,taper=.28,bevel=0)
+            elif bug:
+                f(foot,dark,(c[0],.126,z),(c[0]+s*.057,.029,z+.049),.112,taper=.42)
+                f(foot,pale,(c[0]+s*.032,.083,z),(c[0]+s*.121,.015,z+.091),.057,taper=.2)
+            elif cat:
+                r.plate(foot, dark,(c[0],.074,z+.016),(.165,.144,.176))
+                for j in [-1,0,1]:
+                    r.plate(foot,coat,(c[0]+j*.066,.051,z+.121-.021*abs(j)),(.083,.102,.149))
+            else:
+                r.plate(foot,dark,(c[0],.094,z),(.14,.118,.139))
+                for j in SIDES:
+                    r.plate(foot,dark,(c[0]+j*.041,.061,z+.049),(.076,.122,.185))
+                    r.plate(foot,pale,(c[0]+j*.044,.027,z+.118),(.062,.054,.062))
     if ram or bug:
         for i in range(5):
             base=(0,y+.23,.31-i*.18)

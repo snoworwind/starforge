@@ -131,8 +131,20 @@ pub(super) fn model(body: &mut JointMesh, p: &Palette, role: NpcRole) {
                 v.fill(canvas, [x, 1, 6], [x + 3, 3, 8]);
                 v.dot(ink, [x + 1, 2, 7]);
             }
-            v.fill(p.role, [-5, 2, 6], [-2, 5, 7]);
-            v.dot(ivory, [-4, 3, 6]);
+            // Pressure collar, two latches, telemetry display and oxygen couplings.
+            v.fill(enamel(0xa1bcc9), [-5, 9, 6], [5, 11, 8]);
+            v.fill(p.trim, [-3, 9, 7], [3, 10, 8]);
+            v.fill(ink, [-5, 0, 6], [4, 6, 8]);
+            v.fill(enamel(0xa1bcc9), [-5, 5, 7], [4, 6, 8]);
+            v.fill(p.trim.mix(&ink, 0.4), [-4, 2, 7], [0, 5, 8]);
+            v.fill(p.trim, [-4, 3, 7], [-2, 4, 8]);
+            v.dot(ivory, [-2, 4, 7]);
+            v.dot(brass, [2, 2, 7]);
+            v.dot(p.trim, [2, 4, 7]);
+            for x in [-8, 5] {
+                v.fill(enamel(0xa1bcc9), [x, 6, 6], [x + 3, 9, 8]);
+                v.fill(ink, [x + 1, 6, 7], [x + 2, 8, 8]);
+            }
         }
     }
     belt(&mut v, p, role);
@@ -271,7 +283,36 @@ fn backpack(v: &mut Vox, p: &Palette, role: NpcRole) {
                 }
             }
         }
-        Settler | Traveler | Cartographer => {
+        Traveler => {
+            // EVA unit. The dark backing plate follows the waist and the
+            // downward nozzles line up with the player's two exhaust sockets.
+            let ceramic = p.coat.mix(&ivory, 0.6);
+            let graphite = p.pants.mix(&ink, 0.55);
+            v.fill(graphite, [-8, -5, -13], [8, 10, -7]);
+            v.fill(metal, [-7, -3, -14], [7, 11, -8]);
+            v.fill(ink, [-4, -4, -15], [4, 10, -9]);
+            v.fill(ceramic, [-4, 4, -16], [4, 10, -10]);
+            v.fill(p.trim, [-3, 4, -16], [3, 5, -15]);
+            // Inlaid orbital patch and cooling fins on the service hatch.
+            v.fill(ink, [-2, 6, -16], [2, 9, -15]);
+            v.fill(p.trim, [-1, 6, -16], [1, 9, -15]);
+            v.dot(ivory, [1, 8, -16]);
+            for y in [-3, -1, 1] {
+                v.fill(metal, [-3, y, -16], [3, y + 1, -15]);
+            }
+            for x in [-9, 4] {
+                v.fill(graphite, [x + 1, -8, -13], [x + 4, 12, -9]);
+                v.fill(ceramic, [x, -2, -14], [x + 5, 10, -9]);
+                v.fill(ceramic, [x + 1, -2, -15], [x + 4, 10, -8]);
+                v.fill(p.coat, [x + 1, -1, -15], [x + 4, 7, -14]);
+                v.fill(p.trim, [x, 6, -15], [x + 5, 8, -8]);
+                v.fill(ink, [x, -4, -15], [x + 5, -2, -8]);
+                v.fill(metal, [x, -7, -14], [x + 5, -5, -9]);
+                v.fill(brass, [x, -6, -14], [x + 5, -5, -9]);
+                v.fill(p.trim, [x + 1, -8, -13], [x + 4, -7, -10]);
+            }
+        }
+        Settler | Cartographer => {
             let flap = if role == Settler { tan } else { p.coat };
             v.fill(hide, [-7, -5, -12], [7, 8, -7]);
             v.fill(flap, [-7, 2, -13], [7, 9, -8]);
@@ -288,12 +329,6 @@ fn backpack(v: &mut Vox, p: &Palette, role: NpcRole) {
                         v.fill(hide, [5, y, -14], [9, y + 2, -10]);
                     }
                     v.fill(p.role, [5, 3, -14], [9, 5, -10]);
-                }
-                Traveler => {
-                    v.fill(p.role, [-9, 7, -13], [9, 12, -8]);
-                    for x in [-6, 4] {
-                        v.fill(hide, [x, 7, -14], [x + 2, 12, -8]);
-                    }
                 }
                 Settler => {
                     v.fill(ivory, [-3, 4, -13], [3, 8, -12]);

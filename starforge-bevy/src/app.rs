@@ -39,7 +39,10 @@ use crate::visual_qa::{VisualQaConfig, VisualQaPlugin};
 #[derive(Clone, Debug, Default)]
 pub struct LaunchOptions {
     pub smoke: bool,
+    pub voyage: Option<String>,
+    pub voyage_walk: bool,
     pub capture_tour: Option<PathBuf>,
+    pub capture_descent: Option<PathBuf>,
     pub play: bool,
     pub clouds_off: bool,
     pub climate_on: bool,
@@ -48,6 +51,7 @@ pub struct LaunchOptions {
     pub lod_log: bool,
     pub lod_full_ring: bool,
     pub art_audit: bool,
+    pub score_preview: bool,
     /// B03 `--texture-audit`: headless mip/atlas/array audit, no window/GPU.
     pub texture_audit: bool,
     /// Headless `horizon-mcp` JSON-RPC 2.0 telemetry server over stdin/stdout.
@@ -72,6 +76,9 @@ impl LaunchOptions {
         };
         Self {
             smoke: has("--smoke"),
+            voyage: has("--voyage").then(|| value_of("--voyage").unwrap_or_default()),
+            voyage_walk: has("--voyage-walk"),
+            capture_descent: value_of("--capture-descent").map(PathBuf::from),
             capture_tour: value_of("--capture-tour").map(PathBuf::from),
             play: has("--play"),
             clouds_off: has("--clouds-off"),
@@ -81,6 +88,7 @@ impl LaunchOptions {
             lod_log: has("--lod-log"),
             lod_full_ring: has("--lod-full-ring"),
             art_audit: has("--art-audit"),
+            score_preview: has("--score-preview"),
             texture_audit: has("--texture-audit"),
             mcp_stdio: has("--mcp-stdio"),
             terrain_overlay: has("--terrain-overlay"),
@@ -290,6 +298,7 @@ impl Plugin for GameFlowPlugin {
                 crate::flow::PersistencePlugin,
             ));
         crate::schedule::configure(app);
+        crate::voyage::install(app);
     }
 }
 
@@ -306,6 +315,11 @@ pub fn run() {
         return;
     }
     let options = LaunchOptions::parse(&args);
+    let gate_check = options.play && std::env::var("STARFORGE_GATE_CHECK").as_deref() == Ok("1");
+    if gate_check && !crate::voyage::check::prepare(&options) {
+        eprintln!("Gate check needs --play alone and an empty, separate STARFORGE_SAVES_DIR");
+        std::process::exit(2);
+    }
 
     let exe_dir = executable_dir();
     let asset_override = std::env::var("STARFORGE_ASSET_DIR").ok();
@@ -324,6 +338,13 @@ pub fn run() {
     // simulation lowers the reference array limits to exercise the fallback.
     if options.texture_audit {
         std::process::exit(crate::art::run_texture_audit(options.simulate_low_device));
+    }
+    if options.score_preview {
+        if let Err(err) = crate::music::preview::render() {
+            eprintln!("score preview: {err}");
+            std::process::exit(2);
+        }
+        return;
     }
     if options.mcp_stdio {
         std::process::exit(crate::horizon_bridge::run_mcp_stdio());
@@ -346,6 +367,9 @@ pub fn run() {
         // art preset and is recorded by its own future scene set.
         settings.pixelated = false;
     }
+    if gate_check {
+        settings.view_dist = 3;
+    }
     if options.clouds_off {
         settings.clouds = false;
     }
@@ -361,6 +385,17 @@ pub fn run() {
     let cloud_tuning = crate::weather::CloudTuning::from_settings(&settings);
     let lighting_tuning = crate::daynight::LightingTuning::from_settings(&settings);
 
+    // The unoptimized glTF / texture import path exceeds the platform's
+    // default 2 MiB worker stack. Keep Bevy's 25% I/O allocation (1–4
+    // workers), reserving more stack only on those asset-loading threads.
+    bevy::tasks::IoTaskPool::get_or_init(|| {
+        let workers = ((bevy::tasks::available_parallelism() + 2) / 4).clamp(1, 4);
+        bevy::tasks::TaskPoolBuilder::new()
+            .thread_name("IO Task Pool".to_string())
+            .num_threads(workers)
+            .stack_size(16 * 1024 * 1024)
+            .build()
+    });
     let mut app = App::new();
     app.insert_resource(settings_load_report)
         .insert_resource(crate::lod::LodLogging(options.lod_log))
@@ -375,7 +410,8 @@ pub fn run() {
                 })
                 .set(bevy::render::RenderPlugin {
                     // Never photograph a placeholder while compiling the first terrain pipeline.
-                    synchronous_pipeline_compilation: options.capture_tour.is_some()
+                    synchronous_pipeline_compilation: options.capture_descent.is_some()
+                        || options.capture_tour.is_some()
                         || options.playtest.is_some(),
                     ..default()
                 })
@@ -400,7 +436,7 @@ pub fn run() {
                             .playtest
                             .as_ref()
                             .map(|p| p.window_resolution())
-                            .unwrap_or((1280, 720))
+                            .unwrap_or(if gate_check { (640, 360) } else { (1280, 720) })
                             .into(),
                         present_mode: PresentMode::AutoVsync,
                         ..default()
@@ -408,6 +444,14 @@ pub fn run() {
                     ..default()
                 }),
         );
+    if options.visual_qa.is_some()
+        || options.playtest.is_some()
+        || options.capture_tour.is_some()
+        || options.capture_descent.is_some()
+        || options.smoke
+    {
+        app.insert_resource(crate::visual::FixedCapture);
+    }
     let progress = RenderProgress::default();
     app.insert_resource(progress.clone())
         .add_systems(Update, show_first_frame);
@@ -535,13 +579,35 @@ pub fn run() {
     if std::env::args().any(|a| a == "--ecs-audit" || a == "--ecs-timeline") {
         app.add_plugins(crate::ecs_audit::EcsAuditPlugin);
     }
+    if gate_check {
+        crate::voyage::check::install(&mut app);
+    }
+    if let Some(dir) = options.capture_descent.clone() {
+        if options.play
+            || options.smoke
+            || options.voyage.is_some()
+            || options.capture_tour.is_some()
+            || options.visual_qa.is_some()
+            || options.playtest.is_some()
+        {
+            eprintln!("Run --capture-descent separately from other flight or test modes");
+            std::process::exit(2);
+        }
+        if let Err(err) = crate::voyage::capture::install(&mut app, dir) {
+            eprintln!("capture-descent: {err}");
+            std::process::exit(2);
+        }
+    } else if let Some(body) = &options.voyage {
+        crate::voyage::preview(&mut app, body, options.voyage_walk);
+    }
     app.run();
 }
 
 fn install_panic_hook() {
     // Silence the expected egui first-frame font bootstrap panic (caught & retried
     // by ui::egui_fonts_ready); keep printing any other panic.
-    std::panic::set_hook(Box::new(|info| {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
         let msg = info
             .payload()
             .downcast_ref::<&str>()
@@ -551,10 +617,7 @@ fn install_panic_hook() {
         if msg.contains("No fonts available until first call to Context::run()") {
             return;
         }
-        eprintln!("panic: {msg}");
-        if let Some(loc) = info.location() {
-            eprintln!("  at {loc}");
-        }
+        previous(info);
     }));
 }
 
@@ -789,6 +852,7 @@ fn startup(
         // UI 相机 + 全屏放大节点
         commands.spawn((
             Camera2d,
+            PixelCamera,
             Camera {
                 order: 10,
                 ..default()
@@ -811,7 +875,10 @@ fn startup(
 pub(crate) struct PixelTarget(pub Handle<Image>);
 
 #[derive(Component)]
-struct PixelUpscale;
+pub(crate) struct PixelUpscale;
+
+#[derive(Component)]
+pub(crate) struct PixelCamera;
 
 #[cfg(test)]
 mod tests {
@@ -840,6 +907,7 @@ mod tests {
             "--lod-log",
             "--lod-full-ring",
             "--art-audit",
+            "--score-preview",
             "--texture-audit",
             "--terrain-overlay",
             "--render-probe",
@@ -856,6 +924,7 @@ mod tests {
         assert!(options.lod_log);
         assert!(options.lod_full_ring);
         assert!(options.art_audit);
+        assert!(options.score_preview);
         assert!(options.texture_audit);
         assert!(options.terrain_overlay);
         assert_eq!(options.render_probe.as_deref(), Some("zebra"));

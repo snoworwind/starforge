@@ -103,6 +103,114 @@ pub(crate) struct WorldRequest {
     pub(crate) appearance: save::Appearance,
 }
 
+fn provision(p: &mut Player) {
+    p.inv.add_item("carbon", 20);
+    p.inv.add_item("oxygen", 5);
+    p.inv.add_item("sodium", 5);
+    p.inv.add_item("ration", 3);
+}
+
+fn starter_ship() -> save::ShipSave {
+    save::ShipSave {
+        beds: [None; 4],
+        model: "ship".into(),
+        cls: "C".into(),
+        name: "拓荒者号".into(),
+        inv: vec![None; 12],
+    }
+}
+
+/// A Sol-first player has never stood on the pixel planet. Start its return
+/// ship in free space facing the home planet, so a normal in-space save
+/// suffices. No placeholder surface position or pixel scene is required.
+pub(crate) fn create_return_slot(req: &WorldRequest, initial_ship: usize) -> Result<(), String> {
+    let name = req.world_name.as_str();
+    let pilot = req.char_name.as_str();
+    if req.load || name.trim() != name || pilot.trim() != pilot {
+        return Err("请用新世界名和角色名创建航程".into());
+    }
+    save::validate_new_name(name, false)?;
+    save::validate_new_name(pilot, true)?;
+    if crate::voyage::reserved(name) {
+        return Err("已有同名航程或备份，请选择其他名字".into());
+    }
+    let &(model, label) = data::SHIP_MODEL_NAMES
+        .get(initial_ship)
+        .ok_or("未知的舰型")?;
+    let mut vessel = starter_ship();
+    if model != vessel.model {
+        vessel.model = model.into();
+        vessel.name = format!("{label}号");
+    }
+    let world = World::new(req.seed, &req.biome, 3);
+    let game = SpaceGame::new(data::home_galaxy());
+    let home = game.planet();
+    let orbital_distance = home.radius + space::handoff_dist(home) + 600.;
+    let ship = ShipState {
+        pos: (Vec3::from(home.pos) + Vec3::Z * orbital_distance).as_dvec3(),
+        gear_down: false,
+        gear_extension: 0.,
+        engine_on: true,
+        ..default()
+    };
+    let mut player = Player::new(req.difficulty);
+    provision(&mut player);
+    player.pos = ship.pos;
+    player.appearance = req.appearance.clone();
+    let quests = quests::Quests::default();
+    if !save::save_char(
+        &player,
+        pilot,
+        Some(name),
+        &[],
+        &player.appearance,
+        game.fuel_loaded,
+        &vessel,
+        &game.garage,
+        quests.idx,
+        None,
+    ) {
+        return Err("无法创建角色档，请检查存档目录权限".into());
+    }
+    if !save::save_world_full(
+        &world,
+        name,
+        0.30,
+        "space",
+        game.current_planet,
+        true,
+        game.galaxy.seed,
+        game.galaxy_count,
+        &game.galaxy.market,
+        &game.galaxy.stock,
+        &quests.flags,
+        None,
+        Some(&space::serialize_ship_state(&ship)),
+        None,
+        &game.marks,
+        None,
+        &quests.placed,
+        None,
+        &quests.frontier,
+        &[],
+        &game.visited,
+        &game.archives,
+        &[],
+        &[],
+        Some(pilot),
+    ) {
+        // The snapshot writer may have published a recoverable first backup.
+        // Never detach its character or remove a pre-existing world.
+        if save::load_world(name).is_none()
+            && !save::restore_char_file(pilot, &save::SaveFileSnapshot::Missing)
+        {
+            return Err("返航档创建失败，角色档已保留，请检查存档目录".into());
+        }
+        return Err("无法写入返航档，请检查磁盘空间或目录权限".into());
+    }
+    Ok(())
+}
+
 #[derive(Resource)]
 struct LoadingState {
     world: World,
@@ -622,10 +730,7 @@ fn spawn_scene(
         game.garage = cd.ship_garage.clone();
         research_active = cd.researching.clone();
     } else {
-        p.inv.add_item("carbon", 20);
-        p.inv.add_item("oxygen", 5);
-        p.inv.add_item("sodium", 5);
-        p.inv.add_item("ration", 3);
+        provision(&mut p);
         game = SpaceGame::new(load_galaxy(&world_data));
         game.garage = Vec::new();
     }
@@ -757,13 +862,7 @@ fn spawn_scene(
     if active_flight && ship_state.pos.is_finite() && ship_state.pos.length_squared() >= 1e-6 {
         p.pos = ship_state.pos;
     }
-    let mut ship_data = save::ShipSave {
-        beds: [None; 4],
-        model: "ship".into(),
-        cls: "C".into(),
-        name: "拓荒者号".into(),
-        inv: vec![None; 12],
-    };
+    let mut ship_data = starter_ship();
     if let Some(cd) = char_data.as_ref()
         && (!cd.player_ship.model.is_empty()
             || !cd.player_ship.cls.is_empty()
@@ -906,14 +1005,7 @@ fn planet_switch_system(
     mut spawner: ResMut<creatures::CreatureSpawner>,
     mut sent_spawner: ResMut<creatures::SentinelSpawner>,
     mut scan_state: ResMut<ui::ScanState>,
-    ground_effects: Query<
-        Entity,
-        Or<(
-            With<ui::ScanMarker>,
-            With<creatures::DropItem>,
-            With<particles::Particle>,
-        )>,
-    >,
+    ground_effects: Query<Entity, Or<(With<creatures::DropItem>, With<particles::Particle>)>>,
     mut visual_lifecycle: visual::VisualLifecycleMut,
 ) {
     // Only the last requested destination can be presented this frame. Never
@@ -1021,7 +1113,6 @@ fn ground_scene_visibility_system(
             With<creatures::Creature>,
             With<creatures::DropItem>,
             With<ui::Ghost>,
-            With<ui::ScanMarker>,
             With<Beam>,
             With<factory::BotVis>,
         )>,
@@ -1067,6 +1158,7 @@ fn save_settings_system(mut ev: MessageReader<ui::SaveEvent>, settings: Res<save
 #[allow(clippy::too_many_arguments)]
 fn save_system(
     mut ev: MessageReader<ui::SaveEvent>,
+    mut crossing: Option<ResMut<crate::voyage::Crossing>>,
     mut player: Query<&mut Player>,
     (world, research, day, names): (
         Res<World>,
@@ -1196,6 +1288,16 @@ fn save_system(
             audio::play(&mut commands, sfx.pickup.clone(), 0.5, None);
             if request.quit_after {
                 quit_ev.write(ui::QuitToMenuEvent);
+            } else if let Some(gate) = crossing.as_mut()
+                && std::mem::take(&mut gate.pending)
+                && !crate::voyage::depart(
+                    &mut commands,
+                    &names.world,
+                    &p.appearance,
+                    &ship_asset.data.model,
+                )
+            {
+                p.toast("太阳系档案读取失败，已保留原档并中止穿越");
             }
         } else if rollback_ok {
             p.toast("保存失败：已留在游戏中，请检查磁盘空间或存档目录权限");
@@ -1227,19 +1329,23 @@ fn cleanup_playing(mut commands: Commands, in_game: Query<Entity, With<InGame>>)
     commands.remove_resource::<daynight::DayTime>();
     commands.remove_resource::<daynight::SpaceFactor>();
     commands.remove_resource::<materials::LampPool>();
-    commands.remove_resource::<player::BreakQueue>();
     commands.remove_resource::<creatures::CreatureSpawner>();
     commands.remove_resource::<ui::GhostMat>();
     commands.remove_resource::<SaveNames>();
     commands.remove_resource::<SpaceGame>();
-    commands.remove_resource::<ShipState>();
     commands.remove_resource::<ShipAsset>();
-    commands.remove_resource::<SpaceInput>();
-    commands.remove_resource::<FlightCamera>();
-    commands.remove_resource::<station::StationState>();
-    commands.remove_resource::<factory::Power>();
     commands.remove_resource::<space::SpaceScene>();
-    commands.remove_resource::<ui::ScanState>();
+    // Match the startup contract of the player, flight, station, factory
+    // and UI plugins. A nested run condition may evaluate even when its
+    // outer Playing set is skipped. PostUpdate also reads ShipState before
+    // testing whether a ground player exists. Discard values, not resources.
+    commands.insert_resource(player::BreakQueue::default());
+    commands.insert_resource(ShipState::default());
+    commands.insert_resource(SpaceInput::default());
+    commands.insert_resource(FlightCamera::default());
+    commands.insert_resource(station::StationState::default());
+    commands.insert_resource(factory::Power::default());
+    commands.insert_resource(ui::ScanState::default());
     commands.insert_resource(creatures::SentinelSpawner::default());
     commands.insert_resource(space::VisitorRespawn::default());
     commands.insert_resource(space::VisitorTraffic::default());
@@ -1252,4 +1358,79 @@ fn cleanup_playing(mut commands: Commands, in_game: Query<Entity, With<InGame>>)
     commands.insert_resource(FlightMode::default());
     commands.insert_resource(quests::Quests::default());
     commands.insert_resource(particles::ParticleCache::default());
+}
+
+/// Exercise the real two-file checkpoint writer from the dimension tests.
+#[cfg(test)]
+pub(crate) fn pixel_checkpoint_fixture(app: &mut App, slot: &str) {
+    app.init_resource::<Research>()
+        .init_resource::<UiState>()
+        .init_resource::<creatures::CreatureSpawner>()
+        .init_resource::<quests::Quests>()
+        .init_resource::<space::WarpAnim>()
+        .init_resource::<ShipState>()
+        .insert_resource(SpaceGame::new(data::home_galaxy()))
+        .insert_resource(ShipAsset {
+            entity: None,
+            data: save::ShipSave {
+                model: "ship_insurgent".into(),
+                cls: "A".into(),
+                name: "Sol test".into(),
+                ..default()
+            },
+        })
+        .insert_resource(daynight::DayTime(0.42))
+        .insert_resource(SaveNames {
+            world: slot.to_owned(),
+            char: slot.to_owned(),
+        })
+        .insert_resource(World::new(51, "lush", 4))
+        .insert_resource(FlightMode::Space)
+        .insert_resource(audio::Sfx::build(&mut Assets::default(), 1.))
+        .add_message::<ui::SaveEvent>()
+        .add_message::<ui::QuitToMenuEvent>()
+        .add_systems(Update, save_system.in_set(GameSet::SaveWrite));
+    let mut player = Player::new(data::Difficulty::Normal);
+    player.credits = 845;
+    app.world_mut().spawn(player);
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+    use bevy::state::app::StatesPlugin;
+
+    #[test]
+    fn playing_exit_resets_resources_read_outside_gameplay() {
+        for dest in [GameState::Voyage, GameState::Menu] {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, StatesPlugin))
+                .insert_state(GameState::Playing)
+                .add_plugins((player::PlayerPlugin, planet_scale::PlanetScalePlugin))
+                .init_resource::<UiState>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<ShipState>()
+                .insert_resource(FlightMode::Space)
+                .add_systems(OnExit(GameState::Playing), cleanup_playing);
+            let e = app.world_mut().spawn(InGame).id();
+            app.world_mut()
+                .resource_mut::<player::BreakQueue>()
+                .0
+                .push((e, [2, 3, 4], vec![], 0.1));
+            app.world_mut().resource_mut::<ShipState>().speed = 107.;
+            app.world_mut()
+                .resource_mut::<NextState<GameState>>()
+                .set(dest);
+            app.update();
+            app.update();
+            assert_eq!(*app.world().resource::<State<GameState>>().get(), dest);
+            assert!(app.world().get_entity(e).is_err());
+            assert!(app.world().resource::<player::BreakQueue>().0.is_empty());
+            assert_eq!(
+                app.world().resource::<ShipState>().speed,
+                ShipState::default().speed
+            );
+            assert!(!app.world().contains_resource::<World>());
+        }
+    }
 }

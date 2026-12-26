@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 pub(crate) mod cache;
 mod snapshot;
-pub const SAVE_VERSION: u32 = 9;
+pub const SAVE_VERSION: u32 = 10;
 
 /// 外观（捏人）— 与原始 char record appearance 字段一致。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -443,7 +443,7 @@ pub fn validate_new_name(name: &str, character: bool) -> Result<(), &'static str
             return Err("该角色已有存档，请换一个名字");
         }
     } else if occupied(&world_path(name)) {
-        return Err("该世界已经存在，请换一个名字或读取已有世界");
+        return Err("同名世界或备份已占用，请换一个名字");
     }
     Ok(())
 }
@@ -533,7 +533,8 @@ pub fn save_char(
 }
 
 pub fn load_char(name: &str) -> Option<CharData> {
-    Some(sanitize_char(read_json(&char_path(name))?))
+    let data: CharData = read_json(&char_path(name))?;
+    (data.v == SAVE_VERSION && data.kind == "char").then(|| sanitize_char(data))
 }
 fn sanitize_char(mut data: CharData) -> CharData {
     data.name = data
@@ -1109,6 +1110,8 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &PathBuf) -> Option<T> {
 /// allocate the entire contents of the player's interstellar inventory.
 #[derive(Deserialize)]
 struct WorldHeader {
+    v: u32,
+    kind: String,
     seed: u32,
     biome: String,
 }
@@ -1148,6 +1151,8 @@ pub struct Settings {
     #[serde(default = "default_ambience_volume")]
     pub ambience_volume: f32,
     pub show_fps: bool,
+    #[serde(default = "default_enabled")]
+    pub adaptive_effects: bool,
     #[serde(default)]
     pub pixelated: bool,
     #[serde(default)]
@@ -1219,6 +1224,7 @@ impl Default for Settings {
             music_volume: default_music_volume(),
             ambience_volume: default_ambience_volume(),
             show_fps: false,
+            adaptive_effects: true,
             pixelated: false,
             anti_alias: crate::visual::AntiAlias::default(),
             clouds: true,

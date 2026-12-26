@@ -90,7 +90,7 @@ pub fn tutorial_system(
     } else if tip_unseen(&tutorial, &quests, "scan")
         && research.techs.iter().any(|tech| tech == "scan1")
     {
-        tip = Some("研究完成：按 C 脉冲击扫描矿物，标记会持续 25 秒");
+        tip = Some("按 C 扫描，Y 切换矿种。25 秒内在标记附近开采同类矿物可提速 50%");
     } else if tip_unseen(&tutorial, &quests, "night")
         && day.as_deref().is_some_and(|day| day.daylight < 0.25)
     {

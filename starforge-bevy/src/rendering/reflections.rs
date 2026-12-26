@@ -1,4 +1,4 @@
-//! Snapshot the opaque HDR target for both water mesh types. Keeping water
+//! Share one opaque HDR snapshot between water surfaces and a wormhole. Keeping water
 //! in the transparent pass preserves its sorting against clouds and far land.
 use bevy::{
     asset::RenderAssetUsages,
@@ -27,6 +27,7 @@ use bevy::{
 pub(crate) struct SceneColor {
     pub image: Option<Handle<Image>>,
     size: UVec2,
+    lensing: bool,
 }
 
 pub(super) fn install(app: &mut App) {
@@ -47,19 +48,23 @@ fn resize(
     mut cameras: Query<(&Camera, &mut SceneColor, &Msaa, Has<Hdr>, Has<DepthPrepass>)>,
     mut images: ResMut<Assets<Image>>,
     mode: Option<Res<crate::space::FlightMode>>,
+    state: Option<Res<State<crate::GameState>>>,
+    lenses: Query<&Visibility, With<crate::voyage::WindowLens>>,
 ) {
+    let lensing = lenses.iter().any(|v| *v != Visibility::Hidden);
+    let ground = state.is_none_or(|s| *s.get() != crate::GameState::Voyage)
+        && mode.as_deref().is_some_and(|m| m.ground_scene());
     for (cam, mut buffer, msaa, hdr, depth) in &mut cameras {
         let size = cam.physical_target_size().unwrap_or_default();
-        if !hdr
-            || *msaa != Msaa::Off
-            || !depth
-            || size.min_element() == 0
-            || !mode.as_deref().is_some_and(|m| m.ground_scene())
+        if !hdr || *msaa != Msaa::Off || !depth || size.min_element() == 0 || (!lensing && !ground)
         {
             if buffer.image.is_some() {
                 *buffer = default();
             }
             continue;
+        }
+        if buffer.lensing != lensing {
+            buffer.lensing = lensing;
         }
         if size == buffer.size {
             continue;
@@ -91,6 +96,7 @@ fn copy_opaque(
     // Check the current sorted phase, not the previous frame or CPU distance.
     // Leave SceneColor allocated: both water materials and Hi-Z depend on it.
     if let (Some(geometry), Some(phase)) = (geometry, phases.get(&camera.retained_view_entity))
+        && !buffer.lensing
         && !phase
             .items
             .values()

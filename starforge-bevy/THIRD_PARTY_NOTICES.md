@@ -1,8 +1,22 @@
 # Third-party notices
 
-The original Starforge code uses MIT. The Bevy executable statically links components from [Horizon](https://github.com/horizon-rust/horizon) under LGPL-3.0-or-later. See the individual manifests under `crates/` for their terms. The [LGPL v3](https://www.gnu.org/licenses/lgpl-3.0.html) supplements [GPL v3](https://www.gnu.org/licenses/gpl-3.0.html). Source and build instructions are in this repository, under the release's matching Git tag.
+The original Starforge code uses MIT. The Bevy executable statically links components from [Horizon](https://github.com/horizon-rust/horizon) under LGPL-3.0-or-later. See the individual manifests under `crates/` for their terms. The [LGPL v3](https://www.gnu.org/licenses/lgpl-3.0.html) supplements [GPL v3](https://www.gnu.org/licenses/gpl-3.0.html). For tagged releases, source and build instructions are in this repository under the matching tag. Local builds are distributed with a corresponding source archive. See RELEASING.md for rebuilding and relinking.
 
 The UI font uses SIL OFL 1.1. See [CREDITS.md](CREDITS.md) and [the bundled notice](assets/licenses/NotoSansSC_OFL.txt).
+
+## Sol voyage
+
+The planetary imagery is credited in [the solar atlas](assets/voyage/planets/SOURCES.md). The [star field](assets/voyage/sky/SOURCES.md) uses NASA SVS Deep Star Maps 2020. Poly Haven supplied the [surface and plant textures](assets/voyage/surface/SOURCES.md) under CC0 1.0. The expedition vessels and pressure suit are original game models.
+
+The executable contains downsampled 0.25° elevation grids in metres. Retain the following source credits when redistributing it.
+
+* Mercury — MESSENGER, USGS and NASA. Becker et al., 2016, [First Global Digital Elevation Model of Mercury](https://www.hou.usra.edu/meetings/lpsc2016/pdf/2959.pdf), [GMT Mercury grid](https://oceania.generic-mapping-tools.org/server/mercury/mercury_relief/mercury_relief_10m_p.grd).
+* Venus — NASA Magellan radar altimetry, D. Sandwell 2012 compilation, [GMT Venus grid](https://oceania.generic-mapping-tools.org/server/venus/venus_relief/venus_relief_10m_p.grd). Applied the 4,000 m grid offset.
+* Earth — Tozer et al. 2019, [Global Bathymetry and Topography at 15 Arc Sec, SRTM15+](https://doi.org/10.1029/2019EA000658), version 2.7. [GMT Earth grid](https://oceania.generic-mapping-tools.org/server/earth/earth_relief/earth_relief_10m_p.grd).
+* Moon — NASA Goddard Space Flight Center Scientific Visualization Studio, [CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/), LRO Laser Altimeter. Unsigned LDEM data in half metres with the zero level at 20000.
+* Mars — Smith et al., NASA GSFC, Mars Global Surveyor MOLA science team. [MEGDR median elevation v2.0, NASA Planetary Data System](https://pds-geosciences.wustl.edu/mgs/mgs-m-mola-5-megdr-l3-v1/mgsl_300x/meg016/megt90n000eb.lbl). The script rotates the prime-meridian origin by half the width.
+
+The [Generic Mapping Tools data server](https://www.generic-mapping-tools.org/remote-datasets/) supplies the first three grids at ten arc minutes. The map values were averaged to a common footprint. No institutional endorsement is implied.
 
 ## Horizon components
 

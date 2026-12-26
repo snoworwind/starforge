@@ -68,7 +68,11 @@ impl QualityProfile {
         };
         Self {
             tier,
-            requested_shadow_map_size: 4096,
+            requested_shadow_map_size: if tier == QualityTier::High {
+                4096
+            } else {
+                2048
+            },
             clouds: settings.clouds,
             weather: settings.weather,
             ssao: true,

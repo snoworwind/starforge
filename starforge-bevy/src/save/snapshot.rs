@@ -6,7 +6,11 @@ use starforge_chunk_codec::{decode_rle_u16, encode_rle_u16};
 use std::io::Read;
 use xxhash_rust::xxh3::xxh3_64;
 
-const MAGIC: &[u8; 8] = b"SFWORLD9";
+// Four format bytes followed by the full, little-endian world generation.
+const MAGIC: &[u8; 8] = &{
+    let [a, b, c, d] = SAVE_VERSION.to_le_bytes();
+    [b'S', b'F', b'W', b'D', a, b, c, d]
+};
 const LIMIT: u64 = 512 * 1024 * 1024;
 const MAX_DECODED: usize = 1024 * 1024 * 1024;
 type Edits = HashMap<String, Vec<u16>>;
@@ -126,6 +130,7 @@ fn decode(bytes: &[u8], name: &str) -> Option<WorldData> {
         && (id.is_empty()
             || safe_name(id) != *id
             || ch.world.as_deref() != Some(name)
+            || ch.kind != "char"
             || ch.v != SAVE_VERSION)
     {
         return None;
@@ -178,9 +183,11 @@ fn read(path: &PathBuf) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= LIMIT).then_some(bytes)
 }
 pub(super) fn summary(path: &PathBuf) -> Option<WorldHeader> {
-    [path, &backup(path)]
-        .into_iter()
-        .find_map(|file| serde_json::from_slice(&metadata(bounded_file(file, LIMIT).ok()?)?).ok())
+    [path, &backup(path)].into_iter().find_map(|file| {
+        let summary: WorldHeader =
+            serde_json::from_slice(&metadata(bounded_file(file, LIMIT).ok()?)?).ok()?;
+        (summary.v == SAVE_VERSION && summary.kind == "world").then_some(summary)
+    })
 }
 pub(super) fn load(path: &PathBuf, name: &str) -> Option<WorldData> {
     if let Some(primary) = read(path).and_then(|b| decode(&b, name)) {
@@ -232,6 +239,22 @@ mod tests {
             "hot_idx":0,"credits":15,"difficulty":3,"techs":[]}]
         })).unwrap()
     }
+    #[test]
+    fn generation_is_consistent_in_header_and_payload() {
+        let mut bytes = encode(garden()).unwrap();
+        assert_eq!(&bytes[4..8], &SAVE_VERSION.to_le_bytes());
+        assert!(decode(&bytes, "garden").is_some());
+        bytes[..8].copy_from_slice(b"SFWORLD9");
+        assert!(metadata(&bytes[..]).is_none());
+        assert!(decode(&bytes, "garden").is_none());
+        let mut old = garden();
+        old.v -= 1;
+        assert!(encode(old).is_none());
+        let mut invalid = garden();
+        invalid.character.as_mut().unwrap().1.kind = "world".into();
+        assert!(decode(&encode(invalid).unwrap(), "garden").is_none());
+    }
+
     #[test]
     fn cold_planet_restores_saved_roofs_in_real_lod_mesh_without_visiting() {
         use bevy::mesh::{Mesh, VertexAttributeValues};

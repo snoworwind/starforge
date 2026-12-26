@@ -6,7 +6,7 @@ use crate::factory::{Machine, MachineKind, MachineState};
 use crate::inventory::Slot;
 use crate::player::Player;
 use crate::save::Settings;
-use crate::schedule::{GameSet, GameState, ground_mode, in_planet_mode};
+use crate::schedule::{GameSet, GameState, in_planet_mode};
 use crate::textures::{Atlas, IconBuf, item_icon};
 use crate::world::World;
 use bevy::prelude::*;
@@ -16,8 +16,11 @@ use std::collections::HashMap;
 pub(crate) mod cartography;
 mod facilities;
 mod hud;
+mod navigation;
 mod panels;
 mod slots;
+mod survey;
+pub use survey::ScanState;
 
 pub(crate) use panels::style as panel_style;
 
@@ -56,7 +59,7 @@ pub(crate) struct HudCamera<'w, 's> {
 pub(crate) struct HudRuntime<'w, 's> {
     ship_cam: Option<Res<'w, crate::space::ShipCam>>,
     state: Res<'w, State<GameState>>,
-    markers: Query<'w, 's, &'static ScanMarker>,
+    visitors: Query<'w, 's, (&'static crate::space::VisitorShip, &'static Transform)>,
     day: Option<Res<'w, crate::daynight::DayTime>>,
     power: Res<'w, crate::factory::Power>,
     lod: Res<'w, crate::lod::LodRuntime>,
@@ -65,6 +68,8 @@ pub(crate) struct HudRuntime<'w, 's> {
     input: Option<Res<'w, crate::horizon_bridge::HorizonInputState>>,
     console: Option<Res<'w, crate::horizon_bridge::HorizonConsoleUi>>,
     scan: Option<Res<'w, ScanState>>,
+    pacing: Option<Res<'w, crate::visual::FramePacing>>,
+    defense: Option<Res<'w, crate::station::StationDefense>>,
 }
 
 #[derive(Default, PartialEq, Clone, Copy)]
@@ -2038,6 +2043,9 @@ pub fn pause_panel_system(
                         }
                         ui.separator();
                         ui.colored_label(MINT, "环境与诊断");
+                        if ui.checkbox(&mut settings.adaptive_effects,"动态调节体积云、雾与水面反射").changed() {
+                            let _ = crate::save::save_settings(&settings);
+                        }
                         if ui
                             .checkbox(&mut settings.show_fps, "显示 FPS 与地形统计")
                             .changed()
@@ -2259,6 +2267,30 @@ pub fn clear_input_on_focus_lost(
     }
 }
 
+/// The console and quick-action wheel own raw Bevy events as well as the
+/// mapped ground actions. Ignore the release frame so the final wheel
+/// motion never becomes a yaw impulse. Headless inputs have no window.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct InputFocus<'w, 's> {
+    console: Option<Res<'w, crate::horizon_bridge::HorizonConsoleUi>>,
+    input: Option<Res<'w, crate::horizon_bridge::HorizonInputState>>,
+    mouse: Option<Res<'w, ButtonInput<MouseButton>>>,
+    windows: Query<'w, 's, &'static Window, With<bevy::window::PrimaryWindow>>,
+}
+
+impl InputFocus<'_, '_> {
+    pub(crate) fn blocked(&self, ui: &UiState) -> bool {
+        ui.locked()
+            || self.console.as_deref().is_some_and(|c| c.open)
+            || self.input.as_deref().is_some_and(|i| i.radial.open)
+            || self
+                .mouse
+                .as_deref()
+                .is_some_and(|m| m.just_released(MouseButton::Middle))
+            || self.windows.iter().any(|w| !w.focused)
+    }
+}
+
 /// Panel toggle hotkeys (Tab/T/E/Esc) + E interaction.
 #[allow(clippy::too_many_arguments)]
 pub fn panel_hotkeys_system(
@@ -2273,6 +2305,7 @@ pub fn panel_hotkeys_system(
     mut commands: Commands,
     sfx: Res<audio::Sfx>,
     mut console: Option<ResMut<crate::horizon_bridge::HorizonConsoleUi>>,
+    ship: Option<Res<crate::space::ShipState>>,
     game: Option<Res<crate::space::SpaceGame>>,
     input: Option<Res<crate::horizon_bridge::HorizonInputState>>,
 ) {
@@ -2417,12 +2450,7 @@ pub fn panel_hotkeys_system(
         // Match the ship/villager prompts and leave E to their own systems.
         // A visible machine prompt must never consume a recharge material.
         if p.dead
-            || nearby_prompt(
-                p.pos.as_vec3(),
-                game.as_deref().map(|g| g.ship_pos.as_vec3()),
-                quests.as_deref().and_then(|q| q.villager_pos),
-            )
-            .is_some()
+            || interaction_prompt(&p, game.as_deref(), ship.as_deref(), quests.as_deref()).is_some()
             || quests
                 .as_deref()
                 .is_some_and(|q| q.dialog.is_some() || q.side_dialog.is_some())
@@ -2451,6 +2479,32 @@ pub fn panel_hotkeys_system(
     }
 }
 
+// Share the HUD's interaction radius with the machine and consumable
+// handlers. The outer end of a deployed ramp is beyond the usual 4.5 m.
+fn interaction_prompt(
+    p: &Player,
+    game: Option<&crate::space::SpaceGame>,
+    ship: Option<&crate::space::ShipState>,
+    quests: Option<&crate::quests::Quests>,
+) -> Option<&'static str> {
+    let center = game.map(|g| crate::cube::relative(p.pos, g.ship_pos).0);
+    if let (Some(s), Some(g)) = (ship, game)
+        && (p.creative() || quests.is_some_and(|q| q.flags.get("shipRepaired") == Some(&true)))
+    {
+        if crate::space::at_stern(p, g.ship_pos, s.yaw) {
+            return Some("[E] 开门，沿舷梯走入");
+        }
+        if center.is_some_and(|c| c.distance_squared(p.pos) <= 4.5 * 4.5) {
+            return Some("绕至船尾双引擎之间登船");
+        }
+    }
+    nearby_prompt(
+        p.pos.as_vec3(),
+        center.map(|c| c.as_vec3()),
+        quests.and_then(|q| q.villager_pos),
+    )
+}
+
 fn nearby_prompt(pos: Vec3, ship: Option<Vec3>, villager: Option<Vec3>) -> Option<&'static str> {
     if ship.is_some_and(|s| pos.distance_squared(s) <= 4.5 * 4.5) {
         Some("[E] 检查飞船 / 登船")
@@ -2458,243 +2512,6 @@ fn nearby_prompt(pos: Vec3, ship: Option<Vec3>, villager: Option<Vec3>) -> Optio
         Some("[E] 与殖民地联络官交谈")
     } else {
         None
-    }
-}
-
-/// 扫描冷却/标记（JS doScan：cd 6s、范围 24/48/80、标记 25s 过期）。
-#[derive(Resource, Default)]
-pub struct ScanState {
-    pub cd: f32,
-    pub marker_mat: Option<Handle<StandardMaterial>>,
-    pub marker_mesh: Option<Handle<Mesh>>,
-    /// 扫描环网格（Annulus，外半径 1.0，动画时整体缩放）。
-    pub ring_mesh: Option<Handle<Mesh>>,
-}
-
-/// 扫描标记（发光小立方，靠近/被挖/过期即散）。
-#[derive(Component)]
-pub struct ScanMarker {
-    pub cell: [i32; 3],
-    pub block_id: u8,
-    pub expire: f32,
-}
-
-/// 原生扫描环：地面上的扁平圆环，随 `t` 扩张并淡出（替代旧着色器扫描脉冲）。
-#[derive(Component)]
-pub struct ScanRing {
-    pub t: f32,
-    pub mat: Handle<StandardMaterial>,
-}
-
-pub fn scan_system(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut state: ResMut<ScanState>,
-    time: Res<Time>,
-    mut player: Query<&mut Player>,
-    ui: Res<UiState>,
-    world: Res<World>,
-    research: Res<Research>,
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut stdmats: ResMut<Assets<StandardMaterial>>,
-    mut big_ev: MessageWriter<crate::quests::BigMessageEvent>,
-    mut markers: Query<(Entity, &mut ScanMarker, &Transform), Without<ScanRing>>,
-    mut rings: Query<(Entity, &mut ScanRing, &mut Transform), Without<ScanMarker>>,
-    sfx: Res<audio::Sfx>,
-    mut quests: ResMut<crate::quests::Quests>,
-    mut screen: Option<ResMut<crate::screen_fx::ScreenFx>>,
-) {
-    let dt = time.delta_secs();
-    state.cd = (state.cd - dt).max(0.0);
-    let Ok(mut p) = player.single_mut() else {
-        return;
-    };
-    // 扫描环动画：扩张 + 淡出（JS 同口径：r = t*480，1.4s 生命周期）
-    for (e, mut ring, mut tf) in &mut rings {
-        ring.t += dt;
-        let r = ring.t * 480.0;
-        let a =
-            (ring.t * 0.9).clamp(0.0, 0.9) * (1.0 - (ring.t - 0.9).max(0.0) / 0.5).clamp(0.0, 1.0);
-        tf.scale = Vec3::splat(r);
-        if let Some(mut m) = stdmats.get_mut(&ring.mat) {
-            m.base_color = Color::srgba(0.13, 0.86, 0.9, a);
-        }
-        if ring.t > 1.4 {
-            commands.entity(e).despawn();
-        }
-    }
-    // 标记过期 / 靠近 3.5m / 方块被挖 → 消散（JS doScan 标记生命周期）
-    for (e, mut m, tf) in &mut markers {
-        m.expire -= dt;
-        let dist = tf.translation.distance(p.pos.as_vec3());
-        let mined = world.get(m.cell[0], m.cell[1], m.cell[2]) != m.block_id;
-        if m.expire <= 0.0 || dist < 3.5 || mined {
-            commands.entity(e).despawn();
-        }
-    }
-    let ctrl_held = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    if keys.just_pressed(KeyCode::KeyC) && !ui.locked() && !ctrl_held {
-        if state.cd > 0.0 {
-            return;
-        }
-        state.cd = 6.0;
-        if !p.creative() && !p.dead {
-            let sample = crate::frontier::Sample {
-                seed: world.seed,
-                x: p.pos.as_vec3().x,
-                z: p.pos.as_vec3().z,
-            };
-            let biome = world.biome();
-            if quests.frontier.scan(biome.key, sample) {
-                let count = quests.frontier.samples[biome.key].len();
-                p.toast(format!("{} · 调查 {count}/3 · L 打开生态图鉴", biome.name));
-            }
-            if let Some(text) =
-                quests
-                    .frontier
-                    .post_scan_hint(world.seed, p.pos.as_vec3().x, p.pos.as_vec3().z)
-            {
-                p.toast(text);
-            }
-        }
-        audio::play(&mut commands, sfx.scan.clone(), 0.6, None);
-        if let Some(screen) = screen.as_deref_mut() {
-            screen.scanned();
-        }
-        let range: i32 = if research.techs.iter().any(|t| t == "scan2") {
-            80
-        } else if research.techs.iter().any(|t| t == "scan1") {
-            48
-        } else {
-            24
-        };
-        let pcx = p.pos.x.floor() as i32;
-        let pcz = p.pos.z.floor() as i32;
-        let py = p.pos.y.floor() as i32;
-        let y_lo = (py - 24).max(1);
-        let y_hi = (py + 16).min(crate::data::WORLD_H - 1);
-        let r2 = range * range;
-        let mut cands: Vec<([i32; 3], u8, f32)> = Vec::new();
-        for chunk in world.chunks.values() {
-            let bx = chunk.cx * crate::data::CHUNK;
-            let bz = chunk.cz * crate::data::CHUNK;
-            let cdx = bx - pcx;
-            let cdz = bz - pcz;
-            if cdx.abs() > range + 16 || cdz.abs() > range + 16 {
-                continue;
-            }
-            for y in y_lo..=y_hi {
-                for lz in 0..crate::data::CHUNK {
-                    for lx in 0..crate::data::CHUNK {
-                        let x = bx + lx;
-                        let z = bz + lz;
-                        let dx = x - pcx;
-                        let dz = z - pcz;
-                        if dx * dx + dz * dz > r2 {
-                            continue;
-                        }
-                        let id = chunk.cell(crate::world::lidx(lx, y, lz));
-                        if id == 0 {
-                            continue;
-                        }
-                        let def = crate::data::block_by_id(id);
-                        let target = def.ore
-                            || matches!(
-                                def.key,
-                                "sodium_plant"
-                                    | "oxygen_plant"
-                                    | "glow_shroom"
-                                    | "crystal"
-                                    | "amber"
-                            );
-                        if !target {
-                            continue;
-                        }
-                        let d2 = (dx * dx + dz * dz) as f32 + ((y - py) * (y - py)) as f32;
-                        cands.push(([x, y, z], id, d2));
-                    }
-                }
-            }
-        }
-        // 按距离升序 → 同类（同 block id）曼哈顿 <6 去重只留最近 → 上限 24
-        cands.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
-        let mut seen: Vec<(u8, i32, i32)> = Vec::new();
-        let mut out: Vec<([i32; 3], u8)> = Vec::new();
-        for (cell, id, _) in cands {
-            let dup = seen
-                .iter()
-                .any(|(k, sx, sz)| *k == id && (cell[0] - sx).abs() + (cell[2] - sz).abs() < 6);
-            if dup {
-                continue;
-            }
-            seen.push((id, cell[0], cell[2]));
-            out.push((cell, id));
-            if out.len() >= 24 {
-                break;
-            }
-        }
-        if state.marker_mesh.is_none() {
-            state.marker_mesh = Some(meshes.add(Cuboid::new(0.24, 0.24, 0.24)));
-        }
-        if state.marker_mat.is_none() {
-            state.marker_mat = Some(stdmats.add(StandardMaterial {
-                base_color: Color::srgb(0.35, 0.9, 0.95),
-                emissive: LinearRgba::new(0.2, 0.8, 0.9, 1.0) * 1.6,
-                unlit: true,
-                ..default()
-            }));
-        }
-        let (Some(mesh), Some(mat)) = (state.marker_mesh.clone(), state.marker_mat.clone()) else {
-            return;
-        };
-        for (cell, id) in &out {
-            commands.spawn((
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(mat.clone()),
-                Transform::from_translation(Vec3::new(
-                    cell[0] as f32 + 0.5,
-                    cell[1] as f32 + 1.35,
-                    cell[2] as f32 + 0.5,
-                )),
-                Visibility::default(),
-                ScanMarker {
-                    cell: *cell,
-                    block_id: *id,
-                    expire: 25.0,
-                },
-                crate::InGame,
-            ));
-        }
-        // 原生扫描环：地面扁平圆环，随 t 扩张淡出（替代旧着色器扫描脉冲）
-        if state.ring_mesh.is_none() {
-            state.ring_mesh = Some(meshes.add(Annulus::new(0.97, 1.0).mesh().build()));
-        }
-        let gy = world.top_at(p.pos.x.floor() as i32, p.pos.z.floor() as i32) as f32 + 0.5;
-        if let Some(ring_mesh) = state.ring_mesh.clone() {
-            let ring_mat = stdmats.add(StandardMaterial {
-                base_color: Color::srgba(0.13, 0.86, 0.9, 0.9),
-                unlit: true,
-                alpha_mode: AlphaMode::Blend,
-                cull_mode: None,
-                ..default()
-            });
-            commands.spawn((
-                Mesh3d(ring_mesh),
-                MeshMaterial3d(ring_mat.clone()),
-                Transform::from_translation(Vec3::new(p.pos.as_vec3().x, gy, p.pos.as_vec3().z))
-                    .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
-                ScanRing {
-                    t: 0.0,
-                    mat: ring_mat,
-                },
-                crate::InGame,
-            ));
-        }
-        big_ev.write(crate::quests::BigMessageEvent {
-            title: format!("扫描完成：发现 {} 处矿物信号", out.len()),
-            sub: format!("范围 {}m", range),
-            dur: 2.5,
-        });
     }
 }
 
@@ -3934,10 +3751,9 @@ impl Plugin for UiPlugin {
             )
             .add_systems(
                 Update,
-                scan_system
+                survey::scan_system
                     .in_set(GameSet::LateScan)
-                    .run_if(in_state(GameState::Playing))
-                    .run_if(ground_mode),
+                    .run_if(in_state(GameState::Playing)),
             )
             .add_systems(
                 Update,

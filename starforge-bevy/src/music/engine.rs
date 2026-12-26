@@ -25,6 +25,7 @@ pub enum MusicScene {
     Space,
     Station,
     Warp,
+    Flight,
 }
 
 impl MusicScene {
@@ -35,6 +36,7 @@ impl MusicScene {
             3 => MusicScene::Space,
             4 => MusicScene::Station,
             5 => MusicScene::Warp,
+            6 => MusicScene::Flight,
             _ => MusicScene::Menu,
         }
     }
@@ -47,6 +49,7 @@ impl MusicScene {
             MusicScene::Space => 3,
             MusicScene::Station => 4,
             MusicScene::Warp => 5,
+            MusicScene::Flight => 6,
         }
     }
 
@@ -58,6 +61,7 @@ impl MusicScene {
             MusicScene::Space => "space",
             MusicScene::Station => "station",
             MusicScene::Warp => "warp",
+            MusicScene::Flight => "flight",
         }
     }
 }
@@ -360,6 +364,24 @@ fn palette_for(scene: MusicScene, _cave: bool, day: f32, context: &str) -> Scene
             lead_chance: 0.45,
             swing: 0.12,
         },
+        MusicScene::Flight => ScenePalette {
+            scene,
+            mood: "hopeful",
+            drums: DrumStyle::Soft,
+            bpm: 104.,
+            pad_level: 0.46,
+            bass_level: 0.37,
+            arp_level: 0.31,
+            lead_level: 0.35,
+            drum_level: 0.48,
+            atmos_level: 0.12,
+            brightness: 1.12,
+            reverb_mix: 0.3,
+            delay_mix: 0.28,
+            arp_division: 2,
+            lead_chance: 0.68,
+            swing: 0.035,
+        },
         MusicScene::Warp => ScenePalette {
             scene,
             mood: "driving",
@@ -407,6 +429,7 @@ fn context_for(scene: MusicScene, biome_key: &str) -> &'static str {
         MusicScene::Space => "space",
         MusicScene::Station => "station",
         MusicScene::Warp => "warp",
+        MusicScene::Flight => "flight",
         MusicScene::Planet => match biome_key {
             "lush" => "lush",
             "desert" => "desert",
@@ -705,7 +728,8 @@ struct Layer {
     rng: u32,
     sample_rate: f32,
     drum_pattern: DrumPattern,
-    lead_gate: bool,
+    context: &'static str,
+    night: bool,
 }
 
 impl Layer {
@@ -745,7 +769,8 @@ impl Layer {
             rng: seed.max(1),
             sample_rate,
             drum_pattern: DrumPattern::empty(),
-            lead_gate: false,
+            context: "menu",
+            night: false,
         }
     }
 
@@ -756,8 +781,11 @@ impl Layer {
     }
 
     /// Re-seed the layer for a new palette & musical context.
-    fn configure(&mut self, palette: ScenePalette, context: &str, seed: u32, day: f32) {
+    fn configure(&mut self, palette: ScenePalette, context: &'static str, seed: u32, day: f32) {
         self.palette = palette;
+        self.context = context;
+        self.night = day < 0.30;
+        self.last_voicing = NoteBuf::new();
         self.seed = seed;
         let key_seed = seed
             ^ (context
@@ -765,17 +793,22 @@ impl Layer {
                 .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32)));
         self.key = key_for_context(context, key_seed);
         let chords = choose_progression(palette.mood, key_seed);
-        self.progression_len = chords.len().min(8);
-        for (slot, chord) in self.progression.iter_mut().zip(chords.iter()) {
-            *slot = *chord;
-        }
-        // Longer progressions for the calmer scenes.
-        if palette.scene == MusicScene::Menu || palette.scene == MusicScene::Space {
-            let extended = extend_progression(&chords, key_seed);
-            self.progression_len = extended.len().min(8);
-            for (slot, chord) in self.progression.iter_mut().zip(extended.iter()) {
-                *slot = *chord;
-            }
+        // Fixed-size storage: even a scene change on the audio thread never
+        // copies a palette into a heap-allocated vector.
+        let extra = matches!(palette.scene, MusicScene::Menu | MusicScene::Space);
+        self.progression_len = 0;
+        for chord in chords
+            .iter()
+            .copied()
+            .chain(
+                variations(chords, key_seed)
+                    .into_iter()
+                    .take(if extra { 4 } else { 0 }),
+            )
+            .take(self.progression.len())
+        {
+            self.progression[self.progression_len] = chord;
+            self.progression_len += 1;
         }
         self.chord_index = 0;
         self.arp_shape = ArpShape::from_seed(key_seed ^ 0x9911);
@@ -793,7 +826,6 @@ impl Layer {
         self.update_voicing(0.0);
         self.rebuild_arp_pool();
         self.rebuild_melody(key_seed);
-        self.lead_gate = true;
         self.active = true;
     }
 
@@ -878,19 +910,41 @@ impl Layer {
         }
     }
 
+    // A short call and an answering contour share a rhythmic fingerprint.
+    // Alternate inversions keep each planet recognisable over changing harmony.
+    // All notes fit in the existing voice buffer, including the flight pickup.
     fn rebuild_melody(&mut self, seed: u32) {
         let chord = self.current_chord();
-        let phrase = melody_phrase(
-            &self.key,
-            &chord,
-            1,
-            seed ^ self.bar.wrapping_mul(2654435761),
-        );
-        self.melody_len = phrase.len().min(self.melody.len());
-        for (slot, (step, note)) in self.melody.iter_mut().zip(phrase.iter()) {
-            *slot = (*step % 16, *note);
-        }
+        let intervals = chord.quality.intervals();
+        let root = chord.root_midi(&self.key) + 24;
+        let third = root + intervals[1];
+        let fifth = root + intervals.get(2).copied().unwrap_or(7);
+        let accent = self.key.degree(17 + (seed % 2) as i32);
+        let bar = self.bar.saturating_sub(1) % 4;
+        let flight = self.palette.scene == MusicScene::Flight;
+        let sparse = self.night || self.palette.scene == MusicScene::Cave;
+        let notes: &[(usize, i32)] = match bar {
+            0 => &[(0, root), (3, third), (6, fifth), (11, accent)],
+            1 if flight => &[(1, fifth), (4, third), (9, root), (14, third)],
+            2 if !sparse => &[(2, third), (5, accent), (8, fifth), (12, root)],
+            3 if flight => &[(3, root), (7, third), (10, fifth), (14, root + 12)],
+            3 if sparse => &[(6, third), (11, root)],
+            _ => &[],
+        };
+        self.melody_len = notes.len();
+        self.melody[..notes.len()].copy_from_slice(notes);
         self.melody_index = 0;
+    }
+
+    fn sync_daylight(&mut self, daylight: f32) {
+        if self.palette.scene != MusicScene::Planet {
+            return;
+        }
+        let night = daylight < if self.night { 0.38 } else { 0.27 };
+        if self.night != night {
+            self.night = night;
+            self.palette = palette_for(MusicScene::Planet, false, daylight, self.context);
+        }
     }
 
     fn advance_bar(&mut self, intensity: f32, seed: u32) {
@@ -903,11 +957,10 @@ impl Layer {
         );
     }
 
-    fn advance_chord(&mut self, intensity: f32, seed: u32) {
+    fn advance_chord(&mut self, intensity: f32) {
         self.chord_index = (self.chord_index + 1) % self.progression_len.max(1);
         self.update_voicing(intensity);
         self.rebuild_arp_pool();
-        self.rebuild_melody(seed);
     }
 
     /// Process one 16th-note step worth of triggers.
@@ -933,13 +986,19 @@ impl Layer {
             if let Some(note) = arp_note(
                 self.arp_shape,
                 self.arp_pool.as_slice(),
-                step as usize,
+                (step / division) as usize,
                 octave_span,
                 self.seed.wrapping_add(step.wrapping_mul(0x1234_5677)),
             ) {
-                let velocity = 0.5 + intensity * 0.4;
+                let accent = if matches!(in_bar, 0 | 6 | 12) {
+                    1.
+                } else {
+                    0.68
+                };
+                let velocity = (0.43 + intensity * 0.4) * accent;
                 let slot = (step as usize / division as usize) % 2;
-                self.pluck[slot].pluck(self.sample_rate, midi_hz(note as f32), 0.55, velocity);
+                let pitch = midi_hz(note.min(96) as f32);
+                self.pluck[slot].pluck(self.sample_rate, pitch, 0.37 + 0.28 * intensity, velocity);
             }
         }
 
@@ -949,18 +1008,23 @@ impl Layer {
         {
             let (step_pos, note) = self.melody[self.melody_index];
             let phrase_top = self.melody_index.is_multiple_of(4);
-            if step_pos == in_bar as usize
-                && self.lead_gate
-                && (phrase_top || self.chance(self.palette.lead_chance))
+            if step_pos == in_bar as usize && (phrase_top || self.chance(self.palette.lead_chance))
             {
-                self.lead.trigger(note, 0.6, 2.0, 1.2 + intensity);
+                let flight = self.palette.scene == MusicScene::Flight;
+                let velocity = if phrase_top { 0.65 } else { 0.42 };
+                self.lead.trigger(
+                    note,
+                    velocity,
+                    if flight { 1.5 } else { 2. },
+                    0.48 + intensity * 0.8,
+                );
             }
             self.melody_index += 1;
         }
 
         // Drums.
         let drum_step = self.drum_pattern.steps[(in_bar % 16) as usize];
-        let drum_gain = self.palette.drum_level * (0.55 + intensity * 0.75);
+        let drum_gain = 0.43 + intensity * 0.56;
         if drum_step.kick > 0.05 {
             self.drums
                 .trigger(DrumKind::Kick, drum_step.kick * drum_gain);
@@ -1053,6 +1117,7 @@ impl Layer {
     }
 
     fn trigger_stinger(&mut self, stinger: Stinger) {
+        self.stinger_queue.fill(None);
         let base = self.key.degree(7);
         let tonic = self.key.degree(0);
         let mut notes = [(0i32, 0.0f32); 4];
@@ -1212,6 +1277,7 @@ impl MusicEngine {
             self.fade = 0.0;
             self.fade_time = match scene {
                 MusicScene::Warp => 1.2,
+                MusicScene::Flight | MusicScene::Space => 3.5,
                 MusicScene::Menu => 3.0,
                 _ => 6.5,
             };
@@ -1255,7 +1321,7 @@ impl MusicEngine {
 
         // Advance arrangement steps on a swung 16th-note grid.
         let palette = self.layers[0].palette;
-        let samples_per_step = self.sample_rate * (60.0 / palette.bpm) / 4.0;
+
         // Keep a bounded fractional countdown. A global f32 sample counter
         // loses single-frame precision after ~6 min, and matching a narrow
         // modulo window could double-trigger swung steps in the same beat.
@@ -1277,11 +1343,15 @@ impl MusicEngine {
             let step = layer.step;
             let seed = layer.seed;
             if bar_boundary {
+                layer.sync_daylight(self.shared.day());
                 let bar = layer.bar;
                 layer.advance_bar(intensity, seed ^ bar.wrapping_mul(0x85EB_CA6B));
             }
             if chord_boundary && step > 0 {
-                layer.advance_chord(intensity, seed);
+                layer.advance_chord(intensity);
+            }
+            if bar_boundary {
+                layer.rebuild_melody(seed);
             }
             layer.step_trigger(step, intensity);
             layer.step = layer.step.wrapping_add(1);
@@ -1290,6 +1360,7 @@ impl MusicEngine {
             } else {
                 -palette.swing
             };
+            let samples_per_step = self.sample_rate * (60.0 / layer.palette.bpm) / 4.0;
             self.samples_to_step += samples_per_step * (1.0 + swing);
         }
         self.samples_to_step -= 1.0;
@@ -1335,7 +1406,7 @@ impl MusicEngine {
         right += delayed_r * 0.8;
 
         // Chorus widens pads; disabled in warp/combat for tightness.
-        let chorus_mix = if warping { 0.0 } else { 0.22 };
+        let chorus_mix = 0.22 * (1.0 - self.warp_amount) * (1.0 - intensity * 0.75);
         self.chorus[0].mix = chorus_mix;
         self.chorus[1].mix = chorus_mix;
         left = self.chorus[0].process(left, dt);
@@ -1427,10 +1498,58 @@ mod tests {
     }
 
     #[test]
+    fn planet_crosses_twilight_without_restarting_the_song() {
+        let mut layer = Layer::new(44100., 11);
+        layer.configure(
+            palette_for(MusicScene::Planet, false, 1., "lush"),
+            "lush",
+            11,
+            1.,
+        );
+        let bpm = layer.palette.bpm;
+        layer.bar = 7;
+        layer.chord_index = 1;
+        for v in [0.24, 0.29, 0.34] {
+            layer.sync_daylight(v);
+            assert!(layer.night);
+            assert!(layer.palette.bpm < bpm);
+        }
+        layer.sync_daylight(0.45);
+        assert_eq!(layer.palette.bpm, bpm);
+        assert_eq!((layer.bar, layer.chord_index), (7, 1));
+    }
+
+    #[test]
+    fn flight_answers_the_call_and_retains_distinct_voicing() {
+        let mut layer = Layer::new(44100., 11);
+        layer.configure(
+            palette_for(MusicScene::Flight, false, 0.5, "flight"),
+            "flight",
+            11,
+            0.5,
+        );
+        let call = layer.melody;
+        layer.bar = 2;
+        layer.rebuild_melody(11);
+        assert_ne!(call, layer.melody);
+        assert_eq!(layer.melody_len, 4);
+        assert!(
+            layer.melody[..layer.melody_len]
+                .windows(2)
+                .all(|pair| pair[0].0 < pair[1].0)
+        );
+        assert_eq!(
+            MusicScene::from_u32(MusicScene::Flight.as_u32()),
+            MusicScene::Flight
+        );
+    }
+
+    #[test]
     fn engine_renders_finite_audio_for_every_scene() {
         let scenes = [
             MusicScene::Menu,
             MusicScene::Planet,
+            MusicScene::Flight,
             MusicScene::Cave,
             MusicScene::Space,
             MusicScene::Station,

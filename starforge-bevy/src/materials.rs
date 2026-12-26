@@ -60,6 +60,8 @@ impl MaterialExtension for Relief {
 pub type BlockMaterial = ExtendedMaterial<StandardMaterial, Relief>;
 
 fn update_surfaces(
+    survey: Option<Res<crate::ui::ScanState>>,
+    mode: Res<crate::space::FlightMode>,
     mut lighting: ResMut<FrameLighting>,
     sky: Res<crate::visual::CelestialLighting>,
     storm: Option<Res<crate::storms::StormState>>,
@@ -82,7 +84,17 @@ fn update_surfaces(
     let c = sky.sun_color;
     let sun = sky.to_sun_direction.extend(*wet);
     let tint = Vec3::new(c.red, c.green, c.blue).extend(sky.cloud_energy());
+    let scan = survey
+        .as_deref()
+        .filter(|_| *mode == crate::space::FlightMode::Planet);
     lighting.surface = SurfaceUniform {
+        wave: scan.map_or(Vec4::ZERO, crate::ui::ScanState::wave),
+        echo: scan
+            .and_then(|s| {
+                s.focus()
+                    .map(|hit| hit.center().extend(s.remaining.min(1.)))
+            })
+            .unwrap_or_default(),
         sun_wet: sun,
         tint_strength: tint,
         terrain_sky: sky.terrain_sky,
@@ -97,6 +109,7 @@ pub struct WaterReflectionUniform {
     pub sun_color_cloud: Vec4,
     pub cloud_layer: Vec4,
     pub surface: Vec4,
+    pub reflection_range: Vec4,
 }
 
 #[derive(AsBindGroup, Debug, Clone, Default, PartialEq)]
@@ -346,6 +359,7 @@ impl TerrainMaterials {
 /// even after switching worlds with the same material handles.
 #[allow(clippy::too_many_arguments)]
 fn sync_liquid_material(
+    pacing: Option<Res<crate::visual::FramePacing>>,
     mut lighting: ResMut<FrameLighting>,
     buffers: Query<&crate::rendering::reflections::SceneColor>,
     world: Option<Res<crate::world::World>>,
@@ -377,7 +391,9 @@ fn sync_liquid_material(
     let params = cloud.map(|m| m.params).unwrap_or_default();
     let cloud_density = cloud.map(|m| m.density.clone());
 
+    let range = pacing.as_deref().map_or(96., |p| p.reflection_range());
     let uniform = WaterReflectionUniform {
+        reflection_range: Vec4::new(range * (56. / 96.), range, 0., 0.),
         sun_dir_time: sun_dir.extend(t),
         sky_zenith: rgb(light.zenith).extend(daylight),
         sky_horizon: rgb(light.horizon).extend(if molten { 1.0 } else { 0.0 }),
@@ -589,7 +605,7 @@ impl Plugin for MaterialsPlugin {
         .add_systems(
             Update,
             update_surfaces
-                .after(crate::schedule::GameSet::CommonDaynight)
+                .after(crate::schedule::GameSet::LateSwitchFlow)
                 .run_if(crate::app::scene_active),
         )
         .add_systems(
@@ -610,6 +626,52 @@ impl Plugin for MaterialsPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_uniforms_follow_the_shader_field_order() {
+        use bevy::render::render_resource::encase::UniformBuffer;
+
+        // Encode a unique sentinel per field. Check the actual GPU bytes
+        // against WESL declarations, including any future reordering.
+        macro_rules! check_layout {
+            ($ty:ident, $shader:literal, $($name:ident = $id:literal),+ $(,)?) => {{
+                let params = $ty { $($name: Vec4::splat($id)),+ };
+                let mut buffer = UniformBuffer::new(Vec::new());
+                buffer.write(&params).unwrap();
+                let bytes = buffer.into_inner();
+                let source = include_str!($shader);
+                let body = source.split_once(concat!("struct ", stringify!($ty), " {")).unwrap()
+                    .1.split_once('}').unwrap().0;
+                let fields = body.lines().filter_map(|line| line.split_once(": vec4<f32>").map(|(field, _)| field.trim()))
+                    .collect::<Vec<_>>();
+                assert_eq!(bytes.len(), fields.len() * 16);
+                for (field, value) in [ $((stringify!($name), $id)),+ ] {
+                    let i = fields.iter().position(|&name| name == field).unwrap() * 16;
+                    assert_eq!(f32::from_le_bytes(bytes[i..i+4].try_into().unwrap()), value, "{field}");
+                }
+            }};
+        }
+        check_layout!(
+            SurfaceUniform,
+            "../assets/shaders/block_surface.wesl",
+            sun_wet = 1.,
+            tint_strength = 2.,
+            terrain_sky = 3.,
+            wave = 4.,
+            echo = 5.
+        );
+        check_layout!(
+            WaterReflectionUniform,
+            "../assets/shaders/water_reflection.wesl",
+            sun_dir_time = 1.,
+            sky_zenith = 2.,
+            sky_horizon = 3.,
+            sun_color_cloud = 4.,
+            cloud_layer = 5.,
+            surface = 6.,
+            reflection_range = 7.
+        );
+    }
 
     #[test]
     fn liquid_emission_changes_planets_without_allocating_new_maps() {

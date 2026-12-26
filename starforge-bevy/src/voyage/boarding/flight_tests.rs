@@ -1,0 +1,163 @@
+//! In-flight integration tests use the same inputs, clock and systems
+//! as surface boarding. No save root or native window is required.
+use super::*;
+
+fn feet(app: &App) -> Vec3 {
+    let log = log(app);
+    boarding::deck::local(log.ship, log.walker.unwrap())
+}
+
+fn reach_lower_deck(app: &mut App) {
+    for (key, ticks) in [(KeyE, 26), (KeyW, 32), (KeyE, 43)] {
+        input(app, Some(key), ticks);
+        assert!(log(app).valid());
+        assert!(boarding::inside(log(app)));
+    }
+    let q = feet(app);
+    assert!(q.xz().distance(Vec2::new(0., -12.)) < 0.001);
+    assert!((q.y - ships::LOWER_DECK).abs() < 0.001);
+}
+
+#[test]
+fn passage_preserves_the_passenger_frame_across_bodies_and_arrival() {
+    let mut app = simulation();
+    input(&mut app, Some(Digit7), 1);
+    align_jump(&mut app);
+    input(&mut app, Some(KeyJ), 1);
+    reach_lower_deck(&mut app);
+    input(&mut app, Some(KeyA), 60);
+    let before = feet(&app);
+    assert!((8.3..8.6).contains(&before.x));
+    let mut prior = 0.;
+    for key in [KeyE, KeyX, Space, KeyL, KeyI] {
+        input(&mut app, Some(key), 8);
+        let f = app.world().resource::<Flight>();
+        assert!(f.course.is_some() && f.progress > prior);
+        assert!(!f.boarding.busy() && f.gate.is_none());
+        prior = f.progress;
+    }
+    for _ in 0..900 {
+        let log = log(&app);
+        let f = app.world().resource::<Flight>();
+        let hull = Quat::from_euler(EulerRot::YXZ, log.ship.yaw, log.ship.pitch, f.bank);
+        let (cam, _) = boarding::camera(log, f, Transform::IDENTITY, 50.);
+        assert!((hull.inverse() * cam.translation).distance(before + Vec3::Y * 1.55) < 0.003);
+        assert!((hull.inverse() * cam.rotation * Vec3::NEG_Z).distance(Vec3::Z) < 0.001);
+        if f.course.is_none() {
+            break;
+        }
+        input(&mut app, None, 1);
+    }
+    assert!(app.world().resource::<Flight>().course.is_none());
+    assert_eq!(log(&app).ship.body, 6);
+    assert!(feet(&app).distance(before) < 0.003);
+    let raw = serde_json::to_vec(log(&app)).unwrap();
+    let saved: Journal = serde_json::from_slice(&raw).unwrap();
+    assert!(saved.valid() && boarding::inside(&saved));
+    // It is safe to reload a passenger on a gas giant's orbit, never on
+    // the exterior platform or on an imaginary surface.
+    for position in [Vec2::new(10.9, -12.), Vec2::new(0., 50.)] {
+        let mut bad = saved.clone();
+        boarding::deck::place(
+            bad.ship,
+            bad.walker.as_mut().unwrap(),
+            position,
+            ships::LOWER_DECK,
+        );
+        assert!(!bad.valid());
+    }
+    for (key, ticks) in [(KeyD, 40), (KeyE, 45), (KeyS, 36), (KeyE, 35)] {
+        input(&mut app, Some(key), ticks);
+    }
+    assert_eq!(log(&app).mode, Mode::Flight);
+    assert!(log(&app).walker.is_none());
+}
+
+#[test]
+fn landing_during_a_lift_ride_unlocks_the_airlock_without_ejecting_the_pilot() {
+    let mut app = simulation();
+    input(&mut app, Some(KeyL), 1);
+    input(&mut app, Some(KeyE), 26);
+    input(&mut app, Some(KeyX), 4);
+    assert!(app.world().resource::<Flight>().course.is_some());
+    input(&mut app, Some(KeyW), 32);
+    input(&mut app, Some(KeyE), 16);
+    assert!(app.world().resource::<Flight>().boarding.busy());
+    app.world_mut().resource_mut::<Flight>().progress = 0.99999;
+    input(&mut app, None, 1);
+    assert_eq!(log(&app).mode, Mode::Walk);
+    assert!(app.world().resource::<Flight>().boarding.busy());
+    input(&mut app, None, 30);
+    assert!(log(&app).valid() && boarding::inside(log(&app)));
+    input(&mut app, Some(KeyA), 65);
+    assert!(feet(&app).x > 10.);
+    input(&mut app, Some(KeyE), 45);
+    assert!(log(&app).valid() && !boarding::inside(log(&app)));
+}
+
+#[test]
+fn cruise_and_walk_use_independent_velocities_and_helm_inputs() {
+    let mut app = simulation();
+    app.world_mut().resource_mut::<Flight>().cruise = 0.2;
+    input(&mut app, None, 12);
+    let origin = log(&app).ship;
+    reach_lower_deck(&mut app);
+    input(&mut app, Some(KeyW), 42);
+    assert!(feet(&app).z > -4.);
+    for key in [KeyJ, KeyI, KeyL, KeyP, Space, KeyX] {
+        input(&mut app, Some(key), 1);
+    }
+    let f = app.world().resource::<Flight>();
+    assert!(f.course.is_none() && f.gate.is_none() && !f.inspecting);
+    assert_eq!(f.cruise, 0.2);
+    assert!(f.velocity.length() > 1000. && f.boarding.velocity.length() < 0.01);
+    assert!(origin.world().distance(log(&app).ship.world()) > 50000.);
+    assert_eq!(origin.pitch, log(&app).ship.pitch);
+    assert!(log(&app).valid());
+}
+
+#[test]
+fn returning_to_the_helm_does_not_cancel_a_transfer() {
+    let mut app = simulation();
+    input(&mut app, Some(Digit4), 1);
+    align_jump(&mut app);
+    input(&mut app, Some(KeyJ), 1);
+    input(&mut app, Some(KeyE), 25);
+    let prior = app.world().resource::<Flight>().progress;
+    input(&mut app, None, 1);
+    input(&mut app, Some(KeyE), 31);
+    let f = app.world().resource::<Flight>();
+    assert!(log(&app).walker.is_none() && f.cockpit);
+    assert!(f.course.is_some() && f.progress > prior);
+    input(&mut app, None, 90);
+    assert_eq!(log(&app).ship.body, 3);
+    assert!(app.world().resource::<Flight>().course.is_none());
+}
+
+#[test]
+fn leave_the_helm_after_liftoff_and_rest_until_hover() {
+    let mut app = simulation();
+    land(&mut app.world_mut().resource_mut::<Passport>().log);
+    let altitude = log(&app).ship.altitude;
+    input(&mut app, Some(Space), 8);
+    reach_lower_deck(&mut app);
+    input(&mut app, Some(KeyW), 43);
+    input(&mut app, Some(KeyD), 25);
+    assert_eq!(rooms::nearby(feet(&app).xz()), Some(rooms::Station::Bunk));
+
+    let rate = |app: &App| rooms::course_rate(log(app), app.world().resource::<Flight>());
+    let walking = rate(&app);
+    input(&mut app, Some(KeyE), 3);
+    assert!(rate(&app) > walking);
+    input(&mut app, Some(KeyA), 9);
+    input(&mut app, None, 2);
+    assert_eq!(rate(&app), walking);
+
+    input(&mut app, Some(KeyD), 10);
+    input(&mut app, Some(KeyE), 1);
+    input(&mut app, None, 30);
+    assert!(app.world().resource::<Flight>().course.is_none());
+    assert!((log(&app).ship.altitude - altitude - 80.).abs() < 0.001);
+    assert!(log(&app).valid() && boarding::inside(log(&app)));
+    assert_eq!(rooms::nearby(feet(&app).xz()), Some(rooms::Station::Bunk));
+}

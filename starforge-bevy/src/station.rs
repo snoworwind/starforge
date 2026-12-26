@@ -12,7 +12,7 @@ use crate::ui::{Panel, UiState};
 
 const DOCK_PAD_YAW: f32 = 0.0;
 /// 泊入触发半径（相对站顶停泊点）。
-const STATION_DOCK_R: f32 = 48.0;
+pub(crate) const STATION_DOCK_R: f32 = 48.0;
 /// 悬停泊位高出站顶的高度。
 pub(crate) const STATION_HOVER_MARGIN: f32 = 18.0;
 /// 站顶离站/读档出口的偏移（相对站顶停泊点）。
@@ -85,10 +85,33 @@ pub fn resolve_station_collision(
     false
 }
 
-/// 靠近空间站顶部即触发泊入（无需进入机库）。
+/// Sweep the actual path, clipped to the air above the pad. At pulse speed
+/// a frame can cross the entire 96 u capture volume. Contacts underneath
+/// the deck must never pull a ship through the tower.
+pub(crate) fn dock_entry(from: Vec3, to: Vec3, station_pos: Vec3, seed: u32) -> Option<Vec3> {
+    let pad = station_model_for_seed(seed).hover_point(station_pos);
+    let min_y = pad.y - STATION_HOVER_MARGIN + SHIP_R;
+    if from.y.max(to.y) < min_y {
+        return None;
+    }
+    let start = if from.y < min_y {
+        from.lerp(to, (min_y - from.y) / (to.y - from.y))
+    } else {
+        from
+    };
+    let fraction = crate::space::entry_fraction(
+        start.as_dvec3(),
+        to.as_dvec3(),
+        pad.as_dvec3(),
+        STATION_DOCK_R.into(),
+    )?;
+    let contact = start.lerp(to, fraction as f32);
+    (contact.y >= min_y - 1e-4).then_some(contact)
+}
+
+#[cfg(test)]
 pub fn station_dock_zone(ship_pos: &Vec3, station_pos: Vec3, seed: u32) -> bool {
-    let m = station_model_for_seed(seed);
-    ship_pos.distance(m.hover_point(station_pos)) < STATION_DOCK_R
+    dock_entry(*ship_pos, *ship_pos, station_pos, seed).is_some()
 }
 
 // ---------- 站内状态 ----------
@@ -127,7 +150,8 @@ pub struct PilotNpc {
 pub struct StationState {
     pub phase: StationPhase,
     pub t: f32,
-    pub curve: Vec<Vec3>,
+    start: Vec3,
+    entry_attitude: Option<Quat>,
     pub dur: f32,
     pub pad: Vec3,
     pub pad_yaw: f32,
@@ -144,7 +168,8 @@ impl Default for StationState {
         Self {
             phase: StationPhase::Idle,
             t: 0.0,
-            curve: Vec::new(),
+            start: Vec3::ZERO,
+            entry_attitude: None,
             dur: 1.0,
             pad: Vec3::ZERO,
             pad_yaw: DOCK_PAD_YAW,
@@ -176,7 +201,7 @@ pub fn begin_dock(
         ..default()
     };
     st.pad = hover;
-    st.curve = vec![*ship_pos, hover];
+    st.start = *ship_pos;
     st.dur = 1.6;
     st.offers = roll_offers(station_pos);
     st.pilots = build_pilots(&st.offers, station_pos, seed);
@@ -215,8 +240,9 @@ fn build_pilots(offers: &[BuyOffer], station_pos: Vec3, seed: u32) -> Vec<PilotN
     let hover = m.hover_point(station_pos);
     let mut out = Vec::new();
     for (i, o) in offers.iter().enumerate() {
-        // 停靠休息点：环绕站顶悬停区
-        let a = i as f32 * std::f32::consts::TAU / 3.0 + 0.7;
+        // Use alternate sectors. The three radial lanes in visitor_pad_world
+        // remain available to independent incoming traffic.
+        let a = (i as f32 + 0.5) * std::f32::consts::TAU / 3.0 + 0.7;
         let rest = hover + Vec3::new(a.cos() * 46.0, 6.0 + i as f32 * 5.0, a.sin() * 46.0);
         out.push(PilotNpc {
             pos: rest,
@@ -282,7 +308,7 @@ pub fn station_defense_system(
     mut big_ev: MessageWriter<BigMessageEvent>,
     mut commands: Commands,
     sfx: Res<crate::audio::Sfx>,
-    station: Res<StationState>,
+    game: Res<SpaceGame>,
 ) {
     let was_active = defense.active();
     if defense.remaining > 0.0 {
@@ -312,8 +338,8 @@ pub fn station_defense_system(
                 mat.base_color = Color::srgb(1.0, 0.18 * flash, 0.12 * flash);
                 mat.emissive = LinearRgba::new(1.0, 0.04, 0.02, 1.0) * 2.5;
             } else {
-                mat.base_color = Color::srgb(0.21, 0.88, 0.91);
-                mat.emissive = LinearRgba::new(0.1, 0.6, 0.7, 1.0) * 2.0;
+                mat.base_color = Color::linear_rgb(0.08, 1.41, 1.54);
+                mat.emissive = LinearRgba::BLACK;
             }
         }
     }
@@ -326,35 +352,25 @@ pub fn station_defense_system(
         crate::audio::play_spatial(
             &mut commands,
             sfx.scan.clone(),
-            station.station_pos + Vec3::new(0.0, 20.0, -20.0),
+            Vec3::from(game.galaxy.station) + Vec3::new(0.0, 20.0, -20.0),
             0.45,
             None,
         );
     }
 }
 
-// ---------- Catmull-Rom ----------
+/// The arc stays above the straight-line path, even on a low side entry.
+fn approach(start: Vec3, pad: Vec3, t: f32) -> Vec3 {
+    let rise = (pad.distance(start) * 0.22).min(9.);
+    start.lerp(pad, t) + Vec3::Y * (4. * t * (1. - t) * rise)
+}
 
-fn catmull_rom(points: &[Vec3], t: f32) -> Vec3 {
-    let n = points.len();
-    if n == 1 {
-        return points[0];
-    }
-    if n == 2 {
-        return points[0].lerp(points[1], t);
-    }
-    let seg = (t * (n - 1) as f32).floor().min(n as f32 - 2.0) as usize;
-    let lt = t * (n - 1) as f32 - seg as f32;
-    let p0 = points[seg.saturating_sub(1)];
-    let p1 = points[seg];
-    let p2 = points[(seg + 1).min(n - 1)];
-    let p3 = points[(seg + 2).min(n - 1)];
-    let lt2 = lt * lt;
-    let lt3 = lt2 * lt;
-    0.5 * ((2.0 * p1)
-        + (-p0 + p2) * lt
-        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * lt2
-        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * lt3)
+/// Ease from the chase boom to a high three-quarter view over the pad.
+fn dock_camera(pos: Vec3, yaw: f32, reveal: f32) -> FlightCamera {
+    let orbit = Quat::from_rotation_y(yaw + reveal * 1.04);
+    let offset = orbit * Vec3::new(0., 3.2 + 5.1 * reveal, 11. + reveal * 2.);
+    let look = orbit * Quat::from_rotation_x(-0.58 * reveal);
+    FlightCamera::set(pos + offset, look, 75. - reveal * 19.)
 }
 
 // ---------- 换船 ----------
@@ -437,6 +453,7 @@ pub fn ship_switch_system(
 
 #[allow(clippy::too_many_arguments)]
 pub fn station_system(
+    focus: crate::ui::InputFocus,
     time: Res<Time>,
     mut next_mode: ResMut<FlightMode>,
     mut ship: ResMut<ShipState>,
@@ -450,6 +467,10 @@ pub fn station_system(
     sfx: Res<crate::audio::Sfx>,
 ) {
     if *next_mode != FlightMode::Station {
+        // Do not clear a fresh interaction prompt written by LateSpaceInput.
+        if st.phase == StationPhase::Idle && st.pilots.is_empty() {
+            return;
+        }
         ui_state.prompt = None;
         // 离站清理：游商船全清
         for pil in st.pilots.iter_mut() {
@@ -457,9 +478,8 @@ pub fn station_system(
                 commands.entity(e).despawn();
             }
         }
-        if st.phase != StationPhase::Idle {
-            st.phase = StationPhase::Idle;
-        }
+        st.pilots.clear();
+        st.phase = StationPhase::Idle;
         return;
     }
     let dt = time.delta_secs();
@@ -485,16 +505,26 @@ pub fn station_system(
             st.t += dt / st.dur;
             let t = st.t.min(1.0);
             let ease = t * t * (3.0 - 2.0 * t);
-            ship.pos = (catmull_rom(&st.curve, ease)).as_dvec3();
-            ship.yaw = st.pad_yaw;
-            ship.pitch = 0.0;
-            ship.roll = 0.0;
-            let q = crate::space::ship_quat(ship.yaw, ship.pitch, ship.roll);
-            let cam_off = q * Vec3::new(0.0, 3.2, 11.0);
-            *flight_cam = FlightCamera::set(ship.pos.as_vec3() + cam_off, q, 75.0);
+            ship.pos = approach(st.start, st.pad, ease).as_dvec3();
+            let entry = *st.entry_attitude.get_or_insert_with(|| {
+                crate::space::ship_quat(
+                    ship.yaw,
+                    ship.pitch,
+                    ship.roll + ship.cam_roll + ship.vis_bank,
+                )
+            });
+            ship.speed = 0.;
+            ship.pulsing = false;
+            ship.pulse_charge = 0.;
+            ship.vis_bank = 0.;
+            ship.cam_roll = 0.;
+            let q = entry.slerp(Quat::from_rotation_y(st.pad_yaw), ease);
+            (ship.yaw, ship.pitch, ship.roll) = q.to_euler(EulerRot::YXZ);
+            *flight_cam = dock_camera(ship.pos.as_vec3(), st.pad_yaw, ease);
             if t >= 1.0 {
                 ship.pos = (st.pad).as_dvec3();
                 st.phase = StationPhase::Parked;
+                crate::audio::play(&mut commands, sfx.dock.clone(), 0.58, None);
                 flag_ev.write(FlagEvent {
                     flag: "docked".into(),
                 });
@@ -508,18 +538,17 @@ pub fn station_system(
         StationPhase::Parked => {
             ship.pos = (st.pad).as_dvec3();
             ship.yaw = st.pad_yaw;
+            *flight_cam = dock_camera(st.pad, st.pad_yaw, 1.);
             ui_state.prompt = Some("[E] 空间站服务 · W 离站".into());
-            if ui_state.locked() {
+            if focus.blocked(&ui_state) {
                 ui_state.prompt = None;
                 return;
             }
             if keys.just_pressed(KeyCode::KeyE) {
                 ui_state.panel = Panel::Station;
                 crate::audio::play(&mut commands, sfx.click.clone(), 0.5, None);
-            }
-            if keys.just_pressed(KeyCode::KeyW) {
+            } else if keys.just_pressed(KeyCode::KeyW) {
                 // 离站升到泊入判定区（半径 48）之外，避免立即再次触发泊入
-                st.curve = vec![st.pad, st.pad + Vec3::Y * 70.0];
                 st.dur = 1.8;
                 st.t = 0.0;
                 st.phase = StationPhase::Leave;
@@ -530,11 +559,9 @@ pub fn station_system(
             st.t += dt / st.dur;
             let t = st.t.min(1.0);
             let ease = t * t * (3.0 - 2.0 * t);
-            ship.pos = (catmull_rom(&st.curve, ease)).as_dvec3();
+            ship.pos = (st.pad + Vec3::from(DOCK_EXIT) * ease).as_dvec3();
             ship.yaw = st.pad_yaw;
-            let q = crate::space::ship_quat(ship.yaw, ship.pitch, 0.0);
-            let cam_off = q * Vec3::new(0.0, 3.2, 11.0);
-            *flight_cam = FlightCamera::set(ship.pos.as_vec3() + cam_off, q, 75.0);
+            *flight_cam = dock_camera(ship.pos.as_vec3(), st.pad_yaw, 1. - ease);
             if t >= 1.0 {
                 st.phase = StationPhase::Idle;
                 ship.speed = 30.0;
@@ -561,6 +588,7 @@ pub fn station_npc_spawn_system(
     if st.pilot_respawn > 0.0 {
         return;
     }
+    let pad = st.pad;
     for (i, pil) in st.pilots.iter_mut().enumerate() {
         if pil.ship_entity.is_some() {
             continue;
@@ -571,7 +599,7 @@ pub fn station_npc_spawn_system(
             &mut meshes,
             &mut mats,
             pil.pos,
-            std::f32::consts::PI,
+            (pil.pos.x - pad.x).atan2(pil.pos.z - pad.z),
             cls,
             &pil.model,
         );
@@ -603,5 +631,41 @@ impl Plugin for StationPlugin {
                     .in_set(crate::schedule::GameSet::LateStation)
                     .run_if(in_state(crate::schedule::GameState::Playing)),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn capture_at_pulse_speed_never_drags_the_ship_through_the_tower() {
+        let station = Vec3::new(416., -68., 1800.);
+        for seed in [data::HOME_GALAXY_SEED, 0, 1, 2] {
+            let model = station_model_for_seed(seed);
+            let pad = model.hover_point(station);
+            let across = Vec3::X * 126.;
+            let hit = dock_entry(pad - across, pad + across, station, seed).unwrap();
+            assert!((hit.x - pad.x + STATION_DOCK_R).abs() < 0.001);
+            let below = pad - Vec3::Y * (STATION_HOVER_MARGIN + 1.);
+            assert!(dock_entry(below - across, below + across, station, seed).is_none());
+            let side = below - Vec3::X * 37.;
+            let side_entry = dock_entry(side, side + Vec3::Y * 75., station, seed).unwrap();
+            for i in 0..=60 {
+                let mut point = approach(side_entry, pad, i as f32 / 60.) - station;
+                assert!(!model.resolve(&mut point, SHIP_R));
+            }
+        }
+    }
+
+    #[test]
+    fn trader_ships_never_overlap_traffic_lanes() {
+        let station = Vec3::ZERO;
+        let seed = data::HOME_GALAXY_SEED;
+        for pilot in build_pilots(&roll_offers(station), station, seed) {
+            for lane in 0..3 {
+                let pad = visitor_pad_world(station, lane, 3., seed);
+                assert!(pilot.pos.xz().distance(pad.xz()) > 2. * SHIP_R);
+            }
+        }
     }
 }

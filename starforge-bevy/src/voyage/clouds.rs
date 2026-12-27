@@ -78,13 +78,13 @@ fn repeat() -> ImageSampler {
     sampler
 }
 
-// Periodic three-dimensional turbulence. Three bands of smooth value noise
+// Periodic three-dimensional turbulence. Four bands of smooth value noise
 // are combined once on an asset worker. The GPU needs only one linear tap.
-const SIDE: usize = 48;
+const SIDE: usize = 64;
 fn billows() -> Image {
     let mut values = vec![0f32; SIDE.pow(3)];
     let mut seed = 0x4a83c9b5u32;
-    for (period, gain) in [(6, 0.55), (12, 0.30), (24, 0.15)] {
+    for (period, gain) in [(4, 0.48), (8, 0.27), (16, 0.16), (32, 0.09)] {
         let stride = SIDE / period;
         let lattice: Vec<_> = (0..period.pow(3))
             .map(|_| {

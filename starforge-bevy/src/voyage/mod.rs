@@ -78,6 +78,12 @@ pub(crate) fn preview(app: &mut App, name: &str, walk: bool) {
         .add_systems(PostStartup, |mut next: ResMut<NextState<GameState>>| {
             next.set(GameState::Voyage);
         });
+    if let Ok(path) = std::env::var("STARFORGE_VOYAGE_SHOT")
+        && !path.trim().is_empty()
+    {
+        let cockpit = std::env::var("STARFORGE_VOYAGE_COCKPIT").is_ok_and(|v| v == "1");
+        capture::snapshot(app, std::path::PathBuf::from(path), cockpit);
+    }
 }
 pub(crate) fn depart(
     commands: &mut Commands,
@@ -200,6 +206,18 @@ impl Course {
     }
 }
 
+/// Zero-at-rest camera dynamics driven by maneuver G-load, boost/warp FOV,
+/// turn look-ahead, atmospheric reentry/thrust buffet, and landing impulse.
+#[derive(Default, Clone, Copy)]
+pub(super) struct CameraFeel {
+    pub accel: Vec3,
+    pub fov_delta: f32,
+    pub look_yaw: f32,
+    pub shake: f32,
+    pub phase: f32,
+    pub impact: f32,
+}
+
 #[derive(Resource, Default)]
 struct Flight {
     arrival: Option<scene::Arrival>,
@@ -243,6 +261,7 @@ struct Flight {
     rooms: rooms::Systems,
     hand: touch::Pointer,
     liftoff: f32,
+    feel: CameraFeel,
 }
 impl Flight {
     fn site(&self) -> usize {
@@ -276,6 +295,7 @@ impl Flight {
         self.cruise = 0.;
         self.inspecting = false;
         self.scan = 0.;
+        self.feel = default();
     }
     fn engine_power(&self, log: &Journal) -> f32 {
         if log.ground() {
@@ -455,11 +475,34 @@ fn steer(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse: 
     let response: f32 = if braking { 4.5 } else { 2.45 };
     let alpha = 1. - (-response * dt).exp();
     // Integrate velocity exactly over dt for a constant commanded vector.
+    let prev_v = f.velocity;
     let delta = (target * dt + (f.velocity - target) * (alpha / response)).as_dvec3();
     f.velocity = f.velocity.lerp(target, alpha);
-    let roll = (-strafe * 0.13 + turn * 0.17) * (f.velocity.length() / 32.).clamp(0., 1.);
+    let entry_buffet = entry::heat(*p, f.velocity.length());
+    let turb = if entry_buffet > 0.05 {
+        let t = f.feel.phase;
+        ((t * 9.3).sin() * 0.6 + (t * 17.1).cos() * 0.4) * 0.032 * entry_buffet
+    } else {
+        0.
+    };
+    let roll = (-strafe * 0.13 + turn * 0.17) * (f.velocity.length() / 32.).clamp(0., 1.) + turb;
     f.bank = f.bank.lerp(roll, 1. - (-3.7 * dt).exp());
     f.thrust = (demand.length() * if boost { 2. } else { 1. }).max(0.12);
+    if dt > 1e-5 {
+        let rot = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, f.bank);
+        let raw_accel = (rot.inverse() * ((f.velocity - prev_v) / dt))
+            .clamp(Vec3::splat(-45.), Vec3::splat(45.));
+        f.feel.accel = f.feel.accel.lerp(raw_accel, 1. - (-6.5 * dt).exp());
+        let target_look = (-turn * 0.048).clamp(-0.08, 0.08);
+        f.feel.look_yaw = f.feel.look_yaw.lerp(target_look, 1. - (-5.5 * dt).exp());
+        let target_fov = (if boost && demand.length_squared() > 0.01 {
+            4.8
+        } else {
+            0.
+        } + (f.thrust - 1.0).max(0.) * 2.2)
+            .clamp(0., 7.5);
+        f.feel.fov_delta = f.feel.fov_delta.lerp(target_fov, 1. - (-3.2 * dt).exp());
+    }
     let before = *p;
     p.advance(delta);
     let floor = handling::floor(*p, f.bank, f.apron);
@@ -757,6 +800,29 @@ fn fly(
     }
     pass.log.elapsed += dt as f64;
     rooms::tick(&mut pass.log, &mut f, dt);
+    // Advance camera feel phase, decay touchdown impact, and blend reentry/thrust buffet.
+    f.feel.phase = (f.feel.phase + dt).rem_euclid(1000.);
+    f.feel.impact *= (-4.5 * dt).exp();
+    if f.feel.impact < 0.001 {
+        f.feel.impact = 0.;
+    }
+    let thermal = entry::thermal_load(&pass.log, &f);
+    let target_shake = match f.course {
+        Some(Course::Passage { .. }) => 0.14 + 0.55 * jump::envelope(f.progress),
+        Some(Course::Ascent { .. }) => 0.28 * (1. - f.progress * 0.65),
+        Some(Course::Descent { .. }) => thermal * 0.85 + 0.08 * (1. - f.progress),
+        None if pass.log.mode == Mode::Flight => thermal * 0.90 + (f.thrust - 1.15).max(0.) * 0.18,
+        None => 0.,
+    };
+    f.feel.shake = f.feel.shake.lerp(target_shake, 1. - (-7. * dt).exp());
+    if let Some(Course::Passage { .. }) = f.course {
+        let warp_fov = 11. * jump::envelope(f.progress);
+        f.feel.fov_delta = f.feel.fov_delta.lerp(warp_fov, 1. - (-4.5 * dt).exp());
+    } else if pass.log.mode != Mode::Flight || f.course.is_some() {
+        f.feel.accel *= (-7. * dt).exp();
+        f.feel.look_yaw *= (-7. * dt).exp();
+        f.feel.fov_delta *= (-5. * dt).exp();
+    }
 
     // Advance the crew and the autopilot on the same clock. A lift ride,
     // sitting down and using a station never suspend the vessel's motion.
@@ -839,6 +905,7 @@ fn fly(
             f.operation = "";
             f.progress = 0.;
             if pass.log.ground() {
+                f.feel.impact = 1.;
                 crate::audio::play(&mut commands, sfx.land_ship.clone(), 0.45, None);
                 f.notify(if pass.log.walker.is_some() {
                     "已着陆   ·   右舷气闸解锁"

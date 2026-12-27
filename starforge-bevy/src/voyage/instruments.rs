@@ -361,6 +361,7 @@ pub(super) struct Readout {
     pub lights: bool,
     pub guide: bool,
     pub brightness: f32,
+    pub heat: f32,
     pub fov: f32,
     pub focus: Option<usize>,
 }
@@ -788,6 +789,10 @@ impl Display<'_> {
         if let Some(m) = r.gate {
             self.label(14, 128, "GATE", 2, AMBER);
             self.right(367, 128, &format!("{m:.0} M"), 2, ICE);
+        } else if r.heat > 0.08 {
+            self.label(14, 128, "HEAT", 2, AMBER);
+            self.bar(89, 132, 212, r.heat, AMBER);
+            self.right(369, 128, &format!("{}%", percent(r.heat)), 2, AMBER);
         } else {
             let busy = r.progress > 0. && r.progress < 1.;
             let t = if busy { r.progress } else { r.brightness };

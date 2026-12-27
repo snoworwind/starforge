@@ -4,16 +4,35 @@ use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler, TextureError},
     mesh::UvChannel,
+    pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    render::render_resource::{AsBindGroup, Extent3d, TextureDimension, TextureFormat},
+    shader::ShaderRef,
 };
 
-pub(super) fn material(server: &AssetServer) -> StandardMaterial {
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+pub(in crate::voyage) struct Waves {
+    #[texture(101)]
+    #[sampler(102)]
+    pub(super) ripples: Handle<Image>,
+    #[uniform(103)]
+    pub(super) params: Vec4,
+}
+
+impl MaterialExtension for Waves {
+    fn fragment_shader() -> ShaderRef {
+        "voyage/surface/ocean.wesl".into()
+    }
+}
+
+pub(in crate::voyage) type Sea = ExtendedMaterial<StandardMaterial, Waves>;
+
+pub(super) fn material(server: &AssetServer) -> Sea {
     // Fresnel at normal incidence is ((n-1)/(n+1))². Bevy stores the
     // parameter whose square multiplied by 0.16 gives that reflectance.
     const IOR: f32 = 1.333;
     // A two-texel roughness ramp on UV1 keeps foam diffuse while open
-    // water mirrors the HDR sky. Only U scrolls, on both UV channels.
+    // water mirrors the HDR sky.
     let mut roughness = Image::new(
         Extent3d {
             width: 1,
@@ -26,15 +45,21 @@ pub(super) fn material(server: &AssetServer) -> StandardMaterial {
         RenderAssetUsages::RENDER_WORLD,
     );
     roughness.sampler = ImageSampler::linear();
-    StandardMaterial {
-        normal_map_texture: Some(server.add_async(async { Ok::<_, TextureError>(ripples()) })),
-        metallic_roughness_channel: UvChannel::Uv1,
-        metallic_roughness_texture: Some(server.add(roughness)),
-        ior: IOR,
-        reflectance: (IOR - 1.) / (0.4 * (IOR + 1.)),
-        metallic: 0.,
-        perceptual_roughness: 1.,
-        ..default()
+    let ripples = server.add_async(async { Ok::<_, TextureError>(ripples()) });
+    Sea {
+        base: StandardMaterial {
+            metallic_roughness_channel: UvChannel::Uv1,
+            metallic_roughness_texture: Some(server.add(roughness)),
+            ior: IOR,
+            reflectance: (IOR - 1.) / (0.4 * (IOR + 1.)),
+            metallic: 0.,
+            perceptual_roughness: 1.,
+            ..default()
+        },
+        extension: Waves {
+            ripples,
+            params: Vec4::ZERO,
+        },
     }
 }
 

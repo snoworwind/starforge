@@ -107,27 +107,33 @@ impl Tuft {
                 dir.cross(Vec3::Y) * (0.008 + 0.010 * rnd()) * width * (1. + (lod * 0.026).min(1.));
             let bend = (dir * (0.22 + rnd() * 0.51) + Vec3::X * (0.22 + wind * 0.32)) * len * curve;
             let top = a + Vec3::Y * len + bend;
+            let blade_phase = rnd();
             let j = mesh.positions.len() as u32;
-            let mut point = |v: Vec3, shade: f32| {
-                mesh.vertex(v, (tint * shade).extend(1.).to_array(), Vec2::ZERO)
+            let mut point = |v: Vec3, shade: f32, flex: f32| {
+                mesh.vertex(
+                    v,
+                    (tint * shade).extend(1.).to_array(),
+                    Vec2::new(flex, blade_phase),
+                )
             };
-            point(a - spread, 0.23);
-            point(a + spread, 0.35);
+            point(a - spread, 0.23, 0.);
+            point(a + spread, 0.35, 0.);
             if lod < 14. && blade < 4 {
                 let knee = a.lerp(top, 0.68) - bend * (0.4 * bend_strength);
                 let edge = spread * (0.32 + 0.35 * bend_strength);
-                point(knee - edge, 0.87);
-                point(knee + edge, 1.03);
-                point(top, 1.31 + rnd() * 0.43);
+                point(knee - edge, 0.87, 0.45);
+                point(knee + edge, 1.03, 0.45);
+                point(top, 1.31 + rnd() * 0.43, 1.);
                 mesh.idx
                     .extend([j, j + 1, j + 2, j + 2, j + 1, j + 3, j + 2, j + 3, j + 4]);
             } else {
-                point(top, 1.31 + rnd() * 0.43);
+                point(top, 1.31 + rnd() * 0.43, 1.);
                 mesh.idx.extend([j, j + 1, j + 2]);
             }
             // Colour patches follow the local noise field. Geometry for
             // blossoms and seed heads shares the same opaque meadow draw.
             if blade == 0 {
+                let tip_uv = Vec2::new(1., blade_phase);
                 match self.head() {
                     6 => {
                         let petal = if wind > 0.50 {
@@ -138,11 +144,11 @@ impl Tuft {
                             Vec3::new(0.89, 0.85, 0.71)
                         };
                         let first = mesh.positions.len() as u32;
-                        mesh.vertex(top, [0.70, 0.36, 0.031, 1.], Vec2::ZERO);
+                        mesh.vertex(top, [0.70, 0.36, 0.031, 1.], tip_uv);
                         for i in 0..6 {
                             let p = top
                                 + (radial(i as f32 * TAU / 6.) + Vec3::Y * 0.31) * (vigor * 0.029);
-                            mesh.vertex(p, petal.extend(1.).to_array(), Vec2::ZERO);
+                            mesh.vertex(p, petal.extend(1.).to_array(), tip_uv);
                             mesh.idx
                                 .extend([first, first + i + 1, first + (i + 1) % 6 + 1]);
                         }
@@ -154,7 +160,7 @@ impl Tuft {
                         let ink = tint.lerp(Vec3::new(0.55, 0.39, 0.15), 0.68);
                         let first = mesh.positions.len() as u32;
                         for p in [top, mid - s, mid + s, end] {
-                            mesh.vertex(p, ink.extend(1.).to_array(), Vec2::ZERO);
+                            mesh.vertex(p, ink.extend(1.).to_array(), tip_uv);
                         }
                         mesh.idx.extend([
                             first,

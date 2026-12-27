@@ -872,10 +872,21 @@ fn pilot(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
                         p.line_segment([pos + side * scale * 5., pos + side * scale * 12.], pen);
                     }
                 }
+            } else if v.z > 0.05 {
+                let focal = view.height() / (2. * ((82. + f.pilot_zoom) * 0.5).to_radians().tan());
+                let pos = c + vec2(-v.x, v.y) * (focal / v.z);
+                if view.shrink(24. * scale).contains(pos) && pos.distance(c) > 9. * scale {
+                    let pen = Stroke::new(1.3, AMBER);
+                    p.circle_stroke(pos, 5. * scale, pen);
+                    let r = 3.6 * scale;
+                    p.line_segment([pos + vec2(-r, -r), pos + vec2(r, r)], pen);
+                    p.line_segment([pos + vec2(r, -r), pos + vec2(-r, r)], pen);
+                }
             }
         }
     }
     let y = if f.helm.active() { 78. } else { 32. };
+    let reentry = entry::thermal_load(log, f);
     if f.boarding.progress() > 0. {
         line(y, "长按 E 离座", SKY, f.boarding.progress());
     } else if !f.notice.is_empty() {
@@ -887,6 +898,8 @@ fn pilot(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
             AMBER,
             0.,
         );
+    } else if reentry > 0.14 && !f.helm.active() {
+        line(y, "大气再入   ·   热防护生效", AMBER, reentry);
     } else if f.course.is_some() && !f.helm.active() {
         line(y, "自动驾驶   ·   长按 E 离座", SKY, f.progress);
     } else if f.liftoff > 0. {

@@ -5,20 +5,70 @@ mod climate;
 mod meadow;
 mod trees;
 use super::*;
-use bevy::image::{CompressedImageFormats, ImageSampler, ImageType, TextureError};
+use bevy::{
+    image::{CompressedImageFormats, ImageSampler, ImageType, TextureError},
+    pbr::{ExtendedMaterial, MaterialExtension},
+    render::render_resource::AsBindGroup,
+    shader::ShaderRef,
+};
 pub(super) use climate::Climate;
 use trees::{Species, Tree};
 
-pub(super) fn canopy_material(server: &AssetServer) -> StandardMaterial {
-    StandardMaterial {
-        base_color_texture: Some(
-            server.add_async(async { Ok::<_, TextureError>(planets::mips(atlas()?, true, false)) }),
-        ),
-        alpha_mode: AlphaMode::Mask(0.31),
-        cull_mode: None,
-        double_sided: true,
-        perceptual_roughness: 0.86,
-        ..default()
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+pub(in crate::voyage) struct Wind {
+    #[uniform(101)]
+    pub(super) params: Vec4,
+    #[uniform(102)]
+    pub(super) sun: Vec4,
+}
+
+impl MaterialExtension for Wind {
+    fn vertex_shader() -> ShaderRef {
+        "voyage/surface/foliage.wesl".into()
+    }
+    fn fragment_shader() -> ShaderRef {
+        "voyage/surface/foliage.wesl".into()
+    }
+    fn prepass_vertex_shader() -> ShaderRef {
+        "voyage/surface/foliage_prepass.wesl".into()
+    }
+}
+
+pub(in crate::voyage) type Foliage = ExtendedMaterial<StandardMaterial, Wind>;
+
+pub(super) fn canopy_material(server: &AssetServer) -> Foliage {
+    Foliage {
+        base: StandardMaterial {
+            base_color_texture: Some(
+                server.add_async(async {
+                    Ok::<_, TextureError>(planets::mips(atlas()?, true, false))
+                }),
+            ),
+            alpha_mode: AlphaMode::Mask(0.31),
+            cull_mode: None,
+            double_sided: true,
+            perceptual_roughness: 0.86,
+            ..default()
+        },
+        extension: Wind {
+            params: Vec4::new(0., 1., 1., 0.),
+            sun: Vec4::new(0., 1., 0., 0.),
+        },
+    }
+}
+
+pub(super) fn meadow_material() -> Foliage {
+    Foliage {
+        base: StandardMaterial {
+            double_sided: true,
+            cull_mode: None,
+            perceptual_roughness: 0.90,
+            ..default()
+        },
+        extension: Wind {
+            params: Vec4::new(0., 1., 0., 0.),
+            sun: Vec4::new(0., 1., 0., 0.),
+        },
     }
 }
 

@@ -11,6 +11,7 @@ pub(super) enum Lamp {
     Starboard,
     Strobe,
     Window,
+    Reentry,
     Work(usize),
 }
 
@@ -54,6 +55,19 @@ pub(super) fn install(
         PointLight {
             radius: 1.03,
             range: 5.35,
+            intensity: 0.,
+            ..default()
+        },
+    ));
+    // Forward canopy plasma bounce light during atmospheric reentry.
+    commands.spawn((
+        ChildOf(root),
+        Lamp::Reentry,
+        Transform::from_xyz(0., 6.15, -21.4),
+        PointLight {
+            color: Color::srgb(1., 0.38, 0.12),
+            radius: 1.4,
+            range: 14.,
             intensity: 0.,
             ..default()
         },
@@ -219,9 +233,11 @@ pub(super) fn animate(
     let gain = (incident * (exposure.ev100 - 13.18).exp2()).sqrt();
     let deck = super::rooms::position(&pass.log);
     let cabin_gain = (exposure.ev100 - 13.18).exp2();
+    let reentry = super::entry::thermal_load(&pass.log, &flight);
     for (lamp, mut vis, spot, flash) in &mut fixtures {
         let active = match lamp {
             Lamp::Window => deck.is_some(),
+            Lamp::Reentry => reentry > 0.01 && (flight.cockpit || deck.is_some()),
             Lamp::Work(i) => {
                 a.lights && deck.is_some_and(|q| q.distance_squared(WORK[*i].0.xz()) < 49.)
             }
@@ -265,6 +281,12 @@ pub(super) fn animate(
             // The sun itself is already shadowed by the hull geometry.
             let intensity = if !active {
                 0.
+            } else if *lamp == Lamp::Reentry {
+                let flicker = 1.
+                    + 0.16 * (pass.log.elapsed * 19.3).sin() as f32
+                    + 0.09 * (pass.log.elapsed * 31.7).cos() as f32;
+                light.color = Color::srgb(1., 0.34 + 0.28 * reentry, 0.10 + 0.14 * reentry);
+                640_000. * reentry * reentry * flicker * cabin_gain
             } else if *lamp == Lamp::Window {
                 let body = &super::BODIES[p.body];
                 let disk = (body.radius / (body.radius + h)).powi(2) as f32;

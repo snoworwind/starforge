@@ -447,6 +447,7 @@ fn readout(f: &Flight, log: &Journal, drive: &ships::Drive) -> instruments::Read
         lights: a.lights,
         guide: a.guide,
         brightness: a.screen_gain(),
+        heat: (super::entry::thermal_load(log, f) * 50.).round() / 50.,
         systems: [
             a.search,
             a.active(25),

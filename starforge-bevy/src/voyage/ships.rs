@@ -537,7 +537,11 @@ pub(super) fn animate(
         // eightfold increase in exposure to two stops of apparent gain.
         let exterior = (target.irradiance * cabin_gain).sqrt();
         let intensity = match source {
-            Spill::Drive => (150_000. + 980_000. * drive.thrust) * exterior,
+            Spill::Drive => {
+                let boost = (drive.thrust - 1.).clamp(0., 1.);
+                light.color = Color::srgb(0.39 + 0.34 * boost, 0.71 + 0.21 * boost, 1.0);
+                (150_000. + 980_000. * drive.thrust) * exterior
+            }
             Spill::Lift => 1_620_000. * drive.extension.powi(2) * exterior,
             Spill::Console => 940. * cabin_gain * flight.avionics.screen_gain(),
             Spill::Below(..) | Spill::EngineRoom(_) if !inside => 0.,
@@ -576,6 +580,7 @@ pub(super) fn animate(
             light.intensity = intensity;
         }
     }
+    let compression = 0.048 * flight.feel.impact * (flight.feel.phase * 14.0).sin().abs();
     for (parent, part, mut transform, mut visibility) in &mut parts {
         let Ok((_, drive)) = ships.get(parent.parent()) else {
             continue;
@@ -586,7 +591,7 @@ pub(super) fn animate(
                 // surface at exactly -GROUND_CLEARANCE at full extension.
                 let t = drive.extension;
                 let t = t * t * (3. - 2. * t);
-                transform.scale.y = 0.08 + 0.92 * t;
+                transform.scale.y = (0.08 + 0.92 * t - compression).max(0.08);
                 transform.translation.y = (1. - transform.scale.y) * -5.96;
                 t > 0.001
             }
@@ -620,7 +625,12 @@ pub(super) fn animate(
                 true
             }
             Moving::Exhaust => {
-                let flicker = 1. + 0.035 * (time.elapsed_secs() * 39.).sin();
+                let flicker = 1.
+                    + 0.035 * (time.elapsed_secs() * 39.).sin()
+                    + 0.018 * (time.elapsed_secs() * 67.).cos();
+                let flare = 1. + (drive.thrust - 0.85).max(0.) * 0.14;
+                transform.scale.x = flare;
+                transform.scale.y = flare;
                 plume(&mut transform, drive.thrust * flicker)
             }
         };

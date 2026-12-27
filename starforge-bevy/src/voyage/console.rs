@@ -438,8 +438,8 @@ pub(super) fn spawn(
         base_color: Color::linear_rgb(0.003, 0.005, 0.008),
         emissive_texture: Some(atlas),
         emissive: LinearRgba::WHITE,
-        perceptual_roughness: 0.32,
-        reflectance: 0.21,
+        perceptual_roughness: 0.16,
+        reflectance: 0.38,
         fog_enabled: false,
         ..default()
     });
@@ -450,9 +450,9 @@ pub(super) fn spawn(
     });
     let states = [Travel::default(); HARDWARE - LCD];
     let housings = materials.add(StandardMaterial {
-        metallic: 0.42,
-        perceptual_roughness: 0.39,
-        reflectance: 0.45,
+        metallic: 0.62,
+        perceptual_roughness: 0.28,
+        reflectance: 0.52,
         ..default()
     });
     let parts = Caps::meshes(&states).map(|mesh| meshes.add(mesh));

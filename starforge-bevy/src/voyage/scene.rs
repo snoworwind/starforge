@@ -77,9 +77,9 @@ pub(super) fn enter(
     let contacts = contacts.filter(|_| !std::env::args().any(|a| a == "--no-sun-contact"));
     if contacts.is_some() {
         commands.entity(camera).insert(ContactShadows {
-            linear_steps: 14,
+            linear_steps: 16,
             thickness: 0.032,
-            length: 0.43,
+            length: 0.55,
         });
     }
     let mut neutral = ColorGrading::default();
@@ -128,9 +128,9 @@ pub(super) fn enter(
             },
             CascadeShadowConfigBuilder {
                 num_cascades: 4,
-                first_cascade_far_bound: 16.,
-                overlap_proportion: 0.18,
-                maximum_distance: 370.,
+                first_cascade_far_bound: 18.,
+                overlap_proportion: 0.22,
+                maximum_distance: 640.,
                 ..default()
             }
             .build(),
@@ -295,9 +295,43 @@ pub(super) fn camera_pose(
         let (eye, view, fov) = if walk {
             (Vec3::Y * 1.68, rot, 73.)
         } else {
-            let (angles, fov) = f.helm.view(f.head, 82. + f.pilot_zoom);
-            let head = Quat::from_euler(EulerRot::YXZ, angles.x, angles.y, 0.);
-            (rot * ships::COCKPIT, rot * head, fov)
+            let (angles, base_fov) = f.helm.view(f.head, 82. + f.pilot_zoom);
+            if f.helm.active() {
+                let head = Quat::from_euler(EulerRot::YXZ, angles.x, angles.y, 0.);
+                (rot * ships::COCKPIT, rot * head, base_fov)
+            } else {
+                let feel = f.feel;
+                let shift = (-feel.accel * Vec3::new(0.0011, 0.0009, 0.0013))
+                    .clamp(Vec3::splat(-0.055), Vec3::splat(0.055));
+                let t = feel.phase;
+                let s = feel.shake;
+                let shake_pos = Vec3::new(
+                    (t * 23.7).sin() + 0.5 * (t * 41.3).cos(),
+                    (t * 29.1).cos() + 0.5 * (t * 47.9).sin(),
+                    (t * 19.3).sin(),
+                ) * (0.018 * s);
+                let settle = -0.095 * feel.impact * (t * 14.0).sin().abs();
+                let look = if f.head.length_squared() < 0.0001 {
+                    feel.look_yaw
+                } else {
+                    0.
+                };
+                let pitch_lag = (feel.accel.z * 0.0007).clamp(-0.025, 0.025);
+                let shake_pitch = ((t * 31.3).sin() * 0.0042) * s;
+                let shake_roll = ((t * 27.1).cos() * 0.0055) * s;
+                let head = Quat::from_euler(
+                    EulerRot::YXZ,
+                    angles.x + look,
+                    angles.y + pitch_lag + shake_pitch,
+                    shake_roll,
+                );
+                let eye = rot * (ships::COCKPIT + shift + shake_pos + Vec3::Y * settle);
+                (
+                    eye,
+                    rot * head,
+                    (base_fov + feel.fov_delta).clamp(62., 102.),
+                )
+            }
         };
         return (Transform::from_translation(eye).with_rotation(view), fov);
     }
@@ -328,9 +362,21 @@ pub(super) fn camera_pose(
             57.,
         )
     } else {
-        let aim = rot * Vec3::new(0., if f.inspecting { 0. } else { 7. }, -3.);
+        let feel = f.feel;
+        let t = feel.phase;
+        let jitter = if f.inspecting {
+            Vec3::ZERO
+        } else {
+            Vec3::new((t * 25.3).sin(), (t * 31.7).cos(), 0.) * (0.28 * feel.shake)
+        };
+        let aim = rot * (Vec3::new(0., if f.inspecting { 0. } else { 7. }, -3.) + jitter);
         let transform = Transform::from_translation(pos).looking_at(aim, rot * Vec3::Y);
-        (transform, if f.inspecting { 44. } else { 49. })
+        let fov = if f.inspecting {
+            44.
+        } else {
+            (49. + feel.fov_delta * 0.85).clamp(44., 64.)
+        };
+        (transform, fov)
     }
 }
 
@@ -376,6 +422,8 @@ pub(super) fn sync(
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
     mut crust: ResMut<Assets<strata::Crust>>,
+    mut seas: ResMut<Assets<terrain::Sea>>,
+    mut foliage: ResMut<Assets<terrain::Foliage>>,
     server: Res<AssetServer>,
     mut skies: ResMut<Assets<sky::Sky>>,
     mut ambient: ResMut<GlobalAmbientLight>,
@@ -497,8 +545,11 @@ pub(super) fn sync(
         &mut meshes,
         &mut mats,
         &mut crust,
+        &mut seas,
+        &mut foliage,
         p,
         site,
+        sun,
         seconds,
     );
     let spin = Quat::from_mat3(&(local * log.ship.frame()).as_mat3());

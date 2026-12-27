@@ -26,13 +26,61 @@ fn rotate(q: vec4f, p: vec3f) -> vec3f {
     return p + 2.0 * cross(q.xyz, cross(q.xyz,p)+q.w*p);
 }
 
-fn catalogue(ray: vec3f) -> vec3f {
+fn star_hash(cell: vec3i) -> vec4f {
+    let p = vec3u(cell);
+    var h = (p.x * 0x27d4eb2du) ^ (p.y * 0x165667b1u) ^ (p.z * 0x9e3779b9u);
+    h = (h ^ (h >> 15u)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13u)) * 0xc2b2ae35u;
+    let a = h ^ (h >> 16u);
+    let b = (a * 0x45d9f3bu) ^ (a >> 16u);
+    let c = (b * 0x2c1b3c6du) ^ (b >> 15u);
+    let d = (c * 0x297a2d39u) ^ (c >> 15u);
+    return vec4f(
+        f32(a & 0xffffu) / 65535.0,
+        f32(b & 0xffffu) / 65535.0,
+        f32(c & 0xffffu) / 65535.0,
+        f32(d & 0xffffu) / 65535.0,
+    );
+}
+
+// Crisp procedural point stars anchored in sidereal space so deep space
+// stays sharp at any FOV without JPEG ringing around faint stars.
+fn sharp_stars(p: vec3f, footprint: f32) -> vec3f {
+    var acc = vec3f(0.0);
+    let pixel = max(footprint, 0.00045);
+    for (var layer = 0u; layer < 2u; layer += 1u) {
+        let scale = select(175.0, 340.0, layer == 1u);
+        let q = p * scale;
+        let cell = vec3i(floor(q));
+        let rnd = star_hash(cell + vec3i(i32(layer) * 97, -i32(layer) * 53, i32(layer) * 31));
+        let threshold = select(0.955, 0.925, layer == 1u);
+        if rnd.w > threshold {
+            let center = normalize(vec3f(cell) + 0.18 + 0.64 * rnd.xyz);
+            let dist = length(p - center) / pixel;
+            let mag = pow((rnd.w - threshold) / (1.0 - threshold), 3.2);
+            let core = exp(-dist * dist * 1.45);
+            let temp = rnd.x;
+            let tint = mix(
+                mix(vec3f(0.68, 0.80, 1.0), vec3f(1.0, 0.98, 0.94), smoothstep(0.0, 0.55, temp)),
+                vec3f(1.0, 0.74, 0.52),
+                smoothstep(0.55, 1.0, temp),
+            );
+            let gain = select(1.45, 0.52, layer == 1u);
+            acc += tint * (core * mag * gain);
+        }
+    }
+    return acc;
+}
+
+fn catalogue(ray: vec3f, footprint: f32) -> vec3f {
     let p = rotate(sky.sidereal, ray);
     // Right ascension increases leftward. RA 0 is at the map centre.
     let uv = vec2f(0.5 + atan2(p.z,p.x)*0.159154943, 0.5-asin(clamp(p.y,-1.0,1.0))*0.318309886);
     let starlight = textureSampleLevel(stars,celestial_filter,uv,0.0).rgb;
     // Keep the unresolved Milky Way dim and put bright stars above white.
-    return starlight * (0.137 + 2.14 * starlight) + vec3f(0.00017,0.00031,0.00063);
+    return starlight * (0.137 + 2.14 * starlight)
+        + sharp_stars(p, footprint)
+        + vec3f(0.00017,0.00031,0.00063);
 }
 
 // Curved shell intersection. Factor r_outer²-r_eye² to retain precision
@@ -128,7 +176,7 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let air_mass = density / sqrt(0.0038 + pow(max(ray.y,0.0),2.0));
     let visible_stars = exp(-air_mass*(0.13 + 29.0*day));
     if visible_stars>0.0001 {
-        colour = catalogue(ray);
+        colour = catalogue(ray, footprint);
         let width2=max(1e-10,footprint*footprint);
         for(var i=0u;i<9u;i+=1u){
             let planet=sky.planets[i];

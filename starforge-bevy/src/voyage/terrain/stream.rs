@@ -30,6 +30,10 @@ struct Upload {
 }
 
 pub(in crate::voyage) fn install(app: &mut App) {
+    app.add_plugins((
+        bevy::pbr::MaterialPlugin::<ocean::Sea>::default(),
+        bevy::pbr::MaterialPlugin::<vegetation::Foliage>::default(),
+    ));
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(ExtractSchedule, acknowledge);
     }
@@ -92,9 +96,9 @@ pub(in crate::voyage) struct Ground {
     surfaces: [Option<Handle<strata::Crust>>; 5],
     grain: Option<strata::Layers>,
     stone: Option<Handle<StandardMaterial>>,
-    branches: Option<Handle<StandardMaterial>>,
-    stalks: Option<Handle<StandardMaterial>>,
-    sea: Option<Handle<StandardMaterial>>,
+    branches: Option<Handle<vegetation::Foliage>>,
+    stalks: Option<Handle<vegetation::Foliage>>,
+    sea: Option<Handle<ocean::Sea>>,
 }
 
 fn frame(
@@ -239,12 +243,16 @@ impl Ground {
             current.show(commands, p, opacity, false);
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         &mut self,
         server: &AssetServer,
         mats: &mut Assets<StandardMaterial>,
         crust: &mut Assets<strata::Crust>,
+        seas: &mut Assets<ocean::Sea>,
+        foliage: &mut Assets<vegetation::Foliage>,
         p: Position,
+        sun: Vec3,
         seconds: f64,
     ) {
         let grain = self
@@ -259,22 +267,29 @@ impl Ground {
             })
         });
         if p.body == 2 {
+            let phase = (seconds.rem_euclid(3600.)) as f32;
             let water = self
                 .sea
-                .get_or_insert_with(|| mats.add(ocean::material(server)));
-            if let Some(mut mat) = mats.get_mut(water) {
-                mat.uv_transform.translation = Vec2::new((seconds * 0.036).fract() as f32, 0.);
+                .get_or_insert_with(|| seas.add(ocean::material(server)));
+            if let Some(mut mat) = seas.get_mut(water) {
+                mat.extension.params.x = phase;
             }
-            self.stalks.get_or_insert_with(|| {
-                mats.add(StandardMaterial {
-                    double_sided: true,
-                    cull_mode: None,
-                    perceptual_roughness: 0.93,
-                    ..default()
-                })
-            });
-            self.branches
-                .get_or_insert_with(|| mats.add(vegetation::canopy_material(server)));
+            let sun_dir = sun.normalize_or_zero();
+            let day = ((sun_dir.y + 0.08) * 5.0).clamp(0., 1.);
+            let meadow = self
+                .stalks
+                .get_or_insert_with(|| foliage.add(vegetation::meadow_material()));
+            if let Some(mut mat) = foliage.get_mut(meadow) {
+                mat.extension.params.x = phase;
+                mat.extension.sun = sun_dir.extend(0.32 * day);
+            }
+            let canopy = self
+                .branches
+                .get_or_insert_with(|| foliage.add(vegetation::canopy_material(server)));
+            if let Some(mut mat) = foliage.get_mut(canopy) {
+                mat.extension.params.x = phase;
+                mat.extension.sun = sun_dir.extend(0.24 * day);
+            }
         }
     }
     fn textures(
@@ -282,6 +297,8 @@ impl Ground {
         server: &AssetServer,
         mats: &Assets<StandardMaterial>,
         crust: &Assets<strata::Crust>,
+        seas: &Assets<ocean::Sea>,
+        foliage: &Assets<vegetation::Foliage>,
         body: usize,
     ) -> Option<Vec<AssetId<Image>>> {
         let surface = crust.get(self.surfaces[body].as_ref()?)?;
@@ -302,8 +319,10 @@ impl Ground {
         add(&surface.base);
         add(mats.get(self.stone.as_ref()?)?);
         if body == 2 {
-            add(mats.get(self.sea.as_ref()?)?);
-            add(mats.get(self.branches.as_ref()?)?);
+            let sea = seas.get(self.sea.as_ref()?)?;
+            add(&sea.base);
+            add(&foliage.get(self.branches.as_ref()?)?.base);
+            ids.push(sea.extension.ripples.id());
         }
         ids.iter()
             .all(|id| server.is_loaded_with_dependencies(*id))
@@ -326,10 +345,33 @@ impl Ground {
             ))
             .id();
         let mut parts = vec![root];
-        for (mesh, material, water) in [
-            (tiles.sea, &self.sea, true),
-            (tiles.rocks, &self.stone, false),
-            (tiles.plants, &self.stalks, false),
+        if let Some(m) = tiles.sea {
+            let mesh = meshes.add(m);
+            ids.push(mesh.id());
+            let part = commands
+                .spawn((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(self.sea.as_ref().unwrap().clone()),
+                    ChildOf(root),
+                    bevy::light::NotShadowCaster,
+                ))
+                .id();
+            parts.push(part);
+        }
+        if let Some(m) = tiles.rocks {
+            let mesh = meshes.add(m);
+            ids.push(mesh.id());
+            let part = commands
+                .spawn((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(self.stone.as_ref().unwrap().clone()),
+                    ChildOf(root),
+                ))
+                .id();
+            parts.push(part);
+        }
+        for (mesh, material, no_shadow) in [
+            (tiles.plants, &self.stalks, true),
             (tiles.foliage, &self.branches, false),
         ] {
             if let Some(m) = mesh {
@@ -340,7 +382,7 @@ impl Ground {
                     MeshMaterial3d(material.as_ref().unwrap().clone()),
                     ChildOf(root),
                 ));
-                if water {
+                if no_shadow {
                     part.insert(bevy::light::NotShadowCaster);
                 }
                 parts.push(part.id());
@@ -359,6 +401,7 @@ impl Ground {
             ..default()
         };
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         commands: &mut Commands,
@@ -366,19 +409,22 @@ impl Ground {
         meshes: &mut Assets<Mesh>,
         mats: &mut Assets<StandardMaterial>,
         crust: &mut Assets<strata::Crust>,
+        seas: &mut Assets<ocean::Sea>,
+        foliage: &mut Assets<vegetation::Foliage>,
         p: Position,
         site: Option<Landing>,
+        sun: Vec3,
         seconds: f64,
     ) {
         self.prune(commands, p, site);
         if p.body >= 5 || p.altitude > 185_000. {
             return;
         }
-        self.prepare(server, mats, crust, p, seconds);
+        self.prepare(server, mats, crust, seas, foliage, p, sun, seconds);
         if self.incoming.is_none()
             && self.task.is_some()
             && self.task.as_ref().is_some_and(Task::is_finished)
-            && let Some(textures) = self.textures(server, mats, crust, p.body)
+            && let Some(textures) = self.textures(server, mats, crust, seas, foliage, p.body)
             && let Some(patch) = self.task.as_mut().and_then(check_ready)
         {
             self.task = None;

@@ -68,14 +68,25 @@ fn morph(offset: DVec2) -> f32 {
     ease(t.clamp(0., 1.)) as f32
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build(
     ground: &mut Batch,
     chart: Chart,
     radius: f64,
+    sample: impl FnMut(&mut Batch, DVec3, Vec2),
+) -> Vec<Blend> {
+    build_step(ground, chart, radius, STEP, sample)
+}
+
+pub(super) fn build_step(
+    ground: &mut Batch,
+    chart: Chart,
+    radius: f64,
+    min_step: f64,
     mut sample: impl FnMut(&mut Batch, DVec3, Vec2),
 ) -> Vec<Blend> {
     let mut blends = Vec::new();
-    let mut step = STEP;
+    let mut step = min_step.max(STEP);
     let mut previous = Vec::new();
     let mut last = IVec2::ZERO;
     loop {

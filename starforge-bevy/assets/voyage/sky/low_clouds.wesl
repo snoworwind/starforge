@@ -118,20 +118,21 @@ fn level(p: vec3f) -> f32 {
 // Attenuate only the distant, opaque terrain under illuminated cloud banks.
 fn ground_shadow(hit: vec3f, sun: vec3f, depth: f32) -> f32 {
     let radius = length(hit);
-    if radius >= w.shell.x+w.shell.w || depth < 95.0 || dot(hit,sun) <= 0.0 { return 0.0; }
     let b = dot(hit,sun);
+    if radius >= w.shell.x+w.shell.w || depth < 95.0 || b <= radius * 0.02 { return 0.0; }
     // On high ridges the receiver itself can sit above the cloud base.
     let entry = max(0.0,chord(b,radius,w.shell.z).y);
     let exit = chord(b,radius,w.shell.w).y;
+    let middle = hit + sun*mix(entry,exit,0.285);
+    let core = density(middle,level(middle),0.85);
+    if core < 0.002 { return 0.0; }
     let p = hit + sun*mix(entry,exit,0.18);
     let q = hit + sun*mix(entry,exit,0.39);
     let low = density(p,level(p),1.0);
     let high = density(q,level(q),1.0);
-    let middle = mix(p,q,0.50);
-    let core = density(middle,level(middle),0.75);
-    let shadow = 1.0 - exp(-0.14*(low+high+2.0*core)*w.shape.y*(exit-entry));
+    let shadow = 1.0 - exp(-0.18*(low+high+2.0*core)*w.shape.y*(exit-entry));
     let transmission=exp(-depth*w.sampling.y*0.000010);
-    return 0.33 * shadow * transmission * smoothstep(95.0,550.0,depth) * smoothstep(0.02,0.31,b/radius);
+    return 0.46 * shadow * transmission * smoothstep(95.0,550.0,depth) * smoothstep(0.02,0.31,b/radius);
 }
 
 // Polar flow around the hull axis, with sector-coherent rays. The same
@@ -145,21 +146,31 @@ fn corridor(ray: vec3f) -> vec3f {
     let fan = vec3f(cos(angle*6.2831853),sin(angle*6.2831853),u*0.32);
     let mist = textureSampleLevel(billows,turbulence,fan*0.52,0.0).r;
     let veil = textureSampleLevel(billows,turbulence,fan*vec3f(1.5,1.5,0.41),0.0).r;
-    let bend = radius*(1.0+0.26*(mist-0.5));
+    let eddy = textureSampleLevel(billows,turbulence,fan*vec3f(2.7,2.7,0.78)+vec3f(0.0,0.0,-w.jump.y*1.4),0.0).r;
+    let bend = radius*(1.0+0.26*(mist-0.5)+0.09*(eddy-0.5));
     var lines = 0.0;
-    for(var k=0u;k<3u;k+=1u) {
+    var outer_streaks = 0.0;
+    for(var k=0u;k<4u;k+=1u) {
         let f=f32(k);
         let lane=angle*(89.0+f*47.0)+0.35*f;
         let seed=fract(sin(modf(floor(lane)/(89.0+f*47.0)).fract*6.2831853+f)*4357.37);
         let z=fract(u*(0.67+f*0.17)+seed*9.0);
         let width=abs(fract(lane)-0.5)*min(1.0,4.0*radius);
-        lines+=exp(-1600.0*width*width)*smoothstep(0.62,1.0,seed)*smoothstep(0.51,0.95,z)*(1.0-smoothstep(0.95,1.0,z));
+        let streak=exp(-1600.0*width*width)*smoothstep(0.60,1.0,seed)*smoothstep(0.48,0.95,z)*(1.0-smoothstep(0.95,1.0,z));
+        if k < 3u {
+            lines+=streak;
+        } else {
+            outer_streaks+=streak;
+        }
     }
-    let iris=exp(-9.0*bend);
-    let ring=exp(-63.0*abs(bend-0.14-veil*0.075));
-    let glow=vec3f(0.018,0.09,0.185)*(mist+0.25)*(0.34+1.8*veil);
-    return glow+vec3f(0.16,0.61,0.94)*(0.41*ring+1.54*iris)
-        +vec3f(0.72,0.91,1.0)*(4.8*iris*iris+lines*2.6*smoothstep(0.11,0.4,radius));
+    let iris=exp(-8.5*bend);
+    let ring=exp(-58.0*abs(bend-0.14-veil*0.075));
+    let outer_ring=exp(-28.0*abs(bend-0.31-eddy*0.08));
+    let glow=vec3f(0.018,0.085,0.195)*(mist+0.25)*(0.36+1.85*veil)
+        +vec3f(0.09,0.04,0.22)*(eddy*outer_ring*0.85);
+    return glow+vec3f(0.16,0.63,0.96)*(0.45*ring+1.65*iris+0.24*outer_ring)
+        +vec3f(0.75,0.92,1.0)*(5.2*iris*iris+lines*2.8*smoothstep(0.10,0.4,radius))
+        +vec3f(1.0,0.82,0.58)*(outer_streaks*1.9*smoothstep(0.22,0.62,radius));
 }
 
 @fragment
@@ -236,19 +247,29 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let xi=fract(52.982*fract(dot(in.position.xy,vec2f(0.06711056,0.00583715))))-0.5;
     var transmittance = 1.0;
     var light = vec3f(0.0);
+    var empty_run = 0u;
     for (var i = 0u; i<44u; i+=1u) {
-        if i>=samples || start>=span || transmittance<0.017 { break; }
-        let width = min(step_size,span-start);
+        if i>=samples || start>=span || transmittance<0.022 { break; }
+        let stride_boost = select(1.0, 1.38, empty_run >= 3u);
+        let width = min(step_size * stride_boost, span - start);
         let path = start + width * (0.5 + 0.052*xi);
-        start += step_size;
+        start += width;
         step_size *= factor;
         let d = select(intervals.x+path,intervals.z+path-near_span,path>=near_span);
         let p = eye + dir*d;
         let h = level(p);
-        let blur = max(smoothstep(0.25,0.62,w.sampling.z),smoothstep(420.0,3100.0,width));
+        let blur = max(
+            max(smoothstep(0.25,0.62,w.sampling.z),smoothstep(420.0,3100.0,width)),
+            1.0 - smoothstep(0.04, 0.16, transmittance),
+        );
         var amount = density(p,h,blur);
-        // Integrate wide samples across the cloud rather than through a
-        // single point. The fixed offsets avoid temporal dither in a hover.
+        if amount < 0.0001 {
+            empty_run += 1u;
+            continue;
+        }
+        empty_run = 0u;
+        // Integrate wide samples across an active cloud bank rather than
+        // wasting two extra 3D fetches on empty clear sky.
         if width > 400.0 {
             let dx = 0.31*width*dir;
             let lo = density(p-dx,level(p-dx),blur);

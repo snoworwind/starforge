@@ -150,6 +150,7 @@ impl Material for PlanetMaterial {
 pub(super) fn mips(mut image: Image, srgb: bool, repeat: bool) -> Image {
     let sampler = image.sampler.get_or_init_descriptor();
     sampler.mipmap_filter = ImageFilterMode::Linear;
+    sampler.anisotropy_clamp = 16;
     if repeat {
         sampler.address_mode_u = ImageAddressMode::Repeat;
     }

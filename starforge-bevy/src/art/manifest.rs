@@ -110,6 +110,18 @@ fn voyage_assets(out: &mut Vec<ArtAsset>) {
         ("voyage/sky/celestial.wesl", "Sol celestial sphere"),
         ("voyage/sky/low_clouds.wesl", "Sol volumetric weather"),
         ("voyage/surface/strata.wesl", "Sol multi-scale PBR terrain"),
+        (
+            "voyage/surface/ocean.wesl",
+            "Sol multi-directional ocean waves",
+        ),
+        (
+            "voyage/surface/foliage.wesl",
+            "Sol wind-animated sunlit vegetation",
+        ),
+        (
+            "voyage/surface/foliage_prepass.wesl",
+            "Sol vegetation wind prepass",
+        ),
     ] {
         out.push(asset(ArtCategory::Shader, path, note));
     }
@@ -548,7 +560,9 @@ mod tests {
                     ("NASA", NASA_MEDIA, true)
                 }
                 "voyage/surface/strata.png" => ("project", "MIT", true),
-                "voyage/surface/strata.wesl" => ("project", "MIT", false),
+                path if path.starts_with("voyage/surface/") && path.ends_with(".wesl") => {
+                    ("project", "MIT", false)
+                }
                 path if path.starts_with("voyage/surface/") => ("Poly Haven", "CC0-1.0", true),
                 _ => ("project", "MIT", false),
             };

@@ -33,7 +33,7 @@ fn velocity(log: &Journal, f: &Flight) -> Vec3 {
     }
 }
 
-fn heat(p: Position, speed: f32) -> f32 {
+pub(super) fn heat(p: Position, speed: f32) -> f32 {
     // Relative surface density, scale height and top of the luminous layer.
     let (rho, scale, top): (f32, f32, f32) = match p.body {
         1 => (53., 14_500., 160_000.),
@@ -47,6 +47,20 @@ fn heat(p: Position, speed: f32) -> f32 {
     // range so a boosted pass leaves the markings visible in daylight.
     let flux = (rho * (-h / scale).exp()).sqrt() * (speed.min(24_000.) / 10_000.).powi(3);
     (1. - (-16. * flux).exp()) * smooth((speed - 2050.) / 3200.) * smooth((top - h) / 36_000.)
+}
+
+/// Atmospheric heating load regardless of camera view, used for cockpit
+/// thermal spill light, HUD alert, and aerodynamic buffet.
+pub(super) fn thermal_load(log: &Journal, f: &Flight) -> f32 {
+    if log.ground() || log.walker.is_some() || f.boarding.busy() {
+        return 0.;
+    }
+    let speed = match f.course {
+        Some(Course::Descent { .. }) if f.progress > 0. && f.progress < 1. => f.auto_rates.y.abs(),
+        Some(_) => 0.,
+        None => f.velocity.length(),
+    };
+    heat(log.ship, speed)
 }
 
 // Smooth support of the bow, pressure hull, engine shoulders and transom.
@@ -208,18 +222,26 @@ fn update(
         let rim = envelope(radial, beam);
         for (j, (angle, tail, glow)) in PROFILE.into_iter().enumerate() {
             let wave = (a * 11. + tail * 12. - t * 6.8).sin();
+            let ripple = (a * 23. - tail * 19. - t * 11.4).cos();
             let point = if angle < RIM {
                 envelope(forward * angle.cos() + radial * angle.sin(), beam)
             } else {
-                rim - forward * (tail * length) + radial * (tail * (5. + 1.8 * wave + streak))
+                rim - forward * (tail * length)
+                    + radial * (tail * (5. + 1.8 * wave + 0.65 * ripple + streak))
             };
-            let thermal = (state.heat * (1. - tail * 2.4)).max(0.);
-            let color = Vec3::new(1.15, 0.20, 0.079).lerp(Vec3::new(1.56, 0.91, 0.70), thermal);
-            let alpha =
-                glow * state.heat * (1. + (0.40 * streak + 0.18 * wave) * (tail * 8.).min(1.));
+            let thermal = (state.heat * (1. - tail * 2.15)).clamp(0., 1.);
+            let core = Vec3::new(1.18, 0.16, 0.055)
+                .lerp(Vec3::new(1.62, 0.78, 0.34), (thermal * 1.4).min(1.))
+                .lerp(
+                    Vec3::new(1.95, 1.48, 1.24),
+                    ((thermal - 0.55) / 0.45).max(0.),
+                );
+            let alpha = glow
+                * state.heat
+                * (1. + (0.42 * streak + 0.18 * wave + 0.12 * ripple) * (tail * 8.).min(1.));
             let k = i * PROFILE.len() + j;
             positions[k] = point.to_array();
-            colors[k] = color.extend(alpha).to_array();
+            colors[k] = core.extend(alpha).to_array();
         }
     }
 }

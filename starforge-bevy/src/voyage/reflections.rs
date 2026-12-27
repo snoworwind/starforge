@@ -326,7 +326,7 @@ impl Probe {
     }
 }
 
-const SIZE: usize = 64;
+const SIZE: usize = 128;
 const LEVELS: usize = SIZE.ilog2() as usize + 1;
 
 // WebGPU faces +X,-X,+Y,-Y,+Z,-Z. Bevy's environment_map.wesl flips Z
@@ -343,17 +343,62 @@ fn direction(face: usize, u: f32, v: f32) -> Vec3 {
     .normalize()
 }
 
-fn lookup(d: Vec3) -> usize {
+fn face_uv(d: Vec3) -> (usize, f32, f32) {
     let a = d.abs();
-    let (face, u, v) = if a.x >= a.y.max(a.z) {
+    if a.x >= a.y.max(a.z) {
         (usize::from(d.x < 0.), d.z / d.x, -d.y / a.x)
     } else if a.y > a.z {
         (2 + usize::from(d.y < 0.), d.x / a.y, -d.z / d.y)
     } else {
         (4 + usize::from(d.z > 0.), -d.x / d.z, -d.y / a.z)
-    };
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn lookup(d: Vec3) -> usize {
+    let (face, u, v) = face_uv(d);
     let texel = |x| (((x + 1.) * (SIZE as f32 / 2.)) as usize).min(SIZE - 1);
     (face * SIZE + texel(v)) * SIZE + texel(u)
+}
+
+fn sample_level(mip: &[Vec3], size: usize, d: Vec3) -> Vec3 {
+    let (face, u, v) = face_uv(d);
+    let fx = ((u + 1.) * (size as f32 * 0.5) - 0.5).clamp(0., (size - 1) as f32);
+    let fy = ((v + 1.) * (size as f32 * 0.5) - 0.5).clamp(0., (size - 1) as f32);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(size - 1);
+    let y1 = (y0 + 1).min(size - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let off = face * size * size;
+    let c00 = mip[off + y0 * size + x0];
+    let c10 = mip[off + y0 * size + x1];
+    let c01 = mip[off + y1 * size + x0];
+    let c11 = mip[off + y1 * size + x1];
+    c00.lerp(c10, tx).lerp(c01.lerp(c11, tx), ty)
+}
+
+fn downsample_cube(src: &[Vec3], size: usize) -> Vec<Vec3> {
+    let next = (size / 2).max(1);
+    let mut out = Vec::with_capacity(6 * next * next);
+    for face in 0..6 {
+        let base = face * size * size;
+        for y in 0..next {
+            let y0 = (2 * y).min(size - 1);
+            let y1 = (y0 + 1).min(size - 1);
+            for x in 0..next {
+                let x0 = (2 * x).min(size - 1);
+                let x1 = (x0 + 1).min(size - 1);
+                let sum = src[base + y0 * size + x0]
+                    + src[base + y0 * size + x1]
+                    + src[base + y1 * size + x0]
+                    + src[base + y1 * size + x1];
+                out.push(sum * 0.25);
+            }
+        }
+    }
+    out
 }
 
 fn directions(size: usize, face: usize) -> impl Iterator<Item = Vec3> {
@@ -423,37 +468,57 @@ fn bake(probe: Probe) -> (Image, Image) {
         .flat_map(|face| directions(SIZE, face))
         .map(|ray| probe.radiance(ray))
         .collect();
+    // Build a pre-filtered box pyramid so wider roughness lobes sample
+    // variance-reduced lower mips with fewer taps and better cache locality.
+    let mut pyramid = Vec::with_capacity(4);
+    pyramid.push((SIZE, base));
+    for _ in 0..3 {
+        let (prev_size, prev_data) = pyramid.last().unwrap();
+        let next = downsample_cube(prev_data, *prev_size);
+        pyramid.push(((*prev_size / 2).max(1), next));
+    }
     let kernels: Vec<_> = (1..LEVELS)
-        .map(|level| kernel(level as f32 / (LEVELS - 1) as f32, 24 * level))
+        .map(|level| {
+            let taps = (16 + 8 * level).min(48);
+            kernel(level as f32 / (LEVELS - 1) as f32, taps)
+        })
         .collect();
     let cosine = kernels.last().unwrap();
-    let filtered = |n: Vec3, taps: &[Vec4]| {
+    let filtered = |src: &[Vec3], src_size: usize, n: Vec3, taps: &[Vec4]| {
         let (s, t) = n.any_orthonormal_pair();
         let mut color = Vec3::ZERO;
         for sample in taps {
-            color += base[lookup(s * sample.x + t * sample.y + n * sample.z)] * sample.w;
+            color +=
+                sample_level(src, src_size, s * sample.x + t * sample.y + n * sample.z) * sample.w;
         }
         color
     };
     // Image defaults to layer-major order, all levels of one face together.
     let mut diffuse = Vec::with_capacity(6 * DIFFUSE * DIFFUSE * 4);
     let mut specular = Vec::with_capacity(8 * SIZE * SIZE * 4);
+    let (coarse_size, coarse_mip) = pyramid.last().unwrap();
     for face in 0..6 {
         // The distant probe sees a full hemisphere, while a recessed hull
         // receives less diffuse sky and the scene also supplies ambient.
         // Keep the specular chain at full radiance for exposed alloy.
         let indirect = 0.47 + 0.13 * probe.air;
-        diffuse
-            .extend(directions(DIFFUSE, face).flat_map(|n| pack(filtered(n, cosine) * indirect)));
+        diffuse.extend(
+            directions(DIFFUSE, face)
+                .flat_map(|n| pack(filtered(coarse_mip, *coarse_size, n, cosine) * indirect)),
+        );
+        let (_, base_mip) = &pyramid[0];
         let start = face * SIZE * SIZE;
         specular.extend(
-            base[start..start + SIZE * SIZE]
+            base_mip[start..start + SIZE * SIZE]
                 .iter()
                 .flat_map(|&v| pack(v)),
         );
         for (i, taps) in kernels.iter().enumerate() {
-            specular
-                .extend(directions(SIZE >> (i + 1), face).flat_map(|n| pack(filtered(n, taps))));
+            let (src_size, src_mip) = &pyramid[i.min(pyramid.len() - 1)];
+            specular.extend(
+                directions(SIZE >> (i + 1), face)
+                    .flat_map(|n| pack(filtered(src_mip, *src_size, n, taps))),
+            );
         }
     }
     (cube(DIFFUSE, 1, diffuse), cube(SIZE, LEVELS, specular))

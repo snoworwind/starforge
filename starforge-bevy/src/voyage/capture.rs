@@ -143,3 +143,81 @@ fn record(
         },
     );
 }
+
+#[derive(Resource)]
+struct Shot {
+    path: PathBuf,
+    cockpit: bool,
+    wait: u32,
+    taken: bool,
+    done: bool,
+    drain: u32,
+}
+
+pub(super) fn snapshot(app: &mut App, path: PathBuf, cockpit: bool) {
+    app.insert_resource(Shot {
+        path,
+        cockpit,
+        wait: 0,
+        taken: false,
+        done: false,
+        drain: 0,
+    })
+    .add_systems(Last, take_shot.run_if(in_state(GameState::Voyage)));
+}
+
+fn take_shot(
+    mut commands: Commands,
+    mut f: ResMut<Flight>,
+    mut shot: ResMut<Shot>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if shot.cockpit && !f.cockpit {
+        f.cockpit = true;
+    }
+    if f.arrival.is_some() {
+        return;
+    }
+    if shot.done {
+        println!("SHOT_OK {}", shot.path.display());
+        exit.write(AppExit::Success);
+        return;
+    }
+    if shot.taken {
+        shot.drain += 1;
+        if shot.drain > 180 {
+            eprintln!("Snapshot readback stalled");
+            exit.write(AppExit::error());
+        }
+        return;
+    }
+    shot.wait += 1;
+    // Wait a few frames after arrival reveal so IBL reflections and clouds settle.
+    if shot.wait < 8 {
+        return;
+    }
+    f.notice.clear();
+    shot.taken = true;
+    let path = shot.path.clone();
+    commands.spawn(Screenshot::primary_window()).observe(
+        move |ev: On<ScreenshotCaptured>,
+              mut shot: ResMut<Shot>,
+              mut exit: MessageWriter<AppExit>| {
+            let save = || -> Result<(), String> {
+                let dyn_img = ev
+                    .image
+                    .clone()
+                    .try_into_dynamic()
+                    .map_err(|_| "unsupported capture format".to_string())?;
+                dyn_img.save(&path).map_err(|e| e.to_string())
+            };
+            match save() {
+                Ok(()) => shot.done = true,
+                Err(e) => {
+                    eprintln!("Could not save snapshot: {e}");
+                    exit.write(AppExit::error());
+                }
+            }
+        },
+    );
+}

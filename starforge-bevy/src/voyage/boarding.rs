@@ -530,7 +530,14 @@ pub(super) fn walk(
     let input = Vec3::new(axis(keys, KeyD, KeyA), 0., axis(keys, KeyS, KeyW));
     let target = Quat::from_rotation_y(p.yaw) * input.clamp_length_max(1.) * speed;
     let v0 = f.boarding.velocity.with_y(0.);
-    let rate = if input == Vec3::ZERO { 20. } else { 14. };
+    let grav_scale = if deck == Deck::Ground {
+        (BODIES[p.body].gravity as f32 / 9.81)
+            .sqrt()
+            .clamp(0.45, 1.05)
+    } else {
+        1.
+    };
+    let rate = (if input == Vec3::ZERO { 20. } else { 14. }) * grav_scale;
     let v1 = v0.lerp(target, 1. - (-rate * dt).exp());
     // Integrate the exponential analytically so the 30 Hz and 144 Hz
     // trajectories cover the same distance on an unobstructed deck.
@@ -625,28 +632,33 @@ pub(super) fn camera(log: &Journal, f: &Flight, cam: Transform, fov: f32) -> (Tr
     } else {
         1.66
     };
-    let rot = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, 0.);
     let speed = f.boarding.velocity.xz().length();
     let stride = f.boarding.stride();
     let sway = f.boarding.step / stride * TAU;
-    let bob = if f.boarding.busy() {
+    let moving = if f.boarding.busy() {
         0.
     } else {
-        0.012 * (speed / 2.1).min(1.) * sway.sin()
+        (speed / 2.1).min(1.25)
     };
+    let bob = 0.013 * moving * sway.sin();
+    let lateral = 0.007 * moving * (sway * 0.5).cos();
+    let step_roll = 0.0045 * moving * (sway * 0.5).sin();
+    let sprint_fov = ((speed - 2.6).max(0.) * 0.65).min(2.6);
     if !log.ground() {
         let ship = log.ship;
         let hull = Quat::from_euler(EulerRot::YXZ, ship.yaw, ship.pitch, f.bank);
-        let head = Quat::from_euler(EulerRot::YXZ, p.yaw - ship.yaw, p.pitch, 0.);
-        let origin = local(ship, p) + Vec3::Y * (eye + bob);
+        let head = Quat::from_euler(EulerRot::YXZ, p.yaw - ship.yaw, p.pitch, step_roll);
+        let origin = local(ship, p) + Vec3::new(lateral, eye + bob, 0.);
         return (
             Transform::from_translation(hull * origin).with_rotation(hull * head),
-            73.,
+            73. + sprint_fov,
         );
     }
-    let t = Transform::from_translation((Vec3::Y * (eye + bob)).lerp(cam.translation, fraction))
-        .with_rotation(rot.slerp(cam.rotation, fraction));
-    (t, 73_f32.lerp(fov, fraction))
+    let foot_rot = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, step_roll);
+    let foot_pos = Vec3::Y * (eye + bob) + Quat::from_rotation_y(p.yaw) * Vec3::X * lateral;
+    let t = Transform::from_translation(foot_pos.lerp(cam.translation, fraction))
+        .with_rotation(foot_rot.slerp(cam.rotation, fraction));
+    (t, (73. + sprint_fov).lerp(fov + sprint_fov * 0.5, fraction))
 }
 
 #[cfg(test)]

@@ -334,7 +334,16 @@ fn build(plan: Plan) -> TerrainMeshes {
     let mut levels = Vec::with_capacity(56_000);
     let mut grain = Vec::new();
     let mut ecology = Vec::new();
-    let blends = grid::build(&mut ground, chart, radius, |g, n, q| {
+    let min_step = if site.is_some() || band == 2 {
+        0.5
+    } else if p.altitude - height(p.body, p.up) > 12_000. {
+        8.0
+    } else if band == 1 || p.altitude - height(p.body, p.up) > 1_500. {
+        2.0
+    } else {
+        0.5
+    };
+    let blends = grid::build_step(&mut ground, chart, radius, min_step, |g, n, q| {
         let (h, land) = surface(p.body, n);
         // Navigation uses sea level. The visible seabed continues below it.
         let h = bed(p.body, h, land);
@@ -635,7 +644,9 @@ fn transition(p: Position) -> f32 {
     ease(((start - p.altitude) / width).clamp(0., 1.)) as f32
 }
 mod stream;
+pub(super) use ocean::Sea;
 pub(super) use stream::{Ground, install};
+pub(super) use vegetation::Foliage;
 
 #[cfg(test)]
 mod tests {

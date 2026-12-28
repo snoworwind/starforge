@@ -314,7 +314,9 @@ fn rolled_deck_uses_local_motion_and_never_snaps_boots_to_terrain() {
         ship.pitch *= -0.95;
         let hull = Frame::at(ship, Some(1.33));
         let pose = member.on(hull);
-        let relative = next.on_surface(pose, ship, None).relative(ship);
+        let relative = next
+            .on_surface(pose, ship, &terrain::Pads::default())
+            .relative(ship);
         let rot = Quat::from_euler(EulerRot::YXZ, ship.yaw, ship.pitch, 1.33);
         assert!((rot.inverse() * relative.translation).distance(local.point.as_vec3()) < 1e-4);
         assert!((relative.rotation * Vec3::Y).distance(rot * Vec3::Y) < 1e-4);
@@ -327,7 +329,8 @@ fn rolled_deck_uses_local_motion_and_never_snaps_boots_to_terrain() {
 #[test]
 fn an_open_lift_stays_visible_on_foot() {
     use crate::voyage::boarding;
-    let ship = Position::anchor(2);
+    let mut ship = Position::anchor(2);
+    ship.pitch = 0.; // The deployed lift uses the level landing frame.
     let mut own = ship;
     own.advance(DVec3::X * 150.);
     let mut eye = ship;
@@ -363,7 +366,6 @@ fn slow_frames_keep_the_same_walking_rig_across_the_outer_lift_in_both_direction
     land(&mut pass.log);
     let ship = pass.log.ship;
     let mut app = App::new();
-    let mut stamp = Instant::now() - Duration::from_millis(850);
     let step = Duration::from_millis(100);
     squad.cabins.get_mut(&7).unwrap().0.park = None;
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
@@ -381,7 +383,9 @@ fn slow_frames_keep_the_same_walking_rig_across_the_outer_lift_in_both_direction
         .world_mut()
         .query_filtered::<Entity, (With<Remote>, With<suit::Suit>)>();
     let mut draw = |app: &mut App, x: f32, deck: bool| {
-        stamp += step;
+        // Only the simulation clock is manual. Age each datagram by
+        // one complete frame, independent of asset startup or CPU load.
+        let stamp = Instant::now() - step;
         {
             let mut s = app.world_mut().resource_mut::<Squad>();
             let (cabin, time) = s.cabins.get_mut(&7).unwrap();
@@ -432,4 +436,34 @@ fn slow_frames_keep_the_same_walking_rig_across_the_outer_lift_in_both_direction
     app.world_mut().resource_mut::<Passport>().log.ship.yaw += 0.7;
     assert_eq!(draw(&mut app, 12.6, true).1, 0.);
     assert_ne!(draw(&mut app, 40., false).0, id);
+}
+
+#[test]
+fn the_side_of_a_parked_wing_remains_visible_on_foot() {
+    let mut eye = Position::anchor(1);
+    eye.altitude = terrain::height(1, eye.up) + f64::from(ships::GROUND_CLEARANCE);
+    eye.pitch = 0.;
+    eye.yaw = 0.;
+    let mut home = eye;
+    home.advance(DVec3::X * 180.);
+    let mut other = snapshot(eye);
+    other.landed = true;
+    assert!(other.visible(other.frame, home, eye, Vec3::X * 41.));
+    assert!(!other.visible(other.frame, home, eye, Vec3::X * 4.));
+    for x in [-20., 0., 20.] {
+        assert!(other.visible(other.frame, home, eye, Vec3::new(x, -8.72, 8.)));
+    }
+    assert!(!other.visible(other.frame, home, eye, Vec3::new(5., -8.72, -22.)));
+    assert!(!other.visible(other.frame, home, eye, Vec3::new(9.34, -8.72, -12.)));
+    other.landed = false;
+    assert!(!other.visible(other.frame, home, eye, Vec3::X * 41.));
+    let mut last = 1.;
+    for dy in 0..80 {
+        let mut p = eye;
+        p.altitude += f64::from(dy);
+        let gear = other.gear(Frame::at(p, Some(0.)), eye);
+        assert!(gear <= last && last - gear < 0.025);
+        last = gear;
+    }
+    assert_eq!(last, 0.);
 }

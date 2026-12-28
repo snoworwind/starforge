@@ -695,7 +695,7 @@ fn surface_stride(ship: Position, p: &mut Position, delta: Vec3) {
             next.advance(stride);
             next.altitude = terrain::local_height(next.body, next.up, Some(landing));
             if (next.altitude - before.altitude).abs() <= 0.08 + stride.length() * 1.24
-                && (next.body != 2 || next.altitude > 0. || !terrain::is_water(next))
+                && !terrain::is_water(next)
             {
                 *p = next;
                 break;

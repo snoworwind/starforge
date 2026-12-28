@@ -15,6 +15,7 @@ mod gate;
 mod handling;
 mod helm;
 mod hud;
+mod inspection;
 mod instruments;
 mod journal;
 mod jump;
@@ -29,6 +30,7 @@ mod reflections;
 mod rooms;
 mod scene;
 mod scope;
+mod shadow;
 mod ships;
 mod sites;
 mod sky;
@@ -37,10 +39,11 @@ mod strata;
 mod suit;
 mod terrain;
 mod touch;
+mod wash;
 
 use crate::{GameState, schedule::GameSet};
 use bevy::{
-    input::mouse::AccumulatedMouseMotion,
+    input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollPixelsPerLine},
     math::{DMat3, DVec3},
     prelude::*,
     window::{CursorGrabMode, CursorOptions},
@@ -129,11 +132,15 @@ pub(crate) fn resume(commands: &mut Commands, home: &str) -> bool {
     )
 }
 pub(crate) fn install(app: &mut App) {
+    terrain::install_surveys();
+    scene::preload(app);
     planets::install(app);
     sky::install(app);
     clouds::install(app);
     strata::install(app);
     entry::install(app);
+    ships::install_remote(app);
+    ships::cabin::install(app);
     app.init_resource::<squad::Squad>()
         .add_systems(OnExit(GameState::Voyage), squad::close);
     reflections::install(app);
@@ -205,7 +212,12 @@ impl Course {
         match self {
             Self::Passage { .. } => 8.,
             Self::Descent { from } => handling::descent_duration(from),
-            Self::Ascent { .. } => 8.5,
+            // Peak downward acceleration of the quintic is 10/√3 times
+            // distance / duration². Keep a little lift even in lunar gravity.
+            Self::Ascent { from } => {
+                let gravity = BODIES[from.body].gravity as f32;
+                (800. / (3_f32.sqrt() * 0.94 * gravity)).sqrt().max(8.5)
+            }
         }
     }
     fn label(self) -> &'static str {
@@ -272,12 +284,16 @@ struct Flight {
     // observation checkpoint can be retried even after leaving its site.
     pending_checkpoint: Option<Box<Journal>>,
     mouse: Vec2,
+    pointer_guard: u8,
+    wheel_guard: f32,
+    interlock: handling::Interlock,
     thrust: f32,
     // Persistent cruise control and an independent exterior camera boom.
     cruise: f32,
     inspecting: bool,
     boom: Vec2,
     zoom: f32,
+    lens: inspection::Lens,
     attitude: handling::Attitude,
     boarding: boarding::Boarding,
     rooms: rooms::Systems,
@@ -297,13 +313,14 @@ impl Flight {
     fn site(&self) -> usize {
         self.waypoint.get(self.target).copied().unwrap_or(0)
     }
-    fn cycle(&mut self) {
+    fn cycle(&mut self, reverse: bool) {
         if let Some(id) = self.chart_preview.take() {
             self.target = id;
         }
         if let Some(selected) = self.waypoint.get_mut(self.target) {
             self.guidance = true;
-            *selected = (*selected + 1) % sites::count(self.target);
+            let count = sites::count(self.target);
+            *selected = (*selected + if reverse { count - 1 } else { 1 }) % count;
         }
     }
     fn notify(&mut self, msg: impl Into<String>) {
@@ -317,6 +334,7 @@ impl Flight {
         self.velocity = Vec3::ZERO;
         self.mouse = Vec2::ZERO;
         self.attitude = default();
+        self.interlock = default();
         self.liftoff = 0.;
         self.head = Vec2::ZERO;
         self.bank = 0.;
@@ -328,21 +346,39 @@ impl Flight {
         self.avionics.level = false;
         self.cruise = 0.;
         self.inspecting = false;
+        self.lens = default();
+        self.zoom = 0.;
         self.scan = 0.;
         self.feel = default();
     }
+    fn warp(&self) -> f32 {
+        jump::visual_progress(self).map_or(0., jump::envelope)
+    }
+
     fn engine_power(&self, log: &Journal) -> f32 {
         if log.ground() {
             0.
-        } else if self.course.is_some() {
+        } else if matches!(self.course, Some(Course::Passage { .. })) {
             1.6
+        } else if self.course.is_some() {
+            // A vertical burn uses the belly ports, not the aft drives.
+            0.
         } else {
             self.thrust.clamp(0., 2.)
         }
     }
     fn set_course(&mut self, course: Course) {
         self.apron = None;
+        // The vertical autopilot owns the thrust, not the inspection
+        // camera. Keep the same focal length and pan through engagement.
+        let hold = (self.inspecting && !matches!(course, Course::Passage { .. }))
+            .then(|| (std::mem::take(&mut self.lens), self.zoom));
         self.reset();
+        if let Some((lens, zoom)) = hold {
+            self.inspecting = true;
+            self.lens = lens;
+            self.zoom = zoom;
+        }
         self.progress = 0.;
         self.operation = course.label();
         self.course = Some(course);
@@ -518,21 +554,40 @@ fn steer(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse: 
     if f.avionics.level {
         f.attitude.level(p.pitch);
     }
-    let turn = f.attitude.advance(p, mouse, f.velocity.length(), dt);
-    let manual = axis(keys, KeyW, KeyS);
-    if manual != 0.
-        || f.cruise > 0.
-        || keys.any_pressed([KeyA, KeyD, Space, ControlLeft])
-        || f.velocity.length_squared() < 0.0001
-    {
-        f.avionics.braking = false;
-    }
-    let braking = keys.pressed(KeyX) || f.avionics.braking;
-    if manual < 0. || braking {
+    // The low-speed detent also gives finer control when lining up the
+    // bow. Keep the pilot's head and the inspection camera at full speed.
+    let sensitivity = if f.avionics.limit <= 0.1 + f32::EPSILON {
+        0.4
+    } else {
+        1.
+    };
+    let turn = f
+        .attitude
+        .advance(p, mouse * sensitivity, f.velocity.length(), dt);
+    if keys.pressed(KeyX) || keys.just_pressed(KeyX) {
+        f.interlock.brake(keys);
+        f.avionics.braking = true;
+        f.avionics.hold = None;
         f.cruise = 0.;
     }
-    let forward = if manual != 0. { manual } else { f.cruise };
-    let strafe = axis(keys, KeyD, KeyA);
+    let [ahead, reverse, right, left, up, down] = f.interlock.read(keys);
+    if reverse {
+        f.cruise = 0.;
+    }
+    if up || down {
+        f.avionics.hold = None;
+    }
+    let axis = |pos: bool, neg: bool| pos as u8 as f32 - neg as u8 as f32;
+    let forward = if ahead || reverse {
+        axis(ahead, reverse)
+    } else {
+        f.cruise
+    };
+    let strafe = axis(right, left);
+    let vertical = axis(up, down);
+    if forward != 0. || strafe != 0. || vertical != 0. || f.velocity.length_squared() < 0.0001 {
+        f.avionics.braking = false;
+    }
     let boost = keys.any_pressed([ShiftLeft, ShiftRight]);
     let yaw = Quat::from_rotation_y(p.yaw);
     let pitch = p.pitch;
@@ -545,34 +600,27 @@ fn steer(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse: 
     } else {
         envelope.speed(thrust, boost)
     };
-    let vertical = axis(keys, Space, ControlLeft);
-    let demand = if braking {
-        Vec3::ZERO
-    } else {
-        (dir + Vec3::Y * vertical).clamp_length_max(1.)
-    };
-    let mut target = demand * (speed * f.avionics.limit);
-    // Reference altitude is measured from the body's mean sphere. The
-    // collision sweep below always has priority over this controller.
-    if vertical != 0. || braking {
-        f.avionics.hold = None;
-    }
+    let demand = (dir + Vec3::Y * vertical).clamp_length_max(1.);
+    let cap = speed * f.avionics.limit;
+    let mut target = demand * cap;
+    // Budget vertical correction first, then spend the remaining speed on
+    // lateral travel. The terrain sweep retains final authority.
     if let Some(altitude) = f.avionics.hold {
-        let cap = speed * f.avionics.limit;
-        target.y = ((altitude - p.altitude) as f32 * 0.9).clamp(-cap, cap);
-        target = target.clamp_length_max(cap);
+        target = envelope.hold_target(target, (altitude - p.altitude) as f32, cap);
     }
     let alert = envelope.protect(*p, f, &mut target);
     if alert && !f.terrain_alert && f.notice_time <= 0. {
-        f.notify("地形接近   ·   自动减速   ·   L 执行降落");
+        f.notify(if p.body >= 5 {
+            "接近安全高度下限   ·   自动减速"
+        } else if terrain::is_water(*p) {
+            "接近水面   ·   自动减速   ·   请移向陆地后降落"
+        } else {
+            "地形接近   ·   自动减速   ·   L 执行降落"
+        });
     }
     f.terrain_alert = alert;
-    let response: f32 = if braking { 4.5 } else { 2.45 };
-    let alpha = 1. - (-response * dt).exp();
-    // Integrate velocity exactly over dt for a constant commanded vector.
     let prev_v = f.velocity;
-    let delta = (target * dt + (f.velocity - target) * (alpha / response)).as_dvec3();
-    f.velocity = f.velocity.lerp(target, alpha);
+    let delta = envelope.integrate(f, target, dt);
     let entry_buffet = entry::heat(*p, f.velocity.length());
     let turb = if entry_buffet > 0.05 {
         let t = f.feel.phase;
@@ -582,7 +630,8 @@ fn steer(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse: 
     };
     let roll = (-strafe * 0.13 + turn * 0.17) * (f.velocity.length() / 32.).clamp(0., 1.) + turb;
     f.bank = f.bank.lerp(roll, 1. - (-3.7 * dt).exp());
-    f.thrust = (demand.length() * if boost { 2. } else { 1. }).max(0.12);
+    // Side and belly jets don't fire the main exhaust.
+    f.thrust = forward.max(0.) * if boost { 2. } else { 1. };
     if dt > 1e-5 {
         let rot = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, f.bank);
         let raw_accel = (rot.inverse() * ((f.velocity - prev_v) / dt))
@@ -620,7 +669,8 @@ fn fly(
     mut pass: ResMut<Passport>,
     keys: Res<ButtonInput<KeyCode>>,
     pointer: Res<AccumulatedMouseMotion>,
-    wheel: Option<Res<bevy::input::mouse::AccumulatedMouseScroll>>,
+    wheel: Option<Res<AccumulatedMouseScroll>>,
+    pixels_per_line: Option<Res<MouseScrollPixelsPerLine>>,
     buttons: Option<Res<ButtonInput<MouseButton>>>,
     mut windows: Query<(&Window, &mut CursorOptions)>,
     sfx: Res<crate::audio::Sfx>,
@@ -634,6 +684,7 @@ fn fly(
     use KeyCode::*;
     let dt = time.delta_secs().min(0.16);
     let press = |code| keys.just_pressed(code);
+    f.interlock.release(&keys);
     use avionics::Control;
     f.crew.clear_input();
     let mut action = f.action.take();
@@ -641,8 +692,25 @@ fn fly(
     if f.crew.delegated && (!focused || f.panel != Panel::None) {
         f.crew.require_release = true;
     }
-    let wheel = wheel.map_or(0., |w| w.delta.y.clamp(-3., 3.));
+    // Trackpads can deliver dozens of pixels for a fraction of a notch.
+    let ratio = pixels_per_line.as_deref().copied().unwrap_or_default();
+    let wheel = wheel
+        .map(|w| w.to_lines(&ratio).delta.y)
+        .filter(|y| y.is_finite())
+        .unwrap_or(0.)
+        .clamp(-3., 3.);
+    // Menus and focus changes unlock the cursor independently of the
+    // cockpit and deck. Ignore the warp and two following motion batches.
+    f.pointer_guard = if !focused {
+        4
+    } else if f.panel != Panel::None {
+        3
+    } else {
+        f.pointer_guard.saturating_sub(1)
+    };
+    let buttons = buttons.as_deref().filter(|_| f.pointer_guard == 0);
     let mut command = None;
+    let previous_cruise = f.cruise;
     let was_active = f.helm.active();
     let seated = f.cockpit && pass.log.walker.is_none() && !f.boarding.busy();
     if focused && press(F8) && f.arrival.is_none() && matches!(f.panel, Panel::Radio | Panel::None)
@@ -750,7 +818,7 @@ fn fly(
         };
         f.hand.cursor = uv.unwrap_or(Vec2::splat(0.5));
         f.hand.hover = uv.and_then(|p| touch::pick(&pass.log, &f, p, size));
-        let command = f.hand.press(buttons.as_deref());
+        let command = f.hand.press(buttons);
         let rest = f.boarding.settled()
             && f.boarding.place().is_some_and(boarding::Place::berth)
             && press(KeyR);
@@ -785,7 +853,7 @@ fn fly(
     } else if let Some((window, _)) = windows.iter().find(|(w, _)| w.focused && w.visible)
         && let Some((id, steps)) = f.helm.update(
             &keys,
-            buttons.as_deref(),
+            buttons,
             window.cursor_position(),
             wheel,
             Vec2::new(window.width(), window.height()),
@@ -805,6 +873,18 @@ fn fly(
             Some(Control::Save) => Some(Action::Save),
             _ => action,
         };
+    }
+    let brake = keys.pressed(KeyX) || press(KeyX) || command == Some(Control::Brake);
+    if pass.log.mode == Mode::Landed && (brake || f.panel != Panel::None || !focused) {
+        f.interlock.brake(&keys);
+        f.liftoff = 0.;
+    }
+    // A disabled hold must never arm a different action as the flight
+    // phase changes, e.g. starting a takeoff with a press from final approach.
+    if let Some(id) = f.helm.pressed
+        && avionics::control(id).unavailable(&f, &pass.log).is_some()
+    {
+        f.helm.cancel_press();
     }
     // Do not route chat, address or room-code keystrokes to flight controls.
     if f.panel == Panel::Radio {
@@ -849,7 +929,7 @@ fn fly(
             }
         }
         if press(Tab) && f.course.is_none() && f.panel == Panel::Chart {
-            f.cycle();
+            f.cycle(keys.any_pressed([ShiftLeft, ShiftRight]));
         }
         if press(KeyG)
             && f.guidance
@@ -887,7 +967,9 @@ fn fly(
             }
             return;
         }
-        Some(Action::Travel) if focused && f.course.is_none() && begin_trip(&mut f, &pass.log) => {
+        Some(Action::Travel)
+            if !brake && focused && f.course.is_none() && begin_trip(&mut f, &pass.log) =>
+        {
             crate::audio::play(&mut commands, sfx.warp.clone(), 0.45, None);
         }
         _ => {}
@@ -897,8 +979,9 @@ fn fly(
         f.helm.reset();
         f.hand.cancel(alt);
     }
-    let using_console = was_active || f.helm.blocks_steering() || f.hand.blocks_look();
-    if f.hand.blocks_look() {
+    let using_console =
+        was_active || f.helm.blocks_steering() || f.hand.blocks_look() || f.pointer_guard > 0;
+    if using_console {
         f.mouse = Vec2::ZERO;
     }
     let grab = playing && !f.helm.active() && !f.hand.active;
@@ -924,6 +1007,8 @@ fn fly(
         f.pilot_zoom = 0.;
         f.head = Vec2::ZERO;
         f.inspecting = false;
+        f.lens = default();
+        f.zoom = 0.;
         if f.cockpit && pass.log.walker.is_none() {
             f.notify("按住左 Alt 或按 C 操作仪表   ·   右键环视");
         }
@@ -932,10 +1017,9 @@ fn fly(
     if press(KeyP) && !walking {
         f.inspecting = !f.inspecting;
         f.cockpit = false;
-        f.cruise = 0.;
         let inspecting = f.inspecting;
         f.notify(if inspecting {
-            "环绕观察   ·   鼠标取景   ·   滚轮变焦   ·   P 退出"
+            "环绕观察  ·  滚轮变焦  ·  右键拖动画面  ·  中键复位  ·  P 退出"
         } else {
             "已返回驾驶视角"
         });
@@ -943,6 +1027,23 @@ fn fly(
     let right = !using_console && buttons.is_some_and(|b| b.pressed(MouseButton::Right));
     let orbit = !walking && !f.cockpit && (f.inspecting || right);
     let looking = !walking && f.cockpit && right;
+    // A zoom or dial gesture may keep sending inertial wheel events after
+    // release. Wait for a quiet gap before handing the wheel to cruise.
+    let view_change =
+        press(KeyP) || press(KeyF) || buttons.is_some_and(|b| b.just_released(MouseButton::Right));
+    if wheel == 0. {
+        f.wheel_guard = (f.wheel_guard - dt).max(0.);
+    } else if f.wheel_guard > 0.
+        || looking
+        || orbit
+        || view_change
+        || was_active
+        || f.helm.active()
+        || brake
+        || keys.pressed(KeyS)
+    {
+        f.wheel_guard = 0.1;
+    }
     let wheel = if using_console { 0. } else { wheel };
     // The pilot turns their head about the seat eye point, independent
     // of angular momentum, thrust and the exterior inspection boom.
@@ -956,24 +1057,28 @@ fn fly(
             f.head = Vec2::ZERO;
         }
     }
-    if orbit && !using_console {
-        f.boom.x -= pointer.delta.x * 0.004;
-        f.boom.y = (f.boom.y + pointer.delta.y * 0.003).clamp(-1.12, 1.35);
-        f.zoom = (f.zoom - wheel * 0.11).clamp(-0.44, 0.55);
+    if orbit {
+        if !using_console && reel.is_none() {
+            let reset = buttons.is_some_and(|b| b.just_pressed(MouseButton::Middle));
+            f.orbit(pointer.delta, wheel, right, reset);
+        }
     } else {
         let goal = Vec2::new(0., 0.235);
         f.boom.x = (f.boom.x + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
             - std::f32::consts::PI;
-        f.boom = f.boom.lerp(goal, 1. - (-4.3 * dt).exp());
+        // Open a long inspection lens before swinging back to chase.
+        let swing = dt * (1. - f.lens.weight()).powi(2);
+        f.boom = f.boom.lerp(goal, 1. - (-4.3 * swing).exp());
         if f.boom.x.abs() < 0.0001 {
             f.boom.x = 0.;
         }
-        f.zoom *= (-5. * dt).exp();
+        f.zoom *= (-5. * swing).exp();
         if !looking
             && !walking
             && !pass.log.ground()
             && f.course.is_none()
             && f.gate.is_none()
+            && f.wheel_guard == 0.
             && wheel != 0.
         {
             f.cruise = (f.cruise + wheel * 0.1).clamp(0., 1.);
@@ -981,6 +1086,7 @@ fn fly(
             f.notify(format!("巡航油门   {rate:.0}%   ·   X 制动"));
         }
     }
+    f.settle_lens(dt);
     f.notice_time -= dt;
     if f.notice_time <= 0. {
         f.notice.clear();
@@ -1025,7 +1131,12 @@ fn fly(
     // The pendant and pilot chair use the very same hold/release logic
     // as the keyboard. Never synthesize a global key for another system.
     let mut held;
-    let controls = if latch {
+    let controls = if !walking && brake && keys.pressed(KeyE) {
+        // A brake request has priority while the pilot is still in the seat.
+        held = keys.clone();
+        held.release(KeyE);
+        &held
+    } else if latch {
         held = keys.clone();
         held.press(KeyE);
         held.clear_just_pressed(KeyE);
@@ -1064,6 +1175,11 @@ fn fly(
     } else if walking {
         boarding::walk(&mut pass.log, &mut f, &keys, mouse, dt);
     }
+    // A cockpit brake, or an abort from an automatic approach, must
+    // suppress the same held inputs as X in manual flight.
+    if !walking && !occupied && f.course.is_none() && command == Some(Control::Brake) {
+        f.interlock.brake(&keys);
+    }
     if let Some(course) = f.course {
         if matches!(course, Course::Passage { .. })
             && f.progress < jump::IGNITION
@@ -1071,6 +1187,7 @@ fn fly(
             && !occupied
             && (press(KeyX) || command == Some(Control::Brake))
         {
+            f.interlock.brake(&keys);
             f.course = None;
             f.progress = 0.;
             f.operation = "";
@@ -1082,6 +1199,7 @@ fn fly(
             && matches!(course, Course::Descent { .. })
             && (press(KeyX) || command == Some(Control::Brake))
         {
+            f.interlock.brake(&keys);
             f.course = None;
             f.operation = "";
             f.progress = 0.;
@@ -1111,6 +1229,9 @@ fn fly(
             f.operation = "";
             f.progress = 0.;
             if pass.log.ground() {
+                // A climb input from final approach is not consent to
+                // take off. Require a fresh press after weight-on-wheels.
+                f.interlock.brake(&keys);
                 f.feel.impact = 1.;
                 crate::audio::play(&mut commands, sfx.land_ship.clone(), 0.45, None);
                 f.notify(if pass.log.walker.is_some() {
@@ -1142,12 +1263,13 @@ fn fly(
     let p = pass.log.ship;
     if ((!walking && !occupied && (press(KeyL) || command == Some(Control::Landing)))
         || f.crew.remote.is_some_and(|c| c.landing) && f.gate.is_none())
+        && !brake
         && pass.log.mode == Mode::Flight
     {
         if p.body >= 5 {
             f.notify("无固体表面   ·   保持安全轨道");
         } else if terrain::is_water(p) {
-            f.notify("着陆点位于海面，请移向陆地或在星图标记参考点");
+            f.notify("着陆点位于水面，请移向陆地或在星图标记参考点");
         } else {
             f.set_course(Course::Descent { from: p });
         }
@@ -1167,7 +1289,7 @@ fn fly(
         if press(KeyL) {
             f.notify("已着陆   ·   按住空格垂直起飞");
         }
-        let lift = keys.pressed(Space) || f.crew.remote.is_some_and(|p| p.lift);
+        let lift = !brake && (f.interlock.read(&keys)[4] || f.crew.remote.is_some_and(|p| p.lift));
         if f.crew.lock {
             if lift || command == Some(Control::Landing) {
                 f.notify("起飞联锁   ·   请全员返回内舱并等待报到");
@@ -1192,14 +1314,14 @@ fn fly(
                 return;
             }
         }
-        if f.liftoff >= 0.65 || (!crewed && command == Some(Control::Landing)) {
+        if !brake && (f.liftoff >= 0.65 || (!crewed && command == Some(Control::Landing))) {
             pass.log.mode = Mode::Flight;
             f.set_course(Course::Ascent { from: p });
             crate::audio::play(&mut commands, sfx.takeoff.clone(), 0.5, None);
         }
         return;
     }
-    if !walking && (press(KeyI) || command == Some(Control::Wormhole)) {
+    if !walking && !brake && (press(KeyI) || command == Some(Control::Wormhole)) {
         if f.gate.take().is_some() {
             f.notify("返航通道已关闭");
         } else if pass.log.ground() || p.altitude - terrain::height(p.body, p.up) < 1000. {
@@ -1216,13 +1338,25 @@ fn fly(
         }
     }
     if !walking {
-        let intent = if orbit || looking { Vec2::ZERO } else { mouse };
+        let intent = if orbit || looking || view_change {
+            Vec2::ZERO
+        } else {
+            mouse
+        };
         if f.crew.remote.is_some() {
             let (combined, turn) = crew::combine(&f, &keys, intent, dt);
             steer(&mut pass.log, &mut f, &combined, turn, dt);
         } else {
             steer(&mut pass.log, &mut f, &keys, intent, dt);
         }
+    }
+    if !walking && previous_cruise > 0. && f.cruise == 0. && (brake || keys.pressed(KeyS)) {
+        f.notify(if brake {
+            "巡航已取消   ·   制动"
+        } else {
+            "巡航已取消"
+        });
+        f.notice_time = 1.5;
     }
     if let Some(portal) = f.gate.as_mut() {
         if portal.cross(pass.log.ship.world()) {

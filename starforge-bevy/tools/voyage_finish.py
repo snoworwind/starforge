@@ -10,197 +10,379 @@ from random import Random
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
-# Large hull plates use the same ceramic-loaded metallic coating. Metalness
-# there represents sub-texel coverage. Reserve bare metal and opaque ceramic
-# paint for actual fittings, thermal strips and the worn edges of each sheet.
-PEARL, WARM, ICE, SATIN, TITANIUM, STEEL, CARBON, GAP, EDGE, BRONZE, OXIDE, CERAMIC = (
-    range(12)
-)
+# The armour map spans 18.5 metres. A texel covers about 9 mm, so fasteners,
+# door clearances and tool marks need quite different widths.
+(
+    PEARL, WARM, ICE, SATIN, TITANIUM, STEEL, CARBON, GAP,
+    EDGE, BRONZE, OXIDE, CERAMIC, SKID, PRIMER, SHIELD,
+) = range(15)
 FINISHES = (
-    ("eeeae1", 136, 41),
-    ("d1c6b2", 152, 63),
-    ("c3c5c2", 112, 108),
-    ("d4d8d8", 64, 247),
-    ("999b9b", 103, 214),
-    ("747879", 91, 222),
-    ("424c57", 149, 14),
-    ("262e37", 176, 17),
-    ("e9e7df", 54, 255),
-    ("dba673", 81, 238),
-    ("a4412d", 141, 10),
-    ("deded9", 116, 6),
+    ("ebe9e0", 119, 25),   # ceramic top coats, by production lot
+    ("cfc1aa", 154, 53),
+    ("b4bdc1", 97, 128),
+    ("ced4d6", 74, 242),   # satin nickel
+    ("929ca3", 110, 218),
+    ("676d75", 93, 222),
+    ("434b52", 154, 12),
+    ("222c36", 186, 8),
+    ("e3e1db", 60, 255),   # fresh metal
+    ("d7a473", 81, 238),
+    ("a44631", 138, 9),
+    ("eee9d9", 123, 8),
+    ("9ca19f", 93, 157),   # protective skid
+    ("bc8855", 165, 11),
+    ("969fa5", 146, 74),   # matte anti-abrasion tape
 )
+SLOT_FLOOR, PRESS_RIM, PRESS_FACE = 75, 156, 182
 
 
 def swatch(size):
-    """Retaining flanges, service panels and the seals below their lips."""
+    """Lay out the five skin runs and their removable fittings in plan view."""
     rng = Random(174)
     index = Image.new("L", (size, size), GAP)
     height = Image.new("L", (size, size), 82)
-    ink, relief = ImageDraw.Draw(index), ImageDraw.Draw(height)
+    cuts = Image.new("L", (size, size))
+    ink, relief, score = (ImageDraw.Draw(p) for p in (index, height, cuts))
 
     def plate(x, y, w, h, cut, paint, depth):
-        c = min(cut, w // 2, h // 2)
+        c = min(cut, (w - 1) // 2, (h - 1) // 2)
         r, b = x + w - 1, y + h - 1
         path = [
-            (x + c, y),
-            (r - c, y),
-            (r, y + c),
-            (r, b - c),
-            (r - c, b),
-            (x + c, b),
-            (x, b - c),
-            (x, y + c),
+            (x + c, y), (r - c, y), (r, y + c), (r, b - c),
+            (r - c, b), (x + c, b), (x, b - c), (x, y + c),
         ]
         ink.polygon(path, fill=paint)
         relief.polygon(path, fill=depth)
 
-    def pin(x, y):
-        # Counterbore, machined head, recessed driver slot.
-        ink.ellipse((x - 5, y - 5, x + 5, y + 5), fill=STEEL)
-        relief.ellipse((x - 5, y - 5, x + 5, y + 5), fill=121)
-        ink.ellipse((x - 3, y - 3, x + 3, y + 3), fill=SATIN)
-        relief.ellipse((x - 3, y - 3, x + 3, y + 3), fill=176)
-        ink.line((x - 2, y, x + 2, y), fill=CARBON)
+    def disc(x, y, radius, paint, depth):
+        box = (x - radius, y - radius, x + radius, y + radius)
+        ink.ellipse(box, fill=paint)
+        relief.ellipse(box, fill=depth)
+
+    def pin(x, y, large=False):
+        # A plated countersink, a captive head and the drive socket.
+        r = 6 if large else 4
+        disc(x, y, r, STEEL, 155)
+        disc(x, y, r - 1, GAP, 122)
+        disc(x, y, r - 2, SATIN, 171)
+        if large:
+            disc(x, y, 2, CARBON, 142)
+        else:
+            ink.point((x, y), fill=CARBON)
+
+    def stroke(path, width, paint, z):
+        ink.line(path, fill=paint, width=width, joint="curve")
+        relief.line(path, fill=z, width=width, joint="curve")
+
+    def joint(path, widths):
+        # One continuous seat for both sheets. Duplicating the centreline
+        # across the wrap keeps both halves of its bevel in the normal map.
+        for w, paint, z in zip(widths, (SKID, STEEL, GAP), (175, 137, 88)):
+            stroke(path, w, paint, z)
+
+    # The staggered jogs clear the fastener pairs on the adjoining skin.
+    # Their positions are independent of the colour and relief of each lot.
+    runs = (
+        (0, 372, ((0, ICE), (505, PEARL), (964, WARM), (1506, PEARL))),
+        (372, 866, ((286, PEARL), (832, ICE), (1380, PEARL), (1805, WARM))),
+        (866, 1208, ((0, WARM), (494, PEARL), (1004, PEARL), (1650, ICE))),
+        (1208, 1708, ((232, PEARL), (656, WARM), (1232, ICE), (1616, PEARL))),
+        (1708, 2048, ((0, PEARL), (459, ICE), (866, PEARL), (1275, ICE), (1813, ICE))),
+    )
+    # At the wrap, the two outer runs meet at pixel 505, the axis of the
+    # docking ring (z = 4.561 m). Leave its locking dogs clear of fittings.
+    assert runs[-1][1] == size
+    for lane, (x, right, rows) in enumerate(runs):
+        w = right - x
+        for j, (y, paint) in enumerate(rows):
+            end = rows[j + 1][0] if j + 1 < len(rows) else rows[0][0] + size
+            z = rng.randrange(185, 202)
+            for t in (0, -size):
+                plate(x, y + t, w, end - y, 0, paint, z)
+        for j, (y, _) in enumerate(rows):
+            # A short diagonal scarf steps into the higher of the two plates.
+            step = (24, 46, 32, 20)[(j + lane) % 4]
+            a = x + (w // 3 if (lane + j) % 2 else w * 3 // 5)
+            if y == 0:
+                step = 0
+            for b in ((0, size) if y == 0 else (y,)):
+                if step:
+                    p = [(a, b), (right, b), (right, b + step), (a + step, b + step)]
+                    ink.polygon(p, fill=rows[j - 1][1])
+                    relief.polygon(p, fill=height.getpixel((a, b - 1)))
+                joint([(x, b), (a, b), (a + step, b + step), (right, b + step)], (11, 6, 3))
+                for k, v in ((x + 20, b), (right - 20, b + step)):
+                    for sign in (-1, 1):
+                        pin(k, v + 17 * sign)
+                pin(a - 21, b + 14)
+                pin(a + step + 21, b + step - 14)
+                if j % 2:
+                    plate(x + 39, b + 8, 37, 9, 2, TITANIUM, 171)
+                    plate(x + 44, b + 10, 22, 4, 1, SATIN, 179)
+                if j == 0 or lane == 1:
+                    # Short spot-weld runs on the folded edge between pins.
+                    for u in range(a + step + 45, right - 33, 21):
+                        disc(u, b + step + 13, 2, SKID, 185)
+                        disc(u, b + step + 13, 1, TITANIUM, 178)
+    for x in [left for left, _, _ in runs] + [size]:
+        joint([(x, 0), (x, size)], (13, 7, 3))
 
     def flange(x, y, w, h, paint, depth, cut):
-        plate(x, y, w, h, cut, GAP, 102)
-        plate(x + 3, y + 3, w - 6, h - 6, cut - 2, STEEL, 149)
-        plate(x + 6, y + 6, w - 12, h - 12, cut - 3, paint, depth)
+        plate(x, y, w, h, cut, STEEL, 163)
+        plate(x + 2, y + 2, w - 4, h - 4, cut - 1, GAP, 96)
+        plate(x + 5, y + 5, w - 10, h - 10, cut - 2, TITANIUM, 145)
+        plate(x + 8, y + 8, w - 16, h - 16, cut - 4, paint, depth)
 
-    def service(x, y, size, paint):
-        # Recessed access hatch with two hinges and an insulated pull.
-        w, h = size, int(size * 0.59)
-        flange(x, y, w, h, paint, 178, 15)
-        for k in (24, w - 49):
-            plate(x + k, y - 3, 25, 13, 2, STEEL, 191)
-            plate(x + k + 2, y, 21, 6, 1, SATIN, 208)
-        for k in (15, w - 15):
-            pin(x + k, y + h - 15)
-        plate(x + w // 2 - 20, y + h - 25, 40, 18, 4, GAP, 136)
-        plate(x + w // 2 - 16, y + h - 22, 32, 8, 2, TITANIUM, 184)
-        for k in range(4):
-            ink.rectangle(
-                (x + 18, y + 24 + k * 4, x + 49 - 6 * (k % 3), y + 25 + k * 4),
-                fill=STEEL,
-            )
+    def hatch(x, y, w, h, paint):
+        # Recessed quick-release cover. The hinge feet straddle the gasket
+        # and two captive latches leave short witness arcs on the paint.
+        flange(x, y, w, h, paint, 181, 15)
+        for a in (x + 23, x + w - 24):
+            plate(a - 10, y - 4, 21, 14, 3, STEEL, 191)
+            plate(a - 8, y, 17, 5, 1, SATIN, 219)
+            plate(a - 3, y, 6, 5, 0, TITANIUM, 204)
+            b = y + h - 20
+            pin(a, b, True)
+            ink.line((a + 3, b, a + 10, b), fill=OXIDE, width=2)
+            score.arc((a - 9, b - 9, a + 9, b + 9), 196, 320, 188)
+        mid = x + w // 2
+        plate(mid - 19, y + h - 27, 38, 15, 4, GAP, 109)
+        plate(mid - 16, y + h - 24, 32, 6, 2, SATIN, 184)
+        plate(mid - 9, y + h - 23, 18, 4, 0, BRONZE, 184)
+        plate(x + 17, y + 20, w - 34, h - 54, 7, paint, 154)
+        plate(x + 21, y + 24, w - 42, h - 62, 6, paint, 169)
+        plate(mid - 8, y + 10, 16, 4, 0, BRONZE, 183)
+        if h > 108:
+            for a in (x + 13, x + w - 14):
+                pin(a, y + h // 2)
+            for i in range(3):
+                plate(x + w - 49, y + h - 61 + i * 6, 21, 4, 1, TITANIUM, 143)
+        for k, length in enumerate((23, 29, 14)):
+            ink.line((x + 26, y + 29 + k * 4, x + 26 + length, y + 29 + k * 4), fill=STEEL, width=2)
 
     def vent(x, y, w, count):
-        flange(x, y, w, count * 14 + 26, CARBON, 134, 12)
+        # Recessed cooling slots. Only the deep slot floors are sources
+        # for the baked exhaust stain, never the flanges or their screws.
+        h = count * 11 + 26
+        flange(x, y, w, h, CARBON, 143, 11)
         for k in range(count):
-            j = y + 12 + 14 * k
-            plate(x + 12, j, w - 24, 12, 2, GAP, 75)
-            plate(x + 13, j, w - 26, 6, 1, STEEL, 162)
-            plate(x + 15, j, w - 30, 2, 0, SATIN, 175)
-        plate(x + 4, y + 14, 3, 27, 0, BRONZE, 170)
+            j = y + 13 + 11 * k
+            plate(x + 13, j, w - 26, 10, 2, GAP, SLOT_FLOOR)
+            plate(x + 13, j, w - 26, 5, 1, STEEL, 154)
+            plate(x + 15, j, w - 30, 2, 0, TITANIUM, 171)
+        if w > 106:
+            plate(x + w // 2 - 3, y + 9, 7, h - 18, 2, STEEL, 185)
+            plate(x + w // 2 - 1, y + 11, 2, h - 22, 0, SATIN, 189)
+        for k in (x + 9, x + w - 10):
+            pin(k, y + 11)
+            pin(k, y + h - 12)
+        plate(x - 7, y + 26, 4, 28, 0, BRONZE, 187)
 
-    # Stagger the transverse joins. The folded strips run along the sheet
-    # instead of alternating between bright and dark checkerboard panels.
-    rows = (
-        (506, ((638, ICE), (274, WARM), (795, PEARL), (341, ICE))),
-        (284, ((274, PEARL), (380, ICE), (725, WARM), (669, PEARL))),
-        (685, ((413, PEARL), (602, ICE), (267, WARM), (766, ICE))),
-        (176, ((785, ICE), (309, WARM), (697, ICE), (257, PEARL))),
-        (397, ((453, WARM), (629, PEARL), (551, WARM), (415, ICE))),
-    )
-    y = 0
-    for row, (h, tiles) in enumerate(rows):
-        x = 0
-        for col, (w, paint) in enumerate(tiles):
-            depth = rng.randrange(185, 198)
-            c = rng.choice((8, 13, 18, 24))
-            plate(x + 1, y + 1, w - 2, h - 2, c, STEEL, 121)
-            plate(x + 3, y + 3, w - 6, h - 6, c - 1, paint, depth)
-            # Socketed titanium wear pads replace a small portion of the
-            # ceramic blanket. The paired border reveals the folded lip.
-            if (row, col) in {(0, 0), (1, 2), (2, 1), (2, 3), (4, 0)}:
-                u, v = x + 45, y + h - 114
-                flange(u, v, 224, 78, TITANIUM, depth - 6, 12)
-                plate(u + 13, v + 13, 133, 51, 6, STEEL, depth - 11)
-                for j in range(4):
-                    plate(u + 22 + j * 31, v + 23, 14, 32, 3, GAP, 114)
-                    plate(u + 25 + j * 31, v + 25, 6, 28, 2, SATIN, 171)
-                for k in (19, 56):
-                    pin(u + 201, v + k)
-                plate(u + 158, v + 16, 16, 44, 3, CERAMIC, depth - 2)
-            if w > 400:
-                # Scarfed expansion joint with a ceramic thermal break. Vary
-                # the length and placement along the axis of each stiffener.
-                xj = x + (w - 160 if (row + col) % 2 else w // 2)
-                yj = y + (41 if h > 200 else 26)
-                length = h - (192 if h > 300 else 72)
-                plate(xj, yj, 23, length, 8, STEEL, depth - 18)
-                plate(xj + 3, yj + 3, 17, length - 6, 6, SATIN, depth + 2)
-                plate(xj - 19, yj + 8, 13, length // 2, 4, CERAMIC, depth)
-            # Broken oxide-red service marks. Leave the full-width stripes
-            # to the individually modelled fleet liveries.
-            if (row, col) in ((0, 2), (2, 0), (4, 1)):
-                for start, length in ((35, 131), (177, 32)):
-                    plate(x + start, y + 44, length, 24, 2, OXIDE, depth + 1)
-                plate(x + 35, y + 75, 59, 6, 1, OXIDE, depth + 1)
-            # Narrow scarf repairs use a separate patch of titanium and
-            # tightly pitched fixings. Avoid the removable panel flanges.
-            if (row, col) in {(0, 2), (2, 1), (2, 3), (4, 1)}:
-                a, b = x + 55, y + h // 2
-                plate(a, b, 178, 43, 9, TITANIUM, depth + 5)
-                plate(a + 6, b + 7, 166, 29, 6, SATIN, depth + 8)
-                for k in range(6):
-                    pin(a + 19 + k * 28, b + 21)
-            # Fasteners are paired at load-bearing ends, no all-over dot grid.
-            for k in (x + 19, x + w - 20):
-                for j in (y + 24, y + h - 25):
-                    pin(k, j)
-            if w > 490:
-                for a in range(x + 115, x + w - 84, 132):
-                    pin(a, y + h - 16)
-                for a in (x + 28, x + w - 92):
-                    plate(a, y + h - 13, 64, 9, 2, TITANIUM, 165)
-            if (row, col) in ((0, 0), (0, 3), (1, 2), (2, 1), (2, 3), (4, 0), (4, 2)):
-                service(x + 41, y + 48, min(w - 97, rng.choice((145, 187, 222))), SATIN)
-            if (row, col) in ((0, 1), (1, 1), (2, 2), (3, 1), (4, 3)):
-                vent(x + 36, y + 31, min(w - 72, 172), min(13, (h - 85) // 14))
-            if (row + col) % 3 == 1 or h > 550:
-                # Raised cable cover. Intermittent clips and a witness stripe.
-                u = x + w - 61
-                flange(u, y + 28, 43, h - 56, TITANIUM, 195, 7)
-                for v in range(y + 46, y + h - 40, 83):
-                    plate(u + 5, v, 33, 8, 2, STEEL, 207)
-                plate(u + 10, y + h - 74, 23, 8, 0, BRONZE, 196)
-            if w > 570 and h > 300:
-                a, b = x + w - 270, y + h - 137
-                plate(a, b, 188, 88, 11, CARBON, 132)
-                plate(a + 4, b + 4, 180, 80, 9, STEEL, 155)
-                plate(a + 13, b + 10, 101, 60, 4, GAP, 105)
-                for j in range(6):
-                    plate(a + 18 + j * 16, b + 11, 8, 58, 2, TITANIUM, 161)
-                for j in range(3):
-                    plate(
-                        a + 126,
-                        b + 15 + j * 18,
-                        47,
-                        12,
-                        3,
-                        (BRONZE, SATIN, CARBON)[j],
-                        169,
-                    )
-            x += w
-        assert x == size
-        y += h
-    assert y == size
-    # Groups of shallow, nearly parallel scoring marks from service tools.
-    # Keep fine scars separate from plate depth so they never pierce a seal.
-    cuts = Image.new("L", (size, size))
-    score = ImageDraw.Draw(cuts)
-    for _ in range(330):
-        x, y = rng.randrange(size), rng.randrange(size)
-        if index.getpixel((x, y)) in (GAP, CARBON):
-            continue
-        slope = rng.uniform(-0.65, 0.65)
-        for _ in range(rng.randint(1, 5)):
-            a, b = x + rng.randrange(-8, 8), y + rng.randrange(-13, 13)
-            length = int(4 + 61 * rng.random() ** 3)
-            end = (a + int(slope * length), b + length)
-            score.line(((a, b), end), rng.randint(85, 255), rng.choice((1, 1, 2)))
+    def coupling(x, y):
+        # Keyed filler cap with a bayonet ring, a lock bar and paint marks.
+        for r, paint, z in ((50, SKID, 180), (43, STEEL, 151), (39, GAP, 94),
+                            (34, SATIN, 174), (28, CARBON, 128), (24, TITANIUM, 165)):
+            disc(x, y, r, paint, z)
+        for a, b in ((0, -31), (0, 31), (31, 0), (-31, 0)):
+            pin(x + a, y + b)
+        for a in (x - 42, x + 42):
+            plate(a - 6, y - 13, 13, 26, 3, STEEL, 186)
+            plate(a - 4, y - 11, 9, 22, 2, SATIN, 194)
+            pin(a, y)
+        plate(x - 18, y - 7, 36, 14, 3, GAP, 91)
+        plate(x - 15, y - 3, 30, 6, 2, BRONZE, 167)
+        plate(x + 3, y - 5, 7, 10, 1, SATIN, 173)
+        ink.line((x - 3, y - 36, x - 3, y - 52), fill=OXIDE, width=3)
+        for start, end, paint in ((211, 299, OXIDE), (304, 315, OXIDE), (58, 131, CERAMIC)):
+            ink.arc((x - 55, y - 55, x + 55, y + 55), start, end, paint, width=5)
+        for a in (x - 17, x + 17):
+            disc(a, y - 17, 3, GAP, 102)
+        ink.polygon([(x, y + 11), (x - 4, y + 18), (x + 4, y + 18)], fill=CERAMIC)
+        score.arc((x - 47, y - 47, x + 47, y + 47), 330, 429, 214, width=2)
+
+    def rail(x, y, length):
+        # A narrow, replaceable anti-chafe strip over the joint return.
+        plate(x, y, 33, length, 13, SKID, 179)
+        plate(x + 4, y + 4, 25, length - 8, 11, STEEL, 146)
+        plate(x + 7, y + 7, 19, length - 14, 8, SATIN, 201)
+        for v in range(y + 29, y + length - 35, 71):
+            plate(x + 4, v, 25, 11, 2, TITANIUM, 208)
+            pin(x + 16, v + 5)
+        plate(x + 10, y + length - 32, 13, 8, 1, PRIMER, 202)
+
+    def patch(x, y, w):
+        plate(x, y, w, 49, 13, TITANIUM, 198)
+        plate(x + 4, y + 4, w - 8, 41, 10, SATIN, 207)
+        for k in range(x + 17, x + w - 13, 24):
+            for b in (y + 14, y + 34):
+                pin(k, b)
+        plate(x + 20, y + 22, w - 40, 5, 2, TITANIUM, 198)
+        for v in (y + 3, y + 43):
+            ink.line((x + 13, v, x + w - 14, v), fill=STEEL, width=2)
+
+    def connector(x, y, count):
+        # Socket bank recessed behind a grounded flange. A bronze bus
+        # and a pair of ceramic isolators occupy the last socket pitch.
+        w = 30 * count + 62
+        flange(x, y, w, 71, STEEL, 157, 11)
+        for j in range(count):
+            a = x + 14 + j * 30
+            plate(a, y + 11, 22, 49, 6, CARBON, 129)
+            plate(a + 2, y + 14, 18, 43, 5, GAP, 88)
+            plate(a + 5, y + 18, 12, 32, 3, TITANIUM, 149)
+            plate(a + 5, y + 19, 4, 27, 1, SATIN, 178)
+            plate(a + 6, y + 44, 10, 6, 1, BRONZE, 167)
+        plate(x + w - 46, y + 15, 26, 41, 3, CARBON, 126)
+        for j, paint in enumerate((CERAMIC, BRONZE, CERAMIC)):
+            plate(x + w - 43, y + 20 + j * 12, 20, 6, 1, paint, 176)
+        for b in (y + 17, y + 54):
+            pin(x + w - 14, b)
+
+    def latch(x, y):
+        # Flush-mounted draw latch and its small witness stripe.
+        plate(x, y, 92, 31, 8, SKID, 173)
+        plate(x + 3, y + 3, 86, 25, 6, STEEL, 139)
+        plate(x + 7, y + 7, 78, 17, 4, GAP, 101)
+        plate(x + 21, y + 9, 52, 13, 3, SATIN, 191)
+        plate(x + 26, y + 12, 26, 7, 1, TITANIUM, 179)
+        plate(x + 58, y + 10, 7, 11, 0, OXIDE, 191)
+        for a in (x + 14, x + 78):
+            pin(a, y + 15)
+
+    # Formed stiffeners are pressed from the skin itself. Their broad, quiet
+    # central faces let the individual ship's livery and geometry read through.
+    for x, y, w, h in (
+        (67, 209, 264, 247), (36, 1034, 126, 387), (43, 1588, 266, 296),
+        (467, 367, 175, 319), (461, 919, 358, 386), (476, 1482, 287, 214),
+        (909, 102, 243, 342), (943, 1068, 212, 496), (1445, 318, 216, 311),
+        (1290, 756, 248, 401), (1346, 1331, 278, 214), (1220, 1695, 284, 274),
+        (1754, 652, 254, 144), (1821, 945, 181, 243), (1759, 1378, 222, 367),
+    ):
+        paint = index.getpixel((x, y))
+        plate(x, y, w, h, 32, paint, PRESS_RIM)
+        plate(x + 6, y + 6, w - 12, h - 12, 29, paint, PRESS_FACE)
+        for b in (y + 1, y + h - 5):
+            plate(x + w // 2 - 29, b, 58, 4, 1, SKID, 162)
+        for k in (x + 23, x + w - 24):
+            for b in (y + 23, y + h - 24):
+                pin(k, b)
+
+    # Bonded wear strips support the mounting rails and stiffening ribs.
+    # Taper their ends and leave the fleet stripes clear.
+    for x, y, w, h in (
+        (53, 1067, 90, 309), (242, 1627, 58, 202), (386, 322, 40, 347),
+        (390, 905, 61, 349), (877, 1086, 62, 461), (1227, 761, 53, 387),
+        (1569, 1680, 71, 144), (1746, 940, 63, 286),
+    ):
+        r, b = x + w - 1, y + h - 1
+        taper = min(37, w // 2)
+        p = [(x + 14, y), (r, y), (r, b - taper), (r - taper, b), (x, b), (x, y + 14)]
+        ink.polygon(p, fill=SHIELD)
+        relief.polygon(p, fill=185)
+
+    for x, y, length in (
+        (17, 62, 217), (302, 694, 189), (390, 343, 129), (802, 1471, 256),
+        (1132, 608, 276), (1602, 749, 389), (1254, 1343, 183), (1982, 43, 229),
+    ):
+        rail(x, y, length)
+    hatch(63, 72, 163, 109, SATIN)
+    hatch(69, 1636, 121, 115, ICE)
+    hatch(481, 979, 114, 120, SKID)
+    hatch(635, 1850, 163, 121, PEARL)
+    hatch(1354, 837, 121, 182, WARM)
+    hatch(1858, 1425, 111, 98, SATIN)
+    for x, y in ((129, 795), (492, 756), (1036, 318), (1285, 1800), (1874, 719)):
+        coupling(x, y)
+    vent(198, 1138, 99, 8)
+    vent(707, 354, 110, 5)
+    vent(944, 1807, 87, 8)
+    vent(1786, 84, 138, 6)
+    vent(1863, 1044, 96, 8)
+    for x, y, width in ((174, 1327, 108), (559, 1572, 130), (928, 846, 144),
+                        (1451, 1396, 145), (1817, 1904, 176)):
+        patch(x, y, width)
+
+    for x, y, count in ((485, 163, 3), (620, 1713, 3), (930, 674, 3),
+                        (1388, 86, 2), (1530, 1834, 3)):
+        connector(x, y, count)
+    for x, y in ((199, 769), (496, 412), (705, 719), (705, 644),
+                 (1037, 1325), (1242, 399), (1487, 369), (1427, 1036),
+                 (1383, 1884), (1806, 330), (1840, 1202)):
+        latch(x, y)
+
+    # Backing strips on the high-load skin joints. Keep the interrupted
+    # witness stripe beside the real fixings so that it follows the seam.
+    for x, y, count in ((249, 55, 2), (76, 1072, 4), (320, 1573, 6),
+                        (790, 20, 3), (405, 931, 5), (892, 547, 5),
+                        (1126, 1719, 5), (1622, 42, 3), (1245, 811, 5),
+                        (1737, 259, 3), (1992, 1349, 7)):
+        plate(x, y, 27, 49 * count, 9, SKID, 178)
+        plate(x + 4, y + 4, 19, 49 * count - 8, 7, SATIN, 194)
+        for k in range(count):
+            pin(x + 13, y + 24 + k * 49, True)
+        for k in (6, 39):
+            plate(x + 33, y + k, 5, 28, 0, CERAMIC, 188)
+
+    # Pairs of shallow ribs stiffen the longer, unsupported skins.
+    # One side of each channel is a gently sloping die face, the other
+    # turns back to the plane of the skin below a bonded abrasion strip.
+    for x, y, length in (
+        (268, 270, 118), (255, 1645, 154), (704, 70, 183), (770, 960, 264),
+        (895, 1133, 288), (1082, 1396, 118), (1267, 36, 145), (1615, 376, 103),
+        (1640, 1307, 215), (1577, 1686, 122), (1758, 1007, 169),
+    ):
+        paint = index.getpixel((x, y))
+        for i in range(2):
+            a = x + i * 23
+            b = y + i * 12
+            d = length - i * 23
+            plate(a, b, 16, d, 8, paint, 151)
+            plate(a + 3, b + 5, 10, d - 10, 5, paint, 169)
+            plate(a + 10, b + 7, 3, d - 14, 1, SKID, 181)
+
+    # Replaceable ceramic shields have a chamfered lead-in, a staggered
+    # inspection line and exposed metal where their retaining shoes sit.
+    for x, y, w in ((45, 912, 203), (450, 1430, 243), (950, 560, 151),
+                    (1381, 1470, 196), (1783, 237, 153)):
+        a, b = x + w, y + 22
+        for v, t, paint, z in ((0, 26, SKID, 183), (0, 19, CERAMIC, 196),
+                               (13, 4, TITANIUM, 172)):
+            stroke([(x, y + v), (x + 32, y + v), (x + 54, b + v), (a, b + v)],
+                   t, paint, z)
+        for u, v in ((x + 11, y), (a - 11, b)):
+            plate(u - 10, v - 10, 21, 21, 4, TITANIUM, 199)
+            pin(u, v, True)
+        plate(a - 44, b - 8, 8, 16, 0, PRIMER, 196)
+
+    # Projected markings can appear on either side of the fuselage.
+    # Use short stripes and symbols that survive a mirrored UV basis.
+    for x, y in ((97, 289), (542, 89), (969, 1174), (1814, 1389), (1420, 277)):
+        for start, length in ((0, 61), (67, 15)):
+            plate(x + start, y, length, 11, 1, OXIDE, 183)
+        for k in range(3):
+            a = x + 97 + k * 10
+            ink.line((a, y, a - 7, y + 11), fill=STEEL, width=4)
+        ink.line((x, y + 19, x + 37, y + 19), fill=STEEL, width=2)
+    for x, y in ((190, 1993), (514, 1177), (1334, 1091), (1788, 193), (929, 1595)):
+        for j in range(2):
+            a = x + j * 12
+            ink.line(((a, y), (a + 9, y + 9), (a, y + 18)), fill=OXIDE, width=5)
+        for j, length in enumerate((44, 25, 37)):
+            ink.line((x + 32, y + 3 + j * 6, x + 32 + length, y + 3 + j * 6),
+                     fill=STEEL, width=3)
+    # Cluster short, paired tool scores at the service points. The chip
+    # mask also excludes the open seals between their parts.
+    for x, y in ((113, 121), (75, 774), (218, 1162), (122, 1665), (518, 751),
+                 (551, 1058), (764, 394), (1036, 311), (1498, 418), (1456, 987),
+                 (1287, 1800), (1797, 174), (1884, 702), (1904, 1507)):
+        for _ in range(21):
+            u, v = x + rng.randrange(-85, 85), y + rng.randrange(-104, 104)
+            slope = rng.uniform(-0.8, 0.8)
+            for _ in range(rng.randint(1, 4)):
+                a, b = u + rng.randrange(-6, 6), v + rng.randrange(-8, 8)
+                length = int(4 + 45 * rng.random() ** 3)
+                score.line((a, b, a + int(slope * length), b + length),
+                           rng.randint(65, 231), rng.choice((1, 1, 2)))
     return index, height, cuts
 
 
@@ -249,20 +431,27 @@ def fitting_textures(out):
             Image.fromarray(data).save(out / f"{name}_{slot}.png")
         Image.fromarray(normals(relief, 2.0)).save(out / f"{name}_normal.png")
 
-    # The feed runs along V on drawn tubing. Interrupted long lines, wider
-    # polished tracks and short transverse scuffs break up glancing highlights.
+    # Longitudinal draw lines are broken by much finer transverse tooling
+    # marks on the shaft. Burnishing and oxide change the width of the
+    # reflected strip much more strongly than the vertex-tinted albedo.
     grain = noise(421, 6)
-    strips = noise(61, 3)
-    stain = noise(6, 9) + .45 * noise(38, 27)
-    polish = sat(.5 * noise(28, 5) + .25)
-    scuff = sat(1.6 * noise(8, 287) + noise(13, 17) - 3.64)
-    oxide = sat(.47 * stain + .22 * strips - .39)
-    luma = 244 + 4 * grain + 3 * strips + 6 * polish + 7 * scuff
-    color = np.stack([luma - v * oxide for v in (16, 23, 31)], -1)
-    rough = 88 + 8 * grain + 6 * strips + 34 * oxide - 24 * polish - 21 * scuff
-    relief = .043 * grain + .034 * strips + .086 * stain - .09 * scuff
-    save("alloy", color, 255 - 14 * scuff, np.clip(rough, 46, 154),
-         249 - 70 * oxide, relief)
+    feed = noise(61, 3)
+    stain = noise(6, 9) + .49 * noise(38, 27)
+    stroke = noise(28, 5)
+    turn = noise(8, 287)
+    scuff = sat(1.42 * turn + .72 * noise(13, 17) - 2.66)
+    # Keep this additional pass independent of the original weave sequence.
+    pass_marks = field(np.random.default_rng(463), size, 3, 53)
+    polish = sat(.39 * stroke + .28 * pass_marks + .29)
+    oxide = sat(.51 * stain + .19 * feed - .39) * (1 - polish)
+    luma = 241 + 3 * grain + 4 * feed + 2 * turn + 10 * polish + 9 * scuff
+    color = np.stack([luma - v * oxide for v in (18, 28, 42)], -1)
+    rough = 94 + 8 * grain + 7 * feed + 5 * turn + 5 * pass_marks
+    rough += 54 * oxide - 34 * polish - 24 * scuff
+    relief = .056 * grain + .066 * feed + .031 * turn + .066 * pass_marks
+    relief += .094 * stain - .125 * scuff
+    save("alloy", color, 255 - 17 * scuff, np.clip(rough, 51, 167),
+         249 - 103 * oxide, relief)
 
     # Two-over-two twill under a satin resin coat. Each 8 mm tow bends into
     # the neighbouring crossover. A smoothly varying thread displacement
@@ -292,108 +481,125 @@ def textures(g):
     def noise(w, h):
         return field(rng, size, w, h)
 
-    palette = np.array(
-        [(*bytes.fromhex(c), r, m) for c, r, m in FINISHES], dtype="uint8"
-    )
-    ids = np.asarray(index)
-    depth = np.asarray(height, dtype="float32")
-
     def blur(source, radius):
         pad = int(radius * 3) + 1
         tile = Image.fromarray(np.pad(np.asarray(source), pad, mode="wrap"))
         blurred = tile.filter(ImageFilter.GaussianBlur(radius))
         return np.asarray(blurred, dtype="float32")[pad:-pad, pad:-pad]
 
-    # Separate recessed lips, deep vents and broad pockets for ambient light.
-    near = blur(height, 3)
-    far = blur(height, 16)
-    cavity = sat((near - depth) / 65) * 0.48 + sat((far - depth) / 74) * 0.36
-    cavity += sat((176 - far) / 86) * 0.31
-    lip = sat((depth - near) / 29 + (depth - far) / 71)
+    def mask(condition):
+        return condition.astype("uint8") * 255
+
+    palette = np.array(
+        [(*bytes.fromhex(c), r, m) for c, r, m in FINISHES], dtype="uint8"
+    )
+    ids = np.asarray(index)
+    depth = np.asarray(height, dtype="float32")
+    skin = ids <= ICE
+    drawn = skin & (depth <= PRESS_FACE)
     metal = palette[ids, 4].astype("float32") / 255
-    # Rolling direction follows each billet. Use band-limited streaks even at
-    # full resolution, reserving single texels for isolated tooling scratches.
-    brush = np.where(ids == SATIN, noise(16, 642), noise(562, 18))
-    lines = noise(125, 16)
-    cloud = noise(12, 7) * 0.77 + noise(37, 22) * 0.42
-    mottling = noise(162, 119)
+
+    # Broad recesses shade the whole pocket. The narrow component is
+    # strongest in the gasket undercut and the bottom of a screw socket.
+    normal_z = 62.0  # Height units per two texels, shared by AO and tangent slopes.
+    near, mid, far = (blur(height, r) for r in (2, 6, 23))
+    cavity = .42 * sat((near - depth) / 41) + .31 * sat((mid - depth) / 59)
+    cavity += .29 * sat((far - depth) / 75) + .24 * sat((173 - far) / 64)
+
+    # The adjacent rim masks a finite angle of sky. Sample both sides of
+    # each texel so that an isolated slot and an open step shade differently.
+    blocked = np.zeros_like(depth)
+    for a in (0, 1):
+        for d in (-1, 1):
+            rise = np.maximum(np.roll(depth, 2 * d, axis=a) - depth, 0)
+            blocked += rise**2 / (normal_z**2 + rise**2)
+    cavity = .79 * cavity + .16 * blocked
+    lip = sat((depth - near) / 24 + (depth - mid) / 47 + (depth - far) / 94)
+
+    # Rolling direction follows the billet. Stamped inserts pick up the die's
+    # transverse grain. The painted areas carry much less mill texture.
+    brush = np.where((ids == SATIN) | drawn, noise(16, 652), noise(526, 16))
+    lines = noise(146, 8)
+    mill = noise(5, 127)
+    cloud = .76 * noise(14, 8) + .45 * noise(38, 27)
+    mottling = noise(156, 132)
     score = np.asarray(cuts, dtype="float32") / 255
-    chips = sat(2.2 * lip + 0.41 * mottling + 0.27 * brush - 1.31)
-    exposed = sat(chips + score) * (ids != GAP)
-    # Ash fans out behind hot exhaust slots. Use only the lowest slats as
-    # emitters so access seams and bolt heads don't also trail black streaks.
-    slot = Image.fromarray(np.where(depth == 75, 255, 0).astype("uint8"))
+
+    # A scuff first uncovers a narrow band of primer. Only the deep core
+    # reaches conductive metal. Don't put scratches across an open seal.
+    damage = lip * (.94 + .26 * mottling + .31 * brush + .16 * cloud)
+    damage *= sat(.24 + .57 * lip + .48 * noise(353, 209))
+    damage = np.maximum(damage, 1.29 * score) * (ids != GAP) * (ids != CARBON)
+    exposed = sat((damage - .78) * 3)
+    primer = (sat((damage - .62) * 4.5) - exposed) * skin
+
+    # Oxide blooms and deposits at the joint stay outside the exposed lip.
+    fittings = mask(np.isin(ids, [STEEL, SATIN, BRONZE]))
+    oxide = sat((blur(fittings, 13) - blur(fittings, 2)) / 91)
+    oxide *= (1 - exposed) * sat(.82 + .24 * mottling)
+    traffic = sat(blur(mask((depth < 137) & (ids == GAP)), 31) / 11)
+    buff = traffic * sat(.48 * cloud + .33 * lines + .18 * brush + .18)
+    gasket = mask(depth < 149)
+    bead = sat(blur(gasket, 5) / 67)
+    halo = sat(blur(gasket, 27) / 42)
+    seam = sat(.73 * bead + .47 * halo) * (1 - exposed)
+    seam *= sat(.73 + .25 * cloud + .15 * lines + .13 * mottling)
+
+    # Ash diffuses out of the cooling slots, widening downstream. Long
+    # runnels start only at interrupted seals and recessed heads.
+    slot = mask(depth == SLOT_FLOOR)
     ash = sum(
         np.roll(blur(slot, radius), shift, axis=0) * weight
-        for radius, shift, weight in ((9, 10, 0.83), (21, 58, 0.53), (36, 134, 0.31))
+        for radius, shift, weight in ((8, 14, .73), (17, 53, .57), (33, 117, .34))
     )
-    heat = sat(ash / 115 * (1.05 + 0.32 * lines + 0.12 * brush))
-    # Dust traps at exposed seam ends leave long narrow runnels. Roll the
-    # periodic field along local V so each trace starts at an actual joint.
-    drain = Image.fromarray(np.where((depth < 148) & (np.roll(depth,-1,axis=0) >= 182),
-                                     255,0).astype("uint8"))
+    heat = sat(ash / 153 * (1.01 + .33 * lines + .13 * brush))
+    drain = mask((depth < 130) & (np.roll(depth, -1, axis=0) >= 155))
     wick = blur(drain, 2)
-    streak = sum(np.roll(wick,d,axis=0) * max(0.,1.-d/118)
-                 for d in range(3,118,4))
-    runnel = sat(streak/91) * sat(.58 + .28*noise(321,7) + .11*brush)
-    residue = sat(0.50 * cloud + 0.18 * lines + 0.13 * mottling - 0.48)
-    # A narrow chalky tide mark along the boundary of evaporated deposits.
-    chalk = sat(1 - np.abs(residue - 0.21) * 10)
-    # A narrow heat tint surrounds brazed fasteners and exposed steel.
-    # It follows changes of material, so the stain stays registered to the
-    # fittings at every grain scale, even on the underside of a landing leg.
-    fittings = Image.fromarray(np.isin(ids, [STEEL, SATIN, BRONZE]).astype("uint8") * 255)
-    aureole = sat((blur(fittings, 12) - blur(fittings, 2)) / 101)
-    oxide = aureole * (1 - exposed) * sat(.73 + .18 * mottling)
-    # Joint compound and collected fines spread out from panel gaps, with
-    # a fainter trail on the adjacent sheet. The same mask softens the
-    # reflection only outside the burnished wear line around a fastener.
-    gasket = Image.fromarray(np.where(depth < 152, 255, 0).astype("uint8"))
-    bead = sat(blur(gasket, 6) / 64)
-    halo = sat(blur(gasket, 27) / 43)
-    seam = sat(.77 * bead + .53 * halo) * (1 - exposed)
-    seam *= sat(.78 + .19 * cloud + .13 * lines + .10 * mottling)
-    # Each pressed panel carries a slightly different mill finish. Sheet
-    # stock runs crosswise under the joint covers and service hatches.
-    mill = noise(4, 119)
-    lot = np.where(ids <= ICE, (depth - 191) / 6, 0)
-    grain = 6.8 * cloud + 2.9 * lines + (0.9 + 2.35 * metal) * brush + 2 * mill
-    offset = grain + 9 * lip - 19 * cavity - 22 * residue + 6 * chalk
-    offset += 8 * lot - 25 * seam - 42 * runnel
+    streak = sum(np.roll(wick, d, axis=0) * (1 - d / 132) for d in range(3, 132, 4))
+    runnel = sat(streak / 98) * sat(.39 + .24 * cloud + .34 * noise(273, 7) + .15 * brush)
+    residue = sat(.44 * cloud + .19 * lines + .14 * mottling - .39)
+    chalk = sat(1 - np.abs(residue - .22) * 11)
+
+    # The impressed skin has been polished by the draw die. Its turned rim
+    # carries a brighter stripe. Keep these shifts even on a single lot.
+    lot = np.where(skin & ~drawn, (depth - 193) / 8, 0)
+    grain = 5.2 * cloud + 2.8 * lines + (.69 + 3.1 * metal) * brush + 1.6 * mill
+    offset = grain + 12 * lip - 25 * cavity - 18 * residue + 4 * chalk
+    offset += 8 * lot - 16 * drawn - 32 * seam - 34 * runnel
+    offset -= 11 * (drawn & (depth == PRESS_RIM))
+    offset += 9 * buff
     rgb = np.empty((size, size, 3), dtype="uint8")
-    for c, burn in enumerate((51, 69, 81)):
-        base = palette[ids, c] + offset - heat * burn - oxide * (6, 13, 22)[c]
-        alloy = palette[EDGE, c] - 43 * (1 - metal) + grain
+    for c, burn in enumerate((54, 72, 86)):
+        base = palette[ids, c] + offset - heat * burn - oxide * (7, 15, 26)[c]
+        base += (palette[PRIMER, c] + grain - base) * primer
+        alloy = palette[EDGE, c] - 25 * (1 - metal) + grain
         value = base + (alloy - base) * exposed
-        # Keep a finite diffuse return under direct light in the darkest
-        # gaps. The AO map carries the additional loss of indirect light.
         rgb[..., c] = np.clip(np.rint(value / 3) * 3, 24, 255)
-    Image.fromarray(rgb).save(g.OUT / "panels.png")
+    Image.fromarray(rgb).save(g.OUT / "panels.png", compress_level=7)
 
-    rough = palette[ids, 3] + 7 * cloud + 3 * lines + (1 + metal * 3) * brush
-    # Polishing tracks are strongest across the brushed alloys. A cloudy
-    # oxide boundary and isolated bead-blasted areas diffuse reflections.
-    rough += 32 * residue + 42 * heat + 26 * cavity - 18 * lip
-    rough += 20 * oxide + (4 + 3 * metal) * noise(31, 79) + 2 * mottling
-    rough += 16 * runnel + 26 * seam - 10 * lot + 4 * mill
+    rough = palette[ids, 3] + 9 * cloud + 4 * lines + (1 + metal * 4) * brush
+    rough += 30 * residue + 44 * heat + 29 * cavity - 22 * lip
+    rough += 22 * oxide + (6 + 3 * metal) * noise(32, 73) + 2 * mottling
+    rough += 24 * runnel + 29 * seam - 15 * lot + 4 * mill - 24 * drawn
+    rough += 9 * (drawn & (ids == WARM)) - 19 * buff
+    rough += (palette[PRIMER, 3] - rough) * primer
     rough += (palette[EDGE, 3] - rough) * exposed
+    metal += .13 * drawn + .12 * buff * skin
+    metal += (palette[PRIMER, 4] / 255 - metal) * primer
     metal += (1 - metal) * exposed
-    metal *= 1 - sat(0.54 * residue + 0.80 * heat + 0.17 * oxide + 0.32 * seam)
-    rgb[..., 0] = np.rint(255 - 205 * sat(cavity))
-    rgb[..., 1] = np.clip(np.rint(rough / 3) * 3, 46, 240)
-    rgb[..., 2] = np.rint(255 * metal)
-    Image.fromarray(rgb).save(g.OUT / "coating.png")
+    metal *= 1 - sat(.58 * residue + .78 * heat + .27 * oxide + .37 * seam)
+    rgb[..., 0] = 255 - 3 * np.rint(70 * sat(cavity))
+    rgb[..., 1] = np.clip(np.rint(rough / 4) * 4, 49, 240)
+    rgb[..., 2] = np.clip(np.rint(127.5 * metal) * 2, 0, 255)
+    Image.fromarray(rgb).save(g.OUT / "coating.png", compress_level=7)
 
-    # OpenGL tangent-space slope, including slight sheet bow, rolling grain
-    # and the sharper scores. Keep all three channels on the unit hemisphere.
-    surface = blur(height, 1.1) - 10 * score - 4 * chips
-    # A broad fillet on the shallow joints softens the otherwise razor
-    # sharp transition from one co-planar sheet to the next.
-    surface += 0.23 * (near - far) + 0.81 * brush * metal
-    # A slight broad crown near the bonded seam rolls the specular line
-    # across the skin. Shorter brush marks remain distinct on close approach.
-    surface += 5.7 * noise(27, 25) + 1.24 * lines + .76 * mill - 11 * halo
-    Image.fromarray(normals(surface, 83.0)).save(g.OUT / "thermal.png")
+    # The die forms a soft shoulder before the steeper folded edge. The two
+    # widths let a changing grazing light find the seam through lower mips.
+    surface = .76 * blur(height, .87) + .24 * near + .59 * (mid - far) - 19 * halo
+    surface -= 6 * primer + 12 * exposed
+    surface += 15 * noise(20, 17) + 2.5 * lines + 1.5 * mill
+    surface += .86 * metal * brush + .38 * mottling
+    Image.fromarray(normals(surface, normal_z)).save(g.OUT / "thermal.png", compress_level=7)
     fitting_textures(g.OUT)
 
 

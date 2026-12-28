@@ -244,7 +244,8 @@ impl Caps {
 
     fn dial(&mut self, leds: &mut Self, id: usize, m: Travel) {
         let p = center(id) - Vec3::Z * (0.002 * m.press);
-        let angle = 2.35 - m.setting * 4.7;
+        let step = std::f32::consts::TAU / 16.;
+        let angle = (6. - 12. * m.setting) * step;
         let signal = m.signal();
         let indicator = Vec3::new(0.52, 0.68, 0.74).lerp(signal, m.lit.max(m.focus));
         let rad = |a: f32| Vec3::new(-a.sin(), a.cos(), 0.);
@@ -252,7 +253,6 @@ impl Caps {
         let lip = Vec3::Z * 0.003;
         // Alternately polished and blackened flutes rotate with the index.
         for i in 0..16 {
-            let step = std::f32::consts::TAU / 16.;
             let a = rad(angle + i as f32 * step);
             let b = rad(angle + (i + 1) as f32 * step);
             let metal = Vec3::new(0.228, 0.262, 0.31) * if i % 2 == 0 { 0.64 } else { 1.14 };
@@ -274,18 +274,37 @@ impl Caps {
                 ],
                 metal.lerp(signal, m.focus * 0.54),
             );
-            leds.quad(
+            // The encoder turns inside a fixed scale. A dark backing
+            // closes the gaps between the twelve backlit segments.
+            self.quad(
                 [
                     p + a * 0.022 + lip,
                     p + b * 0.022 + lip,
                     p + b * 0.017 + lip,
                     p + a * 0.017 + lip,
                 ],
-                signal,
+                Vec3::splat(0.012),
             );
         }
         let cap = p + lip;
-        let ring = |j: usize| cap + rad(angle + j as f32 * std::f32::consts::TAU / 16.) * 0.017;
+        for i in 0..12 {
+            let start = (6 - i) as f32 * step;
+            let a = rad(start - step * 0.92);
+            let b = rad(start - step * 0.08);
+            let face = cap + Vec3::Z * 0.0004;
+            let filled = (m.setting * 12. - i as f32).clamp(0., 1.);
+            let level = Vec3::new(0.11, 0.83, 1.02).lerp(signal, m.focus.max(m.press));
+            leds.quad(
+                [
+                    face + a * 0.0218,
+                    face + b * 0.0218,
+                    face + b * 0.0172,
+                    face + a * 0.0172,
+                ],
+                Vec3::new(0.028, 0.071, 0.09).lerp(level, filled),
+            );
+        }
+        let ring = |j: usize| cap + rad(angle + j as f32 * step) * 0.017;
         for i in 0..8 {
             self.quad(
                 [cap, ring(i * 2), ring(i * 2 + 1), ring(i * 2 + 2)],
@@ -462,6 +481,7 @@ pub(super) fn spawn(
         .spawn((
             Name::new("Flight console"),
             ChildOf(ship),
+            super::ships::Moving::Interior,
             Transform::IDENTITY,
             Visibility::Inherited,
             Console {
@@ -493,12 +513,15 @@ pub(super) fn spawn(
 pub(super) fn animate(
     flight: Res<Flight>,
     time: Res<Time>,
-    mut desks: Query<&mut Console>,
+    mut desks: Query<(&mut Console, &Visibility)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let response = 1. - (-24. * time.delta_secs()).exp();
-    for mut desk in &mut desks {
+    for (mut desk, visibility) in &mut desks {
+        if *visibility == Visibility::Hidden {
+            continue;
+        }
         let level = flight.avionics.screen_gain();
         if desk.brightness != level {
             desk.brightness = level;
@@ -542,6 +565,41 @@ mod tests {
         }
         assert_eq!(hit(Vec3::NEG_Z), None);
         assert_eq!(hit(Vec3::ZERO), None);
+    }
+
+    #[test]
+    fn dial_scale_stays_fixed_while_the_index_rotates() {
+        let marks = |setting| {
+            let mut leds = Caps::default();
+            Caps::default().dial(
+                &mut leds,
+                LCD,
+                Travel {
+                    setting,
+                    ..default()
+                },
+            );
+            leds
+        };
+        let low = marks(0.);
+        let mid = marks(0.5);
+        let high = marks(1.);
+        let scale = 12 * 4;
+        assert_eq!(low.positions[..scale], mid.positions[..scale]);
+        assert_eq!(low.positions[..scale], high.positions[..scale]);
+        assert_ne!(low.positions[scale..], high.positions[scale..]);
+        for i in 0..scale {
+            assert!(high.colors[i][1] > low.colors[i][1]);
+            let active = i < scale / 2;
+            assert_eq!(
+                mid.colors[i],
+                if active {
+                    high.colors[i]
+                } else {
+                    low.colors[i]
+                }
+            );
+        }
     }
 
     #[test]

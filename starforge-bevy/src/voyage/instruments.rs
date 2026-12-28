@@ -338,9 +338,11 @@ pub(super) struct Readout {
     pub pitch: f32,
     pub roll: f32,
     pub throttle: f32,
+    pub vertical: bool,
     pub cruise: f32,
     pub limit: f32,
     pub gear: f32,
+    pub touchdown: Option<u32>,
     pub body: &'static str,
     pub target: &'static str,
     pub site: usize,
@@ -432,7 +434,8 @@ impl Display<'_> {
     }
 
     fn propulsion(&mut self, r: &Readout) {
-        self.header("THR", r.mode);
+        let vertical = r.vertical;
+        self.header(if vertical { "LIFT" } else { "THR" }, r.mode);
         let power = percent(r.throttle);
         let tint = if power >= 98 { AMBER } else { ICE };
         self.number(15, 34, 153, 54, &format!("{power:03}"), tint);
@@ -462,7 +465,7 @@ impl Display<'_> {
         }
         self.line(point(r.throttle, -6.), point(r.throttle, 44.), 4., ICE);
         self.ring((297., 76.), 6., 5., CYAN);
-        self.label(267, 130, "POWER", 2, STEEL);
+        self.label(267, 130, if vertical { "VTOL" } else { "POWER" }, 2, STEEL);
         for (i, label, value, ink) in [(0, "CRUISE", r.cruise, CYAN), (1, "LIMIT", r.limit, AMBER)]
         {
             let y = 102 + i * 29;
@@ -542,17 +545,88 @@ impl Display<'_> {
         }
     }
 
+    // A fixed landing-pad reference replaces the tape in the last 180 m.
+    // Keep the signed vertical speed and centre AGL visible alongside it.
+    fn flare(&mut self, gap: f64, gear: f32) {
+        let down = gear >= 0.999;
+        let ink = if down { GREEN } else { AMBER };
+        self.rect(227, 9, 144, 140, WELL);
+        self.label(240, 15, "PAD", 2, STEEL);
+        self.right(360, 15, &format!("{} M", decimals(gap)), 2, ICE);
+        // At 82 degrees the bottom of the windshield cuts this display
+        // off near row 128. Keep even the contact line above that edge.
+        for x in (241..352).step_by(12) {
+            self.line((x as f32, 120.), (x as f32 + 7., 113.), 2., STEEL);
+        }
+        self.rect(237, 110, 124, 3, CYAN);
+        self.label(
+            264,
+            129,
+            if down {
+                "LOCKED"
+            } else if gear > 0. {
+                "EXTEND"
+            } else {
+                "STOWED"
+            },
+            2,
+            ink,
+        );
+        // Log scale resolves the final metres. The shoes extend below the
+        // hull as the same drive that animates the external struts deploys.
+        let y = 80. - 32. * (gap.ln_1p() / 181_f64.ln()) as f32;
+        for side in [-1., 1.] {
+            let pt = |x: f32, dy: f32| (299. + x * side, y + dy);
+            self.path(
+                &[
+                    pt(0., -10.),
+                    pt(13., -10.),
+                    pt(24., 0.),
+                    pt(50., 4.),
+                    pt(50., 9.),
+                    pt(0., 9.),
+                ],
+                2.5,
+                ICE,
+            );
+            let foot = 12. + 17. * gear;
+            self.line(pt(20., 10.), pt(29., foot), 3., ink);
+            self.line(pt(21., foot), pt(37., foot), 3., ink);
+        }
+    }
+
     fn altimeter(&mut self, r: &Readout) {
         let gas = r.gas_giant();
         let (h, unit) = scale(r.altitude.max(0.));
-        let warn = !gas && r.climb < -3. && r.altitude < f64::from(-r.climb) * 5.;
+        let warn =
+            !gas && r.touchdown.is_none() && r.climb < -3. && r.altitude < f64::from(-r.climb) * 5.;
         let tint = if warn { AMBER } else { ICE };
         self.header(if gas { "ALT" } else { "AGL" }, unit);
-        if r.systems[4] {
+        if let Some(seconds) = r.touchdown {
+            self.right(209, 11, &format!("T-{seconds} S"), 2, CYAN);
+        } else if r.systems[4] {
             self.rect(129, 7, 69, 22, GREEN);
             self.label(140, 11, "HOLD", 2, BLACK);
         }
         self.number(13, 35, 200, 52, &decimals(h), tint);
+
+        self.label(13, 102, "VS", 2, STEEL);
+        let (rate, unit) = scale(f64::from(r.climb));
+        self.right(203, 102, &format!("{rate:+.1} {unit}/S"), 2, tint);
+        self.label(13, 130, "GEAR", 2, STEEL);
+        let gear_ink = if r.touchdown.is_some() && r.gear < 0.999 {
+            AMBER
+        } else {
+            GREEN
+        };
+        self.bar(76, 134, 70, r.gear, gear_ink);
+        self.right(208, 130, &format!("{}%", percent(r.gear)), 2, gear_ink);
+
+        let gap = (r.altitude - f64::from(super::ships::GROUND_CLEARANCE)).max(0.);
+        if r.touchdown.is_some() && gap <= 180. {
+            self.flare(gap, r.gear);
+            return;
+        }
 
         // Log-spaced steps maintain a readable tape from metres to orbit.
         let step = 10_f64.powf((h.max(1.) * 0.25).log10().floor());
@@ -578,13 +652,6 @@ impl Display<'_> {
         }
         self.path(&[(221., 71.), (233., 79.), (221., 87.)], 3., tint);
         self.rect(237, 77, 26, 3, tint);
-
-        self.label(13, 102, "VS", 2, STEEL);
-        let (rate, unit) = scale(f64::from(r.climb));
-        self.right(203, 102, &format!("{rate:+.1} {unit}/S"), 2, tint);
-        self.label(13, 130, "GEAR", 2, STEEL);
-        self.bar(76, 134, 70, r.gear, GREEN);
-        self.right(208, 130, &format!("{}%", percent(r.gear)), 2, GREEN);
     }
 
     fn navigation(&mut self, r: &Readout) {
@@ -823,6 +890,7 @@ pub(super) fn paint(pixels: &mut [u8], r: &Readout, map: Option<&scope::Tile>) {
             "PARK" => "HOLD TO LIFT OFF",
             "APPROACH" | "LIFTOFF" | "JUMP" => "AUTO FLIGHT",
             _ if r.gas_giant() => "NO SURFACE",
+            _ if r.water => "WATER / NO LANDING",
             _ => "HOLD TO LAND",
         },
         "STAR CHART",
@@ -865,6 +933,28 @@ mod tests {
             let i = start + y * STRIDE;
             a[i..i + width] == b[i..i + width]
         })
+    }
+
+    #[test]
+    fn approach_changes_the_altimeter_above_the_softkey() {
+        let mut r = Readout {
+            altitude: 16.,
+            gear: 0.5,
+            ..Default::default()
+        };
+        let plain = atlas(&r);
+        r.touchdown = Some(7);
+        let approach = atlas(&r);
+        assert!(!same_rows(&plain, &approach, 2, 90));
+        r.gear = 1.;
+        let locked = atlas(&r);
+        assert!(!same_rows(&locked, &approach, 2, 135));
+        r.touchdown = None;
+        r.gear = 0.5;
+        r.water = true;
+        let water = atlas(&r);
+        assert!(same_rows(&plain, &water, 2, 156));
+        assert!(!same_rows(&plain, &water, 2, 192));
     }
 
     #[test]

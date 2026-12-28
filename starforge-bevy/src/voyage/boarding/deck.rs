@@ -126,7 +126,7 @@ pub(in crate::voyage) fn lower_deck(q: Vec2) -> bool {
         && !hits(6., 13., 1.4, 4.53)
 }
 
-fn undercarriage(p: Vec2, radius: f32) -> bool {
+pub(in crate::voyage) fn undercarriage(p: Vec2, radius: f32) -> bool {
     let x = p.x.abs();
     if x > 14. || p.y.abs() > 26. {
         return false;

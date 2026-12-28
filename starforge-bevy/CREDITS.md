@@ -34,4 +34,4 @@ cargo run --locked -- --art-audit
 cargo run --locked -- --texture-audit
 ```
 
-去掉 `--check` 会重建相应文件。清单 v3 检查 13 个 GLB、33 个 WAV 和 5 个着色器的路径、大小写和未引用文件。发行版可用 `STARFORGE_ASSET_DIR` 将核对目录指向解压后的 `assets/`。
+去掉 `--check` 会重建相应文件。清单 v4 检查模型、音效、着色器和纹理的路径、大小写和未引用文件，并区分编入程序的资源和运行时依赖。发行版可用 `STARFORGE_ASSET_DIR` 将核对目录指向解压后的 `assets/`。

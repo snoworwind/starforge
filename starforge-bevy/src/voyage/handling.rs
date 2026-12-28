@@ -2,10 +2,55 @@
 //! a bounded angular servo in small steps even on a long render frame.
 use super::*;
 
+// Braking takes ownership of the translation keys already down. A pilot
+// can immediately request another axis without reviving the old one.
+#[derive(Default)]
+pub(super) struct Interlock {
+    blocked: [bool; 6],
+}
+
+impl Interlock {
+    const KEYS: [KeyCode; 6] = {
+        use KeyCode::*;
+        [KeyW, KeyS, KeyD, KeyA, Space, ControlLeft]
+    };
+
+    pub(super) fn brake(&mut self, keys: &ButtonInput<KeyCode>) {
+        self.blocked = Self::KEYS.map(|key| keys.pressed(key));
+    }
+
+    // A release and a new press can land in the same frame, even while
+    // steering is suspended. Consume releases before any new brake request.
+    pub(super) fn release(&mut self, keys: &ButtonInput<KeyCode>) {
+        for (blocked, key) in self.blocked.iter_mut().zip(Self::KEYS) {
+            *blocked &= keys.pressed(key) && !keys.just_released(key);
+        }
+    }
+
+    // Autopilot supplies empty controls during seat interactions. Only
+    // release() sees the pilot's physical keyboard and can rearm a key.
+    pub(super) fn read(&self, keys: &ButtonInput<KeyCode>) -> [bool; 6] {
+        std::array::from_fn(|index| keys.pressed(Self::KEYS[index]) && !self.blocked[index])
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Attitude {
     pending: Vec2,
     rate: Vec2,
+}
+
+fn retarget(mut pending: f32, input: f32, lead: f32) -> f32 {
+    // Counter-steering a long flick should first bleed off the unslewed
+    // lead. Leave small aiming corrections linear and let the thrusters
+    // arrest the current angular velocity under their usual load limits.
+    let excess = pending.abs() - jump::CONE;
+    if excess > 0. && pending * input < 0. {
+        // The part that reaches the fine zone consumes a quarter of the
+        // normal mouse distance. Any input past that point stays 1:1.
+        pending -= pending.signum() * 0.75 * excess.min(input.abs() * 4.);
+    }
+    (pending + input).clamp(-lead, lead)
 }
 
 impl Attitude {
@@ -34,8 +79,8 @@ impl Attitude {
         let acceleration = Vec2::new(0.94, 0.71) * load;
         let mut angle = Vec2::ZERO;
         for _ in 0..steps {
-            let lead = Vec2::new(0.52, 0.36);
-            self.pending = (self.pending + delta).clamp(-lead, lead);
+            self.pending.x = retarget(self.pending.x, delta.x, 0.52);
+            self.pending.y = retarget(self.pending.y, delta.y, 0.36);
             // Decelerate before the requested heading. A proportional tail
             // settles tiny corrections without alternating the yaw thrusters.
             let stopping = (self.pending.abs() * acceleration * 1.7).max(Vec2::ZERO);
@@ -106,11 +151,66 @@ impl Envelope {
         (cruise * thrust * power * (1. - 0.20 * self.air)).min(self.limit)
     }
 
+    /// Dampen drift during the last few hundred metres of approach. The
+    /// vertical loop can capture altitude without changing how quickly the
+    /// ship builds horizontal speed. Neither loop adds a terrain query.
+    pub(super) fn integrate(&self, f: &mut Flight, target: Vec3, dt: f32) -> DVec3 {
+        let low = ((320. - self.clearance) / 240.).clamp(0., 1.);
+        let low = low * low * (3. - 2. * low);
+        let response = |slowing| {
+            if f.avionics.braking {
+                4.5 + 3.5 * low
+            } else if slowing {
+                2.45 + 3.05 * low
+            } else {
+                2.45
+            }
+        };
+        let horizontal = response(target.xz().length_squared() < f.velocity.xz().length_squared());
+        let vertical = if f.avionics.hold.is_some() {
+            6.
+        } else {
+            response(target.y == 0.)
+        };
+        let a = 1. - (-horizontal * dt).exp();
+        let b = if horizontal == vertical {
+            a
+        } else {
+            1. - (-vertical * dt).exp()
+        };
+        // Exact integral of dv/dt = rate * (target - v) per axis.
+        let error = f.velocity - target;
+        let delta = target * dt + error * Vec3::new(a / horizontal, b / vertical, a / horizontal);
+        f.velocity -= error * Vec3::new(a, b, a);
+        delta.as_dvec3()
+    }
+
+    const HOVER: f32 = 7.;
+
+    fn sink_limit(&self, clearance: f32) -> f32 {
+        (clearance - Self::HOVER).max(0.) * (0.30 - 0.10 * self.air)
+    }
+
+    pub(super) fn hold_target(&self, motion: Vec3, error: f32, cap: f32) -> Vec3 {
+        // Don't reserve speed for descent that the terrain guard will veto.
+        // Keep some steering authority even while correcting a large error.
+        let horizontal = motion.with_y(0.);
+        let vertical = if horizontal == Vec3::ZERO {
+            cap
+        } else {
+            cap * 0.9
+        };
+        let climb = (error * 1.2)
+            .clamp(-vertical, vertical)
+            .max(-self.sink_limit(self.clearance));
+        let lateral = (cap * cap - climb * climb).max(0.).sqrt();
+        horizontal.clamp_length_max(lateral).with_y(climb)
+    }
+
     /// Bound entry energy before integrating the entire input frame. The
     /// target envelope brakes earlier than the emergency velocity guard,
     /// so a normal descent slows via the engines even under full boost.
     pub(super) fn protect(&self, p: Position, f: &mut Flight, target: &mut Vec3) -> bool {
-        const HOVER: f32 = 7.;
         f.velocity = f.velocity.clamp_length_max(self.limit * 1.8);
         f.velocity.y = f.velocity.y.max(-0.68 * self.clearance);
         let mut projected = self.clearance;
@@ -126,10 +226,10 @@ impl Envelope {
             }
         }
         let rise = self.clearance - projected;
-        let sink = (projected - HOVER).max(0.) * (0.30 - 0.10 * self.air);
+        let sink = self.sink_limit(projected);
         let descending = target.y < -sink;
         target.y = target.y.max(-sink);
-        let reserve = HOVER + 0.22 * track.length();
+        let reserve = Self::HOVER + 0.22 * track.length();
         let conflict = ((reserve - projected) / reserve).clamp(0., 1.);
         if conflict > 0. && rise > 0. {
             // Reduce approach speed into a ridge and feed in lift. Level
@@ -196,6 +296,22 @@ fn descent_distance(t: f64, ramp: f64) -> f64 {
     }
 }
 
+/// Signed acceleration along the same trajectory as descend(). The input
+/// distance comes from the current AGL, avoiding a second terrain lookup.
+pub(super) fn descent_acceleration(drop: f64, remaining: f64, t: f64) -> f32 {
+    let h = remaining.max(0.);
+    let seconds = countdown((drop + h).max(0.));
+    let ramp = ramp_time(seconds);
+    let duration = ramp + seconds.max(ramp);
+    let u = (t.min(1. - t) * duration / ramp).clamp(0., 1.);
+    let rate = seconds / (duration - ramp);
+    let slope = 3.4 / (h + 3.) + 1.6 / (h + 440.);
+    let curvature = -3.4 / (h + 3.).powi(2) - 1.6 / (h + 440.).powi(2);
+    let velocity = -rate * ease(u) / slope;
+    let change = 6. * rate * u * (1. - u) / ramp * if t < 0.5 { -1. } else { 1. };
+    ((change - curvature * velocity * velocity) / slope) as f32
+}
+
 pub(super) fn descend(from: Position, t: f64) -> Position {
     let mut p = from;
     let span = span(from);
@@ -250,6 +366,61 @@ mod tests {
     }
 
     #[test]
+    fn low_hover_stops_precisely_without_changing_high_altitude_coast() {
+        for dt in [0.16, 1. / 30., 1. / 144.] {
+            for (height, brake, rate) in [(20., false, 5.5), (20., true, 8.), (500., false, 2.45)] {
+                let mut log = Journal::new(2);
+                log.ship.up = nav::normal(0., -140.);
+                log.ship.east = nav::east(log.ship.up);
+                log.ship.pitch = 0.;
+                log.ship.altitude = clearance_floor(log.ship, 0., None) + height;
+                let start = log.ship.world();
+                let mut f = Flight {
+                    velocity: Vec3::X * 20.,
+                    ..default()
+                };
+                let mut keys = ButtonInput::default();
+                if brake {
+                    keys.press(KeyCode::KeyX);
+                }
+                for _ in 0..(4. / dt) as usize {
+                    steer(&mut log, &mut f, &keys, Vec2::ZERO, dt);
+                }
+                let distance = log.ship.world().distance(start);
+                assert!(
+                    (distance - 20. / rate).abs() < 0.002,
+                    "dt={dt} d={distance}"
+                );
+                assert!(f.velocity.length() < 0.002);
+            }
+        }
+    }
+
+    #[test]
+    fn altitude_capture_limits_overshoot_while_building_forward_speed() {
+        for dt in [0.16, 1. / 30., 1. / 144.] {
+            for initial in [-10., 10.] {
+                let mut log = Journal::new(2);
+                log.ship.pitch = 0.;
+                let reference = log.ship.altitude;
+                let mut f = Flight {
+                    velocity: Vec3::Y * initial,
+                    cruise: 1.,
+                    ..default()
+                };
+                f.avionics.hold = Some(reference);
+                for _ in 0..(4. / dt) as usize {
+                    steer(&mut log, &mut f, &ButtonInput::default(), Vec2::ZERO, dt);
+                    let offset = (log.ship.altitude - reference) * f64::from(initial.signum());
+                    assert!((-1e-5..1.4).contains(&offset), "dt={dt} offset={offset}");
+                }
+                assert!((log.ship.altitude - reference).abs() < 0.01);
+                assert!(f.velocity.xz().length() > 1000.);
+            }
+        }
+    }
+
+    #[test]
     fn full_boost_dive_arrests_above_the_keel_even_on_long_frames() {
         for dt in [0.16, 1. / 30., 1. / 120.] {
             let mut log = Journal::new(2);
@@ -298,6 +469,7 @@ mod tests {
             assert!(log.ship.altitude - floor(log.ship, f.bank, None) > 3.);
         }
         assert!(f.terrain_alert);
+        assert!(f.notice.contains("移向陆地") && !f.notice.contains("L 执行降落"));
         assert!(f.velocity.y.abs() < 1.);
         assert_eq!(f.cruise, 1.);
     }
@@ -314,6 +486,43 @@ mod tests {
             assert!((p.yaw - previous).abs() <= 0.61 / 60. + 1e-5);
         }
         assert!(p.yaw < 0.54 && attitude.rate.length() < 0.002);
+    }
+
+    #[test]
+    fn counter_steering_cancels_a_flick_but_preserves_fine_aim() {
+        assert!((retarget(0.04, -0.01, 0.52) - 0.03).abs() < 1e-6);
+        for fps in [30, 60, 144, 240] {
+            let mut p = Position::anchor(2);
+            let mut controller = Attitude::default();
+            let dt = 1. / fps as f32;
+            controller.advance(&mut p, Vec2::X * -500., 0., dt);
+            controller.advance(&mut p, Vec2::X * 80., 0., dt);
+            for _ in 0..fps * 2 {
+                let rate = controller.rate.x;
+                controller.advance(&mut p, Vec2::ZERO, 0., dt);
+                assert!((controller.rate.x - rate).abs() <= 0.94 * dt + 1e-5);
+            }
+            assert!(p.yaw < jump::CONE && controller.rate.x.abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn precision_reduces_angular_travel_without_changing_its_direction() {
+        let angle = |limit: f32| {
+            let mut log = Journal::new(2);
+            let mut f = Flight::default();
+            f.avionics.limit = limit;
+            let keys = ButtonInput::default();
+            let pitch = log.ship.pitch;
+            steer(&mut log, &mut f, &keys, Vec2::splat(-30.), 0.1);
+            for _ in 0..25 {
+                steer(&mut log, &mut f, &keys, Vec2::ZERO, 0.1);
+            }
+            Vec2::new(log.ship.yaw, log.ship.pitch - pitch)
+        };
+        let full = angle(1.);
+        assert!(full.min_element() > 0.05);
+        assert!(angle(0.1).distance(full * 0.4) < 1e-5);
     }
 
     #[test]

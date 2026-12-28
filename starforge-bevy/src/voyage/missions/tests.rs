@@ -200,7 +200,7 @@ fn every_route_survives_reloads_failed_diagnosis_and_single_settlement() {
 fn three_parallel_books_cover_every_site_then_require_fresh_measurements() {
     let mut p = Passport::preview("earth", false);
     let mut f = Flight::default();
-    for n in 0..contracts::BOOK + 10 {
+    for n in 0..contracts::BOOK + sites::TOTAL as u32 {
         for g in 0..3 {
             assert!(execute(&mut p, &mut f, Sign(g, n)));
             assert!(!execute(&mut p, &mut f, Sign(g, n)));
@@ -229,10 +229,10 @@ fn three_parallel_books_cover_every_site_then_require_fresh_measurements() {
             assert_eq!(p.log.ops.credits, before + pay);
         }
     }
-    assert_eq!(p.log.sites, u16::MAX);
+    assert_eq!(p.log.sites, (1u32 << sites::TOTAL) - 1);
     assert_eq!(p.log.orbital, 511);
-    assert_eq!(rows(&p.log, Page::Archive).len(), 15 + 9 + 10 + 9);
-    assert_eq!(p.log.ops.rep, [15; 3]);
+    assert_eq!(rows(&p.log, Page::Archive).len(), 15 + 9 + sites::TOTAL + 9);
+    assert_eq!(p.log.ops.rep, [contracts::BOOK + sites::TOTAL as u32; 3]);
 }
 
 #[test]
@@ -432,7 +432,7 @@ fn relay_fees_require_the_first_signed_reading_and_actual_delivery() {
 
 #[test]
 fn each_cold_chain_rotation_requires_a_new_surface_sample_at_the_correct_site() {
-    let mut seen = 0u16;
+    let mut seen = 0u32;
     let mut p = Passport::preview("earth", false);
     let mut f = Flight::default();
     p.log.ops.orders[1].delivered = contracts::BOOK;
@@ -451,7 +451,7 @@ fn each_cold_chain_rotation_requires_a_new_surface_sample_at_the_correct_site() 
         perform(&mut p, &mut f, goal);
         assert!(execute(&mut p, &mut f, Deliver(1, n)));
     }
-    assert_eq!(seen, u16::MAX);
+    assert_eq!(seen, (1u32 << sites::TOTAL) - 1);
 }
 
 #[test]
@@ -658,7 +658,7 @@ fn every_survey_entry_can_be_pinned_and_reviewed() {
     let mut p = Passport::preview("earth", false);
     let mut f = Flight::default();
     let rows = rows(&p.log, Page::Field);
-    assert_eq!(rows.len(), 34);
+    assert_eq!(rows.len(), expeditions::SLOTS);
     for n in 0..rows.len() {
         let focus = Focus::Field(n);
         assert!(execute(&mut p, &mut f, Track(focus)));
@@ -800,8 +800,8 @@ fn captains_can_schedule_every_shift_in_reverse_and_keep_all_the_mail() {
         assert_eq!(p.log.ops.orders[g].laps(g), 1);
         assert_eq!(p.log.ops.orders[g].stamps(g), 0);
     }
-    assert_eq!(rows(&p.log, Page::Archive).len(), 15 + 34);
-    for i in 0..49 {
+    assert_eq!(rows(&p.log, Page::Archive).len(), 15 + 18 + sites::TOTAL);
+    for i in 0..15 + 18 + sites::TOTAL {
         let s = sheet(&p.log, &f, Page::Archive, i).unwrap();
         seen.remove(s.result.as_str());
     }

@@ -275,6 +275,32 @@ impl Geometry {
         }
     }
 }
+// Vertex pulling bypasses fixed-function vertex fetch. Bevy's compression
+// flags describe its own remapping (e.g. octahedral normals); SOL also uses
+// normalized storage for attributes already in their final coordinate space.
+fn vertex_decode(name: &str, format: VertexFormat) -> Option<&'static str> {
+    match (name, format) {
+        ("NORMAL", VertexFormat::Snorm8x4) => Some("SNORM8_NORMAL"),
+        ("NORMAL", VertexFormat::Snorm16x4) => Some("SNORM16_NORMAL"),
+        ("TANGENT", VertexFormat::Snorm16x4) => Some("SNORM16_TANGENT"),
+        ("UV", VertexFormat::Unorm16x2) => Some("UNORM16_UV"),
+        ("COLOR", VertexFormat::Unorm8x4) => Some("UNORM8_COLOR"),
+        ("COLOR", VertexFormat::Float16x4) => Some("HALF_COLOR"),
+        (_, VertexFormat::Uint16x4) => Some("JOINTS16"),
+        (
+            _,
+            VertexFormat::Float32x2
+            | VertexFormat::Float32x3
+            | VertexFormat::Float32x4
+            | VertexFormat::Uint32x4
+            | VertexFormat::Snorm16x4
+            | VertexFormat::Unorm16x2
+            | VertexFormat::Snorm16x2,
+        ) => None,
+        _ => panic!("unsupported mesh attribute {name}: {format:?}"),
+    }
+}
+
 fn specialize(mut cache: ResMut<PipelineCache>, mut geo: ResMut<Geometry>) {
     // Material specialization queues descriptors before PrepareBindGroups.
     // Flush them here so the matching mesh pipeline can be queued this frame.
@@ -325,15 +351,8 @@ fn specialize(mut cache: ResMut<PipelineCache>, mut geo: ResMut<Geometry>) {
                 format!("OFFSET_{name}").into(),
                 (a.offset / 4) as u32,
             ));
-            match a.format {
-                VertexFormat::Float32x2
-                | VertexFormat::Float32x3
-                | VertexFormat::Float32x4
-                | VertexFormat::Uint32x4 => {}
-                VertexFormat::Float16x4 if name == "COLOR" => defs.push("HALF_COLOR".into()),
-                VertexFormat::Uint16x4 => defs.push("JOINTS16".into()),
-                VertexFormat::Snorm16x4 | VertexFormat::Unorm16x2 | VertexFormat::Snorm16x2 => {}
-                other => panic!("unsupported mesh attribute {name}: {other:?}"),
+            if let Some(flag) = vertex_decode(name, a.format) {
+                defs.push(flag.into());
             }
         }
         // Only packed, untextured opaque curved meshes use virtual terrain.
@@ -719,6 +738,25 @@ pub(crate) fn check_quad_stream(vertices: usize, indices: &[u32]) {
 #[cfg(test)]
 mod tests {
     use super::dispatch_batches;
+
+    #[test]
+    fn sol_vertex_fetch_decodes_foliage_and_rock_frames() {
+        use super::{VertexFormat::*, vertex_decode};
+        for (name, format, flag) in [
+            ("NORMAL", Snorm8x4, "SNORM8_NORMAL"),
+            ("UV", Unorm16x2, "UNORM16_UV"),
+            ("COLOR", Unorm8x4, "UNORM8_COLOR"),
+            ("NORMAL", Snorm16x4, "SNORM16_NORMAL"),
+            ("TANGENT", Snorm16x4, "SNORM16_TANGENT"),
+        ] {
+            assert_eq!(vertex_decode(name, format), Some(flag));
+            assert!(include_str!("../assets/shaders/geometry.wesl").contains(flag));
+        }
+        assert_eq!(vertex_decode("NORMAL", Float32x3), None);
+        assert_eq!(vertex_decode("NORMAL", Snorm16x2), None);
+        assert_eq!(vertex_decode("POS", Snorm16x4), None);
+        assert_eq!(vertex_decode("COLOR", Float16x4), Some("HALF_COLOR"));
+    }
 
     #[test]
     fn snapshot_skip_requires_known_non_water_pipelines() {

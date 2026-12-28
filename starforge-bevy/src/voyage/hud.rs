@@ -684,7 +684,10 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
     } else {
         flight.velocity.length()
     };
-    let descent = matches!(flight.course, Some(Course::Descent { .. }));
+    let touchdown = avionics::touchdown_seconds(flight, log);
+    let descent = touchdown.is_some();
+    let agl = eye.altitude - terrain::height(eye.body, eye.up);
+    let gap = (agl - f64::from(ships::GROUND_CLEARANCE)).max(0.);
     let speed = if descent {
         let sink = (-flight.auto_rates.y).max(0.);
         if sink >= 1000. {
@@ -708,11 +711,10 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
             },
             distance(ship_delta.length()),
         )
+    } else if touchdown.is_some() {
+        ("距接地   PAD", distance(gap))
     } else if eye.body < 5 {
-        (
-            "离地   AGL",
-            distance((eye.altitude - terrain::height(eye.body, eye.up)).max(0.)),
-        )
+        ("离地   AGL", distance(agl.max(0.)))
     } else {
         ("高度   ALT", distance(eye.altitude))
     };
@@ -757,15 +759,14 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
     let (first, second) = if underway {
         (
             if descent {
-                let h = eye.altitude
-                    - terrain::height(eye.body, eye.up)
-                    - ships::GROUND_CLEARANCE as f64;
                 let atmosphere = matches!(eye.body, 1 | 2 | 4);
-                if h < 15. {
+                if gap <= 5. {
                     "缓降接地"
-                } else if h < 180. {
-                    "起落架放下"
-                } else if h < 1800. {
+                } else if scene::gear_extension(agl) > 0. {
+                    "起落架展开中"
+                } else if gap <= 180. {
+                    "垂直进近"
+                } else if gap < 1800. {
                     "末段减速"
                 } else if atmosphere && eye.altitude < 11500. {
                     "低空进近"
@@ -799,15 +800,27 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
             Mode::Landed | Mode::Walk => boarding::hints(log, flight),
             Mode::Flight => (
                 "按住 R   轨道观测",
-                if eye.body < 5 {
-                    "L   垂直降落"
-                } else {
+                if eye.body >= 5 {
                     "无固体表面   仅限飞行"
+                } else if terrain::is_water(eye) {
+                    "水面   移向陆地后降落"
+                } else {
+                    "L   垂直降落"
                 },
             ),
         }
     };
     d.fill([rx - 210., metric, 210., 75.], pane(194));
+    if let Some(seconds) = touchdown {
+        d.mono(
+            rx - 196.,
+            metric + 22.,
+            LEFT,
+            14.,
+            AMBER,
+            format!("T-{seconds} s"),
+        );
+    }
     d.text(rx - 14., metric + 22., RIGHT, 15., TEXT, first);
     d.text(rx - 14., metric + 51., RIGHT, 14.5, SKY, second);
     d.fill([rx - 2., metric + 36., 2., 39.], SKY);
@@ -858,6 +871,23 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
     }
 }
 
+// The eye can lead the ship in a turn and the boost lens widens. Project
+// both markers through that lens so the boresight stays on the jump reticle.
+fn pilot_markers(view: Box2, log: &Journal, f: &Flight) -> (Pos2, Option<(Pos2, bool)>) {
+    let (camera, fov) = scene::camera_pose(log.ship, log.mode, f, f.apron);
+    let focal = view.height() * 0.5 / (fov.to_radians() * 0.5).tan();
+    let local = camera.rotation.inverse();
+    let project = |v: Vec3| view.center() + vec2(v.x, -v.y) * (focal / -v.z);
+    let bow = project(local * crate::space::ship_forward(log.ship.yaw, log.ship.pitch));
+    let velocity = if f.velocity.length_squared() > 4. && f.course.is_none() {
+        let v = local * f.velocity.normalize();
+        (v.z.abs() > 0.05).then(|| (project(v), v.z > 0.))
+    } else {
+        None
+    };
+    (bow, velocity)
+}
+
 // Seated pilots read the actual LCDs. Keep just the optical reference and
 // contextual cues on the glass. The chart, chase and EVA layouts are separate.
 fn pilot(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
@@ -896,25 +926,38 @@ fn pilot(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
 
     if f.helm.active() {
         let size = Vec2::new(view.width(), view.height());
+        let blocked = f
+            .helm
+            .hover
+            .and_then(|id| avionics::control(id).unavailable(f, log));
         let primary = match f.helm.hover {
+            Some(_) if let Some(reason) = blocked => reason.to_owned(),
             Some(id) => {
                 let cue = match id {
                     30 => "点击切换倍率   ·   滚轮缩放",
-                    6..=11 => "滚轮调节   ·   左键加 / 右键减",
+                    6..=11 => "上下拖动或滚轮调节   ·   左键加 / 右键减",
                     4 | 22 => "保持按下直到完成",
                     2 | 19..=21 => "松开取消",
                     _ => "单击操作",
                 };
-                format!("{}     /     {}", avionics::control(id).label(f, log), cue)
+                let label = avionics::control(id).label(f, log);
+                format!("{label}     /     {cue}")
             }
-            _ => "左键操作屏幕与开关     ·     滚轮调整旋钮     ·     Esc 返回驾驶".into(),
+            _ => "左键操作屏幕与开关     ·     上下拖动旋钮     ·     Esc 返回驾驶".into(),
         };
         let scanning = matches!(f.helm.pressed, Some(4 | 22));
+        let progress = if blocked.is_some() {
+            0.
+        } else if scanning {
+            f.scan
+        } else {
+            f.helm.hold
+        };
         line(
             36.,
             &primary,
             if f.helm.hover.is_some() { AMBER } else { SKY },
-            if scanning { f.scan } else { f.helm.hold },
+            progress,
         );
         // An interactive overlay only while looking down. The labels track
         // their own switch centres under projection, including tall screens.
@@ -943,44 +986,55 @@ fn pilot(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
             p.rect_filled(label, 2, pane(205));
             p.text(pos, CENTER, title, FontId::proportional(13.5 * unit), color);
         }
-        if f.helm.hover.is_some() {
-            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        if let Some(id) = f.helm.hover {
+            ctx.set_cursor_icon(if blocked.is_some() {
+                egui::CursorIcon::NotAllowed
+            } else if (6..12).contains(&id) {
+                egui::CursorIcon::ResizeVertical
+            } else {
+                egui::CursorIcon::PointingHand
+            });
             let pointer = view.min + vec2(f.helm.cursor.x * size.x, f.helm.cursor.y * size.y);
-            p.circle_stroke(pointer, 9. * scale, Stroke::new(1.4, AMBER));
+            if progress > 0. {
+                let r = 15. * scale;
+                p.circle_stroke(pointer, r, Stroke::new(4. * scale, pane(205)));
+                let arc = (0..=36)
+                    .map(|i| {
+                        let t = i as f32 / 36. * progress.min(1.);
+                        pointer + egui::Vec2::angled((t - 0.25) * TAU) * r
+                    })
+                    .collect();
+                p.add(egui::Shape::line(arc, Stroke::new(2.5 * scale, AMBER)));
+            } else {
+                p.circle_stroke(pointer, 9. * scale, Stroke::new(1.4, AMBER));
+            }
         }
     } else if f.avionics.guide && log.mode == Mode::Flight && f.head.length_squared() < 0.0001 {
-        // A fixed boresight and an independent velocity vector. Never draw a
-        // false horizon while the pilot is looking away from the nose.
+        let (bow, velocity) = pilot_markers(view, log, f);
         let stroke = Stroke::new(1.2, Ink::from_white_alpha(176));
-        p.circle_stroke(c, 3.5 * scale, stroke);
+        p.circle_stroke(bow, 3.5 * scale, stroke);
         for s in [-1., 1.] {
             p.line_segment(
-                [c + vec2(s * 9., 0.) * scale, c + vec2(s * 20., 0.) * scale],
+                [
+                    bow + vec2(s * 9., 0.) * scale,
+                    bow + vec2(s * 20., 0.) * scale,
+                ],
                 stroke,
             );
         }
-        if f.velocity.length_squared() > 4. && f.course.is_none() {
-            let rot = Quat::from_euler(EulerRot::YXZ, log.ship.yaw, log.ship.pitch, f.bank);
-            let v = rot.inverse() * f.velocity.normalize();
-            if v.z < -0.05 {
-                let focal = view.height() / (2. * ((82. + f.pilot_zoom) * 0.5).to_radians().tan());
-                let pos = c + vec2(v.x, -v.y) * (focal / -v.z);
-                if view.shrink(24. * scale).contains(pos) && pos.distance(c) > 9. * scale {
-                    let pen = Stroke::new(1.4, SKY);
-                    p.circle_stroke(pos, 5. * scale, pen);
-                    for side in [vec2(-1., 0.), vec2(1., 0.), vec2(0., -1.)] {
-                        p.line_segment([pos + side * scale * 5., pos + side * scale * 12.], pen);
-                    }
-                }
-            } else if v.z > 0.05 {
-                let focal = view.height() / (2. * ((82. + f.pilot_zoom) * 0.5).to_radians().tan());
-                let pos = c + vec2(-v.x, v.y) * (focal / v.z);
-                if view.shrink(24. * scale).contains(pos) && pos.distance(c) > 9. * scale {
-                    let pen = Stroke::new(1.3, AMBER);
-                    p.circle_stroke(pos, 5. * scale, pen);
-                    let r = 3.6 * scale;
-                    p.line_segment([pos + vec2(-r, -r), pos + vec2(r, r)], pen);
-                    p.line_segment([pos + vec2(r, -r), pos + vec2(-r, r)], pen);
+        if let Some((pos, reverse)) = velocity
+            && view.shrink(24. * scale).contains(pos)
+            && pos.distance(bow) > 9. * scale
+        {
+            let pen = Stroke::new(1.4, if reverse { AMBER } else { SKY });
+            p.circle_stroke(pos, 5. * scale, pen);
+            if reverse {
+                let r = 3.6 * scale;
+                p.line_segment([pos + vec2(-r, -r), pos + vec2(r, r)], pen);
+                p.line_segment([pos + vec2(r, -r), pos + vec2(-r, r)], pen);
+            } else {
+                for side in [vec2(-1., 0.), vec2(1., 0.), vec2(0., -1.)] {
+                    p.line_segment([pos + side * scale * 5., pos + side * scale * 12.], pen);
                 }
             }
         }
@@ -1000,6 +1054,15 @@ fn pilot(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
         );
     } else if reentry > 0.14 && !f.helm.active() {
         line(y, "大气再入   ·   热防护生效", AMBER, reentry);
+    } else if !f.helm.active()
+        && let Some(seconds) = avionics::touchdown_seconds(f, log)
+    {
+        line(
+            y,
+            &format!("自动降落   ·   距接地 {seconds} 秒   ·   X 中止"),
+            SKY,
+            f.progress,
+        );
     } else if f.course.is_some() && !f.helm.active() {
         let message = if matches!(f.course, Some(Course::Descent { .. })) {
             "自动降落   ·   X 中止降落   ·   长按 E 离座"
@@ -1275,8 +1338,8 @@ fn chart(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
     d.text(26., 40., LEFT, 24., TEXT, "太阳系星图");
     d.mono(169., 41., LEFT, 15., SKY, "SOL   /   ATLAS");
     for (x, label, n, total) in [
-        (375., "到访   VISITS", log.visits, 9),
-        (550., "观测   ORBIT", log.orbital, 9),
+        (375., "到访   VISITS", u32::from(log.visits), 9),
+        (550., "观测   ORBIT", u32::from(log.orbital), 9),
         (725., "地标   EVA", log.sites, sites::TOTAL),
     ] {
         d.text(x, 40., LEFT, 13., SOFT, label);
@@ -1325,7 +1388,7 @@ fn chart(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
         )
     {
         f.guidance = true;
-        f.cycle();
+        f.cycle(ui.input(|i| i.modifiers.shift));
         site = f.site();
     } else if id >= 5 {
         d.text(670., 150., LEFT, 17., SKY, b.site);
@@ -1437,7 +1500,7 @@ fn chart(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
         LEFT,
         14.,
         TEXT,
-        "1 – 9   选星      Tab   切换地标      J   标记航点      G   收起引导",
+        "1 – 9   选星     Tab   下一处     Shift + Tab   上一处     J   标记航点     G   收起引导",
     );
     if f.notice.is_empty() {
         d.mono(
@@ -1559,6 +1622,31 @@ fn pause(ui: &mut Ui, d: &Deck, pass: &Passport, f: &mut Flight) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cockpit_markers_track_turn_lead_and_boost_zoom() {
+        let log = Journal::new(2);
+        let view = Box2::from_min_size(Pos2::ZERO, vec2(1600., 900.));
+        let forward = crate::space::ship_forward(log.ship.yaw, log.ship.pitch);
+        let mut f = Flight {
+            cockpit: true,
+            velocity: forward * 100.,
+            bank: 0.23,
+            ..default()
+        };
+        let (rest, _) = pilot_markers(view, &log, &f);
+        assert!(rest.distance(view.center()) < 0.001);
+        f.feel.look_yaw = 0.04;
+        let (bow, path) = pilot_markers(view, &log, &f);
+        assert!(bow.distance(rest) > 10.);
+        assert!(path.unwrap().0.distance(bow) < 0.001);
+        f.feel.fov_delta = 5.;
+        f.velocity = -f.velocity;
+        let (wide, reverse) = pilot_markers(view, &log, &f);
+        assert!(wide.distance(rest) < bow.distance(rest));
+        let (marker, back) = reverse.unwrap();
+        assert!(back && marker.distance(wide) < 0.001);
+    }
 
     #[test]
     fn navigation_readouts_use_the_local_units_and_hemisphere() {

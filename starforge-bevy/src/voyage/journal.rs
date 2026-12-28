@@ -26,7 +26,7 @@ pub(super) struct Journal {
     pub visits: u16,
     pub orbital: u16,
     pub samples: u16,
-    pub sites: u16,
+    pub sites: u32,
     #[serde(default)]
     pub cabin: super::rooms::Manifest,
     #[serde(default)]
@@ -91,6 +91,7 @@ impl Journal {
             && (0.0..1e15).contains(&self.kilometres)
             && self.visits < 512
             && self.samples < 32
+            && self.sites < (1 << super::sites::TOTAL)
             && self.cabin.valid(self)
             && self.ops.valid(self)
             && self.orbital < 512
@@ -104,6 +105,90 @@ impl Journal {
                 _ => false,
             }
     }
+    /// Preserve geodetic coordinates and deck space. Re-anchor a parked
+    /// vessel only if it rested on the old terrain. Validate the original
+    /// walker before moving anyone, including flood recovery.
+    fn align_ground(&mut self) {
+        use super::{boarding, handling, ships, terrain};
+        let ship = self.ship;
+        if self.version != 1
+            || !ship.valid()
+            || ship.body >= 5
+            || (self.ground() && (self.mode == Mode::Walk) != self.walker.is_some())
+            || self
+                .walker
+                .is_some_and(|p| !p.valid() || p.body != ship.body)
+        {
+            return;
+        }
+        let keel = f64::from(ships::GROUND_CLEARANCE);
+        let target = if self.ground() {
+            let level = terrain::height(ship.body, ship.up);
+            if (ship.altitude - keel - level).abs() < 1e-5
+                && self.valid()
+                && !self.walker.is_some_and(terrain::is_water)
+            {
+                return;
+            }
+            let outside = self
+                .walker
+                .filter(|&p| boarding::deck::local(ship, p).length_squared() >= 43. * 43.);
+            if !terrain::legacy::anchored(ship, keel, outside) {
+                return;
+            }
+            level + keel
+        } else {
+            // Include the wingtips and both ends even when the ship
+            // centre is already clear. Use the same rule as steering.
+            let floor = handling::floor(ship, 0., None);
+            if ship.altitude >= floor || !self.valid() {
+                return;
+            }
+            floor
+        };
+        let mut moved = ship;
+        moved.altitude = target;
+        let submerged = self.ground() && terrain::is_water(moved);
+        if submerged {
+            // A ship cannot park on water. Restore the same hover
+            // height as a normal takeoff, over the original coordinates.
+            moved.altitude = handling::floor(moved, 0., None) + 80.;
+        }
+        if let Some(mut p) = self.walker {
+            let local = boarding::deck::local(ship, p);
+            if local.length_squared() < 43. * 43. {
+                if !boarding::stable(self) {
+                    return;
+                }
+                boarding::deck::place(moved, &mut p, local.xz(), local.y);
+            } else {
+                if !self.ground() {
+                    return;
+                }
+                p.altitude = terrain::local_height(p.body, p.up, Some(terrain::Landing::at(moved)));
+                if !submerged && terrain::is_water(p) {
+                    // The old beach is gone. Return to a dry exit, or to
+                    // the pilot's seat if all four exits are flooded.
+                    self.ship = moved;
+                    if !super::disembark(self) {
+                        self.walker = None;
+                        self.mode = Mode::Landed;
+                    }
+                    return;
+                }
+            }
+            self.walker = Some(p);
+        }
+        self.ship = moved;
+        if submerged {
+            self.mode = Mode::Flight;
+            // Preserve a passenger on a sealed deck. A suit outside or
+            // on the exposed lift returns to the controls before takeoff.
+            if !boarding::stable(self) {
+                self.walker = None;
+            }
+        }
+    }
     pub fn eye(&self) -> Position {
         // The in-flight camera is mounted in the moving hull frame. A
         // passenger's stored foot position is only a deck coordinate.
@@ -115,6 +200,16 @@ impl Journal {
     }
     pub fn ground(&self) -> bool {
         self.mode != Mode::Flight
+    }
+    // Check the anchor at the persistence boundary, independently of the
+    // deck checks used during boarding and takeoff.
+    fn anchored(&self) -> bool {
+        use super::{ships, terrain};
+        !self.ground() || {
+            let p = self.ship;
+            let level = terrain::height(p.body, p.up) + f64::from(ships::GROUND_CLEARANCE);
+            (level - p.altitude).abs() < 0.001 && !terrain::is_water(p)
+        }
     }
     pub fn record(&mut self) -> bool {
         let mask = 1 << self.ship.body;
@@ -149,31 +244,33 @@ pub(super) fn path(name: &str) -> PathBuf {
 }
 
 pub(super) fn read(file: &Path) -> io::Result<Option<Journal>> {
+    Ok(archive(file)?.map(|(log, _)| log))
+}
+
+fn archive(file: &Path) -> io::Result<Option<(Journal, Vec<u8>)>> {
     let bytes = match std::fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let log: Journal = serde_json::from_slice(&bytes)?;
-    if !log.valid() {
+    let mut log: Journal = serde_json::from_slice(&bytes)?;
+    log.align_ground();
+    if !log.valid() || !log.anchored() {
         return Err(io::Error::other("invalid Sol coordinates or version"));
     }
-    Ok(Some(log))
+    Ok(Some((log, bytes)))
 }
 fn save(file: &Path, log: &Journal) -> io::Result<()> {
-    if !log.valid() {
+    if !log.valid() || !log.anchored() {
         return Err(io::Error::other("refusing invalid Sol checkpoint"));
     }
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
     // Preserve a corrupt/future archive for recovery, even if changed mid-flight.
-    let previous = read(file)?;
-    if let Some(old) = previous {
-        horizon_server_files::durable::write(
-            &file.with_extension("bak"),
-            &serde_json::to_vec(&old)?,
-        )?;
+    if let Some((_, bytes)) = archive(file)? {
+        // Keep the exact original archive when it predates the new terrain.
+        horizon_server_files::durable::write(&file.with_extension("bak"), &bytes)?;
     }
     horizon_server_files::durable::write(file, &serde_json::to_vec(log)?)
 }
@@ -234,11 +331,12 @@ impl Passport {
                 2
             });
         let mut log = Journal::new(id);
-        if name.eq_ignore_ascii_case("coast") {
+        let coast = name.eq_ignore_ascii_case("coast");
+        if coast {
             log.ship = super::sites::orbit(2, super::sites::CORSICA);
             log.ship.altitude = super::terrain::height(2, log.ship.up) + 94.;
-            log.ship.yaw = 174_f32.to_radians();
-            log.ship.pitch = -9_f32.to_radians();
+            log.ship.yaw = 120_f32.to_radians();
+            log.ship.pitch = -13_f32.to_radians();
         }
         if name.eq_ignore_ascii_case("window") {
             super::rooms::window_preview(&mut log);
@@ -247,6 +345,11 @@ impl Passport {
         } else if walk && id < 5 {
             super::land(&mut log);
             super::disembark(&mut log);
+            // A normal EVA faces the airlock. Keep the bay in view for this preview.
+            if coast && let Some(walker) = &mut log.walker {
+                walker.yaw = 111_f32.to_radians();
+                walker.pitch = -1.25_f32.to_radians();
+            }
         }
         Self {
             #[cfg(test)]
@@ -324,9 +427,202 @@ mod tests {
         std::fs::write(&file, "broken").unwrap();
         assert!(save(&file, &log).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"broken");
+        let mut detached = Journal::new(4);
+        detached.mode = Mode::Landed;
+        detached.ship.pitch = 0.;
+        let bytes = serde_json::to_vec(&detached).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(read(&file).is_err());
+        assert!(save(&file, &log).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert!(save(&root.join("empty.json"), &detached).is_err());
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged");
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn legacy_walkers_keep_deck_positions_or_meet_the_new_ground() {
+        use super::super::{boarding::deck, ships, terrain};
+        let root = std::env::temp_dir().join(format!("starforge-terrain-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("crossing.json");
+        // Before this terrain revision, in metres above each body's datum.
+        // Independent anchor values keep the migration from accidentally
+        // using the live surface to generate its own test fixtures.
+        let previous = [628.63, 9934.17, 6255.03, -3126.00, 19753.95];
+        for (body, recorded) in previous.into_iter().enumerate() {
+            let mut old = Journal::new(body);
+            let keel = f64::from(ships::GROUND_CLEARANCE);
+            let ground = terrain::legacy::height(old.ship, None);
+            assert!((ground - recorded).abs() < 0.01);
+            old.ship.altitude = ground + keel;
+            old.ship.pitch = 0.;
+            old.mode = Mode::Landed;
+            old.kilometres = 510.;
+            old.align_ground();
+            assert_eq!(old.ship.altitude, terrain::height(body, old.ship.up) + keel);
+            old.ship.altitude = ground + keel;
+            old.mode = Mode::Walk;
+            let mut person = old.ship;
+            let q = Vec2::new(0., -17.35);
+            deck::place(old.ship, &mut person, q, ships::UPPER_DECK);
+            old.walker = Some(person);
+            let mut inside = old.clone();
+            inside.align_ground();
+            assert!(inside.valid());
+            let kept = deck::local(inside.ship, inside.eye());
+            assert!(kept.xz().distance(q) < 1e-4);
+            assert!((kept.y - ships::UPPER_DECK).abs() < 1e-4);
+            assert_eq!(inside.kilometres, 510.);
+            for distance in [92., 1328.] {
+                let mut p = old.ship;
+                p.advance(bevy::math::DVec3::X * distance);
+                p.altitude = terrain::legacy::height(p, Some(old.ship));
+                old.walker = Some(p);
+                let bytes = serde_json::to_vec_pretty(&old).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+                let loaded = read(&path).unwrap().unwrap();
+                let site = terrain::Landing::at(loaded.ship);
+                let floor = terrain::local_height(body, loaded.eye().up, Some(site));
+                assert!((floor - loaded.eye().altitude).abs() < 1e-5);
+                assert!(loaded.eye().up.distance(p.up) < 1e-12);
+                save(&path, &loaded).unwrap();
+                assert_eq!(std::fs::read(path.with_extension("bak")).unwrap(), bytes);
+                let again = read(&path).unwrap().unwrap();
+                assert!(again.eye().world().distance(loaded.eye().world()) < 1e-6);
+                old.walker.as_mut().unwrap().altitude += 1234.;
+                std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+                assert!(read(&path).is_err());
+                assert!(save(&path, &loaded).is_err());
+                assert_eq!(std::fs::read(path.with_extension("bak")).unwrap(), bytes);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn walkers_on_the_previous_earth_move_with_their_own_ground() {
+        use super::super::{nav, ships, terrain};
+        // Signed heights recorded before glaciers and ergs were added.
+        // The walker is about 890 m north, well away from the apron.
+        for (lat, lon, landed, walked) in [
+            (28.02, 86.93, 5757.60587139, 5720.77242438),
+            (24., 15., 543.49893833, 545.45112258),
+        ] {
+            let mut log = Journal::new(2);
+            log.mode = Mode::Walk;
+            let keel = f64::from(ships::GROUND_CLEARANCE);
+            log.ship.pitch = 0.;
+            log.ship.up = nav::normal(lat, lon);
+            log.ship.east = nav::east(log.ship.up);
+            log.ship.altitude = landed + keel;
+            let mut p = log.ship;
+            p.up = nav::normal(lat + 0.008, lon);
+            p.east = nav::east(p.up);
+            p.altitude = walked;
+            log.walker = Some(p);
+            let mut mixed = log.clone();
+            mixed.walker.as_mut().unwrap().altitude = terrain::legacy::height(p, Some(log.ship));
+            mixed.align_ground();
+            assert!(!mixed.anchored());
+            log.align_ground();
+            assert!(log.valid() && log.anchored());
+            assert_eq!(log.eye().up, p.up);
+            assert!((log.eye().altitude - terrain::height(2, p.up)).abs() < 1e-6);
+            let loaded = log.eye();
+            log.align_ground();
+            assert_eq!(loaded.world(), log.eye().world());
+        }
+    }
+
+    #[test]
+    fn low_flights_resume_clear_of_a_ridge_with_the_cabin_intact() {
+        use super::super::{boarding::deck, ships, terrain};
+        let mut log = Journal::new(4);
+        let orbit = log.ship;
+        log.align_ground();
+        assert_eq!(log.ship.world(), orbit.world());
+        log.ship.pitch = 0.;
+        log.ship.altitude = terrain::height(4, log.ship.up) - 61.;
+        let mut p = log.ship;
+        let q = Vec2::new(0., -17.35);
+        deck::place(log.ship, &mut p, q, ships::UPPER_DECK);
+        log.walker = Some(p);
+        assert!(log.valid());
+        log.align_ground();
+        assert!(log.valid());
+        assert!(
+            log.ship.altitude
+                >= terrain::height(4, log.ship.up) + f64::from(ships::GROUND_CLEARANCE)
+        );
+        assert!(deck::local(log.ship, log.walker.unwrap()).xz().distance(q) < 1e-4);
+    }
+
+    #[test]
+    fn the_outboard_floor_applies_even_if_the_centre_clears_a_ridge() {
+        use super::super::{handling, nav, ships, terrain};
+        let mut log = Journal::new(4);
+        log.ship.up = nav::normal(-13.5999944, -69.6469949);
+        log.ship.east = nav::east(log.ship.up);
+        log.ship.pitch = 0.;
+        log.ship.altitude = 2894.1;
+        let floor = handling::floor(log.ship, 0., None);
+        assert!(
+            log.ship.altitude
+                > terrain::height(4, log.ship.up) + f64::from(ships::GROUND_CLEARANCE)
+        );
+        assert!(floor - log.ship.altitude > 23.);
+        log.align_ground();
+        assert_eq!(log.ship.altitude, floor);
+        assert!(log.valid());
+    }
+
+    #[test]
+    fn shoreline_migration_preserves_the_journey_and_a_path_back_to_the_ship() {
+        use super::super::{nav, ships, terrain};
+        let mut log = Journal::new(2);
+        // Two former dry points on the Gulf of Porto, about 215 m apart.
+        // The finer DEM puts the south-western point in the bay.
+        log.ship.up = nav::normal(42.2969, 8.64565);
+        log.ship.east = nav::east(log.ship.up);
+        log.ship.pitch = 0.;
+        let keel = f64::from(ships::GROUND_CLEARANCE);
+        log.ship.altitude = 9.2006017759 + keel;
+        log.mode = Mode::Walk;
+        log.kilometres = 225.;
+        log.samples = 4;
+        let mut person = log.ship;
+        person.up = nav::normal(42.295325, 8.64414);
+        person.east = nav::east(person.up);
+        person.altitude = 5.9293372682;
+        assert!(terrain::is_water(person));
+        log.walker = Some(person);
+        let mut flooded = log.clone();
+        let mut corrupt = log.clone();
+        corrupt.walker.as_mut().unwrap().altitude += 53.;
+        corrupt.align_ground();
+        assert!(!corrupt.valid());
+        log.align_ground();
+        assert!(log.valid());
+        assert_eq!(log.samples, 4);
+        assert_eq!(log.kilometres, 225.);
+        assert!(log.eye().world().distance(log.ship.world()) < 35.);
+        assert!(!terrain::is_water(log.eye()));
+        // Exchange the landing and EVA sites. The old pad is now
+        // underwater, so there is no apron on which to leave the suit.
+        let mut outside = flooded.ship;
+        outside.altitude -= keel;
+        flooded.ship = person;
+        flooded.ship.altitude += keel;
+        flooded.walker = Some(outside);
+        flooded.align_ground();
+        assert!(flooded.valid());
+        assert_eq!(flooded.mode, Mode::Flight);
+        assert!(flooded.walker.is_none());
+        assert!(flooded.ship.altitude > 80.);
+        assert_eq!(flooded.ship.up, person.up);
+        assert_eq!(flooded.samples, 4);
+    }
+
     #[test]
     fn invalid_frames_and_gas_giant_landings_are_rejected() {
         let mut log = Journal::new(6);

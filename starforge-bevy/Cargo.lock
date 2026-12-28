@@ -6708,6 +6708,7 @@ dependencies = [
  "bevy_egui",
  "bevy_world_serialization",
  "bytemuck",
+ "half",
  "horizon-antidupe",
  "horizon-assets",
  "horizon-bench",

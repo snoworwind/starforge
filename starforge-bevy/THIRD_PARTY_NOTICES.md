@@ -8,7 +8,13 @@ The UI font uses SIL OFL 1.1. See [CREDITS.md](CREDITS.md) and [the bundled noti
 
 The planetary imagery is credited in [the solar atlas](assets/voyage/planets/SOURCES.md). The [star field](assets/voyage/sky/SOURCES.md) uses NASA SVS Deep Star Maps 2020. Poly Haven supplied the [surface and plant textures](assets/voyage/surface/SOURCES.md) under CC0 1.0. The expedition vessels and pressure suit are original game models.
 
-The executable contains downsampled 0.25° elevation grids in metres. Retain the following source credits when redistributing it.
+Retain the following elevation credits when redistributing the executable or derived surveys. See [the elevation data notes](src/voyage/dem/SOURCES.md) for formats, processing and limitations.
+
+The detailed global Earth surface and filtered orbital heights are derived from NOAA National Centers for Environmental Information (2022), [ETOPO 2022 15 Arc-Second Global Relief Model](https://doi.org/10.25921/fd45-gt74), NOAA NCEI, 30 arc-second surface product. NOAA does not endorse this product.
+
+The regional Earth surveys are produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. [Copernicus DEM licence and attribution](https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM).
+
+The executable also contains these 0.25° elevation grids in metres.
 
 * Mercury — MESSENGER, USGS and NASA. Becker et al., 2016, [First Global Digital Elevation Model of Mercury](https://www.hou.usra.edu/meetings/lpsc2016/pdf/2959.pdf), [GMT Mercury grid](https://oceania.generic-mapping-tools.org/server/mercury/mercury_relief/mercury_relief_10m_p.grd).
 * Venus — NASA Magellan radar altimetry, D. Sandwell 2012 compilation, [GMT Venus grid](https://oceania.generic-mapping-tools.org/server/venus/venus_relief/venus_relief_10m_p.grd). Applied the 4,000 m grid offset.

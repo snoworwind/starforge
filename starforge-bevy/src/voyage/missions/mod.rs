@@ -16,7 +16,7 @@ pub(super) mod instruments;
 mod leaves;
 mod market;
 pub(super) use market::{EXPORT, GOODS, NEED, REFINERY};
-pub(super) fn instruments_mask(log: &Journal) -> (u16, u16, u16) {
+pub(super) fn instruments_mask(log: &Journal) -> (u16, u16, u32) {
     let r = &log.ops.instruments;
     let mut result = (0, 0, 0);
     for b in 0..9 {
@@ -258,7 +258,7 @@ pub(super) enum Focus {
 struct Batch {
     measured: u16,
     filed: u16,
-    sites: u16,
+    sites: u32,
 }
 impl Batch {
     fn valid(self, log: &Journal) -> bool {
@@ -272,7 +272,7 @@ impl Batch {
 #[serde(deny_unknown_fields)]
 struct Order {
     #[serde(default)]
-    round: Option<u16>,
+    round: Option<u32>,
     #[serde(default)]
     chosen: Option<u8>,
     delivered: u32,
@@ -298,9 +298,9 @@ pub(super) struct Operations {
     online: Option<usize>,
     // Flag numbers, including Corsica at 15, never depend on display order.
     bases: [Option<Position>; sites::TOTAL],
-    profiles: u16,
-    sealed_sites: u16,
-    sealed_profiles: u16,
+    profiles: u32,
+    sealed_sites: u32,
+    sealed_profiles: u32,
     #[serde(default)]
     books: [expeditions::Book; cycles::TITLES.len()],
     #[serde(default)]
@@ -324,7 +324,7 @@ impl Operations {
         }
         pending
     }
-    fn pending_sites(&self, sites: u16) -> u16 {
+    fn pending_sites(&self, sites: u32) -> u32 {
         (sites & !self.sealed_sites) | (self.profiles & !self.sealed_profiles)
     }
     pub(super) fn file_observations(&mut self) -> u32 {
@@ -337,7 +337,7 @@ impl Operations {
         }
         records.count_ones()
     }
-    pub(super) fn seal_samples(&mut self, sites: u16) -> u32 {
+    pub(super) fn seal_samples(&mut self, sites: u32) -> u32 {
         let updated = self.pending_sites(sites);
         self.sealed_sites = sites;
         self.sealed_profiles = self.profiles;

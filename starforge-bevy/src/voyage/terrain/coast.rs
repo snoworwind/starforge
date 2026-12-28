@@ -91,14 +91,6 @@ pub(super) fn pigment(p: DVec3, land: f64) -> Vec3 {
     beach.lerp(scrub, ((h - 2.8 - field * 2.6) / 4.4).clamp(0., 1.))
 }
 
-/// Distort the fine grain independently of the placement of headlands.
-/// Continuous derivatives keep the texture's normal map well-conditioned.
-pub(super) fn grain(p: DVec3) -> [f32; 2] {
-    let a = noise(p / 15.) * 2.35 + noise(p / 4.) * 0.42;
-    let b = noise((p + DVec3::splat(103.)) / 21.) * 3.8;
-    [(a + b * 0.3) as f32, (b - a * 0.6) as f32]
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::*;
@@ -154,20 +146,40 @@ mod tests {
         assert!(sea.count_vertices() < 60_000);
         assert!(sea.contains_attribute(Mesh::ATTRIBUTE_UV_1));
         let mut triangles = 0;
-        for mesh in [
-            patch.ground,
-            sea,
-            patch.rocks.unwrap(),
-            patch.plants.unwrap(),
-            patch.foliage.unwrap(),
-        ] {
+        for (index, (mesh, meadow)) in [
+            (patch.ground, false),
+            (sea, false),
+            (patch.rocks.unwrap(), false),
+            (patch.plants.unwrap(), true),
+            (patch.foliage.unwrap(), false),
+            (patch.understory.unwrap(), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             triangles += mesh.indices().unwrap().len() / 3;
-            let Some(VertexAttributeValues::Float32x4(colors)) =
-                mesh.attribute(Mesh::ATTRIBUTE_COLOR)
-            else {
-                panic!("missing colour")
-            };
-            assert!(colors.iter().flatten().all(|v| v.is_finite() && *v >= 0.));
+            match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+                Some(VertexAttributeValues::Float32x4(colors)) if !meadow => {
+                    assert_eq!(colors.len(), mesh.count_vertices());
+                    // The opaque ground's fourth component is the soil
+                    // ramp, from saturated alluvium through dry sand.
+                    // Pigment and the other meshes retain their original
+                    // nonnegative colour and opacity requirements.
+                    for rgba in colors {
+                        assert!(rgba[..3].iter().all(|v| v.is_finite() && *v >= 0.));
+                        if index == 0 {
+                            assert!((-1. ..=2.).contains(&rgba[3]));
+                        } else {
+                            assert!(rgba[3].is_finite() && rgba[3] >= 0.);
+                        }
+                    }
+                }
+                Some(VertexAttributeValues::Unorm8x4(colors)) if meadow => {
+                    assert_eq!(colors.len(), mesh.count_vertices());
+                    assert!(colors.iter().any(|[r, g, b, _]| (*r | *g | *b) > 0));
+                }
+                _ => panic!("missing or incorrectly encoded colour"),
+            }
             assert!(
                 mesh.attribute(Mesh::ATTRIBUTE_POSITION)
                     .unwrap()

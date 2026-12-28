@@ -1,9 +1,11 @@
 //! Keep the old, depth-writing terrain resident while the replacement is
-//! built and uploaded. Coverage changes use the same ordered mask in the
-//! colour, prepass and shadow passes, including sea, rocks and cutout leaves.
+//! built and uploaded. Colour and depth share an ordered mask. Opaque
+//! shadow maps use one generation at a time, including rocks and trees.
 use super::*;
 use bevy::{
     camera::visibility::VisibilityRange,
+    light::NotShadowCaster,
+    mesh::MeshTag,
     render::{
         Extract, ExtractSchedule, RenderApp, mesh::RenderMesh, render_asset::RenderAssets,
         texture::GpuImage,
@@ -17,7 +19,114 @@ struct Resident {
     plan: Plan,
     root: Entity,
     parts: Vec<Entity>,
-    coverage: Option<(u8, bool)>,
+    detail: Vec<Detail>,
+    low: bool,
+    coverage: Option<(u8, bool, bool)>,
+}
+
+// Autoland builds the final landing site ahead of time. Keep its
+// subpixel geometry off the draw list until it can resolve. A free
+// ascent may also leave an old fine patch visible during a slow upload.
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    Meadow = 1,
+    Canopy = 2,
+    Stone = 4,
+    Understory = 8,
+}
+
+impl Layout {
+    fn target(self, agl: f32) -> f32 {
+        let range = match self {
+            Layout::Stone => 4500.0..8000.,
+            Layout::Meadow => 44.0..116.,
+            Layout::Understory => 62.0..355.,
+            // By this height the filtered tree tops in the ground
+            // material carry the silhouette within a few pixels. Fade
+            // the entire stand before the high band unloads its mesh.
+            Layout::Canopy => 540.0..2_250.,
+        };
+        let t = ((range.end - agl) / (range.end - range.start)).clamp(0., 1.);
+        16. * t * t * (3. - 2. * t)
+    }
+}
+
+// One shared 4x4 mask budget per layer. A steep ridge can change local
+// clearance much faster than the vertical speed suggests. Limit coverage
+// changes in time, including while both generations are visible.
+#[derive(Default, Clone, Copy)]
+struct Coverage([f32; 4]);
+
+impl Coverage {
+    fn at(agl: f32) -> Self {
+        Self(
+            [
+                Layout::Meadow,
+                Layout::Canopy,
+                Layout::Stone,
+                Layout::Understory,
+            ]
+            .map(|l| l.target(agl)),
+        )
+    }
+
+    fn step(&mut self, goal: Self, dt: f32) {
+        // Keep fractional progress at high refresh rates. A single
+        // delayed frame cannot expose or hide more than two extra cells.
+        let limit = (dt * 64.).min(2.);
+        for (weight, want) in self.0.iter_mut().zip(goal.0) {
+            *weight += (want - *weight).clamp(-limit, limit);
+        }
+    }
+
+    fn pixels(self, layout: Layout) -> u8 {
+        self.0[(layout as u8).trailing_zeros() as usize].round() as u8
+    }
+}
+
+struct Detail {
+    entity: Entity,
+    layout: Layout,
+    last: Option<u8>,
+    prime: u8,
+}
+
+impl Detail {
+    fn new(entity: Entity, layout: Layout) -> Self {
+        Self {
+            entity,
+            layout,
+            last: None,
+            prime: 0,
+        }
+    }
+
+    fn show(
+        &mut self,
+        commands: &mut Commands,
+        coverage: Coverage,
+        fraction: f32,
+        outgoing: bool,
+        low: bool,
+    ) {
+        // Split the same integer budget on both sides. Rounding the two
+        // weights independently would shade one pixel twice at half steps.
+        let total = coverage.pixels(self.layout);
+        let incoming = (f32::from(total) * fraction).round() as u8;
+        let pixels = if outgoing { total - incoming } else { incoming };
+        if self.last != Some(pixels) {
+            let steps = if low { 16 - pixels } else { pixels };
+            let visibility = if pixels == 0 {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
+            commands
+                .entity(self.entity)
+                .insert((coverage_bundle(steps, low), visibility));
+            self.last = Some(pixels);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -27,6 +136,7 @@ struct Upload {
     meshes: Vec<AssetId<Mesh>>,
     textures: Vec<AssetId<Image>>,
     confirmed: AtomicBool,
+    warm: bool,
 }
 
 pub(in crate::voyage) fn install(app: &mut App) {
@@ -77,24 +187,41 @@ impl Upload {
             return;
         }
         let age = frame.saturating_sub(self.submitted);
-        if self.fraction == 0. && (age < 4 || (quiet < 2 && age < 90)) {
+        // A terrain refresh can share all pipelines with its resident.
+        // Do not block it for up to 90 frames while unrelated materials
+        // compile. The GPU fence remains mandatory for every new mesh.
+        let waiting = if self.warm {
+            age < 2 || (quiet == 0 && age < 5)
+        } else {
+            age < 4 || (quiet < 2 && age < 90)
+        };
+        if self.fraction == 0. && waiting {
             return;
         }
-        self.fraction = (self.fraction + dt.min(0.055) / 0.25).min(1.);
+        // Transfer two of sixteen cells per frame at 30 Hz. Below
+        // 24 Hz let a third cell catch up so the visible generation
+        // cannot trail by a whole extra patch during a frame spike.
+        let limit = if dt > 1. / 24. { 3. / 16. } else { 2. / 16. };
+        self.fraction = (self.fraction + (dt / 0.25).min(limit)).min(1.);
     }
 }
 
 #[derive(Resource, Default)]
 pub(in crate::voyage) struct Ground {
+    pub pads: Pads,
+    primed: u8,
     active: Option<Resident>,
     incoming: Option<Resident>,
     upload: Upload,
     frame: u64,
     velocity: Vec3,
+    dt: f32,
+    coverage: Option<(DVec3, Coverage)>,
     pending: Option<Plan>,
-    task: Option<Task<Patch>>,
+    task: Option<Task<(Patch, samples::Cache)>>,
+    cache: samples::Cache,
     surfaces: [Option<Handle<strata::Crust>>; 5],
-    grain: Option<strata::Layers>,
+    grain: Option<Handle<Image>>,
     stone: Option<Handle<StandardMaterial>>,
     branches: Option<Handle<vegetation::Foliage>>,
     stalks: Option<Handle<vegetation::Foliage>>,
@@ -118,6 +245,7 @@ fn frame(
     }
     let (frame, quiet) = progress.map_or((ground.frame + 1, 3), |p| p.snapshot());
     ground.frame = frame;
+    ground.dt = time.delta_secs();
     if ground.incoming.is_some() {
         ground.upload.advance(frame, quiet, time.delta_secs());
     }
@@ -147,25 +275,88 @@ fn coverage_range(steps: u8, outgoing: bool) -> VisibilityRange {
     }
 }
 
+// The mesh shader bypasses Bevy's vertex function. Keep its signed dither
+// level in lockstep with the normal vertex and depth pipelines, including
+// the zero-coverage frame used for pipeline specialization.
+pub(in crate::voyage) fn coverage_bundle(steps: u8, outgoing: bool) -> (VisibilityRange, MeshTag) {
+    debug_assert!(steps <= 16);
+    let level = u32::from(steps) + if outgoing { 16 } else { 0 };
+    (
+        coverage_range(steps, outgoing),
+        MeshTag::new(0x5300_0000 | level),
+    )
+}
+
 fn nearby(plan: Plan, p: Position) -> bool {
     plan.p.body == p.body && plan.p.up.distance(p.up) < 0.12
 }
 
-// Lead the eye by about one blend in free flight. Limit the offset to
-// the surrounding fine rings so a hard braking turn stays on the patch.
+// Aim for the midpoint of a patch's visible life. Add the build and
+// upload latency, half the coverage exchange and half the usual interval
+// to the next refresh. Earth altitude controls the braking envelope.
 // Autoland and pedestrian travel remain centred on the physical site.
-fn prefetch(mut p: Position, velocity: Vec3, site: Option<Landing>) -> Position {
+fn prefetch(mut p: Position, velocity: Vec3, site: Option<Landing>) -> (Position, Option<f64>) {
     if site.is_some() || velocity.xz().length_squared() < 16. {
-        return p;
+        return (p, None);
     }
     let agl = (p.altitude - height(p.body, p.up)).max(0.);
-    let lead = (velocity.with_y(0.).as_dvec3() * 0.34).clamp_length_max(9. + 0.27 * agl);
+    let (time, cap) = if p.body == 2 {
+        (0.55, 9. + 0.42 * agl)
+    } else {
+        (0.34, 9. + 0.27 * agl)
+    };
+    let lead = (velocity.with_y(0.).as_dvec3() * time).clamp_length_max(cap);
     p.advance(lead);
-    p
+    (p, (p.body == 2).then_some(agl))
+}
+
+// Bound each descent prediction within its own hysteresis interval.
+fn flight_plan(p: Position, velocity: Vec3, pads: Pads, current: Option<Plan>) -> Plan {
+    if pads.home.is_some() || velocity == Vec3::ZERO {
+        return Plan::new(p, pads, current);
+    }
+    // Do not sweep a full-length prediction arm through every bank.
+    // Compare course directions in the planet frame, shortening the
+    // horizon during turns while retaining the straight-line lead.
+    let mut track = DVec3::ZERO;
+    let mut motion = velocity;
+    if p.body == 2 && velocity.xz().length_squared() >= 64. {
+        track = p.frame() * velocity.with_y(0.).as_dvec3().normalize();
+        if let Some(old) = current
+            && old.track != DVec3::ZERO
+        {
+            let same = track.dot(old.track).max(0.);
+            motion *= (0.5 + 0.5 * same * same) as f32;
+        }
+    }
+    let (eye, clearance) = prefetch(p, motion, pads.home);
+    let descent = if eye.body == 2 {
+        (-0.63 * f64::from(velocity.y)).max(0.)
+    } else {
+        0.
+    };
+    let mut plan = Plan::over_track(eye, pads, current, descent, clearance);
+    plan.track = track;
+    plan
 }
 
 impl Resident {
-    fn show(&mut self, commands: &mut Commands, p: Position, fraction: f32, outgoing: bool) {
+    // Bevy's opaque shadow pipelines have no fragment stage to perform
+    // the 4x4 dither. Transfer the caster at the midpoint instead of
+    // projecting two full meshes (including the hidden upload) into CSM.
+    fn shadow(steps: u8, outgoing: bool) -> bool {
+        (steps >= 8) != outgoing
+    }
+
+    fn show(
+        &mut self,
+        commands: &mut Commands,
+        p: Position,
+        fraction: f32,
+        outgoing: bool,
+        warming: bool,
+        coverage: Coverage,
+    ) {
         let o = self.plan.p;
         let rotation = Quat::from_mat3(&(p.frame().transpose() * o.frame()).as_mat3());
         commands.entity(self.root).insert(
@@ -173,17 +364,73 @@ impl Resident {
                 .with_rotation(rotation),
         );
         let steps = (fraction * 16.).round() as u8;
-        if self.coverage != Some((steps, outgoing)) {
-            let range = coverage_range(steps, outgoing);
+        // A zero-coverage submission is useful only until the terrain
+        // pipelines are ready. Keep the warmed buffers resident above the
+        // shell without processing the entire grid and ocean every frame.
+        let hidden = !warming && steps == if outgoing { 16 } else { 0 };
+        if self.coverage != Some((steps, outgoing, hidden)) {
+            if self.coverage.map(|(_, _, h)| h) != Some(hidden) {
+                commands.entity(self.root).insert(if hidden {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Inherited
+                });
+            }
+            let casts = Self::shadow(steps, outgoing);
+            if self.coverage.map(|(n, old, _)| Self::shadow(n, old)) != Some(casts) {
+                let casters = std::iter::once(self.root).chain(
+                    self.detail
+                        .iter()
+                        .filter(|d| d.layout != Layout::Meadow)
+                        .map(|d| d.entity),
+                );
+                for part in casters {
+                    if casts {
+                        commands.entity(part).remove::<NotShadowCaster>();
+                    } else {
+                        commands.entity(part).insert(NotShadowCaster);
+                    }
+                }
+            }
+            // Where both patches overlap, every tree and rock must
+            // depth-test against its own generation's ground, even on
+            // alternate swaps. At orbital heights the globe's mask is
+            // always the low half and there is no visible decoration.
+            let low = self.low && !warming && transition(p) == 1.;
+            let range = coverage_bundle(if low == outgoing { steps } else { 16 - steps }, low);
             for &part in &self.parts {
                 commands.entity(part).insert(range.clone());
             }
-            self.coverage = Some((steps, outgoing));
+            self.coverage = Some((steps, outgoing, hidden));
+        }
+        for part in &mut self.detail {
+            if warming && part.prime != 0 {
+                continue;
+            }
+            part.show(commands, coverage, fraction, outgoing, self.low);
         }
     }
 }
 
 impl Ground {
+    // A received landing may be several frames ahead of its support.
+    // Use the resident geometry, not the CPU request or a half-faded
+    // replacement, when first revealing an already parked neighbour.
+    pub fn visitor_ready(&self, n: DVec3) -> bool {
+        let supported = |r: &Resident| r.plan.pads.supports(n);
+        self.active.as_ref().is_some_and(supported)
+            && (self.upload.fraction == 0. || self.incoming.as_ref().is_none_or(supported))
+    }
+
+    pub(in crate::voyage) fn surface_id(&self, body: usize) -> Option<AssetId<strata::Crust>> {
+        self.surfaces.get(body)?.as_ref().map(Handle::id)
+    }
+
+    pub(in crate::voyage) fn sand_waves(&self) -> Option<Vec4> {
+        let patch = self.active.as_ref().or(self.incoming.as_ref())?;
+        (patch.plan.p.body == 2).then(|| patch.plan.chart.sand_waves())
+    }
+
     pub fn weight(&self, pos: Position) -> f32 {
         if self.active.as_ref().is_some_and(|o| nearby(o.plan, pos)) {
             transition(pos)
@@ -193,7 +440,7 @@ impl Ground {
             0.
         }
     }
-    fn prune(&mut self, commands: &mut Commands, p: Position, site: Option<Landing>) {
+    fn prune(&mut self, commands: &mut Commands, p: Position) {
         let retain = |plan| p.body < 5 && p.altitude <= 185_000. && nearby(plan, p);
         for resident in [&mut self.active, &mut self.incoming] {
             if resident.as_ref().is_some_and(|o| !retain(o.plan)) {
@@ -202,7 +449,10 @@ impl Ground {
         }
         if self.active.is_some()
             && self.upload.fraction == 0.
-            && self.incoming.as_ref().is_some_and(|o| o.plan.site != site)
+            && self
+                .incoming
+                .as_ref()
+                .is_some_and(|o| o.plan.pads != self.pads)
         {
             commands
                 .entity(self.incoming.take().unwrap().root)
@@ -210,13 +460,44 @@ impl Ground {
         }
         if self
             .pending
-            .is_some_and(|plan| !retain(plan) || plan.site != site)
+            .is_some_and(|plan| !retain(plan) || plan.pads != self.pads)
         {
             self.pending = None;
+        }
+        // build_patch() is a synchronous CPU job with no cancellation points.
+        // Invalidate its output immediately, but keep the slot occupied
+        // until it finishes so successive aborts cannot queue extra builds.
+        if self.pending.is_none() && self.task.as_ref().is_some_and(Task::is_finished) {
             self.task = None;
         }
     }
+    fn detail_coverage(&mut self, p: Position) -> Coverage {
+        if !self
+            .active
+            .iter()
+            .chain(&self.incoming)
+            .any(|patch| !patch.detail.is_empty())
+        {
+            self.coverage = None;
+            return Coverage::default();
+        }
+        let agl = (p.altitude - height(p.body, p.up)).max(0.);
+        let goal = Coverage::at(agl as f32);
+        let world = p.world();
+        let mut coverage = goal;
+        // Never carry a previous destination's mask across a jump.
+        if let Some((last, mut prior)) = self.coverage
+            && world.distance_squared(last) < (40. + 0.10 * agl).powi(2)
+            && p.body == 2
+        {
+            prior.step(goal, self.dt);
+            coverage = prior;
+        }
+        self.coverage = Some((world, coverage));
+        coverage
+    }
     fn place(&mut self, commands: &mut Commands, p: Position) {
+        let coverage = self.detail_coverage(p);
         let opacity = transition(p);
         let fade = self.upload.fraction;
         if let Some(ref mut next) = self.incoming {
@@ -226,21 +507,24 @@ impl Ground {
             let mut amount = opacity * fade;
             if let Some(ref mut old) = self.active {
                 if orbital {
-                    old.show(commands, p, opacity, false);
+                    old.show(commands, p, opacity, false, false, coverage);
                     amount = if fade >= 1. { opacity } else { 0. };
                 } else {
-                    old.show(commands, p, fade, true);
+                    old.show(commands, p, fade, true, false, coverage);
                 }
             }
-            next.show(commands, p, amount, false);
+            next.show(commands, p, amount, false, fade == 0., coverage);
             if fade >= 1. {
+                for part in &next.detail {
+                    self.primed |= part.prime;
+                }
                 if let Some(old) = self.active.take() {
                     commands.entity(old.root).try_despawn();
                 }
                 self.active = self.incoming.take();
             }
         } else if let Some(ref mut current) = self.active {
-            current.show(commands, p, opacity, false);
+            current.show(commands, p, opacity, false, false, coverage);
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -255,15 +539,12 @@ impl Ground {
         sun: Vec3,
         seconds: f64,
     ) {
-        let grain = self
-            .grain
-            .get_or_insert_with(|| strata::Layers::load(server));
         self.stone
             .get_or_insert_with(|| mats.add(material(server, 5)));
         self.surfaces[p.body].get_or_insert_with(|| {
             crust.add(strata::Crust {
                 base: material(server, p.body),
-                extension: grain.for_body(server, p.body),
+                extension: strata::Layers::load(server, p.body, &mut self.grain),
             })
         });
         if p.body == 2 {
@@ -280,14 +561,14 @@ impl Ground {
                 .stalks
                 .get_or_insert_with(|| foliage.add(vegetation::meadow_material()));
             if let Some(mut mat) = foliage.get_mut(meadow) {
-                mat.extension.params.x = phase;
+                mat.extension.advance(p, seconds);
                 mat.extension.sun = sun_dir.extend(0.32 * day);
             }
             let canopy = self
                 .branches
                 .get_or_insert_with(|| foliage.add(vegetation::canopy_material(server)));
             if let Some(mut mat) = foliage.get_mut(canopy) {
-                mat.extension.params.x = phase;
+                mat.extension.advance(p, seconds);
                 mat.extension.sun = sun_dir.extend(0.24 * day);
             }
         }
@@ -345,6 +626,11 @@ impl Ground {
             ))
             .id();
         let mut parts = vec![root];
+        let mut detail = Vec::with_capacity(3);
+        // Retain each patch's mask orientation for its entire life. In
+        // an altitude fade, exchanging the two halves at upload time
+        // would invert every visible grass pixel before progress begins.
+        let low = self.active.as_ref().is_some_and(|d| !d.low);
         if let Some(m) = tiles.sea {
             let mesh = meshes.add(m);
             ids.push(mesh.id());
@@ -353,7 +639,7 @@ impl Ground {
                     Mesh3d(mesh),
                     MeshMaterial3d(self.sea.as_ref().unwrap().clone()),
                     ChildOf(root),
-                    bevy::light::NotShadowCaster,
+                    NotShadowCaster,
                 ))
                 .id();
             parts.push(part);
@@ -368,11 +654,12 @@ impl Ground {
                     ChildOf(root),
                 ))
                 .id();
-            parts.push(part);
+            detail.push(Detail::new(part, Layout::Stone));
         }
-        for (mesh, material, no_shadow) in [
-            (tiles.plants, &self.stalks, true),
-            (tiles.foliage, &self.branches, false),
+        for (mesh, material, layout) in [
+            (tiles.plants, &self.stalks, Layout::Meadow),
+            (tiles.foliage, &self.branches, Layout::Canopy),
+            (tiles.understory, &self.branches, Layout::Understory),
         ] {
             if let Some(m) = mesh {
                 let mesh = meshes.add(m);
@@ -382,20 +669,42 @@ impl Ground {
                     MeshMaterial3d(material.as_ref().unwrap().clone()),
                     ChildOf(root),
                 ));
-                if no_shadow {
-                    part.insert(bevy::light::NotShadowCaster);
+                if layout == Layout::Meadow {
+                    part.insert(NotShadowCaster);
                 }
-                parts.push(part.id());
+                detail.push(Detail::new(part.id(), layout));
             }
         }
+        // The mesh upload fence does not imply that every material
+        // pipeline has been specialized. Prime each new layout behind
+        // the transition once per visit, without any depth or shadow.
+        for part in &mut detail {
+            let layout = part.layout as u8;
+            if self.primed & layout == 0 {
+                part.prime = layout;
+                commands.entity(part.entity).insert((
+                    coverage_bundle(0, false),
+                    Visibility::Inherited,
+                    NotShadowCaster,
+                ));
+            }
+        }
+        let warm = plan.p.body == 2
+            && self.active.as_ref().is_some_and(|old| {
+                old.plan.p.body == plan.p.body && old.parts.len() >= parts.len()
+            })
+            && detail.iter().all(|part| part.prime == 0);
         self.incoming = Some(Resident {
             plan,
             root,
             parts,
+            detail,
+            low,
             coverage: None,
         });
         self.upload = Upload {
             submitted: self.frame,
+            warm,
             meshes: ids,
             textures,
             ..default()
@@ -412,24 +721,30 @@ impl Ground {
         seas: &mut Assets<ocean::Sea>,
         foliage: &mut Assets<vegetation::Foliage>,
         p: Position,
-        site: Option<Landing>,
         sun: Vec3,
         seconds: f64,
     ) {
-        self.prune(commands, p, site);
+        self.prune(commands, p);
         if p.body >= 5 || p.altitude > 185_000. {
             return;
         }
         self.prepare(server, mats, crust, seas, foliage, p, sun, seconds);
         if self.incoming.is_none()
-            && self.task.is_some()
+            && self.pending.is_some()
             && self.task.as_ref().is_some_and(Task::is_finished)
             && let Some(textures) = self.textures(server, mats, crust, seas, foliage, p.body)
-            && let Some(patch) = self.task.as_mut().and_then(check_ready)
+            && let Some((patch, cache)) = self.task.as_mut().and_then(check_ready)
         {
             self.task = None;
             self.pending = None;
-            self.submit(commands, meshes, patch, textures);
+            self.cache = cache;
+            let stale = self.active.as_ref().is_some_and(|active| {
+                let goal = flight_plan(p, self.velocity, self.pads, Some(active.plan));
+                patch.0.stale(active.plan, goal)
+            });
+            if !stale {
+                self.submit(commands, meshes, patch, textures);
+            }
         }
         self.place(commands, p);
         // Generate one patch ahead during blending. Keep memory bounded by
@@ -440,11 +755,16 @@ impl Ground {
                 .as_ref()
                 .or(self.active.as_ref())
                 .map(|r| r.plan);
-            let next = Plan::new(prefetch(p, self.velocity, site), site, current);
+            let next = flight_plan(p, self.velocity, self.pads, current);
             if current.is_none_or(|o| o.needs(next)) {
                 self.pending = Some(next);
-                self.task =
-                    Some(AsyncComputeTaskPool::get().spawn(async move { (next, build(next)) }));
+                // The single worker owns the rolling sample grid. No lock
+                // or clone on the simulation thread, even during a rebase.
+                let mut cache = std::mem::take(&mut self.cache);
+                self.task = Some(
+                    AsyncComputeTaskPool::get()
+                        .spawn(async move { ((next, build_patch(next, &mut cache)), cache) }),
+                );
             }
         }
     }
@@ -475,6 +795,15 @@ mod tests {
         }
     }
 
+    fn accepts_both(world: &World, entity: Entity, eye: f32, pixel: i32) -> bool {
+        let standard = accepts(world.get::<VisibilityRange>(entity).unwrap(), eye, pixel);
+        let tag = world.get::<MeshTag>(entity).unwrap().value;
+        assert_eq!(tag & !63, 0x5300_0000);
+        let level = (tag & 63) as i32 - 16;
+        assert_eq!((0..16).contains(&(pixel + level)), standard);
+        standard
+    }
+
     #[test]
     fn colour_and_depth_exchange_all_pixels_exactly_once() {
         for steps in 0..=16 {
@@ -492,6 +821,52 @@ mod tests {
                 }
                 assert_eq!(count, steps);
             }
+        }
+    }
+
+    #[test]
+    fn site_detail_culls_overhead_and_preserves_coverage_during_handover() {
+        let mut world = World::new();
+        let mut old = Detail::new(world.spawn_empty().id(), Layout::Meadow);
+        let mut new = Detail::new(world.spawn_empty().id(), Layout::Meadow);
+        for (agl, budget) in [(12_000., 0), (44., 16), (80., 8), (116., 0), (0., 16)] {
+            for step in 0..=32 {
+                let f = step as f32 / 32.;
+                old.show(&mut world.commands(), Coverage::at(agl), f, true, false);
+                new.show(&mut world.commands(), Coverage::at(agl), f, false, true);
+                world.flush();
+                let draws = |part: &Detail, pixel| {
+                    let visible = world.get::<Visibility>(part.entity).unwrap();
+                    assert_eq!(*visible == Visibility::Hidden, part.last.unwrap() == 0);
+                    let accepted = accepts_both(&world, part.entity, agl, pixel);
+                    *visible != Visibility::Hidden && accepted
+                };
+                let mut shaded = 0;
+                for pixel in 0..16 {
+                    let a = draws(&old, pixel);
+                    let b = draws(&new, pixel);
+                    assert!(!(a && b));
+                    shaded += i32::from(a || b);
+                }
+                assert_eq!(shaded, budget);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_altitude_mask_survives_promotion_without_a_pixel_flip() {
+        let mut world = World::new();
+        for low in [true, false] {
+            let mut patch = Detail::new(world.spawn_empty().id(), Layout::Meadow);
+            let mut mask = |f, old| {
+                patch.show(&mut world.commands(), Coverage::at(80.), f, old, low);
+                world.flush();
+                let range = world.get::<VisibilityRange>(patch.entity).unwrap();
+                (0..16).map(|i| accepts(range, 80., i)).collect::<Vec<_>>()
+            };
+            let steady = mask(1., false);
+            assert_eq!(steady.iter().filter(|&&p| p).count(), 8);
+            assert_eq!(steady, mask(0., true));
         }
     }
 
@@ -523,6 +898,76 @@ mod tests {
     }
 
     #[test]
+    fn parked_arrival_waits_for_its_stand_but_not_an_unrelated_rebuild() {
+        let mut world = World::new();
+        let mut ship = sites::orbit(1, 1);
+        ship.altitude = height(1, ship.up) + f64::from(ships::GROUND_CLEARANCE);
+        let mut eye = ship;
+        eye.advance(-DVec3::X * 100.);
+        let home = Some(Landing::at(eye));
+        let pads = Pads::from(home).near(eye, home, Mode::Walk, std::iter::once((ship, true)));
+        let mut patch = |stands| {
+            let root = world.spawn_empty().id();
+            Resident {
+                plan: Plan::new(eye, stands, None),
+                root,
+                parts: vec![root],
+                detail: vec![],
+                low: false,
+                coverage: None,
+            }
+        };
+        let mut ground = Ground {
+            active: Some(patch(Pads::from(home))),
+            incoming: Some(patch(pads)),
+            pads,
+            ..default()
+        };
+        assert!(!ground.visitor_ready(ship.up));
+        ground.upload.fraction = 0.8;
+        assert!(!ground.visitor_ready(ship.up));
+        let another = patch(pads);
+        ground.upload.fraction = 1.;
+        ground.place(&mut world.commands(), eye);
+        assert!(ground.visitor_ready(ship.up));
+        ground.incoming = Some(another);
+        ground.upload.fraction = 0.5;
+        assert!(ground.visitor_ready(ship.up));
+    }
+
+    #[test]
+    fn orbital_patch_primes_once_then_sleeps_until_visible() {
+        let mut world = World::new();
+        let mut p = sites::orbit(2, sites::CORSICA);
+        p.altitude = 130_000.;
+        let root = world.spawn_empty().id();
+        let mut ground = Ground {
+            incoming: Some(Resident {
+                plan: Plan::new(p, None, None),
+                root,
+                parts: vec![root],
+                detail: vec![],
+                low: false,
+                coverage: None,
+            }),
+            ..default()
+        };
+        for (alt, progress, expected) in [
+            (130_000., 0., Visibility::Inherited),
+            (130_000., 0.2, Visibility::Hidden),
+            (120_000., 1., Visibility::Hidden),
+            (76_000., 1., Visibility::Inherited),
+            (101_000., 1., Visibility::Hidden),
+        ] {
+            p.altitude = alt;
+            ground.upload.fraction = progress;
+            ground.place(&mut world.commands(), p);
+            world.flush();
+            assert_eq!(*world.get::<Visibility>(root).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn replacement_keeps_the_surface_until_the_upload_and_fade_are_finished() {
         let mut world = World::new();
         let mut p = sites::orbit(2, sites::CORSICA);
@@ -534,6 +979,8 @@ mod tests {
                 plan: Plan::new(p, None, None),
                 root,
                 parts: vec![root],
+                detail: vec![],
+                low: false,
                 coverage: None,
             }
         };
@@ -542,6 +989,7 @@ mod tests {
         ground.upload.fraction = 0.5;
         assert_eq!(ground.weight(p), 0.5);
         ground.active = Some(make(&mut world));
+        ground.incoming.as_mut().unwrap().low = true;
         let old = ground.active.as_ref().unwrap().root;
         let new = ground.incoming.as_ref().unwrap().root;
         for step in 0..=16 {
@@ -551,25 +999,231 @@ mod tests {
             assert_eq!(ground.weight(p), 1.);
             assert_eq!(world.get_entity(old).is_ok(), step < 16);
             assert!(world.get_entity(new).is_ok());
+            if step < 16 {
+                for pixel in 0..16 {
+                    let before = accepts_both(&world, old, 240., pixel);
+                    let after = accepts_both(&world, new, 240., pixel);
+                    assert_ne!(before, after);
+                }
+                assert_eq!(world.get::<NotShadowCaster>(old).is_none(), step < 8);
+            }
+            assert_eq!(world.get::<NotShadowCaster>(new).is_none(), step >= 8);
         }
         assert!(ground.incoming.is_none());
         let mut elsewhere = p;
         elsewhere.up = -p.up;
         assert_eq!(ground.weight(elsewhere), 0.);
-        ground.prune(&mut world.commands(), elsewhere, None);
+        ground.prune(&mut world.commands(), elsewhere);
         world.flush();
         assert!(world.get_entity(new).is_err());
+    }
+
+    #[test]
+    fn changing_body_removes_both_generations_and_invalidates_the_earth_job() {
+        let mut world = World::new();
+        let p = sites::orbit(2, sites::CORSICA);
+        let earth = Plan::new(p, None, None);
+        let mut resident = || {
+            let root = world.spawn(Mesh3d::default()).id();
+            let sea = world
+                .spawn((ChildOf(root), MeshMaterial3d::<Sea>::default()))
+                .id();
+            let trees = world
+                .spawn((ChildOf(root), MeshMaterial3d::<Foliage>::default()))
+                .id();
+            Resident {
+                plan: earth,
+                root,
+                parts: vec![root, sea, trees],
+                detail: vec![],
+                low: false,
+                coverage: None,
+            }
+        };
+        let mut ground = Ground {
+            active: Some(resident()),
+            incoming: Some(resident()),
+            pending: Some(earth),
+            ..default()
+        };
+        ground.upload.fraction = 0.5;
+        let parts: Vec<_> = ground
+            .active
+            .iter()
+            .chain(&ground.incoming)
+            .flat_map(|resident| resident.parts.iter().copied())
+            .collect();
+        assert_eq!(parts.len(), 6);
+        let mut moon = Position::anchor(3);
+        moon.altitude = 1000.;
+        ground.prune(&mut world.commands(), moon);
+        world.flush();
+        for part in parts {
+            assert!(
+                world.get_entity(part).is_err(),
+                "retained Earth part {part:?}"
+            );
+        }
+        assert!(ground.active.is_none() && ground.incoming.is_none() && ground.pending.is_none());
+        assert_eq!(ground.weight(moon), 0.);
+    }
+
+    #[test]
+    fn descent_leads_the_fade_and_stays_resident_when_braking() {
+        let mut p = sites::orbit(2, sites::CORSICA);
+        let level = height(2, p.up);
+        let pads = Pads::default();
+        let mut current = Plan::new(p, pads, None);
+        for (agl, band, close) in [(19_500., 1, false), (1780., 2, false), (232., 2, true)] {
+            p.altitude = level + agl;
+            let forecast = flight_plan(p, Vec3::NEG_Y * 3600., pads, Some(current));
+            assert_eq!((forecast.band, forecast.close), (band, close));
+            assert_eq!(forecast.p.altitude, p.altitude);
+            let still = flight_plan(p, Vec3::ZERO, pads, Some(forecast));
+            assert!(!forecast.needs(still));
+            current = forecast;
+        }
+        // An old orbital patch can still be resident after a teleport or
+        // a delayed upload. That must not advance the *blade* threshold
+        // by an orbital prediction distance.
+        for (agl, band) in [(560., 2), (2310., 1)] {
+            p.altitude = level + agl;
+            let skipped = flight_plan(p, Vec3::NEG_Y * 4200., pads, None);
+            assert_eq!((skipped.band, skipped.close), (band, false));
+            assert!(!skipped.needs(flight_plan(p, Vec3::ZERO, pads, Some(skipped))));
+        }
     }
 
     #[test]
     fn fast_flight_predicts_the_patch_but_never_moves_a_landing_site() {
         let mut p = sites::orbit(2, sites::CORSICA);
         p.altitude = height(2, p.up) + 120.;
-        let next = prefetch(p, Vec3::new(800., -200., 0.), None);
+        let (next, _) = prefetch(p, Vec3::new(800., -200., 0.), None);
         let lead = p.offset(next.world());
-        assert!((40.0..42.0).contains(&lead.x));
+        assert!((59.0..60.0).contains(&lead.x));
         assert_eq!(next.altitude, p.altitude);
-        assert_eq!(prefetch(p, Vec3::X * 800., Some(Landing::at(p))).up, p.up);
-        assert_eq!(prefetch(p, Vec3::Y * 900., None).up, p.up);
+        assert_eq!(prefetch(p, Vec3::X * 800., Some(Landing::at(p))).0.up, p.up);
+        assert_eq!(prefetch(p, Vec3::Y * 900., None).0.up, p.up);
+    }
+
+    #[test]
+    fn steep_terrain_cannot_erase_a_whole_layer_in_one_frame() {
+        for (layout, mid) in [
+            (Layout::Meadow, 80.),
+            (Layout::Canopy, 1395.),
+            (Layout::Stone, 6250.),
+            (Layout::Understory, 208.5),
+        ] {
+            assert_eq!(Coverage::at(mid).pixels(layout), 8);
+            for (dt, steps) in [(0.1, 8), (1. / 60., 15), (1. / 240., 60)] {
+                let mut budget = Coverage::at(10_000.);
+                for (target, expected) in [(0., 16), (10_000., 0)] {
+                    for _ in 0..steps {
+                        let last = budget.pixels(layout);
+                        budget.step(Coverage::at(target), dt);
+                        assert!(budget.pixels(layout).abs_diff(last) <= 2);
+                    }
+                    assert_eq!(budget.pixels(layout), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn warm_layouts_wait_for_their_mesh_even_when_other_pipelines_are_busy() {
+        let mut upload = Upload {
+            warm: true,
+            ..default()
+        };
+        for frame in 1..=20 {
+            upload.advance(frame, 0, 1. / 60.);
+        }
+        assert_eq!(upload.fraction, 0.);
+        upload.confirmed.store(true, Ordering::Release);
+        for frame in 21..25 {
+            upload.advance(frame, 0, 1. / 60.);
+            assert_eq!(upload.fraction, 0.);
+        }
+        upload.advance(25, 0, 1. / 60.);
+        assert!(upload.fraction > 0. && upload.fraction < 0.08);
+    }
+
+    #[test]
+    fn warm_handoffs_change_two_cells_at_thirty_hz_and_catch_up_below_twenty_four() {
+        for (hz, cells, frames) in [(30., 2, 8), (15., 3, 6)] {
+            let mut upload = Upload {
+                warm: true,
+                confirmed: AtomicBool::new(true),
+                ..default()
+            };
+            for frame in 1..=frames {
+                upload.advance(40 + frame, 3, 1. / hz);
+                assert_eq!(
+                    (upload.fraction * 16.).round() as u64,
+                    (frame * cells).min(16)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moving_over_a_drop_keeps_the_near_side_of_the_track_resolved() {
+        let mut p = sites::orbit(2, 1);
+        p.altitude = height(2, p.up) + 2_400.;
+        let far = Plan::new(p, None, None);
+        assert_eq!(far.band, 1);
+        for (clearance, grass, brush) in [
+            (100., true, true),
+            (405., false, true),
+            (1_300., false, false),
+        ] {
+            let plan = Plan::over_track(p, Pads::default(), Some(far), 0., Some(clearance));
+            assert_eq!((plan.band, plan.close, plan.understory), (2, grass, brush));
+            assert_eq!(plan.p.up, p.up);
+            assert_eq!(plan.p.altitude, p.altitude);
+        }
+        // A rising ridge ahead must also win over a higher eye.
+        p.altitude = height(2, p.up) + 100.;
+        assert!(Plan::over_track(p, Pads::default(), Some(far), 0., Some(2400.)).close);
+    }
+
+    #[test]
+    fn a_reversal_shortens_the_lead_and_rejects_a_redundant_upload() {
+        let mut p = sites::orbit(2, 1);
+        p.altitude = height(2, p.up) + 610.;
+        let here = Plan::new(p, None, None);
+        let pads = Pads::default();
+        let v = Vec3::X * 265.;
+        let outbound = flight_plan(p, v, pads, Some(here));
+        let inbound = flight_plan(p, -v, pads, Some(outbound));
+        let span = |plan: Plan| p.up.distance(plan.p.up) * p.radius();
+        assert!((145. ..146.).contains(&span(outbound)));
+        assert!((72. ..73.).contains(&span(inbound)));
+        assert!(outbound.stale(here, here));
+        // A correction to the active patch must still be accepted
+        // when it is the only replacement on its way.
+        let mut next = p;
+        next.advance(DVec3::X * 340.);
+        let goal = Plan::new(next, None, Some(here));
+        assert!(here.needs(goal));
+        assert!(!outbound.stale(here, goal));
+    }
+
+    #[test]
+    fn a_hard_reversal_skips_only_a_wrong_way_refresh_of_the_same_layout() {
+        let mut p = sites::orbit(2, 1);
+        p.up = nav::normal(0., -150.);
+        p.east = nav::east(p.up);
+        p.altitude = 1000.;
+        let active = Plan::new(p, None, None);
+        let v = Vec3::X * 680.;
+        let goal = |v| flight_plan(p, v, Pads::default(), Some(active));
+        let outbound = goal(v);
+        let mut inbound = goal(-v);
+        assert!(active.needs(outbound) && active.needs(inbound));
+        assert!(outbound.stale(active, inbound));
+        assert!(!outbound.stale(active, goal(v * 1.1)));
+        inbound.understory = true;
+        assert!(!outbound.stale(active, inbound));
     }
 }

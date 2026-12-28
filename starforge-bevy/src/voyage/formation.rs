@@ -1,7 +1,7 @@
 //! Interpolate ships and walkers relative to the planet, and crew relative
 //! to their deck. Only the final pose is expressed in the observer's frame.
 use super::{
-    Flight, GameState, Passport, Position, scene, ships,
+    Flight, GameState, Passport, Position, ships,
     squad::{Peer, Squad},
     suit, terrain,
 };
@@ -11,6 +11,7 @@ use bevy::{
 };
 use std::time::Instant;
 
+const SUIT_REACH: f64 = 1100.;
 const TICK: f64 = 1. / 15.;
 mod deck;
 pub(super) use deck::{Aboard, shared_lifts};
@@ -26,7 +27,7 @@ impl Model {
     fn reach(self) -> f64 {
         match self {
             Self::Ship(..) => 15_000.,
-            Self::Suit(..) | Self::Crew(..) => 1100.,
+            Self::Suit(..) | Self::Crew(..) => SUIT_REACH,
         }
     }
     fn jump(self) -> f64 {
@@ -142,20 +143,31 @@ impl Snapshot {
     // Project only the display pose. Each pilot's landing apron flattens a
     // different patch, and interpolating two corrected heights still cuts
     // through curved ground. Leave the radio samples and gait unchanged.
-    fn on_surface(self, mut frame: Frame, eye: Position, site: Option<terrain::Landing>) -> Frame {
+    fn on_surface(self, mut frame: Frame, eye: Position, pads: &terrain::Pads) -> Frame {
         if self.landed && matches!(self.model, Model::Ship(..)) {
             // Feet and the remote ladder share the observer's apron until
             // the actual boarding transaction changes reference frames.
             let foot = frame.point
                 + frame.rotation * DVec3::new(10.9, -f64::from(ships::GROUND_CLEARANCE), -12.);
             let up = foot.normalize();
-            frame.point +=
-                up * (eye.radius() + terrain::local_height(eye.body, up, site) - foot.length());
+            frame.point += up * (eye.radius() + pads.height(eye.body, up) - foot.length());
         } else if matches!(self.model, Model::Suit(..)) {
             let up = frame.point.normalize();
-            frame.point = up * (eye.radius() + terrain::local_height(eye.body, up, site));
+            frame.point = up * (eye.radius() + pads.height(eye.body, up));
         }
         frame
+    }
+
+    fn gear(self, frame: Frame, eye: Position) -> f32 {
+        if self.landed {
+            return 1.;
+        }
+        let radius = frame.point.length();
+        let altitude = radius - eye.radius();
+        if eye.body >= 5 || altitude > 40_000. {
+            return 0.;
+        }
+        super::scene::gear_extension(altitude - terrain::height(eye.body, frame.point / radius))
     }
 
     fn visible(self, frame: Frame, own_ship: Position, eye: Position, camera: Vec3) -> bool {
@@ -174,9 +186,32 @@ impl Snapshot {
                         .abs()
                         > 52.
                         && offset.dot(frame.rotation * DVec3::Y).abs() > 52.);
-                separated
-                    && ((self.landed && eye.world().distance(own_ship.world()) > 1.)
-                        || delta.distance_squared(camera) > 43_f32.powi(2))
+                if !separated {
+                    return false;
+                }
+                if !self.landed || delta.distance_squared(camera) > 45_f32.powi(2) {
+                    return delta.distance_squared(camera) > 43_f32.powi(2);
+                }
+                // A pedestrian can approach the wing or nose much more
+                // closely than the bounding sphere of a ship in flight.
+                let q = frame.relative(eye).rotation.inverse() * (camera - delta);
+                // The space below the keel is open except for the landing
+                // gear and lift. Reuse the same clearance as our own camera.
+                if q.y < -7.2 {
+                    // An arriving passenger actually stands on the extended car.
+                    if (q.xz() - super::boarding::deck::OUTER).length_squared() < 1.15 * 1.15 {
+                        return true;
+                    }
+                    return q.y < -10.5 || !super::boarding::deck::undercarriage(q.xz(), 0.17);
+                }
+                let beam = if q.z < -11. {
+                    11.
+                } else if q.z < 3. {
+                    16.
+                } else {
+                    25.5
+                };
+                q.z.abs() > 40. || q.x.abs() > beam || q.y > 13.
             }
             Model::Suit(..) | Model::Crew(..) => {
                 // Test the eye against the suit's own axis, including a
@@ -244,7 +279,7 @@ pub(super) struct Remote {
     support: deck::Support,
     // Last displayed feet and attitude, in deck or planetary coordinates.
     shown: Frame,
-    parts: Option<ships::RemoteParts>,
+    pub(super) parts: Option<ships::RemoteParts>,
 }
 
 impl Remote {
@@ -300,13 +335,42 @@ impl Remote {
 
 /// Roots own all their children and all interpolation state. Thus neither
 /// entity IDs nor peer IDs are retained across a leave/rejoin or world exit.
+// A passenger transmits their captain's moving position. Keep the
+// passenger's own parked hull on its original terrain footprint.
+pub(super) fn stands(squad: &Squad) -> impl Iterator<Item = (Position, bool)> + '_ {
+    let parked = |p: Position| (p, p.body < 5 && p.pitch == 0.);
+    squad
+        .cabin
+        .park
+        .map(parked)
+        .into_iter()
+        .chain(squad.peers.iter().filter_map(move |(&id, peer)| {
+            if let Some(captain) = squad.office.rides(id) {
+                let (cabin, received) = squad.cabins.get(&id)?;
+                (cabin.enabled
+                    && cabin.aboard == captain
+                    && received.elapsed() < super::crew::SIGNAL)
+                    .then_some(cabin.park)
+                    .flatten()
+                    .map(parked)
+            } else {
+                Some((peer.pose.ship, peer.pose.landed))
+            }
+        }))
+}
+
 pub(super) fn sync(
     mut commands: Commands,
     squad: Res<Squad>,
     time: Res<Time>,
     pass: Res<Passport>,
     flight: Option<Res<Flight>>,
-    camera: Single<&Transform, With<Camera3d>>,
+    ground: Option<Res<terrain::Ground>>,
+    camera: Single<(&Transform, &Camera, &Projection), With<Camera3d>>,
+
+    progress: Option<Res<crate::app::RenderProgress>>,
+    mut focus: Local<Option<u32>>,
+
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -315,20 +379,58 @@ pub(super) fn sync(
 ) {
     let now = Instant::now();
     let dt = time.delta_secs().clamp(0.0001, 0.1);
-    let eye = pass.log.eye();
+    let empty = terrain::Pads::default();
+    let pads = ground.as_ref().map_or(&empty, |g| &g.pads);
+    let eye = pads.eye(&pass.log);
+    let nearby = |world: DVec3| eye.world().distance_squared(world) <= SUIT_REACH * SUIT_REACH;
+
     let own = pass.log.ship;
     let hull = Frame::at(own, Some(flight.as_ref().map_or(0., |f| f.bank)));
-    let camera = camera.translation;
+    let (pose, viewport, projection) = *camera;
+    let camera = pose.translation;
+    let pixels = viewport
+        .physical_viewport_size()
+        .map_or(1080., |s| s.y as f32);
+    let fov = match projection {
+        Projection::Perspective(p) => p.fov,
+        _ => 49_f32.to_radians(),
+    };
+
     pending.clear();
     deck::gather(&squad, &pass, &mut pending);
 
-    let site = if pending
+    pending.retain(|s| {
+        !s.landed
+            || !matches!(s.model, Model::Ship(..))
+            || ground.is_none()
+            || pads.admits(s.frame.point.normalize(), nearby(s.frame.point))
+    });
+
+    // Let the ship under the centre of the inspection lens retain its
+    // textured skin. A slight angular preference for the current target
+    // prevents two ships crossing the reticle from churning the loader.
+    let selected = pending
         .iter()
-        .any(|s| s.landed || matches!(s.model, Model::Suit(..)))
-    {
-        scene::landing_site(&pass.log, flight.as_deref())
-    } else {
-        None
+        .filter_map(|s| {
+            if !matches!(s.model, Model::Ship(..)) || !s.visible(s.frame, own, eye, camera) {
+                return None;
+            }
+            let delta = eye.offset(s.frame.point).as_vec3() - camera;
+            let cost = 1. - pose.forward().dot(delta.normalize());
+            let keep = *focus == Some(s.id);
+            let radius = fov * if keep { 0.63 } else { 0.52 } + 43. / delta.length();
+            (cost < 1. - radius.cos()).then_some((s.id, cost * if keep { 0.72 } else { 1. }))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|p| p.0);
+    *focus = selected;
+    let view = |id, frame: Frame| ships::RemoteView {
+        distance: eye.offset(frame.point).as_vec3().distance(camera),
+        gain: ships::RemoteView::magnification(pixels, fov, selected == Some(id)),
+        dt: time.delta_secs(),
+        rendered: progress
+            .as_deref()
+            .map(crate::app::RenderProgress::snapshot),
     };
 
     let project = |next: Snapshot, mut frame: Frame, support: &mut deck::Support| {
@@ -351,7 +453,7 @@ pub(super) fn sync(
             (member.on(hull), Some(member))
         } else {
             *support = default();
-            (next.on_surface(frame, eye, site), None)
+            (next.on_surface(frame, eye, pads), None)
         }
     };
     // An absent ID, a new captain, sequence rollback, new livery or body
@@ -409,7 +511,14 @@ pub(super) fn sync(
             }
         }
         if let Some(parts) = &mut remote.parts {
-            parts.update(&mut commands, next.landed, next.thrust);
+            parts.update(
+                &mut commands,
+                &server,
+                &mut materials,
+                view(next.id, frame),
+                if next.landed { 0. } else { next.thrust },
+                next.gear(frame, eye),
+            );
         }
         let visibility = if next.visible(frame, own, eye, camera) {
             Visibility::Inherited
@@ -429,12 +538,30 @@ pub(super) fn sync(
         {
             continue;
         }
+        // Wait only on first arrival. A ship already in sight must not
+        // disappear as the pilot touches down and its apron blends in.
+        if next.landed
+            && matches!(next.model, Model::Ship(..))
+            && nearby(frame.point)
+            && ground
+                .as_ref()
+                .is_some_and(|g| !g.visitor_ready(frame.point.normalize()))
+        {
+            continue;
+        }
         let tint = |[r, g, b]: [u8; 3]| Color::srgb_u8(r, g, b);
         let (root, parts) = match next.model {
             Model::Ship(variant, paint) => {
                 let (root, mut parts) =
                     ships::remote(&mut commands, &mut materials, &server, variant, tint(paint));
-                parts.update(&mut commands, next.landed, next.thrust);
+                parts.update(
+                    &mut commands,
+                    &server,
+                    &mut materials,
+                    view(next.id, frame),
+                    if next.landed { 0. } else { next.thrust },
+                    next.gear(frame, eye),
+                );
                 (root, Some(parts))
             }
             Model::Suit(trim) | Model::Crew(_, trim) => (

@@ -144,12 +144,40 @@ impl Avionics {
 }
 
 impl Control {
+    /// Suppress the confirmation cue whenever the command would be refused.
+    pub fn unavailable(self, f: &Flight, log: &Journal) -> Option<&'static str> {
+        let manual = f.course.is_none() && !log.ground();
+        match self {
+            Landing | Transfer | Wormhole | Scan if f.course.is_some() => {
+                Some("自动航行中，暂不可用")
+            }
+            Landing if log.ground() => None,
+            Landing if log.ship.body >= 5 => Some("无固体表面，无法降落"),
+            Landing if terrain::is_water(log.ship) => Some("水面无法降落，请移向陆地"),
+            Brake if matches!(f.course, Some(Course::Descent { .. })) => None,
+            Brake
+                if matches!(f.course, Some(Course::Passage { .. }))
+                    && f.progress < super::jump::IGNITION =>
+            {
+                None
+            }
+            Brake | Throttle | Slower | Faster | Precision | Limiter | Scan if !manual => {
+                Some("请在手动飞行时操作")
+            }
+            Throttle | Slower | Faster if f.gate.is_some() => Some("虫洞引导中，请用 W 驶入"),
+            Hold | Level if !manual || f.gate.is_some() => Some("请在手动飞行时操作"),
+            Destination | Site if f.course.is_some() => Some("请在航行结束后更改目标"),
+            _ => None,
+        }
+    }
+
     pub fn label(self, f: &Flight, log: &Journal) -> String {
         let a = &f.avionics;
         let pct = |v: f32| (v * 100.).round() as u32;
         let state = |v| if v { "开" } else { "关" };
         match self {
             Brake if matches!(f.course, Some(Course::Descent { .. })) => "中止自动降落".into(),
+            Brake if matches!(f.course, Some(Course::Passage { .. })) => "取消跃迁充能".into(),
             Brake => "制动并清零巡航油门".into(),
             Guide => format!("飞行指引  ·  {}", state(a.guide)),
             Landing if log.ground() => "按住起飞至低空悬停".into(),
@@ -199,28 +227,20 @@ impl Control {
 /// The hardware and the keyboard share the very same state transitions.
 pub(super) fn actuate(f: &mut Flight, log: &Journal, id: usize, steps: i32) -> Option<Control> {
     let key = control(id);
-    let delta = steps.clamp(-8, 8);
-    let manual = f.course.is_none() && !log.ground();
+    // A fast drag can traverse the entire throttle in one rendered frame.
+    let delta = steps.clamp(-20, 20);
+    if let Some(reason) = key.unavailable(f, log) {
+        f.notify(reason);
+        return None;
+    }
     match key {
-        Landing | Transfer | Wormhole | Scan if f.course.is_some() => {
-            f.notify("自动航行中，暂不可用")
-        }
-        Brake
-            if matches!(f.course, Some(Course::Passage { .. }))
-                && f.progress < super::jump::IGNITION =>
-        {
-            return Some(Brake);
-        }
-        Brake if matches!(f.course, Some(Course::Descent { .. })) => return Some(Brake),
-        Brake | Throttle | Slower | Faster | Precision | Limiter | Scan if !manual => {
-            f.notify("请在手动飞行时操作")
-        }
+        Brake if f.course.is_some() => return Some(Brake),
         Brake => {
             f.cruise = 0.;
             f.avionics.braking = true;
             f.avionics.hold = None;
+            return Some(Brake);
         }
-        Throttle | Slower | Faster if f.gate.is_some() => f.notify("虫洞引导中，请用 W 驶入"),
         Throttle | Slower | Faster => {
             let amount = match key {
                 Slower => -0.1,
@@ -240,7 +260,6 @@ pub(super) fn actuate(f: &mut Flight, log: &Journal, id: usize, steps: i32) -> O
         }
         Beacon => f.avionics.beacon = !f.avionics.beacon,
         Night => f.avionics.night = !f.avionics.night,
-        Hold | Level if !manual || f.gate.is_some() => f.notify("请在手动飞行时操作"),
         Hold => {
             if f.avionics.hold.take().is_none() {
                 f.avionics.hold = Some(log.ship.altitude);
@@ -267,7 +286,6 @@ pub(super) fn actuate(f: &mut Flight, log: &Journal, id: usize, steps: i32) -> O
         Lens => f.pilot_zoom = (f.pilot_zoom + delta as f32 * 2.).clamp(-14., 8.),
         Limiter => f.avionics.limit = (f.avionics.limit + delta as f32 * 0.05).clamp(0.05, 1.),
         Precision => f.avionics.limit = if f.avionics.limit < 1. { 1. } else { 0.1 },
-        Destination | Site if f.course.is_some() => f.notify("请在航行结束后更改目标"),
         Destination => {
             f.guidance = true;
             f.target = (f.target as i32 + delta).rem_euclid(BODIES.len() as i32) as usize
@@ -398,6 +416,16 @@ pub(super) fn rates(old: Position, new: Position, dt: f32) -> Vec2 {
     )
 }
 
+/// Time along the actual planned path, including its terminal flare. The
+/// crew can change the simulation rate by leaving the seat or resting.
+pub(super) fn touchdown_seconds(f: &Flight, log: &Journal) -> Option<u32> {
+    let course @ Course::Descent { .. } = f.course? else {
+        return None;
+    };
+    let remaining = course.duration() * (1. - f.progress) / rooms::course_rate(log, f);
+    Some(remaining.ceil() as u32)
+}
+
 fn readout(f: &Flight, log: &Journal, drive: &ships::Drive) -> instruments::Readout {
     let p = log.ship;
     let body = &BODIES[p.body];
@@ -420,17 +448,20 @@ fn readout(f: &Flight, log: &Journal, drive: &ships::Drive) -> instruments::Read
     } else {
         p.altitude
     };
+    let lift = super::wash::lift(f, log, altitude).filter(|_| f.course.is_some() || f.thrust == 0.);
     let a = &f.avionics;
     instruments::Readout {
+        vertical: lift.is_some(),
         speed,
         climb,
         altitude: altitude.max(0.),
         heading: p.heading() as f32,
         pitch: p.pitch.to_degrees(),
         roll: f.bank.to_degrees(),
-        throttle: drive.thrust.clamp(0., 1.),
+        throttle: lift.unwrap_or_else(|| drive.thrust.clamp(0., 1.)),
         cruise: f.cruise,
         gear: drive.extension,
+        touchdown: touchdown_seconds(f, log),
         body: body.code,
         target: BODIES[f.target].code,
         site: if f.target < 5 { f.site() + 1 } else { 0 },
@@ -469,11 +500,18 @@ pub(super) fn refresh(
     pass: Res<Passport>,
     mut f: ResMut<Flight>,
     mut images: ResMut<Assets<Image>>,
-    panels: Single<(&mut Screens, &ships::Drive)>,
+    panels: Single<(&mut Screens, &ships::Drive, &ships::Target)>,
 ) {
     let log = &pass.log;
     indicators(&mut f, log);
-    let (mut screens, drive) = panels.into_inner();
+    let (mut screens, drive, target) = panels.into_inner();
+    if target.cabin_hidden {
+        // Skip the off-screen atlas upload, even at the distant 1 Hz rate.
+        // Re-check the full readout on the very first frame back.
+        screens.next = log.elapsed;
+        screens.nearby = false;
+        return;
+    }
     let lower = rooms::position(log).is_some();
     // Keep the slow, distant cockpit update from delaying the first
     // terminal interaction after loading a save on the crew deck.
@@ -536,9 +574,29 @@ mod deck_tests {
     use crate::voyage::touch::Hit;
 
     #[test]
+    fn landing_timer_follows_the_course_and_clears_on_abort() {
+        let mut log = Passport::preview("earth", false).log;
+        let mut flight = Flight::default();
+        let course = Course::Descent { from: log.ship };
+        flight.set_course(course);
+        let eta = |f: &Flight, log: &Journal| readout(f, log, &ships::Drive::default()).touchdown;
+        assert_eq!(eta(&flight, &log), Some(course.duration().ceil() as u32));
+        flight.progress = 0.5;
+        let half = eta(&flight, &log).unwrap();
+        assert_eq!(half, (course.duration() * 0.5).ceil() as u32);
+        log.walker = Some(log.ship);
+        assert!(eta(&flight, &log).unwrap() > half * 9);
+        flight.course = None;
+        assert_eq!(eta(&flight, &log), None);
+    }
+
+    #[test]
     fn first_frame_after_deck_load_never_waits_for_the_distant_helm() {
         let mut app = App::new();
-        let ship = app.world_mut().spawn(ships::Drive::default()).id();
+        let ship = app
+            .world_mut()
+            .spawn((ships::Drive::default(), ships::Target::default()))
+            .id();
         let mut images = Assets::default();
         install(
             &mut app.world_mut().commands(),

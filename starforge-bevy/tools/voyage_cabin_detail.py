@@ -57,13 +57,13 @@ def chair(g, x, z, role, variant):
     # shoulder-level retractors. All equipment stays within the seat envelope.
     box(carbon, RUBBER, yoke, (.54,.073,.269), rear, .43, .018)
     box(carbon, SLATE, (x,5.61,z+.202), (.473,.148,.233), front, .41, .034)
-    box(carbon, LEATHER, (x,5.601,z+.092), (.384,.098,.201), front, .31, .027)
-    box(carbon, RUBBER, (x,5.022,z-.103), (.551,.128,.451), cut=.28, bevel=.035)
+    box(g.FABRIC, LEATHER, (x,5.601,z+.092), (.384,.098,.201), front, .31, .027)
+    box(g.FABRIC, LEATHER, (x,5.022,z-.103), (.551,.128,.451), cut=.28, bevel=.035)
     for j in range(4):
-        box(carbon,LEATHER,(x,5.10+j*.092,z+.092+j*.006),
+        box(g.FABRIC,LEATHER,(x,5.10+j*.092,z+.092+j*.006),
             (.406,.091,.089),front,.26,.017)
     # Back of the chair is the first surface seen when entering the bridge.
-    box(carbon, LEATHER, (x,5.113,z+.463), (.465,.061,.445), rear,.26,.013)
+    box(g.FABRIC, LEATHER, (x,5.113,z+.463), (.465,.061,.445), rear,.26,.013)
     box(metal, g.STEEL, (x,5.154,z+.498), (.405,.023,.349), rear,.28,.008)
     box(carbon,RUBBER,(x,5.169,z+.513),(.351,.017,.252),rear,.24)
     for j in range(4):
@@ -72,9 +72,18 @@ def chair(g, x, z, role, variant):
     label(g,role,(x,5.37,z+.507),X,Y,.071,True)
     box(g.LAMP, g.TEAL,(x,5.588,z+.489),(.191,.013,.009))
     for s in (-1,1):
+        # Upholstery piping over the headrest and rear shell, plus
+        # recessed keepers on either side of the vent grille.
+        bend(g,g.FABRIC,WEB,.004,[(x+s*.182,5.533,z+.063),
+            (x+s*.182,5.658,z+.063),(x+s*.158,5.688,z+.063),
+            (x+s*.051,5.688,z+.063)])
+        bend(g,g.FABRIC,LEATHER,.008,[(x+s*.214,4.978,z+.491),
+            (x+s*.214,5.265,z+.491),(x+s*.173,5.309,z+.491)])
+        for y in (5.029,5.262):
+            tube(metal,g.NICKEL,(x+s*.186,y,z+.50),(x+s*.186,y,z+.514),.011,count=8,seated=True)
         sx = x+s*.243
         box(carbon, SLATE, (sx,5.26,z+.078), (.113,.183,.472),front,.48,.035)
-        box(carbon, LEATHER,(x+s*.268,5.087,z-.132),(.083,.119,.343),cut=.53,bevel=.018)
+        box(g.FABRIC, LEATHER,(x+s*.268,5.087,z-.132),(.083,.119,.343),cut=.53,bevel=.018)
         box(carbon, g.accent,(x+s*.266,5.481,z+.067),(.079,.164,.036),front,.15)
         box(carbon,SLATE,(x+s*.235,5.574,z+.107),(.091,.255,.183),front,.56,.022)
         # S-web harness routed over each shoulder, flat woven tape with a
@@ -84,7 +93,7 @@ def chair(g, x, z, role, variant):
         for a,b in zip(path,path[1:]):
             p,q = [(x+s*dx,y,z+dz) for dx,y,dz in (a,b)]
             corners = lambda u,v: [g.along(r,X,d) for r,d in ((p,u),(p,v),(q,v),(q,u))]
-            g.face(carbon,WEB,corners(-.027,.022),g.cross(X,g.sub(q,p)))
+            g.face(g.FABRIC,WEB,corners(-.027,.022),g.cross(X,g.sub(q,p)))
             g.face(carbon,OCHRE,corners(.022,.027),g.cross(X,g.sub(q,p)))
         box(metal,g.STEEL,(x+s*.158,5.307,z+.003),(.081,.058,.041),cut=.2)
         box(carbon,RUBBER,(x+s*.158,5.309,z-.019),(.061,.031,.013))
@@ -100,7 +109,7 @@ def chair(g, x, z, role, variant):
         box(carbon, g.accent, (x+s*.329,4.843,z+.373), (.078,.079,.142),rear,.21)
         # Padded side grips with top-mounted trim hats and covered triggers.
         cx = x+s*.399
-        box(carbon,LEATHER,(cx,5.002,z-.084),(.121,.109,.329),cut=.57,bevel=.026)
+        box(g.FABRIC,LEATHER,(cx,5.002,z-.084),(.121,.109,.329),cut=.57,bevel=.026)
         if s==1 or variant==2:
             tube(carbon,RUBBER,(cx,4.997,z-.357),(cx,5.154,z-.422),.055,.037)
             box(carbon,SLATE,(cx,5.151,z-.415),(.115,.099,.137),cut=.57,bevel=.022)

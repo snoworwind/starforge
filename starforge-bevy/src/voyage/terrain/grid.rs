@@ -3,6 +3,8 @@
 //! All levels are part of one indexed mesh, including the transition strips.
 use super::*;
 use bevy::math::DVec2;
+pub(super) mod apron;
+pub(super) mod shore;
 
 const HALF: i32 = 30;
 const SIDE: i32 = HALF * 2;
@@ -17,6 +19,18 @@ pub(super) struct Chart {
 }
 
 impl Chart {
+    // Project the same prevailing wind that built the dunes. Quantise
+    // to complete cycles per 128 UV units (three repeats per chart)
+    // so travelling through a wrapped phase never moves the ripples.
+    pub(super) fn sand_waves(self) -> Vec4 {
+        let vector = (self.axes.transpose() * geology::SAND_DRIFT).xz();
+        let dir = vector.try_normalize().unwrap_or(DVec2::X);
+        let phase = |cycles: f64| ((dir * (cycles * 128.)).round() / 128.).as_vec2();
+        let a = phase(0.9);
+        let b = phase(25.);
+        Vec4::new(a.x, a.y, b.x, b.y)
+    }
+
     pub fn at(p: Position, previous: Option<Self>) -> Self {
         // The chart is independent of pilot yaw, landing mode and camera.
         // Reproject only after travelling hundreds of kilometres. Retain the
@@ -48,7 +62,7 @@ impl Chart {
 pub(super) struct Layer {
     origin: Vec2,
     pitch: f32,
-    // Prefix sums address each cell's 0, 2, or 3 triangles for ground contact.
+    // Prefix sums address each cell's triangles, including shoreline and apron splits.
     indices: Vec<u32>,
 }
 
@@ -56,6 +70,7 @@ fn key(x: i32, z: i32) -> usize {
     (z * (SIDE + 1) + x) as usize
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Blend {
     i: u32,
     a: u32,
@@ -68,14 +83,36 @@ fn morph(offset: DVec2) -> f32 {
     ease(t.clamp(0., 1.)) as f32
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn build(
     ground: &mut Batch,
     chart: Chart,
     radius: f64,
-    sample: impl FnMut(&mut Batch, DVec3, Vec2),
+    mut sample: impl FnMut(&mut Batch, DVec3, Vec2),
 ) -> Vec<Blend> {
-    build_step(ground, chart, radius, STEP, sample)
+    build_step(ground, chart, radius, STEP, |g, n, q, _| sample(g, n, q))
+}
+
+/// Absolute integer coordinates in one of the chart's power-of-two lattices.
+/// Never reconstruct a key from the translated f32 render positions.
+pub(super) struct Cell {
+    pub level: usize,
+    pub at: IVec2,
+}
+
+impl Cell {
+    pub const COUNT: usize = ((SIDE + 1) * (SIDE + 1)) as usize;
+
+    pub fn slot(&self) -> usize {
+        let wrapped = self.at.rem_euclid(IVec2::splat(SIDE + 1));
+        key(wrapped.x, wrapped.y)
+    }
+}
+
+impl Chart {
+    pub fn axes(self) -> DMat3 {
+        self.axes
+    }
 }
 
 pub(super) fn build_step(
@@ -83,13 +120,14 @@ pub(super) fn build_step(
     chart: Chart,
     radius: f64,
     min_step: f64,
-    mut sample: impl FnMut(&mut Batch, DVec3, Vec2),
+    mut sample: impl FnMut(&mut Batch, DVec3, Vec2, Cell),
 ) -> Vec<Blend> {
     let mut blends = Vec::new();
     let mut step = min_step.max(STEP);
     let mut previous = Vec::new();
     let mut last = IVec2::ZERO;
     loop {
+        let level = ((step / STEP) as usize).ilog2() as usize;
         // Even lower corners put every edge on the next coarser lattice.
         let start = (chart.center / (step * 2.)).round().as_ivec2() * 2 - IVec2::splat(HALF);
         let offset = start * 2 - last;
@@ -103,9 +141,10 @@ pub(super) fn build_step(
                     ids.push(previous[key(2 * x + offset.x, 2 * z + offset.y)]);
                 } else {
                     ids.push(ground.positions.len() as u32);
-                    let q = (start + IVec2::new(x, z)).as_dvec2() * step;
+                    let at = start + IVec2::new(x, z);
+                    let q = at.as_dvec2() * step;
                     let n = (chart.axes * DVec3::new(q.x, radius, q.y)).normalize();
-                    sample(ground, n, (q - chart.center).as_vec2());
+                    sample(ground, n, (q - chart.center).as_vec2(), Cell { level, at });
                 }
             }
         }
@@ -185,14 +224,34 @@ pub(super) fn build_step(
     blends
 }
 
-pub(super) fn blend_edges(ground: &mut Batch, levels: &mut [f64], radius: f64, blends: Vec<Blend>) {
-    for Blend { i, a, b, weight } in blends {
+pub(super) fn blend_edges(ground: &mut Batch, levels: &mut [f64], radius: f64, blends: &[Blend]) {
+    for &Blend { i, a, b, weight } in blends {
+        if weight == 0. {
+            continue;
+        }
         let (i, a, b) = (i as usize, a as usize, b as usize);
         let delta = ((levels[a] + levels[b]) * 0.5 - levels[i]) * f64::from(weight);
         levels[i] += delta;
         let pos = Vec3::from_array(ground.positions[i]);
         let up = (pos + Vec3::Y * radius as f32).normalize();
         ground.positions[i] = (pos + up * delta as f32).to_array();
+    }
+}
+
+/// Morph the actual material the fragment shader will receive. In
+/// particular, slope, canopy cover and sediment are evaluated *after*
+/// height morphing. A vanishing midpoint must converge to the colour
+/// and cover of the coarser edge, even where it crossed a narrow creek.
+pub(super) fn blend_materials(ground: &mut Batch, blends: &[Blend]) {
+    for &Blend { i, a, b, weight } in blends {
+        if weight == 0. {
+            continue;
+        }
+        let (i, a, b) = (i as usize, a as usize, b as usize);
+        if !ground.ecology.is_empty() {
+            let parent = (ground.ecology[a][1] + ground.ecology[b][1]) * 0.5;
+            ground.ecology[i][1] = ground.ecology[i][1].lerp(parent, weight);
+        }
         let color = |j: usize| Vec4::from_array(ground.colors[j]);
         ground.colors[i] = color(i)
             .lerp((color(a) + color(b)) * 0.5, weight)
@@ -204,26 +263,77 @@ pub(super) fn blend_edges(ground: &mut Batch, levels: &mut [f64], radius: f64, b
 /// exact ground projection can differ by part of a cell on sloping terrain,
 /// so test the neighbouring triangles too, including across a level seam.
 pub(super) fn contact(ground: &Batch, point: Vec2) -> Option<f32> {
+    contact_slope(ground, point, Vec2::ZERO).map(|(height, _)| height)
+}
+
+/// Also return the rise along `span` if both ends of the segment lie
+/// on this face. Otherwise the caller must sample each end separately.
+pub(super) fn contact_slope(ground: &Batch, point: Vec2, span: Vec2) -> Option<(f32, Option<f32>)> {
+    sample_face::<false>(ground, point, span)
+}
+
+/// Query the same ice and sand ramps the fragment shader interpolates.
+/// Low maritime glaciers can be hundreds of metres below the tree line.
+pub(super) fn plant_contact(ground: &Batch, point: Vec2) -> Option<f32> {
+    sample_face::<true>(ground, point, Vec2::ZERO).map(|(h, _)| h)
+}
+
+fn sample_face<const PLANT: bool>(
+    ground: &Batch,
+    point: Vec2,
+    span: Vec2,
+) -> Option<(f32, Option<f32>)> {
+    let sample = |start: u32, end: u32| {
+        for tri in ground.idx[start as usize..end as usize].as_chunks::<3>().0 {
+            let [a, b, c] = tri.map(|i| Vec3::from_array(ground.positions[i as usize]));
+            let x = (b - a).xz();
+            let y = (c - a).xz();
+            let d = point - a.xz();
+            let det = x.perp_dot(y);
+            let r = d.perp_dot(y) / det;
+            let t = x.perp_dot(d) / det;
+            if r >= -1e-5 && t >= -1e-5 && r + t <= 1.00001 {
+                if PLANT && !ground.ecology.is_empty() {
+                    let [u, v, w] = tri.map(|i| {
+                        Vec2::new(ground.ecology[i as usize][1], ground.colors[i as usize][3])
+                    });
+                    let soil = u + (v - u) * r + (w - u) * t;
+                    if soil.x < -0.32 || !(-0.70..=1.42).contains(&soil.y) {
+                        return None;
+                    }
+                }
+                let h = a.y + (b.y - a.y) * r + (c.y - a.y) * t;
+                if span == Vec2::ZERO {
+                    return Some((h, Some(0.)));
+                }
+                let dr = span.perp_dot(y) / det;
+                let dt = x.perp_dot(span) / det;
+                let inside = r >= dr.abs() && t >= dt.abs() && r + t + (dr + dt).abs() <= 1.;
+                let rise = (b.y - a.y) * dr + (c.y - a.y) * dt;
+                return Some((h, inside.then_some(rise)));
+            }
+        }
+        None
+    };
     for layer in &ground.layers {
         let q = ((point - layer.origin) / layer.pitch).floor().as_ivec2();
         if q.min_element() < -1 || q.max_element() > SIDE {
             continue;
         }
+        // Almost all blade roots land in the predicted cell. Only probe
+        // the surrounding strip when projection or a seam moves its edges.
+        if q.min_element() >= 0 && q.max_element() < SIDE {
+            let i = (q.y * SIDE + q.x) as usize;
+            if let Some(h) = sample(layer.indices[i], layer.indices[i + 1]) {
+                return Some(h);
+            }
+        }
         for z in (q.y - 1).max(0)..=(q.y + 1).min(SIDE - 1) {
             let i = z * SIDE;
-            let first = layer.indices[(i + (q.x - 1).max(0)) as usize] as usize;
-            let end = layer.indices[(i + (q.x + 2).min(SIDE)) as usize] as usize;
-            for tri in ground.idx[first..end].as_chunks::<3>().0 {
-                let [a, b, c] = tri.map(|i| Vec3::from_array(ground.positions[i as usize]));
-                let x = (b - a).xz();
-                let y = (c - a).xz();
-                let d = point - a.xz();
-                let det = x.perp_dot(y);
-                let r = d.perp_dot(y) / det;
-                let t = x.perp_dot(d) / det;
-                if r >= -1e-5 && t >= -1e-5 && r + t <= 1.00001 {
-                    return Some(a.y + (b.y - a.y) * r + (c.y - a.y) * t);
-                }
+            let first = layer.indices[(i + (q.x - 1).max(0)) as usize];
+            let end = layer.indices[(i + (q.x + 2).min(SIDE)) as usize];
+            if let Some(h) = sample(first, end) {
+                return Some(h);
             }
         }
     }
@@ -243,6 +353,70 @@ pub(super) fn plane() -> Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disappearing_creek_sample_inherits_parent_soil_and_cover() {
+        let mut ground = Batch {
+            colors: vec![[0.; 4], [1.; 4], [0., 0., 0., -1.]],
+            ecology: vec![[2., 0.5], [4., 1.], [3., 0.]],
+            ..default()
+        };
+        for weight in [0., 0.5, 1.] {
+            ground.colors[2] = [0., 0., 0., -1.];
+            ground.ecology[2][1] = 0.;
+            blend_materials(
+                &mut ground,
+                &[Blend {
+                    i: 2,
+                    a: 0,
+                    b: 1,
+                    weight,
+                }],
+            );
+            assert_eq!(ground.colors[2][0], weight * 0.5);
+            assert_eq!(ground.colors[2][3], -1. + 1.5 * weight);
+            assert_eq!(ground.ecology[2], [3., 0.75 * weight]);
+        }
+    }
+
+    #[test]
+    fn dune_ripples_follow_local_transport_across_chart_wraps() {
+        for (lat, lon) in [(24., 15.), (22.95, 53.8), (-25., 138.), (-23., -69.)] {
+            let mut p = Position::anchor(2);
+            p.up = nav::normal(lat, lon);
+            p.east = nav::east(p.up);
+            let map = Chart::at(p, None);
+            let waves = map.sand_waves();
+            let desired = (p.frame().transpose() * geology::SAND_DRIFT)
+                .xz()
+                .normalize()
+                .as_vec2();
+            for dir in [waves.xy(), waves.zw()] {
+                assert!(dir.normalize().dot(desired) > 0.9999);
+                assert_eq!((dir * 384.).fract(), Vec2::ZERO);
+            }
+            p.advance(DVec3::new(3268., 0., -3705.));
+            assert_eq!(Chart::at(p, Some(map)).sand_waves(), waves);
+        }
+    }
+
+    #[test]
+    fn ice_and_dunes_support_rocks_but_exclude_roots() {
+        let mut ground = plane();
+        let n = ground.positions.len();
+        for (cover, soil, can_grow) in [
+            (0., 0.55, true),
+            (-1.7, 0.5, false),
+            (-0.9, 0., false),
+            (0., 1.9, false),
+        ] {
+            ground.ecology = vec![[0., cover]; n];
+            ground.colors = vec![[1., 1., 1., soil]; n];
+            let at = Vec2::new(0.41, 0.27);
+            assert_eq!(contact(&ground, at), Some(0.));
+            assert_eq!(plant_contact(&ground, at).is_some(), can_grow);
+        }
+    }
 
     #[test]
     fn odd_samples_reach_the_parent_before_the_ring_moves() {

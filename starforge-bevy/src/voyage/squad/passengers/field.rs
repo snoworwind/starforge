@@ -126,7 +126,10 @@ fn passenger_keeps_the_captains_apron_after_liftoff_and_aborted_descent() {
     let pad = scene::landing_site(&g.pass.log, Some(&g.flight)).unwrap();
 
     // The first manual pose arrives after some lateral motion.
-    controls(&mut h, &[(KeyX, 90)]);
+    // The low-gravity ascent is acceleration limited. Drive through the
+    // actual lunar takeoff at the simulation's 100 ms time step.
+    let frames = (Course::Ascent { from }.duration() * 10.).ceil() as usize + 1;
+    controls(&mut h, &[(KeyX, frames)]);
     h.pass.log.ship.advance(DVec3::X * 12.);
     sync(&mut h, &mut g, &mut t);
     assert_eq!(g.flight.crew.transit, 0);

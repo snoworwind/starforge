@@ -39,6 +39,63 @@ def _line(g, start, end, radius, metal, bands):
                g.mix(start, end, t+.024), radius*1.28, count=8)
 
 
+def _service_hatches(g, s):
+    """Flush fuel-access trays on the level deck beside the docking collar.
+
+    The inspection covers share one cast sill. The port corner is clipped
+    to give the folding sensor head its full travel aft of the tray.
+    """
+    def sheet(mat, colour, outline, y, height, bevel):
+        g.plate(mat, colour, [(s*x, y, z) for x, z in outline], g.Y, height, bevel)
+
+    rim = [(5.904, .415), (7.252, .415), (9.41, 4.989), (10.64, 8.643),
+           (10.64, 10.788), (9.623, 11.718), (7.175, 11.718),
+           (5.614, 8.367), (5.614, 1.217)]
+    sheet(g.HULL, g.shade, rim, 5.77, .786, .129)
+    # A narrow, continuous reveal below the overlapping ceramic covers.
+    inset = [(x*.939+.061*7.88, z*.939+.061*6.04) for x, z in rim]
+    sheet(g.CARBON, g.DARK, inset, 6.523, .095, .047)
+    front = [(5.941, 1.593), (6.33, .986), (7.035, .986),
+             (8.841, 4.998), (8.323, 5.275), (5.941, 4.172)]
+    sheet(g.HULL, g.light, front, 6.607, .174, .078)
+    lid = [(5.944, 4.364), (9.245, 5.908), (10.279, 8.825),
+           (10.279, 10.389), (9.396, 11.277), (7.494, 11.277), (5.944, 8.194)]
+    sheet(g.HULL, g.skin, lid, 6.607, .191, .061)
+    # A single owner-coloured bar follows the break in the outer panel.
+    for z, width, mat, tone in ((5.024, .574, g.PAINT, g.WHITE), (5.73, .107, g.HULL, _GILT)):
+        g.face(mat, tone, [(s*x, 6.81, z+.466*(x-6.066)+k)
+               for x, k in ((6.066, 0.), (9.245, 0.), (9.245, width), (6.066, width))], g.Y)
+    # The upper lip, dark seal and ceramic cap form a stepped bayonet.
+    # The three radial lock arms reach from the cap out to the sill.
+    p = (s*8.337, 6.766, 8.596)
+    for lo, hi, radius, colour, mat in (
+        (0., .151, 1.276, g.GRAPHITE, g.METAL),
+        (.146, .208, 1.157, g.STEEL, g.METAL),
+        (.204, .223, 1.019, g.BLACK, g.CARBON),
+        (.218, .311, .832, g.light, g.HULL),
+    ):
+        g.tube(mat, colour, g.along(p, g.Y, lo), g.along(p, g.Y, hi), radius, count=16)
+    for j in range(3):
+        angle = j*tau/3 + .264
+        ray = (s*cos(angle), 0., sin(angle))
+        axes = ray, g.Y, g.cross(ray, g.Y)
+        root = g.along(g.along(p, ray, .912), g.Y, .314)
+        g.box(g.METAL, g.DARK, root, (.747, .192, .248), axes, .52, .038)
+        g.box(g.METAL, _GILT, g.along(root, g.Y, .108), (.324, .041, .163), axes)
+        pin = g.along(root, ray, .243)
+        g.tube(g.METAL, g.NICKEL, pin, g.along(pin, g.Y, .174), .077, count=6)
+    _code(g, g.along(p, g.Y, .339), g.X, g.NEG_Z, .206, "F-01" if s < 0 else "F-02")
+    # Two recessed hinges and a captive lifting handle at the far edge.
+    for x in (7.902, 9.144):
+        a = (s*x, 6.823, 11.076)
+        g.tube(g.METAL, g.GRAPHITE, g.along(a, g.X, -.262), g.along(a, g.X, .262), .114)
+        g.tube(g.METAL, g.STEEL, g.along(a, g.X, -.09), g.along(a, g.X, .09), .131)
+    for k in (-1, 1):
+        g.box(g.METAL, g.GRAPHITE, (s*(6.878+k*.394), 6.862, 3.269),
+              (.153, .224, .377), cut=.4, bevel=.039)
+    g.girder(g.METAL, _GILT, (s*6.473, 6.931, 3.269), (s*7.287, 6.931, 3.269), .117)
+
+
 def _spine(g, i):
     """One uninterrupted thermal fairing from the sensor deck to the stern.
 
@@ -157,7 +214,7 @@ def _ridge(g, i):
     for k in (-1, 1):
         p = (1.917, 8.459, 23.644+.166*k)
         g.tube(g.METAL, g.GRAPHITE, p, g.along(p, g.Y, .081), .119, count=8)
-        g.tube(g.LAMP, _COLD, p, g.along(p, g.Y, .093), .056, count=8)
+        g.tube(g.LAMP, _COLD, p, g.along(p, g.Y, .093), .056, count=8, seated=True)
 
 
 def _tail_vanes(g):
@@ -197,11 +254,6 @@ def _tail_vanes(g):
         (34.88, 0., 1.77, 5.856, 6.493),
     ], .241)
     frame = g.X, g.Z, g.Y
-    g.box(g.CARBON, g.BLACK, (0, 5.491, 34.774), (3.942, .162, 1.357),
-          frame, .48, .032)
-    for k in range(3):
-        g.box(g.METAL, g.STEEL if k == 0 else g.GRAPHITE, (0, 5.557-.255*k, 34.853),
-              (3.595-.194*k, .147, .102), frame, .39, .036)
     for side in (-1, 1):
         g.girder(g.LAMP, g.ICE, (side*1.279, 6.251, 34.912),
                  (side*1.672, 6.002, 34.912), .074, .104)
@@ -327,7 +379,7 @@ def _freight(g, s):
         # Bridge lifting eyes are bolted to existing ISO corner sockets.
         a, b = (s*12.691, 5.428, z), (s*22.749, 5.428, z)
         g.girder(g.METAL, g.DARK, a, b, .274, .231)
-        g.girder(g.METAL, g.STEEL, g.along(a, g.Y, .111), g.along(b, g.Y, .111),
+        g.girder(g.METAL, g.STEEL, g.along(g.mix(a,b,.01), g.Y, .111), g.along(g.mix(a,b,.99), g.Y, .111),
                  .153, .084)
         for x in (12.776, 17.775, 22.73):
             g.box(g.HULL, g.skin, (s*x, 5.463, z), (.584, .489, .465), cut=.285, bevel=.062)
@@ -336,7 +388,7 @@ def _freight(g, s):
     for y, first in ((3.089, 11.394), (-2.127, 12.881)):
         a = (s*23.454, y, first)
         b = (s*23.454, y, first+11.263)
-        g.girder(g.CARBON, g.DARK, a, b, .309, .677)
+        g.girder(g.CARBON, g.DARK, g.mix(a,b,.007), g.mix(a,b,.993), .309, .677)
         for k in (-.169, .169):
             offset = (s*.174, k, 0)
             _line(g, g.add(a, offset), g.add(b, offset), .119, g.STEEL, (.128, .835))
@@ -352,26 +404,26 @@ def _mill(g, s):
         # Use the actual canister axis and a tapered coupling under the
         # stamped cap. A bayonet spider spans the recessed quick-connect.
         p = (s*x, 3.142, 26.716)
-        g.tube(g.METAL, g.STEEL, p, g.along(p, g.Z, .163), .883, .816, 16)
+        g.tube(g.METAL, g.STEEL, p, g.along(p, g.Z, .163), .883, .816, 16, seated=True)
         g.tube(g.CARBON, g.BLACK, g.along(p, g.Z, .159),
-               g.along(p, g.Z, .192), .708, count=16)
+               g.along(p, g.Z, .192), .708, count=16, seated=True)
         g.tube(g.HULL, g.shade, g.along(p, g.Z, .186),
-               g.along(p, g.Z, .278), .514, .417, 12)
+               g.along(p, g.Z, .278), .514, .417, 12, seated=True)
         g.tube(g.METAL, g.COPPER, g.along(p, g.Z, .271),
-               g.along(p, g.Z, .341), .317, count=6)
+               g.along(p, g.Z, .341), .317, count=6, seated=True)
         for k in range(6):
             axis = (cos(tau*k/6), sin(tau*k/6), 0)
             a = g.along(g.along(p, g.Z, .295), axis, .251)
             b = g.along(g.along(p, g.Z, .041), axis, .938)
             g.girder(g.METAL, g.GRAPHITE, a, b, .181, .151)
-            g.tube(g.METAL, g.NICKEL, b, g.along(b, g.Z, .133), .092, count=6)
+            g.tube(g.METAL, g.NICKEL, b, g.along(b, g.Z, .133), .092, count=6, seated=True)
         for k in (-1, 1):
             a = (s*x+k*.211, 5.702, 13.712)
             b = (s*x+k*.211, 5.702, 24.613)
             _line(g, a, b, .154, g.STEEL if k == 1 else "b08569", (.108, .723))
             for p, d in ((a, -1), (b, 1)):
                 g.tube(g.METAL, g.GRAPHITE, p, g.add(p, (0, -.994, .941*d)),
-                       .177, .232, 9)
+                       .177, .197, 9)
         for z in (13.816, 19.212, 24.552):
             g.box(g.HULL, g.shade, (s*x, 5.647, z), (1.178, .568, .399), cut=.31, bevel=.076)
             g.box(g.HULL, g.accent, (s*x, 5.942, z), (.857, .088, .216))
@@ -472,14 +524,21 @@ def _transom(g, i):
     # The sign sits clear of the angled jambs. The atlas carries the same
     # registration and service insignia as the port access cover.
     frame = (g.X, g.Z, g.Y)
-    g.box(g.HULL, g.GRAPHITE, (0, -.317, 37.351), (6.337, .184, 2.029),
+    g.box(g.HULL, g.GRAPHITE, (0, -.317, 37.351), (5.696, .184, 1.788),
           frame, .214, .075)
-    g.sticker((0, -.317, 37.458), g.X, g.NEG_Y, 5.952, 1.637, 4+i, g.Z)
+    g.sticker((0, -.317, 37.458), g.X, g.NEG_Y, 5.434, 1.434, 4+i, g.Z)
 
     for side in (-1, 1):
         def lip(mat, color, z, section, d, bevel=.025):
             sheet(mat, color, z, [(x*side, y) for x, y in section], d, bevel)
 
+        # Two recessed locking dogs at the sides of the identification plate.
+        q = (side*3.032, -.318, 37.292)
+        g.box(g.METAL, "525b67", q, (.429,.137,1.484), frame, .39, .042)
+        for offset in (-.438,.438):
+            pivot = g.along(q,g.Y,offset)
+            g.tube(g.METAL, _GILT, pivot,g.along(pivot,g.Z,.126), .129,count=8, seated=True)
+            g.tube(g.METAL, g.DARK, pivot,g.along(pivot,g.Z,.139), .079,count=6, seated=True)
         # Narrow light blade with a dropped return into each corner.
         lip(g.HULL, g.light, 37.247, [
             (.041, 2.249), (2.907, 2.249), (2.781, 1.866), (.041, 1.866)], .232, .072)
@@ -552,6 +611,7 @@ def decorate(i: int, g=None):
         _transom(g, i)
     for s in (-1, 1):
         _coupler(g, s)
+        _service_hatches(g, s)
         if s > 0:  # Port has an observation bay in place of the hangar.
             _capture_rail(g, i, s)
         if i == 1:

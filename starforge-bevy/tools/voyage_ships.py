@@ -19,14 +19,17 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 import voyage_armour
+import voyage_bow
 import voyage_drive
 import voyage_finish
+import voyage_formation
 import voyage_hull_detail
 import voyage_cabin_detail
 import voyage_deck
 import voyage_port
 import voyage_rooms
 import voyage_surface
+import voyage_stern
 
 OUT = Path(__file__).resolve().parents[1] / "assets/voyage/ships"
 NAMES = ("striker", "dispatcher", "insurgent", "prospector")
@@ -226,7 +229,8 @@ def box(mat,c,p,size,axes=(X,Y,Z),cut=.0,bevel=0.):
     face(mat,c,low,flip(b))
 
 
-def tube(mat,c,a,b,r,r2=None,count=8,cap=True,inside=False):
+def tube(mat,c,a,b,r,r2=None,count=8,cap=True,inside=False,*,seated=False):
+    """A seated fitting has one blind end hidden inside its mounting plate."""
     if r2 is None: r2=r
     n=unit(sub(b,a))
     u=unit(cross(n,Y if abs(n[1])<.95 else Z))
@@ -255,7 +259,8 @@ def tube(mat,c,a,b,r,r2=None,count=8,cap=True,inside=False):
         face(mat,c,[base[i],base[j],top[j],top[i]],normals[i],uv,
              smooth=[normals[i],normals[j],normals[j],normals[i]])
     if cap:
-        face(mat,c,base,flip(n))
+        if not seated:
+            face(mat,c,base,flip(n))
         face(mat,c,top,n)
 
 
@@ -393,13 +398,8 @@ def bridge():
             girder(METAL,DARK,b,c,.108 if j<2 else .152)
             girder(HULL,light,add(b,(s*.027,.0,-.031)),add(c,(s*.027,.0,-.031)),.077)
         window_row(s,5.69,5.467,-11.38,3,1.23)
-        # External rescue beacons, windscreen de-icing manifold and roof array.
-        lamp((s*3.731,6.956,-19.45),Y,.098)
-        tube(METAL,STEEL,(s*3.497,6.886,-19.583),(s*4.085,7.319,-15.694),.069)
-        for j in range(5):
-            box(CARBON,shade,(s*3.431,7.117,-18.11+j*.545),(.691,.083,.153))
-        box(HULL,shade,(s*1.714,7.127,-17.421),(1.662,.153,2.976),cut=.44,bevel=.041)
-        grill((s*1.722,7.217,-17.783),Y,X,1.276,1.226,7)
+        voyage_bow.canopy(sys.modules[__name__], s, sill, roof)
+    voyage_bow.visor(sys.modules[__name__])
     hatch((0,7.311,-15.599),.785)
 
 
@@ -483,6 +483,60 @@ def airlock():
     box(LIFT,NICKEL,(9.558,-8.929,-10.681),(.251,.254,.294),cut=.299)
 
 
+def landing_shoe(sole):
+    # Five replaceable pressure pads under a single load spreader. Keep the
+    # 2.146 x 3.073 m footprint used by boarding/deck.rs and its rounded ends.
+    x, _, z = sole
+    for i in range(-2, 3):
+        width = 1.746 if abs(i) == 2 else 2.146
+        box(GEAR, DARK, (x, -10.303, z+i*.617), (width, .194, .577),
+            cut=.92 if abs(i) == 2 else .26, bevel=.032)
+    box(GEAR, GRAPHITE, (x, -10.196, z), (2.054, .145, 3.073), cut=.49, bevel=.041)
+    box(GEAR, STEEL, (x, -10.041, z), (1.862, .243, 2.782), cut=.587, bevel=.071)
+    for side in (-1, 1):
+        # Raised tie-downs with captive hex bolts and two amber wear markers.
+        for i in (-1, 0, 1):
+            lug = (x+side*.853, -9.979, z+i*.615)
+            box(GEAR, GRAPHITE, lug, (.285, .312, .341), cut=.35, bevel=.034)
+            tube(GEAR, NICKEL, along(lug, Y, .144), along(lug, Y, .193), .078, count=6)
+            if i:
+                box(GEAR, "efab43", along(lug, X, side*.145), (.018, .085, .232))
+        # Gussets straddle the rocker fore and aft. The flared ends bolt
+        # through the spreader just inboard of its chamfer.
+        for end in (-1, 1):
+            a = add(sole, (side*.381, .315, end*.443))
+            b = (x+side*.381, -9.898, z+end*1.143)
+            girder(GEAR, shade, a, b, .159, .156)
+            box(GEAR, accent, b, (.286, .157, .262), cut=.4, bevel=.037)
+            tube(GEAR, STEEL, b, along(b, Y, .112), .065, count=6)
+
+
+def accumulator(top, knee, sole, side):
+    # A nitrogen reservoir sits aft of each knee, on the outboard brace.
+    # The return line loops clear of the hinge before entering the lower
+    # damper. All fittings stay in the same retractable mesh as the struts.
+    a = add(top, (side*.79, -.607, 1.12))
+    b = add(knee, (side*.74, .313, .461))
+    tube(GEAR, accent, a, b, .176, count=12)
+    for t in (.12, .75):
+        saddle = mix(a, b, t+.05)
+        girder(GEAR, GRAPHITE, saddle, along(saddle, Z, -.384), .162, .098)
+        tube(GEAR, DARK, mix(a, b, t), mix(a, b, t+.102), .204, count=12)
+        tube(GEAR, STEEL, mix(a, b, t+.02), mix(a, b, t+.08), .21, count=12)
+    outlet = along(b, unit(sub(b, a)), .103)
+    tube(GEAR, NICKEL, b, outlet, .163, .081, count=12)
+    route = (outlet, add(knee, (side*.76, .063, .596)),
+             add(knee, (side*.744, -.301, .609)),
+             add(sole, (side*.641, .738, .424)),
+             add(sole, (side*.615, .433, .332)))
+    for i, (p, q) in enumerate(zip(route, route[1:])):
+        if i in (0, 3):
+            tube(GEAR, COPPER, p, q, .081, count=6)
+        else:
+            tube(GEAR, BLACK, mix(p, q, -.024), mix(p, q, 1.024), .052)
+            tube(GEAR, STEEL, mix(p, q, .37), mix(p, q, .45), .066)
+
+
 def landing_gear():
     for s in [-1,1]:
         for j,(x,z) in enumerate(((3.723,-22.7),(6.012,-3.113),(9.716,20.263))):
@@ -510,11 +564,8 @@ def landing_gear():
                 for u in (b,c): girder(GEAR,STEEL,u,elbow,.10)
                 for i in [.125,.357,.683,.795]:
                     tube(GEAR,GRAPHITE if i<.68 else accent,mix(a,b,i),mix(a,b,i+.057),.281,count=10)
-            box(GEAR,DARK,(sole[0],-10.253,sole[2]),(2.146,.294,3.073),cut=.503,bevel=.103)
-            box(GEAR,STEEL,(sole[0],-10.041,sole[2]),(1.862,.243,2.782),cut=.587,bevel=.071)
-            for k in [-1,1]:
-                for i in range(4):
-                    box(GEAR,GRAPHITE,(sole[0]+k*.844,-9.934,sole[2]-.715+i*.466),(.231,.163,.261))
+            landing_shoe(sole)
+            accumulator(top, knee, sole, s)
             # The front landing trunnions carry an optical altimeter.
             if j==0:
                 tube(METAL,BLACK,(x,-5.801,z-2.219),(x,-5.8,z-2.586),.286,count=12)
@@ -819,10 +870,10 @@ def drive_block(s,x,z,r,y):
         def bulkhead(u,dx,w,h):
             return (u,x+(dx-w)*r,x+(dx+w)*r,y+.45*r,y+h*r)
         fairing(s,[
-            bulkhead(z,-.14,.44,1.55),bulkhead(z+.693,-.09,.66,1.88),
+            bulkhead(z-.049,-.14,.44,1.55),bulkhead(z+.693,-.09,.66,1.88),
             bulkhead(z+2.746,.022,.904,2.27),bulkhead(21.119,.116,.946,2.42),
             bulkhead(24.763,.183,1.09,2.35),bulkhead(28.974,.04,1.164,2.01),
-            bulkhead(30.243,.012,1.109,1.84),bulkhead(31.644,0.,.921,1.47)],
+            bulkhead(30.243,.012,1.109,1.84),bulkhead(31.713,0.,.921,1.47)],
             [GRAPHITE,skin,light,light,skin,GRAPHITE,DARK],service=3)
         # Recessed throat under the forward lip, with a narrow copper sill.
         q=(s*(x-.166*r),y+1.276*r,z-.073)
@@ -844,6 +895,10 @@ def tender_module(s,x,z,y):
             box(METAL,STEEL,(s*x+a*2.365,y+2.752,z+b*2.729),(.366,.068,.416))
     for i in range(6):
         box(METAL,shade,(s*(x+2.609),y+.141,z-2.191+i*.883),(.144,3.846,.239))
+    # The roof of the lower row is buried against the upper row and
+    # motor bed. Its grilles would intersect the floor of the next hold.
+    if y < 0:
+        return
     box(HULL,shade,(s*x,y+2.43,z),(3.585,.324,5.574),cut=.312,bevel=.081)
     grill((s*x,y+2.632,z-.582),Y,X,2.874,2.975,12)
     sticker((s*x,y+2.602,z+1.701),X,Z,2.042,.514,4+variant,Y)
@@ -900,26 +955,12 @@ def airframe(s):
         # Deep survey vessel, telescoping prospector booms and shielded mills.
         fairing(s,[
             (10.923,12.352,20.49,-3.722,2.43),(13.971,11.288,21.725,-4.478,2.667),
-            (20.296,10.822,22.806,-4.262,3.119),(25.179,9.89,21.68,-3.957,2.873),
-            (29.517,8.773,18.453,-3.546,2.582)],[shade,light,skin,GRAPHITE])
+            (20.296,10.822,22.806,-4.262,3.119),(25.179,9.89,21.68,-3.957,1.207),
+            (28.589,10.102,18.132,-3.546,.686)],[shade,light,skin,GRAPHITE])
         for x in [14.925,19.959]:
             tank(s,x,3.142,11.772,26.413,2.06)
         for z in [13.816,19.212,24.552]:
             box(METAL,GRAPHITE,(s*17.441,5.31,z),(10.963,.473,.635),cut=.46)
-        grill((s*22.374,-.871,18.422),mul(X,s),Z,8.779,2.756,11)
-        # Serrated sample head on an insulated, two-stage ram.
-        hull(HULL,[shade,light,skin,shade],[
-            (-34.92,s*8.013,.994,-2.443,-.498),(-32.684,s*8.166,1.478,-2.92,.023),
-            (-28.323,s*8.069,1.771,-3.21,.327),(-23.694,s*7.726,1.652,-3.357,.78),
-            (-18.326,s*7.123,.974,-2.812,1.038)],.313,clad=True)
-        for z0,z1,r,c in [(-37.878,-34.62,.769,STEEL),(-36.797,-34.683,.961,DARK),(-38.377,-37.294,1.056,GRAPHITE)]:
-            tube(METAL,c,(s*8.014,-1.416,z0),(s*8.014,-1.416,z1),r,count=20)
-        for j in range(15):
-            a=j*tau/15
-            tube(METAL,NICKEL,(s*8.014+.87*cos(a),-1.416+.87*sin(a),-38.676),
-                 (s*8.014+1.034*cos(a+.137),-1.416+1.034*sin(a+.137),-37.714),.076,.139,count=7)
-        for i in range(7):
-            box(HULL,accent,(s*8.029,.487+i*.047,-29.981+.863*i),(2.069,.216,.217))
         drive_block(s,10.183,14.226,3.01,-.437)
 
 
@@ -964,7 +1005,8 @@ def bow_fittings(s):
             plate(mat,c,points,n,depth,bevel)
         cover(HULL,shade,1.,-.016,.242,.074)
         cover(METAL,STEEL,.957,.207,.094,.037)
-        cover(HULL,light,.923,.281,.259,.17)
+        voyage_bow.foredeck(sys.modules[__name__], deck, n, f)
+        voyage_bow.chin(sys.modules[__name__])
 
         # Short radiator pack to port with angled vanes. The opposite side
         # has a round, captive service coupler, rather than a mirrored pack.
@@ -980,8 +1022,10 @@ def bow_fittings(s):
                         (.197,.936,.058,DARK),(.253,.767,.093,skin)]:
             tube(HULL,c,deck(2.064,-25.645,h),deck(2.064,-25.645,h+d),r,count=12)
         box(METAL,shade,deck(2.064,-25.645,.347),(1.141,.091,.244),(X,n,f),.61,.018)
+    voyage_bow.crash_rail(sys.modules[__name__], s, deck)
+    voyage_bow.fittings(sys.modules[__name__], s)
     # Flush lock tabs follow the sheared trailing corners of the cover.
-    p=deck(s*3.073,-29.763,.548)
+    p=deck(s*3.073,-29.763,.679)
     box(METAL,GRAPHITE,p,(.355,.099,.939),(X,n,f),.385,.027)
     box(METAL,STEEL,along(p,n,.068),(.183,.069,.623),(X,n,f),.429,.023)
 
@@ -1080,8 +1124,21 @@ def shoulder(s):
         for k in [-1,1]:
             tube(METAL,STEEL,add(p,(0,-.111,k*.41)),add(q,(0,-.111,k*.41)),.128)
         lamp(add(q,(0,-.419,0)),NEG_Y,.119)
-    for z in ((station+2.317,station+7.483) if s > 0 else (-2.64,9.81)):
-        attitude_cluster((s*12.197,-4.683,z),NEG_Y,X)
+    # Project the ceramic lips beyond the ventral skin. The deeper
+    # booster keel and the aft port bay need longer projecting sockets.
+    if s < 0:
+        jets = ((-2.64, -4.683), (9.81, -5.09))
+    elif variant == 2:
+        jets = ((7.767, -4.95), (12.933, -5.32))
+    else:
+        jets = ((.813, -4.683), (5.979, -4.683))
+    for z, y in jets:
+        # A stepped socket reaches from the base plate into the taper
+        # of the pressure shell even at the shallow forward port station.
+        top = -3.341 if z < 1. else -4.067
+        box(HULL, shade, (s*12.197, (top+y+.029)/2, z),
+            (1.973, top-y-.029, .923), (X, NEG_Y, Z), cut=.402, bevel=.093)
+        attitude_cluster((s*12.197, y, z), NEG_Y, X)
     # Side cowling inspection panels and recessed lower-deck gangway.
     if variant!=2:
         n=unit((s,0,-.278))
@@ -1467,7 +1524,15 @@ def wheelhouse():
             for j in range(3):
                 z=-15.787-1.284*j
                 box(METAL,GRAPHITE,(x,4.695,z),(1.174,.021,1.252),cut=.146,bevel=.006)
-                box(CARBON,"464d55",(x,4.706,z),(1.092,.011,1.171),cut=.169)
+                # The raised face sits 11.5 mm above the deck datum and
+                # misses the coplanar floor selector in face(). Give it
+                # its own antislip insert and a bevel over the alloy lip.
+                box(FLOORING,"545c65",(x,4.706,z),(1.092,.011,1.171),cut=.169,bevel=.005)
+                for a in (-1,1):
+                    for b in (-1,1):
+                        u,v=x+a*.504,z+b*.538
+                        tube(METAL,STEEL,(u,4.709,v),(u,4.713,v),.016,count=6,seated=True)
+                        box(CARBON,BLACK,(u,4.713,v),(.016,.002,.004))
         box(METAL,STEEL,(s*1.116,4.703,-15.833),(.074,.025,4.177))
         for j in range(7):
             box(LAMP,TEAL,(s*1.116,4.717,-13.999-.598*j),(.041,.013,.381))
@@ -1488,6 +1553,8 @@ def vehicle():
         bow_fittings(s)
         shoulder(s)
         voyage_drive.motor_armour(sys.modules[__name__],s)
+        voyage_stern.shoulder(sys.modules[__name__],s)
+    voyage_stern.transom(sys.modules[__name__])
     # The utility spine houses the insertion stage or a high-impulse engine.
     if variant==2:
         engine(1,0.,-.161,3.166)
@@ -1495,8 +1562,6 @@ def vehicle():
         hull(HULL,[skin,shade,GRAPHITE],[(32.59,0,5.314,-4.236,3.647),
             (34.786,0,5.141,-3.883,3.168),(35.966,0,4.873,-3.811,2.903),
             (36.673,0,4.114,-3.504,2.269)],.281,clad=True)
-        for s in [-1,1]:
-            lamp((s*3.585,1.437,36.791),Z,.081,WARM)
 
 
 def material(name,metal,rough,color=(1.,1.,1.,1.),texture=None,**extra):
@@ -1543,7 +1608,7 @@ def verify_sweep(tri, variant):
         assert aft.max() < .7, ("Broken aft bevel",aft.max(0))
 
 
-def verify_outer_shell(tri):
+def verify_outer_shell(tri, armour):
     """Trace down onto the foredeck and the saddle between the drives.
 
     Check the actual upward-facing armour, so a lower pressure hull under
@@ -1552,6 +1617,12 @@ def verify_outer_shell(tri):
     z = tri[:, :, 2]
     front, back = z.min(1), z.max(1)
     u, v = tri[:, 1]-tri[:, 0], tri[:, 2]-tri[:, 0]
+    # A ray can still hit the surrounding metal when a concave plate
+    # folds back on itself. Check every triangle against its face normal.
+    normals = np.asarray([armour.verts[i][1] for i in armour.faces[::3]], dtype=np.float32)
+    reversed_faces = np.einsum("ij,ij->i", np.cross(u, v), normals) < -1e-6
+    if reversed_faces.any():
+        raise ValueError(f"Reversed armour triangle at {tri[reversed_faces][0].mean(0)}")
     up = u[:, 2]*v[:, 0] - u[:, 0]*v[:, 2]
     for label, stations, width, floor in (
         ("foredeck", np.arange(-36., -23.6, .2), 4.1, lambda z: .205*(z+36.27)+.16),
@@ -1618,7 +1689,7 @@ def verify_pilot_view():
     # Cull triangles wholly behind the pilot, below the deck or outside
     # the pilot's field of view before the Möller–Trumbore tests.
     x, y, z = triangles.transpose(2, 0, 1)
-    keep = (z.min(1) < -.045) & (np.maximum(y + 1.0, y - .24*z).max(1) > 0)
+    keep = (z.min(1) < -.045) & (np.maximum(y + 1.0, y - .27*z).max(1) > 0)
     keep &= ((x + z).min(1) < 0) & ((x - z).max(1) > 0)
     a, b, c = triangles[keep].transpose(1, 0, 2)
     ab, ac = b - a, c - a
@@ -1636,6 +1707,13 @@ def verify_pilot_view():
     for x in np.tan(np.radians(np.arange(-44, 45, 4))):
         for y in np.tan(np.radians(np.arange(-12, 37, 4))):
             clear(np.array([x, y, -1.]), np.inf)
+
+    # Ground references must remain visible on both sides of the corers.
+    if variant == 3:
+        for angle in range(25, 45):
+            x = np.tan(np.radians(angle))
+            for side in (-1, 1):
+                clear(np.array([side*x, -.26, -1.]), np.inf)
 
 
 def verify_instrument_view():
@@ -1742,14 +1820,22 @@ def patina(batch, colors):
     return value
 
 
-def write_glb(variant):
+def fleet_materials(variant):
     unlit={"KHR_materials_unlit":{}}
+    # A smooth dielectric film lies above the textured base. Preserve the
+    # weave under satin resin and a sharper reflection on oiled lift shafts.
+    # The owner's fleet mark uses the same finish in ships::livery.
+    def coat(strength, roughness):
+        return {"KHR_materials_clearcoat": {
+            "clearcoatFactor": strength, "clearcoatRoughnessFactor": roughness,
+        }}
+
     stripe=[v/255. for v in rgba(LIVERY[variant])]
-    materials=[
+    return [
         material("Titanium and ceramic armour",1.,1.,texture=0),
-        material("Fleet mark",.35,1.,stripe,0),
+        material("Fleet mark",.35,1.,stripe,0,extensions=coat(.38,.23)),
         material("Machined nickel",1.,1.,texture=4),
-        material("Woven carbon laminate",0.,1.,texture=7),
+        material("Woven carbon laminate",0.,1.,texture=7,extensions=coat(.21,.34)),
         material("Bridge glazing",.04,.066,(.007,.031,.048,.796),alphaMode="BLEND"),
         material("Deck lights",0,1,extensions=unlit),
         material("Flight instruments",0,.27,texture=2,extensions=unlit),
@@ -1757,7 +1843,7 @@ def write_glb(variant):
         material("Plasma",0,1,alphaMode="BLEND",doubleSided=True,extensions=unlit),
         material("Stencils",.02,.574,texture=2),
         material("Lift",1.,1.,texture=0),
-        material("Pistons",1.,.68,texture=4),
+        material("Pistons",1.,.68,texture=4,extensions=coat(.24,.16)),
         material("Pressure deck lift",1.,1.,texture=0),
         material("Airlock fore",1.,1.,texture=0),
         material("Airlock aft",1.,1.,texture=0),
@@ -1766,32 +1852,88 @@ def write_glb(variant):
         material("Satin pressure liner",1.,1.,texture=13),
         material("Non-slip deck",1.,1.,texture=16),
     ]
-    doc={"asset":{"version":"2.0","generator":"Starforge Sol expedition fleet"},
-         "extensionsUsed":["KHR_materials_unlit"],"scene":0,"scenes":[{"nodes":[0]}],
-         "nodes":[{"name":NAMES[variant].title(),"mesh":0}],"meshes":[{"primitives":[]}],
-         "materials":materials,"bufferViews":[],"accessors":[],
-         "images":[{"uri":f"{uri}.png"} for uri in TEXTURES],
-         "textures":[{"sampler":0,"source":i} for i in range(len(TEXTURES))],
-         "samplers":[{"magFilter":9729,"minFilter":9729,"wrapS":10497,"wrapT":10497}]}
-    data=bytearray()
-    def buf(array,format_,dtype,component,normalized=False,bounds=False):
+
+
+def render_batches():
+    # The closed hull hides the entire bridge and crew deck from aft.
+    # Keep the original material slots, but let Bevy skip their fittings
+    # independently. Split after the AO bake, without duplicating vertices.
+    interior = []
+    for material, outer in enumerate(batches):
+        if material in (METAL, CARBON, LAMP):
+            first, index = cabin_start[material]
+            inner = Batch()
+            inner.verts = outer.verts[first:]
+            inner.faces = [v - first for v in outer.faces[index:]]
+            assert min(inner.faces) >= 0 and max(outer.faces[:index]) < first
+            inner.cut_edges = {v - first for v in outer.cut_edges if v >= first}
+            outer.verts = outer.verts[:first]
+            outer.faces = outer.faces[:index]
+            outer.cut_edges = {v for v in outer.cut_edges if v < first}
+            interior.append((material, inner))
+        yield material, outer
+    yield from interior
+
+
+def accessors(doc, data):
+    def buf(array,format_,dtype,component,normalized=False,bounds=False,shared=None):
         a=np.asarray(array,dtype=dtype)
         assert np.isfinite(a).all()
         if bounds:
             assert np.max(np.abs(a[:,0]))<=24.2 and a[:,1].min()>=-10.401 and a[:,2].min()>=-39.001, (a.min(0),a.max(0))
-        view={"buffer":0,"byteOffset":len(data),"byteLength":a.nbytes,
+        offset = len(data)
+        if shared is not None:
+            # An articulated proxy can present just a slice of the parked
+            # assembly. Each view keeps its own vertex count and bounds.
+            parent, first = shared
+            original = doc["accessors"][parent]
+            assert original["type"] == format_ and original["componentType"] == component
+            assert first >= 0 and first + len(a) <= original["count"]
+            base = doc["bufferViews"][original["bufferView"]]["byteOffset"]
+            offset = base + first * (a.nbytes // len(a))
+            assert offset % 4 == 0 and data[offset:offset + a.nbytes] == a.tobytes()
+        view={"buffer":0,"byteOffset":offset,"byteLength":a.nbytes,
               "target":34963 if format_=="SCALAR" else 34962}
         acc={"bufferView":len(doc["bufferViews"]),"componentType":component,"count":len(a),"type":format_}
         if bounds: acc.update(min=a.min(axis=0).tolist(),max=a.max(axis=0).tolist())
         if normalized: acc["normalized"]=True
         doc["accessors"].append(acc)
         doc["bufferViews"].append(view)
-        data.extend(a.tobytes())
-        data.extend(bytes(-len(data)%4))
+        if shared is None:
+            data.extend(a.tobytes())
+            data.extend(bytes(-len(data)%4))
         return len(doc["accessors"])-1
+    return buf
+
+
+def save_glb(file, doc, data):
+    doc["buffers"]=[{"byteLength":len(data)}]
+    header=json.dumps(doc,separators=(",",":")).encode()
+    header+=b" "*(-len(header)%4)
+    payload=pack("<I4s",len(header),b"JSON")+header+pack("<I4s",len(data),b"BIN\0")+data
+    file.write_bytes(pack("<4sII",b"glTF",2,len(payload)+12)+payload)
+
+
+def write_glb(variant):
+    materials=fleet_materials(variant)
+    extensions=sorted({ext for m in materials for ext in m.get("extensions", {})})
+    doc={"asset":{"version":"2.0","generator":"Starforge Sol expedition fleet"},
+         "extensionsUsed":extensions,"scene":0,"scenes":[{"nodes":[0]}],
+         "nodes":[{"name":NAMES[variant].title(),"mesh":0}],"meshes":[{"primitives":[]}],
+         "materials":materials,"bufferViews":[],"accessors":[],
+         "images":[{"uri":f"{uri}.png"} for uri in TEXTURES],
+         "textures":[{"sampler":0,"source":i} for i in range(len(TEXTURES))],
+         "samplers":[{"magFilter":9729,"minFilter":9729,"wrapS":10497,"wrapT":10497}]}
+    data=bytearray()
+    buf=accessors(doc, data)
     triangles=sum(len(b.faces)//3 for b in batches)
-    assert triangles<=340_000,triangles
-    for i,b in enumerate(batches):
+    assert triangles<=270_000,triangles
+    # Mirror the game's SHELL budget after splitting interior metal and
+    # carbon and indicators out of the cruise view. The exhaust counts even at idle.
+    cruise=0
+    for i,b in render_batches():
+        if b is batches[i] and i in (HULL,PAINT,METAL,CARBON,GLASS,LAMP,PLUME,DECAL,DOOR_FORE,DOOR_AFT):
+            cruise+=len(b.faces)//3
         p,n,uv,color=zip(*b.verts)
         assert len(b.faces)%3==0
         assert np.allclose(np.linalg.norm(n,axis=1),1.,atol=.0001)
@@ -1804,13 +1946,21 @@ def write_glb(variant):
         fmt=("<u2",5123) if len(p)<65535 else ("<u4",5125)
         prim={"attributes":attrs,"indices":buf(b.faces,"SCALAR",*fmt),"material":i}
         doc["meshes"][0]["primitives"].append(prim)
-    doc["buffers"]=[{"byteLength":len(data)}]
-    header=json.dumps(doc,separators=(",",":")).encode()
-    header+=b" "*(-len(header)%4)
-    payload=pack("<I4s",len(header),b"JSON")+header+pack("<I4s",len(data),b"BIN\0")+data
+    assert cruise<=108_000,cruise
     file=OUT/(NAMES[variant]+".glb")
-    file.write_bytes(pack("<4sII",b"glTF",2,len(payload)+12)+payload)
-    print(file.name,len(data)//1024,"KiB",triangles,"triangles",flush=True)
+    save_glb(file, doc, data)
+    print(file.name,len(data)//1024,"KiB",triangles,"triangles,",cruise,"cruise",flush=True)
+
+    # Separate file so the solo flight never loads the extra mesh.
+    distant = OUT / "distant" / file.name
+    distant.parent.mkdir(exist_ok=True)
+    shell = {"asset": doc["asset"], "scene": 0, "scenes": doc["scenes"],
+             "nodes": doc["nodes"], "meshes": [{"primitives": []}],
+             "bufferViews": [], "accessors": []}
+    payload = bytearray()
+    shell["meshes"][0]["primitives"] = voyage_formation.reduce(
+        doc, data, accessors(shell, payload))
+    save_glb(distant, shell, payload)
 
 
 if __name__=="__main__":
@@ -1839,7 +1989,7 @@ if __name__=="__main__":
         points=np.asarray([p[0] for p in armour.verts],dtype=np.float32)
         shell=points[armour.faces].reshape(-1,3,3)
         verify_sweep(shell,variant)
-        verify_outer_shell(shell)
+        verify_outer_shell(shell,armour)
         verify_boarding_route()
         verify_pilot_view()
         verify_instrument_view()

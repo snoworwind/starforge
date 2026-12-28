@@ -107,13 +107,13 @@ struct Report {
     #[serde(rename = "s")]
     samples: u16,
     #[serde(rename = "g")]
-    sites: u16,
+    sites: u32,
     #[serde(rename = "a")]
     pulse: u16,
     #[serde(rename = "h")]
     spectrum: u16,
     #[serde(rename = "r")]
-    arrays: u16,
+    arrays: u32,
     #[serde(rename = "n")]
     scans: u32,
     #[serde(rename = "m")]

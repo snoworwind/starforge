@@ -99,6 +99,13 @@ impl FramePacing {
             .min(requested)
     }
 
+    /// Local feedback for the continuous Sol cloud march. Keep the
+    /// pixel-world pacing history and terrain GPU timings independent.
+    pub(crate) fn voyage_cloud_pressure(&mut self, dt: f32, adaptive: bool) -> f32 {
+        self.update(dt, adaptive, None);
+        self.blend * 0.5
+    }
+
     pub fn fog_steps(&self, requested: u32) -> u32 {
         requested
             .saturating_sub(4 * u32::from(self.level))

@@ -10,18 +10,18 @@ pub(super) fn size(g: usize) -> u32 {
         BODIES.len() as u32
     }
 }
-fn low(n: u32) -> u16 {
-    ((1u32 << n) - 1) as u16
+fn low(n: u32) -> u32 {
+    (1u32 << n) - 1
 }
 impl Order {
     pub(super) fn laps(self, g: usize) -> u32 {
         self.delivered.saturating_sub(BOOK) / size(g)
     }
-    pub(super) fn stamps(self, g: usize) -> u16 {
+    pub(super) fn stamps(self, g: usize) -> u32 {
         self.round
             .unwrap_or_else(|| low(self.delivered.saturating_sub(BOOK) % size(g)))
     }
-    pub(super) fn read(self, g: usize) -> u16 {
+    pub(super) fn read(self, g: usize) -> u32 {
         if self.laps(g) > 0 {
             low(size(g))
         } else {

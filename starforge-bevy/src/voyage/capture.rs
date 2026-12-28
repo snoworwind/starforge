@@ -25,7 +25,7 @@ pub(crate) fn install(app: &mut App, dir: PathBuf) -> std::io::Result<()> {
     }
     let mut pass = Passport::preview("earth", false);
     pass.log.ship = sites::orbit(2, sites::CORSICA);
-    pass.log.ship.yaw = 174_f32.to_radians();
+    pass.log.ship.yaw = 120_f32.to_radians();
     app.insert_resource(pass)
         .insert_resource(Reel {
             dir,
@@ -70,6 +70,8 @@ fn direct(reel: Res<Reel>, pass: Res<Passport>, mut f: ResMut<Flight>) {
     f.inspecting = true;
     f.boom = Vec2::new(0.93 - 1.69 * turn, 0.36 + turn * (0.55 - 0.67 * turn));
     f.zoom = 0.06 - 0.14 * turn;
+    // The first exposed frame must already have the inspection FOV.
+    f.settle_lens(1.);
     if reel.submitted < LEAD {
         f.notice.clear();
     }

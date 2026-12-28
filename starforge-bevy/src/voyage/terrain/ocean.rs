@@ -3,7 +3,6 @@ use super::{Batch, DVec3, Position, noise, planets, scramble};
 use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler, TextureError},
-    mesh::UvChannel,
     pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
     render::render_resource::{AsBindGroup, Extent3d, TextureDimension, TextureFormat},
@@ -31,25 +30,9 @@ pub(super) fn material(server: &AssetServer) -> Sea {
     // Fresnel at normal incidence is ((n-1)/(n+1))². Bevy stores the
     // parameter whose square multiplied by 0.16 gives that reflectance.
     const IOR: f32 = 1.333;
-    // A two-texel roughness ramp on UV1 keeps foam diffuse while open
-    // water mirrors the HDR sky.
-    let mut roughness = Image::new(
-        Extent3d {
-            width: 1,
-            height: 2,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        vec![0, 42, 0, 255, 0, 172, 0, 255],
-        TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    roughness.sampler = ImageSampler::linear();
     let ripples = server.add_async(async { Ok::<_, TextureError>(ripples()) });
     Sea {
         base: StandardMaterial {
-            metallic_roughness_channel: UvChannel::Uv1,
-            metallic_roughness_texture: Some(server.add(roughness)),
             ior: IOR,
             reflectance: (IOR - 1.) / (0.4 * (IOR + 1.)),
             metallic: 0.,
@@ -149,7 +132,7 @@ impl Surf {
             idx: self.indices,
             ..Default::default()
         };
-        let mut roughness = Vec::with_capacity(self.samples.len());
+        let mut breakers = Vec::with_capacity(self.samples.len());
         for sample in self.samples {
             let local = sample.position.as_dvec3() + DVec3::Y * radius;
             let dir = local.normalize();
@@ -161,10 +144,12 @@ impl Surf {
             let pos = (dir * (radius + wave.height as f64) - DVec3::Y * radius).as_vec3();
             let uv = (pos.xz() + phase + wave.drift) / 18.;
             sea.vertex(pos, wave.color.extend(1.).to_array(), uv);
-            roughness.push([0., 0.25 + 0.5 * wave.foam]);
+            // The fragment pass animates surf along the isobaths and
+            // derives roughness from that same foam coverage.
+            breakers.push([sample.depth.clamp(-2., 8.), wave.foam]);
         }
         sea.finish()
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, roughness)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, breakers)
     }
 }
 
@@ -230,7 +215,6 @@ fn waves(q: DVec3, depth: f32, range: f32) -> Wave {
     let wet = fade((depth + 1.45) / 1.45);
     let foam = wet * surf * (lip + 0.99 * curl + 0.42 * veil).clamp(0., 1.);
     wave.height += surf * (0.105 * curl + 0.068 * crest + 0.028 * lace) * fade(d / 0.31);
-    wave.color = color.lerp(Vec3::new(0.75, 0.895, 0.883), foam);
     wave.foam = foam;
     wave
 }
@@ -367,13 +351,15 @@ mod tests {
                 .iter()
                 .all(|v| v[1] > 0. && Vec3::from_array(*v).is_normalized())
         );
-        let Some(bevy::mesh::VertexAttributeValues::Float32x2(rough)) =
+        let Some(bevy::mesh::VertexAttributeValues::Float32x2(breakers)) =
             mesh.attribute(Mesh::ATTRIBUTE_UV_1)
         else {
-            panic!("missing foam roughness")
+            panic!("missing shoal depth and foam coverage")
         };
-        assert!(rough.iter().all(|uv| (0.25..=0.75).contains(&uv[1])));
-        assert!(rough.iter().any(|uv| uv[1] > 0.50));
+        assert_eq!(breakers[0][0], -0.7);
+        assert_eq!(breakers[2][0], 3.1);
+        assert!(breakers.iter().all(|uv| (0.0..=1.).contains(&uv[1])));
+        assert!(breakers.iter().any(|uv| uv[1] > 0.50));
     }
 
     #[test]

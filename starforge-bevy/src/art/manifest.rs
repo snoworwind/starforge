@@ -68,6 +68,13 @@ fn voyage_assets(out: &mut Vec<ArtAsset>) {
             &format!("voyage/ships/{name}.glb"),
             "tools/voyage_ships.py · flight deck, airframe, gear and engines",
         ));
+        let mut proxy = asset(
+            ArtCategory::Vessel,
+            &format!("voyage/ships/distant/{name}.glb"),
+            "tools/voyage_formation.py · two squadron hull levels",
+        );
+        proxy.key = format!("vessel.distant.{name}");
+        out.push(proxy);
     }
     for name in [
         "panels",
@@ -102,7 +109,13 @@ fn voyage_assets(out: &mut Vec<ArtAsset>) {
         "tools/voyage_suit.py · skinned EVA suit and embedded textures",
     ));
     for (path, note) in [
+        ("voyage/ships/cabin.wesl", "Sol cabin lighting and finishes"),
+        ("voyage/entry.wesl", "Sol wind-aligned reentry plasma"),
         ("voyage/lens.wesl", "wormhole lens"),
+        (
+            "voyage/eclipse.wesl",
+            "Sol finite-disc shadow shared by sky and surface",
+        ),
         (
             "voyage/planets/globe.wesl",
             "Sol globe, atmosphere and rings",
@@ -114,6 +127,7 @@ fn voyage_assets(out: &mut Vec<ArtAsset>) {
             "voyage/surface/ocean.wesl",
             "Sol multi-directional ocean waves",
         ),
+        ("voyage/surface/wind.wesl", "Sol shared planet-fixed wind"),
         (
             "voyage/surface/foliage.wesl",
             "Sol wind-animated sunlit vegetation",
@@ -125,11 +139,13 @@ fn voyage_assets(out: &mut Vec<ArtAsset>) {
     ] {
         out.push(asset(ArtCategory::Shader, path, note));
     }
-    out.push(asset(
+    let mut banks = asset(
         ArtCategory::Texture,
         "voyage/sky/banks.png",
         "procedural cloud fields",
-    ));
+    );
+    banks.embedded = true;
+    out.push(banks);
     let mut strata = asset(
         ArtCategory::Texture,
         "voyage/surface/strata.png",
@@ -137,6 +153,20 @@ fn voyage_assets(out: &mut Vec<ArtAsset>) {
     );
     strata.embedded = true;
     out.push(strata);
+    let mut biomes = asset(
+        ArtCategory::Texture,
+        "voyage/surface/biomes.png",
+        "tools/voyage_biomes.py · canopy relief and ice fractures",
+    );
+    biomes.embedded = true;
+    out.push(biomes);
+    let mut catchment = asset(
+        ArtCategory::Texture,
+        "voyage/surface/catchment.png",
+        "tools/voyage_catchment.py · drainage relief and runoff",
+    );
+    catchment.embedded = true;
+    out.push(catchment);
     let mut stars = asset(
         ArtCategory::Texture,
         "voyage/sky/catalog.jpg",
@@ -559,7 +589,10 @@ mod tests {
                 {
                     ("NASA", NASA_MEDIA, true)
                 }
-                "voyage/surface/strata.png" => ("project", "MIT", true),
+                "voyage/surface/strata.png"
+                | "voyage/surface/biomes.png"
+                | "voyage/surface/catchment.png"
+                | "voyage/sky/banks.png" => ("project", "MIT", true),
                 path if path.starts_with("voyage/surface/") && path.ends_with(".wesl") => {
                     ("project", "MIT", false)
                 }
@@ -584,15 +617,15 @@ mod tests {
             .iter()
             .filter(|a| a.category == ArtCategory::Vessel)
             .collect();
-        assert_eq!(vessels.len(), 4);
+        assert_eq!(vessels.len(), 8);
         for vessel in vessels {
             let bytes = std::fs::read(root.join(&vessel.path)).unwrap();
             assert_eq!(&bytes[..4], b"glTF");
             let size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
             let doc: serde_json::Value = serde_json::from_slice(&bytes[20..20 + size]).unwrap();
-            for image in doc["images"].as_array().unwrap() {
+            for image in doc["images"].as_array().into_iter().flatten() {
                 if let Some(uri) = image["uri"].as_str() {
-                    let path = format!("voyage/ships/{uri}");
+                    let path = format!("{}/{uri}", vessel.path.rsplit_once('/').unwrap().0);
                     assert!(
                         assets
                             .iter()
@@ -680,6 +713,11 @@ mod tests {
         }
         assert_eq!(audit(&root, false).failure_count(), 0);
         let source = audit(&root, true);
+        assert!(
+            source
+                .missing_required
+                .contains(&"voyage/sky/banks.png".to_owned())
+        );
         assert!(
             source
                 .missing_required

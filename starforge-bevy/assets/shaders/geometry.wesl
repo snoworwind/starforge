@@ -5,6 +5,8 @@ import bevy_pbr::render::{mesh_functions, mesh_bindings::{mesh, metadata}, skinn
 import bevy_pbr::prepass::io::{Vertex, VertexOutput, decompress_vertex};
 @else
 import bevy_pbr::render::forward_io::{Vertex, VertexOutput, decompress_vertex};
+@if(SOL_WIND)
+import package::voyage::surface::wind::wind_offset;
 
 enable wgpu_mesh_shader;
 
@@ -55,10 +57,18 @@ fn load_vertex(id: u32, instance: u32) -> Vertex {
     v.position = read3(p);
     @if(VERTEX_NORMALS_COMPRESSED)
     v.compressed_normal = unpack2x16snorm(words[base + u32(constants::OFFSET_NORMAL)]);
+    @elif(VERTEX_NORMALS && SNORM8_NORMAL)
+    v.normal = unpack4x8snorm(words[base + u32(constants::OFFSET_NORMAL)]).xyz;
+    @elif(VERTEX_NORMALS && SNORM16_NORMAL) {
+        let n = base + u32(constants::OFFSET_NORMAL);
+        v.normal = vec3f(unpack2x16snorm(words[n]), unpack2x16snorm(words[n+1u]).x);
+    }
     @elif(VERTEX_NORMALS)
     v.normal = read3(base + u32(constants::OFFSET_NORMAL));
     @if(VERTEX_UVS_A_COMPRESSED)
     v.compressed_uv = unpack2x16unorm(words[base + u32(constants::OFFSET_UV)]);
+    @elif(VERTEX_UVS_A && UNORM16_UV)
+    v.uv = unpack2x16unorm(words[base + u32(constants::OFFSET_UV)]);
     @elif(VERTEX_UVS_A && !VIRTUAL_LAND)
     v.uv = read2(base + u32(constants::OFFSET_UV));
     @if(VERTEX_UVS_B_COMPRESSED)
@@ -67,12 +77,18 @@ fn load_vertex(id: u32, instance: u32) -> Vertex {
     v.uv_b = read2(base + u32(constants::OFFSET_UV2));
     @if(VERTEX_TANGENTS_COMPRESSED)
     v.compressed_tangent = unpack2x16snorm(words[base + u32(constants::OFFSET_TANGENT)]);
+    @elif(VERTEX_TANGENTS && SNORM16_TANGENT) {
+        let t = base + u32(constants::OFFSET_TANGENT);
+        v.tangent = vec4f(unpack2x16snorm(words[t]), unpack2x16snorm(words[t+1u]));
+    }
     @elif(VERTEX_TANGENTS)
     v.tangent = read4(base + u32(constants::OFFSET_TANGENT));
     @if(VERTEX_COLORS && HALF_COLOR) {
         let c = base + u32(constants::OFFSET_COLOR);
         v.color = vec4f(unpack2x16float(words[c]), unpack2x16float(words[c+1u]));
     }
+    @elif(VERTEX_COLORS && UNORM8_COLOR)
+    v.color = unpack4x8unorm(words[base + u32(constants::OFFSET_COLOR)]);
     @elif(VERTEX_COLORS)
     v.color = read4(base + u32(constants::OFFSET_COLOR));
     @if(SKINNED) {
@@ -148,6 +164,8 @@ fn emit_vertex(id:u32,instance:u32,op:u32)->VertexOutput {
     let flat = (model * vec4f(v.position, 1.0)).xyz;
     @if(CURVED_LAND || CURVED_WATER)
     let world = curve_position(flat);
+    @elif(SOL_WIND && VERTEX_UVS_A)
+    let world = flat + wind_offset(flat, v.uv, 0u);
     @else
     let world = flat;
     var out: VertexOutput;
@@ -159,6 +177,15 @@ fn emit_vertex(id:u32,instance:u32,op:u32)->VertexOutput {
     }
     @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     out.instance_index = instance;
+    @if(VISIBILITY_RANGE_DITHER) {
+        // SOL measures coverage in exact sixteenths, independent of
+        // camera distance. The mesh stage cannot access the view group's
+        // vertex-only range buffer. Both depth and colour read this tag.
+        let coverage = mesh[instance].tag;
+        if (coverage >> 24u) == 0x53u {
+            out.visibility_range_dither = i32(coverage & 63u) - 16;
+        }
+    }
     @if(VIRTUAL_LAND) {
         out.uv=vec2f(-1.);
         if (mesh[instance].tag>>24u)==0x48u && op==0u {
@@ -204,6 +231,10 @@ fn emit_vertex(id:u32,instance:u32,op:u32)->VertexOutput {
         let previous = mesh_functions::get_previous_world_from_local(instance);
         @if(CURVED_LAND || CURVED_WATER)
         out.previous_world_position = out.world_position;
+        @elif(SOL_WIND && VERTEX_UVS_A) {
+            let prev = previous * vec4f(v.position, 1.0);
+            out.previous_world_position = vec4f(prev.xyz + wind_offset(prev.xyz, v.uv, 3u), prev.w);
+        }
         @else
         out.previous_world_position = previous * vec4f(v.position, 1.0);
     }

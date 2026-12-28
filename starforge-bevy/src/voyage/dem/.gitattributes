@@ -1,0 +1,2 @@
+# Height samples can look like text at the polar edge of a grid.
+*.bin binary

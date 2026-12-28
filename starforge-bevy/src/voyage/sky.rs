@@ -13,13 +13,15 @@ use bevy::{
 struct SkyUniform {
     sun: Vec4,          // unit light direction and angular radius in radians
     horizon: Vec4,      // fog colour and atmospheric density at this height
-    zenith: Vec4,       // linear colour and daylight factor
+    zenith: Vec4,       // noon colour and solar glare transmission
     weather: Vec4,      // radius, elevation and two wrapping wind phases
     layers: Vec4,       // density scale, cirrus top, optical depth and sulphur/dust flag
-    limb: Vec4,         // scattering tint and share of the atmospheric limb
+    optical: Vec4,      // zenith extinction (RGB), unobscured fraction of Sun
     inverse: Vec4,      // horizon to body-fixed
     planets: [Vec4; 9], // apparent direction and reflected flux, excluding resolved globes
     sidereal: Vec4,     // horizon to celestial equatorial
+    occultor: Vec4,
+    solar_disc: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
@@ -55,6 +57,7 @@ pub(super) fn spawn(
     meshes: &mut Assets<Mesh>,
     skies: &mut Assets<Sky>,
     server: &AssetServer,
+    banks: Handle<Image>,
 ) -> Entity {
     let load = |path: &'static str| {
         server
@@ -70,7 +73,7 @@ pub(super) fn spawn(
     };
     let sky = skies.add(Sky {
         stars: load("voyage/sky/catalog.jpg"),
-        banks: super::clouds::banks(server),
+        banks,
         params: parameters(2, 1.0e6, Vec3::Y, 0., Quat::IDENTITY),
     });
     let shell = Sphere::new(80_000_000.)
@@ -111,14 +114,61 @@ pub(super) fn ambient_horizon(p: nav::Position, utc: f64, mu: f32) -> Color {
     Color::linear_rgb(c.x, c.y, c.z)
 }
 
-/// Move the limb from the forward-facing atmosphere mesh onto the sky
-/// before the eye passes inside the shell, where backface culling hides it.
-pub(super) fn limb_weight(body: usize, altitude: f32) -> f32 {
-    let shell = BODIES[body].radius as f32 * super::planets::AIR[body][3];
-    if !matches!(body, 1 | 2 | 4) {
-        return 0.;
+/// The direct beam, sky and cloud deck use the same exponential atmosphere.
+pub(super) struct Atmosphere {
+    pub scale: f32,
+    pub extinction: Vec3,
+    pub zenith: Vec3,
+}
+
+pub(super) fn atmosphere(body: usize) -> Option<Atmosphere> {
+    let (scale, extinction, zenith) = match body {
+        1 => (
+            19_700.,
+            Vec3::new(0.53, 0.71, 1.04),
+            Vec3::new(0.65, 0.398, 0.098),
+        ),
+        2 => (
+            8_400.,
+            Vec3::new(0.07, 0.13, 0.28),
+            Vec3::new(0.034, 0.183, 0.521),
+        ),
+        4 => (
+            10_800.,
+            Vec3::new(0.13, 0.19, 0.27),
+            Vec3::new(0.247, 0.124, 0.068),
+        ),
+        _ => return None,
+    };
+    Some(Atmosphere {
+        scale,
+        extinction,
+        zenith,
+    })
+}
+
+impl Atmosphere {
+    pub fn density(&self, height: f32) -> f32 {
+        (-height.max(0.) / self.scale).exp()
     }
-    1. - ramp(shell * 1.18, shell * 3.45, altitude)
+
+    // Chapman function approximation, also used per ray in celestial.wesl.
+    // The inverse slant column approaches mu at the zenith and has slope
+    // 2/pi at tangency. Below horizontal, reflect the outward ray about
+    // the tangent point. Planet occultation is handled separately.
+    pub fn column(&self, radius: f32, height: f32, mu: f32) -> f32 {
+        let r = radius + height.max(0.);
+        let x = mu.abs().min(1.);
+        let curve = std::f32::consts::FRAC_2_PI * self.scale;
+        let outward =
+            self.density(height) / (0.64 * x + (0.1296 * x * x + (1. - x * x) * curve / r).sqrt());
+        if mu >= 0. {
+            return outward;
+        }
+        let tangent = (height - r * x * x / (1. + ((1. - x) * (1. + x)).sqrt())).max(0.);
+        let half = self.density(tangent) * ((radius + tangent) / curve).sqrt();
+        (2. * half - outward).max(outward)
+    }
 }
 
 // J2000 ecliptic to equatorial catalogue. X is the vernal equinox,
@@ -130,38 +180,38 @@ pub(super) fn equatorial(body: usize, utc: f64) -> Quat {
 fn parameters(body: usize, altitude: f32, sun: Vec3, seconds: f64, tangent: Quat) -> SkyUniform {
     let b = &BODIES[body];
     let radius = b.radius as f32;
-    let (noon, scale, layers) = match body {
-        1 => (
-            Vec3::new(0.65, 0.398, 0.098),
-            19_700.,
-            Vec4::new(19_700., 61_000., 3.1, 1.),
-        ),
-        2 => (
-            Vec3::new(0.034, 0.183, 0.521),
-            8_400.,
-            Vec4::new(8_400., 0., 0., 0.),
-        ),
-        4 => (
-            Vec3::new(0.247, 0.124, 0.068),
-            10_800.,
-            Vec4::new(10_800., 30_000., 0.14, 2.),
-        ),
-        _ => (Vec3::ZERO, 0., Vec4::ZERO),
-    };
-    let density = if scale > 0. {
-        (-altitude.max(0.) / scale).exp()
-    } else {
-        0.
-    };
     let sun = sun.try_normalize().unwrap_or(Vec3::Y);
-    let day = ramp(-0.18, 0.19, sun.y);
-    let zenith = Vec3::new(0.0008, 0.0017, 0.0045).lerp(noon, day);
+    let sun_radius = 0.00465047 * super::solar_flux(body, seconds).sqrt();
+    let (noon, density, extinction, layers, glare) = match atmosphere(body) {
+        Some(air) => {
+            let layers = match body {
+                1 => Vec4::new(air.scale, 61_000., 3.1, 1.),
+                4 => Vec4::new(air.scale, 30_000., 0.14, 2.),
+                _ => Vec4::new(air.scale, 0., 0., 0.),
+            };
+            // Glare is formed by light from the solar disc. A clear line
+            // of sight to a point in the halo does not imply a visible Sun.
+            let beam = (-air.extinction * air.column(radius, altitude, sun.y)).exp();
+            let glare = beam.dot(Vec3::new(0.213, 0.715, 0.072));
+            (
+                air.zenith,
+                air.density(altitude),
+                air.extinction,
+                layers,
+                glare,
+            )
+        }
+        None => (Vec3::ZERO, 0., Vec3::ZERO, Vec4::ZERO, 1.),
+    };
     let inertial = equatorial(body, seconds) * tangent.inverse();
+    let shadow = super::shadow::Shadow::new(body, seconds);
     SkyUniform {
-        sun: sun.extend(0.00465047 * super::solar_flux(body, seconds).sqrt()),
+        occultor: shadow.occultor,
+        solar_disc: shadow.solar_disc,
+        sun: sun.extend(sun_radius),
         planets: [Vec4::ZERO; 9],
         horizon: haze(body, sun.y).extend(density),
-        zenith: zenith.extend(day),
+        zenith: noon.extend(glare),
         weather: Vec4::new(
             radius,
             altitude,
@@ -169,7 +219,7 @@ fn parameters(body: usize, altitude: f32, sun: Vec3, seconds: f64, tangent: Quat
             (seconds / 17900.).fract() as f32,
         ),
         layers,
-        limb: Vec4::from_array(super::planets::AIR[body]).with_w(limb_weight(body, altitude)),
+        optical: extinction.extend(1.),
         inverse: tangent.inverse().to_array().into(),
         sidereal: inertial.to_array().into(),
     }
@@ -177,17 +227,19 @@ fn parameters(body: usize, altitude: f32, sun: Vec3, seconds: f64, tangent: Quat
 
 pub(super) fn update(
     skies: &mut Assets<Sky>,
-    body: usize,
-    altitude: f32,
+    p: nav::Position,
     sun: Vec3,
     seconds: f64,
     tangent: Quat,
-    observer: bevy::math::DVec3,
+    open: f32,
 ) {
-    let mut params = parameters(body, altitude, sun, seconds, tangent);
+    let body = p.body;
+    let observer = p.world();
+    let mut params = parameters(body, p.altitude as f32, sun, seconds, tangent);
+    params.zenith.w *= open;
     let visible = nav::eclipse(body, observer, seconds);
     let attenuation = Vec4::splat(0.05 + 0.95 * visible).with_w(1.);
-    params.zenith *= attenuation;
+    params.optical.w = visible;
     params.horizon *= attenuation;
     let spin = nav::body_to_inertial(body, seconds);
     let eye = nav::solar_position(body, seconds) + spin * observer;
@@ -233,12 +285,74 @@ mod tests {
     }
 
     #[test]
-    fn the_sky_owns_the_limb_before_crossing_the_outer_shell() {
+    fn curved_columns_match_integrated_density_from_the_surface_to_orbit() {
         for body in [1, 2, 4] {
-            let h = BODIES[body].radius as f32 * super::super::planets::AIR[body][3];
-            assert_eq!(limb_weight(body, h + 2000.), 1.);
-            assert_eq!(limb_weight(body, h * 4.), 0.);
-            assert!((0.4..0.8).contains(&limb_weight(body, h * 2.)));
+            let air = atmosphere(body).unwrap();
+            let radius = BODIES[body].radius;
+            let scale = f64::from(air.scale);
+            // Numerical quadrature is test-only. No marching in the sky pass.
+            for altitude in [0., 5_000., 23_000., 90_000., 160_000., 360_000., 3_000_000.] {
+                let r = radius + altitude;
+                let dip = (1. - (radius / r).powi(2)).sqrt();
+                for mu in [
+                    -dip,
+                    -0.95 * dip,
+                    -0.5 * dip,
+                    0.,
+                    0.003,
+                    0.01,
+                    0.03,
+                    0.06,
+                    0.10,
+                    0.37,
+                    0.8,
+                    1.,
+                ] {
+                    let approx = f64::from(air.column(radius as f32, altitude as f32, mu as f32));
+                    let closest = r * (1. - mu * mu).sqrt();
+                    let path = ((radius + 24. * scale).powi(2) - closest * closest)
+                        .max(0.)
+                        .sqrt();
+                    let start = (r * mu).max(-path);
+                    if start >= path {
+                        assert!(approx < 1e-6);
+                        continue;
+                    }
+                    let step = (path - start) / 4096.;
+                    let exact = (0..4096)
+                        .map(|i| {
+                            let along = start + (f64::from(i) + 0.5) * step;
+                            ((radius - closest.hypot(along)) / scale).exp()
+                        })
+                        .sum::<f64>()
+                        * step
+                        / scale;
+                    assert!(
+                        (approx - exact).abs() < 0.025 * exact + 1e-6,
+                        "{body} {altitude} {mu}: {approx} / {exact}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grazing_sunlight_survives_the_orbital_shell_crossing_without_a_step() {
+        for body in [1, 2, 4] {
+            let r = BODIES[body].radius as f32;
+            let air = atmosphere(body).unwrap();
+            let tangent = air.scale * 1.4;
+            let mut previous = Vec3::ZERO;
+            for i in 0..=700 {
+                let h = 70_000. + i as f32 * 700.;
+                let mu = -(1. - ((r + tangent) / (r + h)).powi(2)).sqrt();
+                let beam = (-air.extinction * air.column(r, h, mu)).exp();
+                assert!(beam.x > beam.z);
+                if i > 0 {
+                    assert!(previous.distance(beam) < 0.002);
+                }
+                previous = beam;
+            }
         }
     }
 

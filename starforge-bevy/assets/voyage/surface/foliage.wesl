@@ -3,7 +3,7 @@
 import bevy_pbr::render::{
     mesh_bindings::mesh,
     mesh_functions,
-    mesh_view_bindings::view,
+    mesh_view_bindings::{view, lights},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
     forward_io::{Vertex, VertexOutput, FragmentOutput, decompress_vertex},
@@ -12,43 +12,8 @@ import bevy_pbr::render::{
 @if(VISIBILITY_RANGE_DITHER)
 import bevy_pbr::render::pbr_functions::visibility_range_dither;
 
-// params: (time, wind_strength, mode [0=meadow, 1=canopy], 0)
-@group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> params: vec4f;
-// sun: (sun_dir.xyz, translucency_strength)
+import package::voyage::surface::wind::{wind_offset, params};
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> sun: vec4f;
-
-fn wind_offset(world_pos: vec3f, uv: vec2f) -> vec3f {
-    let t = params.x;
-    let mode = params.z;
-    // Meadow stores [0..1] blade flex in uv.x and per-blade phase in uv.y.
-    // Canopy bark sits at uv.x < 0.13; leaves/needles occupy uv.x >= 0.15.
-    let flex = select(uv.x, step(0.13, uv.x), mode > 0.5);
-    if flex <= 0.001 {
-        return vec3f(0.0);
-    }
-    // Fade displacement gently at long range so distant silhouettes stay calm.
-    let dist = distance(world_pos, view.world_position);
-    let fade = 1.0 - smoothstep(120.0, 420.0, dist);
-    if fade <= 0.001 {
-        return vec3f(0.0);
-    }
-    let gust_phase = dot(world_pos.xz, vec2f(0.075, 0.048)) - t * 1.15;
-    let gust = 0.65 + 0.35 * sin(gust_phase) + 0.22 * sin(gust_phase * 2.13 + 1.4);
-    if mode > 0.5 {
-        let phase = dot(world_pos.xyz, vec3f(0.31, 0.19, 0.27));
-        let sway = sin(t * 1.55 + phase) * 0.65 + sin(t * 3.45 + phase * 1.9) * 0.35;
-        let flutter = cos(t * 4.8 + phase * 3.1) * 0.28;
-        let amp = params.y * 0.145 * gust * fade;
-        return vec3f(sway * amp, flutter * amp * 0.38, (sway * 0.55 + flutter * 0.45) * amp);
-    } else {
-        let phase = dot(world_pos.xz, vec2f(0.95, 0.72)) + uv.y * 6.2831853;
-        let bend = flex * flex;
-        let wave = sin(t * 2.45 + phase) * 0.72 + sin(t * 5.2 + phase * 1.7) * 0.28;
-        let cross_w = cos(t * 1.85 + phase * 0.8) * 0.36;
-        let amp = params.y * 0.088 * gust * bend * fade;
-        return vec3f(wave * amp, -abs(wave) * amp * 0.22, cross_w * amp);
-    }
-}
 
 @vertex
 fn vertex(vertex_in: Vertex) -> VertexOutput {
@@ -75,7 +40,7 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
         world_from_local,
         vec4<f32>(vertex.position, 1.0)
     );
-    world_pos = vec4<f32>(world_pos.xyz + wind_offset(world_pos.xyz, uv), world_pos.w);
+    world_pos = vec4<f32>(world_pos.xyz + wind_offset(world_pos.xyz, uv, 0u), world_pos.w);
     out.world_position = world_pos;
     out.position = position_world_to_clip(world_pos.xyz);
 }
@@ -110,32 +75,93 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         pbr.material.alpha_cutoff,
         pbr.material.base_color,
     );
+    // A blade represents a small fan of waxy fibres. Bias its shading
+    // normal toward the sky so a vertical strip does not go black at
+    // noon. Keep the geometric normal for shadow bias and the prepass.
+    var green = 1.0;
+    let eye = in.world_position.xyz-view.world_position;
+    let distance2 = dot(eye,eye);
+    if params.z < 0.5 {
+        let wrap = 0.42 * (1.0 - abs(pbr.N.y));
+        var normal = pbr.N + vec3f(0.0, wrap, 0.0);
+        @if(VERTEX_COLORS) {
+            // Only the opaque meadow mesh uses alpha for blade width.
+            // A shallow longitudinal fold and pale vein fade below
+            // pixel size. The atlas and the seed heads are untouched.
+            let strength = (1.0 - smoothstep(1.0, 23.0, distance2)) * (1.0 - step(0.95, in.color.a));
+            let side = in.color.a - 0.5;
+            normal += vec3f(normal.z, 0.0, -normal.x) * (0.78 * side * strength);
+            let vein = 1.0 - smoothstep(0.014, 0.077, abs(side));
+            let pigment = vec3f(0.022, 0.031, 0.005) * (vein * strength);
+            pbr.material.base_color += vec4f(pigment, 0.0);
+        }
+        pbr.N = normalize(normal);
+    } else {
+        @if(VERTEX_UVS_A) {
+            green = step(0.13,in.uv.x);
+            // The trunk atlas is narrow. Cylindrical grain adds slender
+            // furrows to its broad scanned patches without extra fetches.
+            // Whole turn counts keep the trunk seam closed. Suppress
+            // detail independently when its screen footprint is too small.
+            let bark_uv = vec2f((in.uv.x-0.050)/0.054,in.uv.y);
+            let pixel = fwidth(bark_uv);
+            if green < 0.5 && distance2 < 900.0 {
+                let arc = 6.2831853*bark_uv.x;
+                let y = bark_uv.y;
+                let lobe = sin(7.0*arc+14.0*y);
+                let fork = sin(11.0*arc-57.0*y+1.4*lobe);
+                let phase = 31.0*arc + 3.2*lobe + 1.7*fork + 0.8*sin(5.0*arc+204.0*y);
+                let edge = sin(phase);
+                let scar = 0.5+0.5*sin(17.0*arc+346.0*y+2.2*fork);
+                let far = 1.0-smoothstep(196.0,900.0,distance2);
+                let span = 31.0*pixel.x + 43.0*pixel.y;
+                let scale = far*(1.0-smoothstep(0.13,0.53,span));
+                let split = smoothstep(0.34,0.98,edge)*(0.45+0.55*scar);
+                let fleck = sin(3.0*phase+2.7*scar)*(1.0-smoothstep(0.05,0.18,span));
+                let gain = 1.0 + (0.105+0.083*lobe-0.62*split+0.111*fleck)*scale;
+                pbr.material.base_color = vec4f(pbr.material.base_color.rgb*gain,pbr.material.base_color.a);
+                let tangent = vec3f(pbr.N.z,0.0,-pbr.N.x);
+                let wall = cos(phase)*(0.13+0.37*split)+0.052*fleck;
+                pbr.N = normalize(pbr.N + tangent*(scale*wall));
+            }
+            // A spray contains leaflets at many different angles. Blend
+            // their lighting hemisphere toward the sky. Retain the bark
+            // normal and the geometric normals used in the shadow pass.
+            let wrap = 0.36*(1.0-abs(pbr.N.y))*green;
+            pbr.N = normalize(pbr.N + vec3f(0.0,wrap,0.0));
+            // Break up the highlight with the filtered atlas pigment.
+            let leather = smoothstep(0.031,0.17,pbr.material.base_color.g);
+            pbr.material.perceptual_roughness = mix(0.92,0.88-0.18*leather,green);
+        }
+    }
     var color = apply_pbr_lighting(pbr);
+    // Irradiance from the sky and the lower hemisphere. The material
+    // preserves its own albedo and follows daylight and eclipse strength.
+    let horizon = smoothstep(-0.025,0.46,sun.y);
+    let near = 1.0-smoothstep(14400.0,480000.0,distance2);
+    let fill = mix(0.70,1.20,green)*(0.85+0.27*pbr.N.y)*horizon*near;
+    let bounce = lights.ambient_color.rgb*(view.exposure*fill)*vec3f(1.13,1.0,0.72);
+    color += vec4f(pbr.material.base_color.rgb*bounce,0.0);
 
-    // Subtle warm chlorophyll translucency only when leaves/blades are genuinely backlit by the sun.
-    let s_gain = sun.w;
-    if s_gain > 0.001 {
+    if sun.w > 0.001 {
         var leaf_mask = 1.0;
         @if(VERTEX_UVS_A) {
             leaf_mask = select(
-                smoothstep(0.15, 0.90, in.uv.x),
+                smoothstep(0.05, 0.69, in.uv.x),
                 step(0.13, in.uv.x),
                 params.z > 0.5,
             );
         }
-        if leaf_mask > 0.01 {
-            let view_dir = normalize(view.world_position - in.world_position.xyz);
-            let sun_dir = normalize(sun.xyz);
-            let back = pow(clamp(dot(-view_dir, sun_dir), 0.0, 1.0), 4.0);
-            let grazing = 0.25 + 0.75 * pow(1.0 - abs(dot(pbr.N, view_dir)), 2.0);
-            let sss_tint = pbr.material.base_color.rgb * vec3f(0.18, 0.22, 0.06);
-            color = vec4f(
-                color.rgb + sss_tint * (back * grazing * s_gain * leaf_mask),
-                color.a,
-            );
-        }
+        // sun.xyz and pbr.V are already unit directions. Scatter through
+        // the thin edge of a leaf when it lies between the eye and Sun.
+        let forward = max(dot(-pbr.V, sun.xyz), 0.0);
+        let back = forward * forward;
+        let grazing = 1.0 - abs(dot(pbr.N, pbr.V));
+        let scatter = (back * back) * (0.28 + 0.72 * grazing * grazing);
+        let transmission = pbr.material.base_color.rgb * vec3f(0.57, 0.78, 0.21);
+        // Limit the effect under deep crown shade.
+        color = vec4f(color.rgb + min(transmission, color.rgb) * (scatter * sun.w * leaf_mask), color.a);
     }
-
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr, color);
     return out;

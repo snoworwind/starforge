@@ -7,7 +7,7 @@ port observation cone below the height of its upper lintel.
 from math import cos, sin, tau
 
 
-def sections(model):
+def sections(model, *, aft_bay=False):
     # z, inner edge, outside edge, y of root, ridge, side bevel and keel
     # One break in sweep at the cabin, one at maximum beam. The carrier and
     # survey ship terminate in a reinforced socket for the rack or mill.
@@ -26,11 +26,13 @@ def sections(model):
             (11.720,11.18,22.21,4.74,5.05,3.88,2.85),
             (14.360,11.94,20.19,3.62,4.08,2.31,1.46),
         ]
+    # Keep the return clear of the hangar sign up to the rear jamb.
+    lintel, heel = (2.87, 1.42) if aft_bay else (1.87, .83)
     aft = model == 0
     return stations + [
         (10.530,10.46,23.76, 5.53,7.27,5.07,3.76),
-        (14.160,11.64,23.84 if aft else 23.33, 5.32,6.88,4.22,1.87),
-        (17.730,12.38,23.82 if aft else 23.13, 5.47,6.62,3.78, .83),
+        (14.160,11.64,23.84 if aft else 23.33, 5.32,6.88,4.22,lintel),
+        (17.730,12.38,23.82 if aft else 23.13, 5.47,6.62,3.78,heel),
         (22.610,12.94,23.78 if aft else 21.34, 5.61,6.49,3.26,-.16),
         (26.580,12.75,20.65 if aft else 18.58, 5.04,5.84,2.68,-.56),
         (29.490,12.18,18.26 if aft else 16.89, 4.06,4.93,2.16,-.46),
@@ -94,19 +96,27 @@ def _cheek(g, side, rows):
 
 
 def shoulder(g,side):
-    rows = sections(g.variant)
+    # Insurgent's starboard door is one bay aft of the other three ships.
+    aft_bay = g.variant == 2 and side > 0
+    rows = sections(g.variant, aft_bay=aft_bay)
     _cheek(g,side,rows)
     _deflector(g,side)
     if g.variant not in (0,2):
         return
     _thermal_cassette(g,side)
-    # Sloped down to the engine keel, under the detachable shoulder.
-    # On the port side leave a clear view through the observation window.
-    # Carry the lower rail past the upper chamfer to support the working
-    # navigation light. Its lens stays on the lighting rig's fixed datum.
+    if aft_bay:
+        # The old engine fairing cut through the lower console bank.
+        # Seat it on a folded plinth, sunk into the sill and both jambs.
+        rear, lip, foot = [[(x, y, z) for z in (6.481, 16.359)] for x, y in (
+            (15.287, -1.49), (15.583, -1.49), (15.583, -2.541))]
+        g.face(g.METAL, g.DARK, [*rear, *reversed(lip)], g.Y)
+        g.face(g.METAL, g.GRAPHITE, [*lip, *reversed(foot)], g.X)
+    # Rake the lower rail aft of the door before dropping to the keel.
+    # Keep the port observation cone and navigation light datum intact.
+    front, heel, low = (13.40, 16.47, -.86) if aft_bay else (10.683, 13.72, -2.13)
     g.fairing(side,[
-        (10.683,12.78,17.51, 2.88,4.89),
-        (13.720,12.95,21.68,-2.13,4.91),
+        (front,12.78,17.51, 2.88,4.89),
+        (heel,12.95,21.68,low,4.91),
         (17.730,12.78,23.29 if g.variant==0 else 23.61,-4.07,4.32),
         (21.620,12.19,23.52 if g.variant==0 else 23.59,-4.62,4.48),
         (25.477 if g.variant==0 else 23.204,12.11,23.59,-3.83,3.47),

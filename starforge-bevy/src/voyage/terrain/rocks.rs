@@ -1,8 +1,43 @@
 //! Weathered granite on jointed coastal shelves. All blocks, from chips to
 //! stacks, share one indexed draw and the existing dry-rock texture pair.
 use super::*;
+mod inland;
+mod mesh;
+mod regolith;
+pub(super) use mesh::finish;
+pub(super) use regolith::populate;
 
-const MAX_TRIANGLES: usize = 94_000;
+pub(super) const MAX_TRIANGLES: usize = 94_000;
+
+// Attenuate the last quarter of each object's own reach. A patch can
+// move by several cells at once, so never leave a full-sized outer ring.
+fn fringe(distance: f32, reach: f32) -> f32 {
+    let t = (4. * (1. - distance / reach)).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+// Polar regolith takes over from coastal shelves. Taper each outcrop
+// at its own latitude so crossing the boundary cannot remove a patch.
+fn shelf(up_y: f64) -> f32 {
+    ease(((0.92 - up_y.abs()) / 0.015).clamp(0., 1.)) as f32
+}
+
+#[test]
+fn fringe_and_shelf_are_smooth_on_both_sides_of_the_equator() {
+    assert_eq!(fringe(75., 100.), 1.);
+    assert_eq!(fringe(101., 100.), 0.);
+    assert_eq!(shelf(0.92), 0.);
+    let mut last = 1.;
+    for i in 0..=100 {
+        let d = 75. + i as f32 / 4.;
+        let y = 0.905 + f64::from(i) * 0.00015;
+        let next = fringe(d, 100.);
+        assert!((0. ..=0.0151).contains(&(last - next)));
+        assert!((next - shelf(y)).abs() < 1e-5);
+        assert_eq!(shelf(y), shelf(-y));
+        last = next;
+    }
+}
 
 struct Seed(u32);
 impl Seed {
@@ -148,119 +183,10 @@ impl Block {
     }
 }
 
-/// Five-sided fractured stone chips. At walking distance a few millimetres
-/// of relief and a sharp upper rim catch the grazing sun. The lower ring
-/// penetrates the slope to avoid floating slivers between grid levels.
-fn chip(out: &mut Batch, foot: Vec3, r: f32, tint: Vec3, rng: &mut Seed) {
-    let j = out.positions.len() as u32;
-    let phase = rng.range(-3., 3.);
-    let uv = Vec2::new(rng.unit(), rng.unit());
-    let peak = foot + Vec3::Y * (r * rng.range(0.31, 0.94));
-    let tint = tint * rng.range(0.72, 1.26);
-    out.vertex(peak, tint.extend(1.).to_array(), uv);
-    for i in 0..5 {
-        let theta = phase + i as f32 * std::f32::consts::TAU / 5.;
-        let x = theta.cos() * r;
-        let z = -theta.sin() * r;
-        let v = Vec3::new(x, -r * 0.53, z) * rng.range(0.67, 1.28);
-        out.vertex(foot + v, (tint * 0.46).extend(1.).to_array(), uv + v.xz());
-        out.idx.extend([j, j + i + 1, j + (i + 1) % 5 + 1]);
-    }
-}
-
-/// Scree and exposed ledges on inland slopes have their own budget. In
-/// particular an entirely dry tile is not a reason to omit all detail.
-fn outcrops(p: Position, site: Option<Landing>, ground: &Batch, out: &mut Batch) {
-    let radius = p.radius();
-    let frame = p.frame().transpose();
-    let limit = (out.idx.len() / 3 + 20_000).min(MAX_TRIANGLES);
-    let low = p.altitude - height(p.body, p.up) < 200.;
-    for (layer, pitch, reach) in [(11, 0.65, 25.), (12, 4.1, 114.), (13, 23., 554.)] {
-        let micro = layer == 11;
-        if micro && !low {
-            continue;
-        }
-        vegetation::plots(p, pitch, reach, layer, |n, q, d, seed| {
-            if out.idx.len() / 3 + 104 > limit {
-                return false;
-            }
-            let mut rng = Seed(seed);
-            if rng.unit() > (1. - d / reach).min(0.4) * 0.72 {
-                return true;
-            }
-            let Some(y) = contact(ground, q) else {
-                return true;
-            };
-            let sea = -q.length_squared() / (2. * radius as f32);
-            let h = y - sea;
-            if h < 0.16 || (!micro && h < 34.) {
-                return true;
-            }
-            let apron = site.map_or(f64::INFINITY, |s| s.distance(n)) as f32;
-            let p3 = n * radius;
-            let vein = noise(p3 / 88.) as f32;
-            let fault = noise(p3 / 319.) as f32;
-            let ochre = Vec3::new(0.82, 0.55, 0.32);
-            let slate = Vec3::new(0.28, 0.33, 0.39);
-            let tint = slate.lerp(ochre, (0.51 + 0.48 * vein + 0.29 * fault).clamp(0., 1.));
-            if micro {
-                if apron < 9. || noise(p3 / 3.7) < -0.39 {
-                    return true;
-                }
-                let size = rng.range(0.013, 0.087);
-                chip(out, Vec3::new(q.x, y, q.y), size, tint, &mut rng);
-                if rng.unit() < 0.53 {
-                    let at = q + Vec2::new(rng.range(-0.16, 0.16), rng.range(-0.16, 0.16));
-                    if let Some(y) = contact(ground, at)
-                        && y > sea + 0.13
-                    {
-                        chip(out, Vec3::new(at.x, y, at.y), size * 0.66, tint, &mut rng);
-                    }
-                }
-                return true;
-            }
-            let r = pitch as f32 * rng.range(0.037, 0.194);
-            if apron < 49. + 3.1 * r {
-                return true;
-            }
-            let probe = r.max(0.95);
-            let slope = Vec2::new(
-                contact(ground, q + Vec2::X * probe).unwrap_or(y) - y,
-                contact(ground, q + Vec2::Y * probe).unwrap_or(y) - y,
-            ) / probe;
-            let grade = slope.length();
-            // Avoid floating ledges on cliffs and preserve open meadows.
-            let exposure =
-                (grade * 1.44 + vein * 0.42 + (h / 3500.).min(0.4) - 0.19).clamp(0.027, 0.92);
-            if grade > 0.93 || rng.unit() > exposure {
-                return true;
-            }
-            let east = (frame * nav::east(n)).as_vec3();
-            let yaw = if grade > 0.21 {
-                slope.x.atan2(slope.y)
-            } else {
-                -east.z.atan2(east.x) + fault
-            };
-            Block {
-                foot: Vec3::new(q.x, y, q.y),
-                radius: r,
-                width: r * rng.range(0.41, 0.93),
-                height: r * rng.range(0.21, 0.63),
-                yaw: yaw + rng.range(-0.23, 0.23),
-                dip: rng.range(-0.14, 0.14),
-                colour: tint,
-                sea,
-            }
-            .emit(out, &mut rng);
-            true
-        });
-    }
-}
-
 // Geodetic rows locked to the planet, with an integral count per parallel.
 // The same stack survives an origin change, including across longitude 180.
-pub(super) fn coast(p: Position, site: Option<Landing>, ground: &Batch, out: &mut Batch) {
-    if p.body != 2 || p.altitude > 14_000. || p.up.y.abs() > 0.92 {
+pub(super) fn coast(p: Position, site: &Pads, ground: &Batch, out: &mut Batch) {
+    if p.body != 2 || p.altitude > 14_000. || p.up.y.abs() > 0.92 + 3000. / p.radius() {
         return;
     }
     let radius = p.radius();
@@ -284,7 +210,7 @@ pub(super) fn coast(p: Position, site: Option<Landing>, ground: &Batch, out: &mu
     if !dry || out.idx.len() / 3 >= MAX_TRIANGLES {
         return;
     }
-    outcrops(p, site, ground, out);
+    inland::outcrops(p, site, ground, out);
     if !shore {
         return;
     }
@@ -319,7 +245,8 @@ pub(super) fn coast(p: Position, site: Option<Landing>, ground: &Batch, out: &mu
                 let b = TAU * (i as f64 + seed.range(0.08, 0.92) as f64) / count as f64;
                 let n = DVec3::new(a.cos() * b.cos(), a.sin(), -a.cos() * b.sin());
                 let center = (frame * ((n - p.up) * radius)).as_vec3().xz();
-                if center.length() > pitch as f32 * reach as f32 {
+                let fade = fringe(center.length(), pitch as f32 * reach as f32) * shelf(n.y);
+                if fade < 0.04 {
                     continue;
                 }
                 let Some(top) = contact(ground, center) else {
@@ -356,6 +283,7 @@ pub(super) fn coast(p: Position, site: Option<Landing>, ground: &Batch, out: &mu
                     let mut cut = Seed(scramble(seed.0 ^ index.wrapping_mul(0x3733_78ab)));
                     let block_radius = r
                         * mass
+                        * fade
                         * match index {
                             0 => 1.,
                             1 | 2 => cut.range(0.53, 0.89),
@@ -369,7 +297,7 @@ pub(super) fn coast(p: Position, site: Option<Landing>, ground: &Batch, out: &mu
                             * Vec3::new(sign * cut.range(0.54, 1.46), 0., cut.range(-0.86, 0.86))
                     };
                     let at = center + direction.xz() * (r * mass);
-                    if site.is_some_and(|s| s.distance(n) < 49. + 4.3 * (r * mass) as f64) {
+                    if site.distance(n) < 49. + 4.3 * (r * mass) as f64 {
                         continue;
                     }
                     let Some(floor) = contact(ground, at) else {

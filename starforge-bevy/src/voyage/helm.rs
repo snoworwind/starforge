@@ -8,6 +8,25 @@ const TRANSITION: f32 = 0.23;
 const CONFIRM: f32 = 0.65;
 const LOOK_DOWN: f32 = -42_f32.to_radians();
 
+// A rotary encoder stays captured as the pointer crosses the LCD below
+// it. Count detents from the last notch so small reversals don't chatter.
+struct DialDrag {
+    anchor: Vec2,
+    size: Vec2,
+    moved: bool,
+}
+
+impl DialDrag {
+    fn turn(&mut self, point: Vec2) -> i32 {
+        let pitch = (self.size.y / 64.).clamp(9., 24.);
+        let delta = self.anchor - point;
+        self.moved |= delta.abs().max_element() > pitch * 0.35;
+        let steps = (delta.y / pitch).trunc() as i32;
+        self.anchor.y -= steps as f32 * pitch;
+        steps
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Helm {
     pub hover: Option<usize>,
@@ -20,7 +39,9 @@ pub(super) struct Helm {
     blend: f32,
     field: f32,
     capture: Option<MouseButton>,
+    dial: Option<DialDrag>,
     wheel_remainder: f32,
+    throttle_guard: f32,
     regrab: u8,
     alt_down: bool,
     wait_alt_up: bool,
@@ -107,8 +128,14 @@ impl Helm {
 
     fn release(&mut self) {
         self.capture = None;
+        self.dial = None;
         self.pressed = None;
         self.hold = 0.;
+    }
+
+    pub fn cancel_press(&mut self) {
+        self.release();
+        self.wait_button_up = true;
     }
 
     pub fn update(
@@ -156,16 +183,51 @@ impl Helm {
         } else {
             None
         };
-        if previous != self.hover {
-            self.wheel_remainder = 0.;
-            self.wait_button_up |= self.capture.is_some();
-            self.release();
-        }
         let empty = ButtonInput::default();
         let buttons = buttons.unwrap_or(&empty);
         let left = MouseButton::Left;
         let right = MouseButton::Right;
         let held = buttons.any_pressed([left, right]);
+        // Brake/reverse owns the throttle even if the pilot is mid-drag.
+        // Discard a deferred click and wait out inertial scrolling on that
+        // encoder only. Other dials (including optics) stay live.
+        let cancel = keys.any_pressed([KeyCode::KeyX, KeyCode::KeyS])
+            || keys.any_just_pressed([KeyCode::KeyX, KeyCode::KeyS]);
+        if cancel || (self.throttle_guard > 0. && wheel != 0.) {
+            self.throttle_guard = 0.1;
+        } else {
+            self.throttle_guard = (self.throttle_guard - dt).max(0.);
+        }
+        let throttle = |id| super::avionics::control(id) == super::avionics::Control::Throttle;
+        if cancel && (self.pressed.or(self.hover)).is_some_and(throttle) {
+            self.wheel_remainder = 0.;
+            self.cancel_press();
+            return None;
+        }
+        if let Some(dial) = &mut self.dial {
+            let id = self.pressed?;
+            if !requested || uv.is_none() || dial.size != size {
+                self.wait_button_up = held;
+                self.release();
+                return None;
+            }
+            let steps = dial.turn(self.cursor * size);
+            if buttons.just_released(left) || !buttons.pressed(left) {
+                // Defer a plain click until release so dragging down never
+                // gives the engines a brief, unintended throttle increase.
+                let click = !dial.moved && self.hover == Some(id);
+                self.release();
+                return (buttons.just_released(left) && (click || steps != 0))
+                    .then_some((id, if click { 1 } else { steps }));
+            }
+            self.hover = Some(id);
+            return (steps != 0).then_some((id, steps));
+        }
+        if previous != self.hover {
+            self.wheel_remainder = 0.;
+            self.wait_button_up |= self.capture.is_some();
+            self.release();
+        }
         // Never treat a drag into the cockpit (or onto another switch) as
         // a new click. In particular, unlocking can expose a stale pointer.
         if !held {
@@ -198,6 +260,14 @@ impl Helm {
             if buttons.pressed(button) {
                 self.pressed = Some(id);
                 self.capture = Some(button);
+                if button == left && (6..12).contains(&id) {
+                    self.dial = Some(DialDrag {
+                        anchor: self.cursor * size,
+                        size,
+                        moved: false,
+                    });
+                    return None;
+                }
             }
             // The first delta precedes the down event. Do not count it
             // toward confirmation, even if the preceding frame was slow.
@@ -205,6 +275,10 @@ impl Helm {
                 return Some((id, if button == left { 1 } else { -1 }));
             }
         } else if ((6..12).contains(&id) || id == 30) && wheel.is_finite() && wheel != 0. {
+            if throttle(id) && self.throttle_guard > 0. {
+                self.wheel_remainder = 0.;
+                return None;
+            }
             // Preserve trackpad fractions while hovering one dial only.
             self.wheel_remainder += wheel.clamp(-3., 3.);
             let steps = self.wheel_remainder.trunc() as i32;
@@ -391,6 +465,56 @@ mod tests {
             assert_eq!(helm.update(&keys, Some(&mouse), p, 0., SIZE, 0.1), None);
             assert_eq!(helm.pressed, Some(id));
             mouse.reset_all();
+        }
+    }
+
+    #[test]
+    fn dragging_a_dial_crosses_the_glass_without_pressing_it() {
+        let (mut helm, keys) = ready(SIZE);
+        let mut mouse = ButtonInput::default();
+        for id in 6..12 {
+            let p = point(id, SIZE, &helm);
+            mouse.press(MouseButton::Left);
+            assert_eq!(
+                helm.update(&keys, Some(&mouse), Some(p), 0., SIZE, 0.1),
+                None
+            );
+            mouse.clear();
+            for (offset, steps) in [(2.4, 2), (2.3, 0), (-5.2, -7)] {
+                let pos = p - Vec2::Y * (offset * SIZE.y / 64.);
+                let action = helm.update(&keys, Some(&mouse), Some(pos), 1., SIZE, 0.1);
+                assert_eq!(action, (steps != 0).then_some((id, steps)));
+                assert_eq!((helm.pressed, helm.hover), (Some(id), Some(id)));
+            }
+            mouse.release(MouseButton::Left);
+            let pos = p + Vec2::Y * (5.2 * SIZE.y / 64.);
+            assert_eq!(
+                helm.update(&keys, Some(&mouse), Some(pos), 0., SIZE, 0.1),
+                None
+            );
+            assert_eq!(helm.pressed, None);
+            mouse.clear();
+        }
+    }
+
+    #[test]
+    fn a_dial_click_is_deferred_and_losing_capture_cancels_it() {
+        let (mut helm, keys) = ready(SIZE);
+        let dial = Some(point(6, SIZE, &helm));
+        let mut mouse = ButtonInput::default();
+        for cancel in [false, true] {
+            mouse.press(MouseButton::Left);
+            assert_eq!(helm.update(&keys, Some(&mouse), dial, 0., SIZE, 0.1), None);
+            mouse.clear();
+            if cancel {
+                assert_eq!(helm.update(&keys, Some(&mouse), None, 0., SIZE, 0.1), None);
+            }
+            mouse.release(MouseButton::Left);
+            assert_eq!(
+                helm.update(&keys, Some(&mouse), dial, 0., SIZE, 0.1),
+                (!cancel).then_some((6, 1))
+            );
+            mouse.clear();
         }
     }
 }

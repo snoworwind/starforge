@@ -78,7 +78,7 @@
 ## 4. 资产清单与审计
 
 1. `src/art/manifest.rs` 的 v3 清单记录每项从磁盘加载的资源，包括 key、类别、路径、来源、许可、风格版本和用途。程序化几何、嵌入的字体及主视觉在 [素材登记簿](../CREDITS.md) 中说明。
-2. `cargo run --locked -- --art-audit` 生成 `target/art-audit/art-manifest.json`，检查七个 GLB、33 个音效和四个着色器。缺失、目录大小写错误、未登记的媒体文件或材质绑定错误均返回退出码 2。
+2. `cargo run --locked -- --art-audit` 生成 `target/art-audit/art-manifest.json`，检查模型、音效、纹理和着色器。缺失、目录大小写错误、未登记的媒体文件或材质绑定错误均返回退出码 2。
 3. 修改生物时保持米制尺度、脚底原点和 **Idle / Walk / React / Strike** 四段动作的顺序。飞船机头向 −Z，喷口向 +Z。空间站可通行区域和泊位沿用模型的尺寸参数。用 `--capture-tour target/tour` 核对实际停泊与轨道画面。
 4. 新增或移除资源时同步更新生成器、加载表和测试。在 `starforge-bevy/` 下运行两个生成器的 `--check` 校验，避免发行包与源码不一致。安装目录下曾经下载的模型无需保留。
 

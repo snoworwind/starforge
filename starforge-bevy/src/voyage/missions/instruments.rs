@@ -98,10 +98,11 @@ pub(in crate::voyage) fn chart(log: &Journal, b: usize, i: usize) -> String {
 pub(super) fn overview(log: &Journal) -> String {
     let r = &log.ops.instruments;
     format!(
-        "脉冲 {}/9   ·   频谱 {}/9   ·   三点阵 {}/16",
+        "脉冲 {}/9   ·   频谱 {}/9   ·   三点阵 {}/{}",
         r.pulse.iter().flatten().count(),
         r.lines.iter().flatten().count(),
-        r.stations.iter().filter(|a| a.count() == 3).count()
+        r.stations.iter().filter(|a| a.count() == 3).count(),
+        sites::TOTAL
     )
 }
 

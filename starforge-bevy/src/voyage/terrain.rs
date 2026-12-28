@@ -2,9 +2,15 @@
 //! A nested, indexed lattice evaluates fixed directions on each sphere.
 //! The camera chooses resolution without translating the terrain samples.
 mod coast;
+mod geology;
+pub(super) use geology::install_surveys;
 mod grid;
+pub(super) mod legacy;
+mod samples;
 use grid::{Chart, contact};
 mod ocean;
+mod parking;
+pub(super) use parking::Pads;
 mod rocks;
 mod vegetation;
 use super::*;
@@ -46,7 +52,7 @@ pub(super) fn elevation(body: usize, n: DVec3) -> f64 {
     v
 }
 
-fn scramble(mut i: u32) -> u32 {
+pub(super) fn scramble(mut i: u32) -> u32 {
     i = (i ^ (i >> 16)).wrapping_mul(0x7feb352d);
     i = (i ^ (i >> 15)).wrapping_mul(0x846ca68b);
     i ^ (i >> 16)
@@ -67,65 +73,44 @@ fn noise(p: DVec3) -> f64 {
     let slice = |o| row(o).lerp(row(o + IVec3::Y), s.y);
     slice(IVec3::ZERO).lerp(slice(IVec3::Z), s.z)
 }
-// Warp fluvial divides in planet-fixed metres. Suppress fine rock ribs
-// on floodplains and soften the change of relief on the coastal plain.
-fn drainage(p: DVec3, elevation: f64) -> f64 {
-    if elevation <= 0. {
-        return 0.;
-    }
-    let hills = ease((elevation / 520.).min(1.));
-    let warp = noise(p / 1460.) * 590. + noise(p / 365.) * 118. + noise(p / 89.) * 22.;
-    let q = p + DVec3::new(0.78, -0.49, 0.93) * warp;
-    let valley = noise(q / 2730.).abs();
-    let branch = noise(q / 521.).abs();
-    let floodplain = ease((valley / 0.23).min(1.));
-    let divide = ease((branch / 0.34).min(1.));
-    let rib = (0.43 - noise(q / 104.).abs()) * 15. + noise(q / 19.) * 1.6;
-    let scale = (0.42 + elevation / 2100.).min(1.6);
-    let cut = (floodplain - 0.71) * 117. + floodplain * ((divide - 0.68) * 42. + divide * rib);
-    // Resistant beds cut across the drainage network. Foot slopes collect
-    // talus, while wind and runoff flute steep walls down to ledge scale.
-    // The sign and slope of this field are independent of the camera LOD.
-    let rib_axis = q + DVec3::new(-0.48, 0.62, 0.51) * (noise(q / 73.) * 13.);
-    let spine = noise(rib_axis / 311.).abs();
-    let crag = ease(((0.39 - spine) / 0.34).clamp(0., 1.));
-    let highlands = ease(((elevation - 260.) / 1860.).clamp(0., 1.));
-    let flutes = (0.36 - noise(rib_axis / 44.).abs()) * 7.5
-        + 1.1 * noise(rib_axis / 11.)
-        + 0.19 * noise(rib_axis / 1.95);
-    let banks = (crag - 0.26) * (22. + 46. * highlands) + (0.4 + crag + highlands) * flutes;
-    let relief = cut + 238. * noise(q / 5870.) + floodplain * divide * banks;
-    hills * scale * relief
+fn surface(body: usize, n: DVec3) -> (f64, f64) {
+    let land = geology::sample(body, n).land;
+    (if body == 2 { land.max(0.) } else { land }, land)
 }
 
-fn surface(body: usize, n: DVec3) -> (f64, f64) {
-    let h = elevation(body, n);
-    let p = n * BODIES[body].radius;
-    let mountain = if body == 2 {
-        (h.abs() / 2100.).clamp(0.1, 1.5)
-    } else if body == 4 {
-        0.8
+fn survey(body: usize, n: DVec3) -> (f64, [f32; 4], Vec2) {
+    let sample = geology::sample(body, n);
+    let land = sample.land;
+    let (color, warp) = if body == 2 {
+        let (mut color, _) = pigment(body, n, land);
+        // Keep a signed material weight in the otherwise unused channel
+        // until the edge morph and landing apron have been resolved.
+        color[3] = sample.sand.clamp(0., 1.) - sample.ice.clamp(0., 1.);
+        (color, sample.alluvium())
     } else {
-        0.63
+        sample.pigment()
     };
-    let ridge = |d: f64| (0.46 - noise(p / d).abs()) * d;
-    let fine = noise(p / 48.) * 3.8
-        + noise(p / 8.7) * 0.42
-        + noise(p / 1.55) * 0.072
-        + noise(p * 3.) * 0.011;
-    let delta = (ridge(4200.) * 0.29 + ridge(870.) * 0.24 + ridge(216.) * 0.16 + fine) * mountain;
-    if body == 2 {
-        let land = coast::level(n, p, h, delta + drainage(p, h));
-        (land.max(0.), land)
-    } else {
-        (h + delta, h + delta)
-    }
+    (land, color, warp)
 }
+
 pub(super) fn height(body: usize, n: DVec3) -> f64 {
     if body >= 5 { 0. } else { surface(body, n).0 }
 }
+
+/// The nearby terrain defines the skyline at touchdown. Treating the
+/// mountain below the ship as a planet-wide shell from orbit would bury
+/// a visible Sun. Return the same effective radius to lights and probes.
+pub(super) fn horizon_radius(p: Position, floor: f64) -> f64 {
+    let blend = ease(((p.altitude - floor - 800.) / 31_200.).clamp(0., 1.));
+    p.radius() + floor * (1. - blend)
+}
+
 pub(super) fn is_water(p: Position) -> bool {
-    p.body == 2 && surface(p.body, p.up).1 <= 0.
+    if p.body != 2 {
+        return false;
+    }
+    let post = geology::sample(2, p.up);
+    post.land <= 0. || post.alluvium().x > 1.26
 }
 
 /// A small, level regolith apron for the landing gear. Its centre is the
@@ -154,51 +139,60 @@ impl Landing {
 }
 // Flatten the seabed *before* clipping heights to sea level. Clipping
 // earlier produces an invisible shelf between the apron and open water.
-fn bed(body: usize, raw: f64, land: f64) -> f64 {
+fn bed(body: usize, land: f64) -> f64 {
     if body == 2 && land < 0. {
         land.min(-0.2)
     } else {
-        raw
+        land
     }
 }
 pub(super) fn local_height(body: usize, n: DVec3, site: Option<Landing>) -> f64 {
     if body == 2
         && let Some(site) = site
     {
-        let (raw, land) = surface(body, n);
-        return site.adjust(n, bed(body, raw, land)).max(0.);
+        let (_, land) = surface(body, n);
+        return site.adjust(n, bed(body, land)).max(0.);
     }
     let raw = height(body, n);
     site.map_or(raw, |s| s.adjust(n, raw))
 }
 
-fn pigment(body: usize, n: DVec3, land: f64) -> [f32; 4] {
-    let p = n * BODIES[body].radius;
-    let variation = 0.97 + noise(p / 94.) * 0.23 + noise(p / 8.6) * 0.14;
-    let rgb = match body {
-        0 => Vec3::new(0.68, 0.60, 0.55),
-        1 => Vec3::new(0.80, 0.51, 0.26),
-        2 if land < -0.1 => Vec3::new(0.014, 0.089, 0.18),
-        2 if land < 155. && n.y.abs() < 0.92 => coast::pigment(p, land),
-        2 => {
-            let ice = ((land + 2200. * n.y.abs().powi(4) - 3340. + noise(p / 108.) * 400.) / 1150.)
-                .clamp(0., 1.) as f32;
-            let stone = Vec3::new(0.30, 0.265, 0.25);
-            Vec3::new(0.105, 0.24, 0.065)
-                .lerp(stone, ((land - 850.) / 1300.).clamp(0., 1.) as f32)
-                .lerp(Vec3::new(1.13, 1.14, 1.18), ice)
-        }
-        3 => Vec3::new(0.85, 0.86, 0.90),
-        _ => {
-            let bands = (land / 7. + noise(p / 600.) * 3.).sin() as f32;
-            Vec3::new(1.32, 0.57, 0.32) * (1. + 0.07 * bands)
-        }
-    } * variation as f32;
-    rgb.extend(1.).to_array()
+// Use the sample's own latitude, not the chart centre. The same patch
+// can span both warm coves and polar terrain on the outer rings.
+fn coastal_weight(up_y: f64, land: f64) -> f32 {
+    (ease(((196. - land) / 82.).clamp(0., 1.)) * ease(((0.94 - up_y.abs()) / 0.04).clamp(0., 1.)))
+        as f32
 }
+
+fn pigment(body: usize, n: DVec3, land: f64) -> ([f32; 4], Vec2) {
+    if body != 2 {
+        return geology::sample(body, n).pigment();
+    }
+    if land < -0.1 {
+        return ([0.014, 0.089, 0.18, 1.], Vec2::ZERO);
+    }
+    let p = n * BODIES[body].radius;
+    let field = noise(p / 94.) as f32;
+    let grain = noise(p / 8.6) as f32;
+    let variation = 0.97 + field * 0.23 + grain * 0.14;
+    let coast = coastal_weight(n.y, land);
+    // This is the underlying soil, visible through gaps in snow and on
+    // wind-scoured summits. The shader deposits snow on top only once.
+    let stone = Vec3::new(0.326, 0.288, 0.255);
+    let upland =
+        Vec3::new(0.105, 0.24, 0.065).lerp(stone, ((land - 1340.) / 1790.).clamp(0., 1.) as f32);
+    let rgb = if coast > 0. {
+        upland.lerp(coast::pigment(p, land), coast)
+    } else {
+        upland
+    };
+    ((rgb * variation).extend(1.).to_array(), Vec2::ZERO)
+}
+
 #[derive(Default)]
 struct Batch {
     layers: Vec<grid::Layer>,
+    ecology: Vec<[f32; 2]>,
     phase: Vec2,
     positions: Vec<[f32; 3]>,
     colors: Vec<[f32; 4]>,
@@ -212,6 +206,17 @@ impl Batch {
         self.uv.push(uv.to_array());
     }
     fn finish(self) -> Mesh {
+        self.with_normals(None)
+    }
+
+    fn with_normals(self, normals: Option<Vec<[f32; 3]>>) -> Mesh {
+        // Compact mesh indices on the terrain worker before the upload.
+        // Dense tree and debris batches can outgrow a 16-bit vertex range.
+        let indices = if self.positions.len() <= usize::from(u16::MAX) {
+            Indices::U16(self.idx.into_iter().map(|i| i as u16).collect())
+        } else {
+            Indices::U32(self.idx)
+        };
         let mut mesh = Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::RENDER_WORLD,
@@ -219,8 +224,12 @@ impl Batch {
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
-        .with_inserted_indices(Indices::U32(self.idx))
-        .with_computed_area_weighted_normals();
+        .with_inserted_indices(indices);
+        if let Some(normals) = normals {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        } else {
+            mesh.compute_area_weighted_normals();
+        }
         // All surface vertices use a common east/south UV basis.
         let tangents = mesh
             .attribute(Mesh::ATTRIBUTE_NORMAL)
@@ -283,22 +292,31 @@ struct TerrainMeshes {
     rocks: Option<Mesh>,
     plants: Option<Mesh>,
     foliage: Option<Mesh>,
+    understory: Option<Mesh>,
 }
 
 // A vertical approach never moves the centre of the local grid. Derive
 // detail from a separate sampling height so a patch first requested high in
 // orbit cannot permanently suppress the forest, rocks and fine shore rings.
 // Autoland knows the destination and can prepare the final patch just once.
-fn sampling_band(p: Position, site: Option<Landing>) -> u8 {
-    if p.body != 2 {
-        return 0;
-    }
+fn sampling_band(p: Position, site: Option<Landing>, old: u8, descent: f64, clearance: f64) -> u8 {
     if site.is_some() {
         return 2;
     }
-    if p.altitude > 18_000. {
+    // Earth also uses the middle band for forests. On the other bodies
+    // measure from local relief so high volcanic plateaus get full detail.
+    let exit = if old >= 1 { 3000. } else { 0. };
+    if p.body == 2 && p.altitude > 18_000. + if old >= 1 { exit } else { descent.min(2_400.) } {
+        return 0;
+    }
+    let near_limit = if old == 2 {
+        2000.
+    } else {
+        1500. + descent.min(430.)
+    };
+    if p.body != 2 && clearance > 12_000. + exit {
         0
-    } else if p.altitude - height(2, p.up) > 1_500. {
+    } else if clearance > near_limit {
         1
     } else {
         2
@@ -312,19 +330,33 @@ fn generate(p: Position, phase: Vec2, site: Option<Landing>) -> TerrainMeshes {
     build(plan)
 }
 
+#[cfg(test)]
 fn build(plan: Plan) -> TerrainMeshes {
+    build_patch(plan, &mut samples::Cache::default())
+}
+
+fn build_patch(plan: Plan, cache: &mut samples::Cache) -> TerrainMeshes {
     let Plan {
         mut p,
         chart,
         band,
-        site,
+        pads,
+        close,
+        ..
     } = plan;
     let phase = chart.phase;
-    match band {
+    match (p.body, band) {
         // Preserve the actual camera and collision coordinates. Only the
         // detail decisions in the mesh generators read this local copy.
-        2 => p.altitude = height(2, p.up),
-        1 => p.altitude = 9_000.,
+        (2, 2) => {
+            let surface = height(2, p.up);
+            p.altitude = if close {
+                surface
+            } else {
+                p.altitude.max(surface + 200.)
+            };
+        }
+        (2, 1) => p.altitude = 9_000.,
         _ => {}
     }
     let frame = p.frame();
@@ -333,40 +365,42 @@ fn build(plan: Plan) -> TerrainMeshes {
     let mut ground = Batch { phase, ..default() };
     let mut levels = Vec::with_capacity(56_000);
     let mut grain = Vec::new();
-    let mut ecology = Vec::new();
-    let min_step = if site.is_some() || band == 2 {
-        0.5
-    } else if p.altitude - height(p.body, p.up) > 12_000. {
-        8.0
-    } else if band == 1 || p.altitude - height(p.body, p.up) > 1_500. {
-        2.0
-    } else {
-        0.5
-    };
-    let blends = grid::build_step(&mut ground, chart, radius, min_step, |g, n, q| {
-        let (h, land) = surface(p.body, n);
-        // Navigation uses sea level. The visible seabed continues below it.
-        let h = bed(p.body, h, land);
-        let h = site.map_or(h, |a| a.adjust(n, h));
+    let min_step = [8., 2., 0.5][usize::from(band)];
+    cache.begin(plan);
+    let mut blends = grid::build_step(&mut ground, chart, radius, min_step, |g, n, q, cell| {
+        let sample = cache.get(cell, n);
+        let h = pads.adjust(n, sample.bed);
         levels.push(h);
         if p.body == 2 {
-            grain.push(Vec2::from_array(coast::grain(n * radius)));
+            grain.push(sample.uv);
         }
         let pos = (frame.transpose() * (n * (radius + h) - origin)).as_vec3();
-        let uv = (q + phase) / 9.;
-        g.vertex(pos, pigment(p.body, n, land), uv);
+        let uv = if p.body == 2 {
+            q + phase
+        } else {
+            (q + phase + sample.uv + Vec2::new(0.21, 0.45) * h as f32) / 9.
+        };
+        g.vertex(pos, sample.color, uv);
     });
     // Blend elevation (not the curved reference sphere) near a change of
     // resolution. The same depths feed surf, slope, rock and plant contact.
-    grid::blend_edges(&mut ground, &mut levels, radius, blends);
+    grid::blend_edges(&mut ground, &mut levels, radius, &blends);
+    if p.body == 2 && band != 0 {
+        grid::shore::refine(&mut ground, &mut levels, &mut grain, &mut blends, plan);
+    }
+    for site in pads.all() {
+        grid::apron::support(&mut ground, &mut levels, &mut grain, p, site);
+    }
     let sea = if p.body == 2 {
         water_mesh(&ground, p, &levels)
     } else {
         None
     };
+    let mut surface_normals = None;
     if p.body == 2 {
         // The actual triangles also determine slope on the transition
         // strips. An assumed radial derivative would misclassify cliffs.
+        ground.ecology.reserve_exact(levels.len());
         let mut normals = vec![Vec3::ZERO; levels.len()];
         // Integrate the local horizon in the same topology as the colour
         // and shadow meshes. A flat tilted face has zero concavity. Slopes
@@ -386,58 +420,78 @@ fn build(plan: Plan) -> TerrainMeshes {
         for (i, &h) in levels.iter().enumerate() {
             let pos = Vec3::from_array(ground.positions[i]);
             let normal = normals[i].normalize_or_zero();
+            normals[i] = normal;
             let up = (pos + Vec3::Y * radius as f32).normalize();
             let grade = normal.cross(up).length();
             let n = (frame * up.as_dvec3()).normalize();
             let (lat, lon) = lat_lon(n);
             let climate = vegetation::Climate::at(lat, lon);
             let world = n * radius;
-            let forest = climate.canopy(world, h as f32);
-            let aridity = climate.aridity(world, h as f32).clamp(0., 1.);
+            let aridity = climate.aridity(world, h as f32);
+            let forest = climate.canopy(world, h as f32, aridity);
             let hollow = (horizon[i].dot(normal) * 0.16).clamp(0., 0.64);
             let occlusion = 1. - hollow * (0.69 + 0.18 * (1. - aridity));
             let grass = ((h as f32 - 3.) / 9.).clamp(0., 1.)
                 * (1. - ((h as f32 - 1250.) / 950.).clamp(0., 1.));
             let a = Vec4::from_array(ground.colors[i]).truncate()
-                * Vec3::ONE.lerp(climate.ground_tint(world, h as f32), grass);
-            let mottling = (grain[i].x * 0.24 + grain[i].y * 0.07).clamp(-0.44, 0.53);
-            let tint = if h < 196. && h > -0.3 && p.up.y.abs() < 0.92 {
+                * Vec3::ONE.lerp(climate.ground_tint(world, h as f32, aridity), grass);
+            let flood = grain[i].x;
+            let mottling = (grain[i].y * 0.28 - flood * 0.10).clamp(-0.44, 0.53);
+            let inland = a.lerp(
+                Vec3::new(0.215, 0.19, 0.175) * (1. + mottling),
+                ((grade - 0.28) * 3.3).clamp(0., 1.),
+            );
+            let coast = coastal_weight(n.y, h);
+            let tint = if coast > 0. && h > -0.3 {
                 let wet = (h as f32 * 0.35).clamp(0., 1.);
                 let strata = (h as f32 * (1. / 1.86 + 0.03) + mottling * 3.2).sin();
                 let stain = 0.79 + 0.14 * strata + 0.07 * (strata * 3.).sin();
                 let granite =
                     Vec3::new(0.44, 0.295, 0.214) * stain * (0.48 + 0.52 * wet) * (1. + mottling);
                 let exposed = ((grade - 0.285 + 0.16 * mottling) * 3.6).clamp(0., 1.);
-                a.lerp(granite, exposed)
+                inland.lerp(a.lerp(granite, exposed), coast)
             } else {
-                a.lerp(
-                    Vec3::new(0.215, 0.19, 0.175) * (1. + mottling),
-                    ((grade - 0.28) * 3.3).clamp(0., 1.),
-                )
+                inland
             };
-            let snow =
-                ((h as f32 + 2200. * (n.y as f32).abs().powi(4) - 3200.) / 1150.).clamp(0., 1.);
-            ecology.push([h as f32, forest - snow]);
+            let deposit = ground.colors[i][3];
+            let line = geology::snowline(n.y.abs(), lat, lon);
+            let (cover, soil) = biome_weights(h, line, forest, aridity, deposit, hollow, mottling);
+            let dry = (grain[i].y * 0.83).clamp(-0.65, 0.65);
+            let exposure = Vec3::new(1. + 0.52 * dry, 1. - 0.13 * dry, 1. - 0.45 * dry);
+            // Negative values extend the same humidity ramp from wet
+            // meadow to silty creek bed. No second mesh or decal pass.
+            let soil = soil.lerp(-1., flood.min(1.)) - (flood - 1.).max(0.);
+            ground
+                .ecology
+                .push([h as f32, cover * (1. - flood * flood).max(0.)]);
             let scale = Vec3::new(1.66, 2.15, 3.48);
-            // Terrain is always opaque. Alpha carries continuous aridity
-            // for sub-vertex material transitions, never mesh visibility.
-            ground.colors[i] = (tint * scale * occlusion).extend(aridity).to_array();
+            ground.colors[i] = (tint * scale * exposure * occlusion)
+                .extend(soil)
+                .to_array();
             // Retain the texture phase after streaming. The extra vertical
             // component reduces stretching over steep coastal outcrops.
-            ground.uv[i] = ((Vec2::from_array(ground.uv[i]) * 9.
-                + grain[i]
-                + Vec2::new(0.23, 0.58) * h as f32)
+            ground.uv[i] = ((Vec2::from_array(ground.uv[i]) + Vec2::new(0.09, 0.12) * h as f32)
                 / 6.)
                 .to_array();
         }
+        grid::blend_materials(&mut ground, &blends);
+        // The ecology pass already accumulated each triangle's area
+        // normal. Reuse it for PBR and avoid walking the index buffer twice.
+        surface_normals = Some(normals.into_iter().map(|n| n.to_array()).collect());
+    } else {
+        grid::blend_materials(&mut ground, &blends);
+        for (color, &h) in ground.colors.iter_mut().zip(&levels) {
+            color[3] = strata::encode_height(h);
+        }
     }
-    let stones = debris(p, phase, site, &ground);
-    let (plants, foliage) = vegetation::grow(p, site, &ground);
+    let stones = debris(p, &pads, &ground, band);
+    let (plants, foliage, understory) = vegetation::grow(p, &ground, plan);
+    let ecology = std::mem::take(&mut ground.ecology);
     TerrainMeshes {
         sea,
         ground: if p.body == 2 {
             ground
-                .finish()
+                .with_normals(surface_normals)
                 .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, ecology)
         } else {
             strata::map(ground.finish(), p)
@@ -445,101 +499,45 @@ fn build(plan: Plan) -> TerrainMeshes {
         rocks: stones,
         plants,
         foliage,
+        understory,
     }
+}
+
+/// UV1.y ranges from crowns (+1) through bare ground (0) to snow (-1)
+/// and exposed glacier ice (-2). Opaque vertex alpha stores aridity,
+/// extending below zero for alluvium and above one for mobile sand.
+/// Both ramps can be interpolated
+/// across a triangle without decoding bit fields in the pixel shader.
+fn biome_weights(
+    height: f64,
+    line: f64,
+    forest: f32,
+    aridity: f32,
+    deposit: f32,
+    hollow: f32,
+    mottling: f32,
+) -> (f32, f32) {
+    let shelter = f64::from(255. * hollow - 115. * mottling);
+    let snow = geology::snow_cover(height + shelter, line);
+    let ice = (-deposit).max(0.);
+    let pack = snow.max((ice * 2.1).min(1.));
+    let sand = deposit.max(0.) * (1. - pack);
+    let cover = forest * (1. - pack) - pack - ice;
+    (cover, aridity.lerp(1., sand) + sand)
 }
 
 /// One draw for angular basalt, impact breccia and talus. Sample the same
 /// three-dimensional lattice from every patch, including at the antimeridian.
-fn debris(p: Position, phase: Vec2, site: Option<Landing>, ground: &Batch) -> Option<Mesh> {
-    let mut rocks = Batch::default();
-    let frame = p.frame();
-    let origin = p.up * p.radius();
-    let chance = if p.body == 2 && p.up.y.abs() < 0.92 && elevation(p.body, p.up) < 2900. {
-        0.015
-    } else {
-        0.38
-    };
-    for (step, extent) in [(1.35, 18), (9., 18), (74., 14)] {
-        let base = (origin / step).floor().as_ivec3();
-        for z in -extent..=extent {
-            for y in -extent..=extent {
-                for x in -extent..=extent {
-                    let cell = base + IVec3::new(x, y, z);
-                    let d = cell.as_dvec3() * step;
-                    if (d.length() - p.radius()).abs() > step * 2. {
-                        continue;
-                    }
-                    let mut seed = hash(cell);
-                    let mut rnd = || {
-                        seed = scramble(seed.wrapping_add(51));
-                        seed as f64 / u32::MAX as f64
-                    };
-                    if rnd() > chance {
-                        continue;
-                    }
-                    let point = d + DVec3::new(rnd(), rnd(), rnd()) * step;
-                    if (point.length() - p.radius()).abs() > step * 0.5 {
-                        continue;
-                    }
-                    let n = point.normalize();
-                    let (h, land) = surface(p.body, n);
-                    if p.body == 2 && land <= 0. {
-                        continue;
-                    }
-                    let h = site.map_or(h, |a| a.adjust(n, h));
-                    let mut c = (frame.transpose() * (n * (p.radius() + h) - origin)).as_vec3();
-                    let Some(y) = contact(ground, c.xz()) else {
-                        continue;
-                    };
-                    c.y = y;
-                    let scale = (step * (0.026 + 0.32 * rnd().powi(5))) as f32;
-                    if site.is_some_and(|a| a.distance(n) < 48. + scale as f64 * 1.55) {
-                        continue;
-                    }
-                    let shape =
-                        Vec3::new(1.0, 0.47 + rnd() as f32 * 0.7, 0.62 + rnd() as f32 * 0.35)
-                            * scale;
-                    let yaw = Quat::from_rotation_y((rnd() * TAU) as f32);
-                    let shade = 0.13 + 0.6 * rnd() as f32;
-                    let tint = match p.body {
-                        4 => Vec3::new(0.97, 0.52, 0.36),
-                        1 => Vec3::new(1., 0.78, 0.49),
-                        _ => Vec3::new(0.86, 0.89, 0.98),
-                    } * shade;
-                    let start = rocks.positions.len() as u32;
-                    const M: u32 = 7;
-                    for (level, (height, radius)) in
-                        [(-0.72, 0.82), (0.28, 1.), (0.81, 0.55), (1., 0.18)]
-                            .into_iter()
-                            .enumerate()
-                    {
-                        for k in 0..M {
-                            let (a, b) = (k as f32 * std::f32::consts::TAU / M as f32).sin_cos();
-                            let local = Vec3::new(b * radius, height, -a * radius)
-                                * shape
-                                * (0.69 + rnd() as f32 * 0.57);
-                            let v = c + yaw * local;
-                            rocks.vertex(
-                                v,
-                                tint.extend(1.).to_array(),
-                                (v.xz() + phase + Vec2::splat(v.y * 0.33)) / 3.,
-                            );
-                            let i = start + level as u32 * M + k;
-                            let next = start + level as u32 * M + (k + 1) % M;
-                            if level > 0 {
-                                rocks.idx.extend([i - M, next - M, i, i, next - M, next]);
-                            }
-                            if level == 3 && k > 0 && k < M - 1 {
-                                rocks.idx.extend([start + 3 * M, i, next]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+fn debris(p: Position, site: &Pads, ground: &Batch, band: u8) -> Option<Mesh> {
+    // Skip subpixel rubble before visiting its lattice. A landing site
+    // always requests the complete patch, even while still in orbit.
+    if band == 0 {
+        return None;
     }
+    let mut rocks = Batch::default();
+    rocks::populate(p, site, ground, &mut rocks, band);
     rocks::coast(p, site, ground, &mut rocks);
-    (!rocks.positions.is_empty()).then(|| rocks.finish())
+    (!rocks.positions.is_empty()).then(|| rocks::finish(rocks))
 }
 
 macro_rules! maps {
@@ -585,54 +583,142 @@ struct Plan {
     p: Position,
     chart: Chart,
     band: u8,
-    site: Option<Landing>,
+    pads: Pads,
+    close: bool,
+    understory: bool,
+    // Re-centre on the scale visible from the camera. Flight direction
+    // is retained in planet coordinates across local chart changes.
+    clearance: f64,
+    track: DVec3,
 }
 
 impl Plan {
-    fn new(mut p: Position, site: Option<Landing>, previous: Option<Self>) -> Self {
-        // A crew member walking between the bridge, airlock and landing
-        // gear stays on one level apron. Keep its mesh anchored to the ship.
+    fn new(p: Position, pads: impl Into<Pads>, previous: Option<Self>) -> Self {
+        Self::forecast(p, pads.into(), previous, 0.)
+    }
+    // Keep the physical clearance for every mesh builder. A rapid
+    // descent can skip an entire level between streaming jobs. Bound
+    // each entry threshold by its own exit even when this happens.
+    fn forecast(p: Position, pads: Pads, previous: Option<Self>, descent: f64) -> Self {
+        Self::over_track(p, pads, previous, descent, None)
+    }
+    fn over_track(
+        mut p: Position,
+        pads: Pads,
+        previous: Option<Self>,
+        descent: f64,
+        eye_clearance: Option<f64>,
+    ) -> Self {
+        let site = pads.home;
+        // Keep indoor movement on the same mesh, then ease the fine rings
+        // out with the walker. Snapping 43 m at the edge of the apron
+        // used to change all nearby grass and shrub LODs in one update.
         if let Some(s) = site
             && s.distance(p.up) < 43.
         {
-            p.up = s.center;
+            let t = if p.body == 2 {
+                ease(((s.distance(p.up) - 19.) / 24.).clamp(0., 1.))
+            } else {
+                0.
+            };
+            p.up = if t == 0. {
+                s.center
+            } else {
+                s.center.lerp(p.up, t).normalize()
+            };
             p.east = (p.east - p.up * p.up.dot(p.east)).normalize();
         }
         let previous = previous.filter(|old| old.p.body == p.body);
         let chart = Chart::at(p, previous.map(|o| o.chart));
-        let mut band = sampling_band(p, site);
-
-        if p.body == 2
-            && let Some(old) = previous
-        {
-            // Separate entry and exit thresholds. A ship holding altitude
-            // over a ridge must not request alternating terrain every frame.
-            if site.is_none() {
-                if old.band >= 1 && band == 0 && p.altitude < 21_000. {
-                    band = 1;
-                }
-                if old.band == 2 && band == 1 && p.altitude - height(2, p.up) < 2_000. {
-                    band = 2;
-                }
-            }
-        }
+        // Crossing a cliff edge can take the forecast centre over a
+        // deep valley while the camera is still skimming the rim. Keep
+        // both ends of that segment covered by the finer layout. This
+        // changes sampling only, never the pilot or the contact height.
+        let ahead = (p.altitude - height(p.body, p.up)).max(0.);
+        let clearance = ahead.min(eye_clearance.unwrap_or(ahead));
+        let band = sampling_band(p, site, previous.map_or(0, |o| o.band), descent, clearance);
+        // Grass blades and centimetre scree are far below pixel size
+        // during a low pass. Request them independently of the 0.5 m
+        // terrain grid. Autoland still prebuilds its final footprint.
+        let limit = if previous.is_some_and(|o| o.close) {
+            245.
+        } else {
+            185. + descent.min(54.)
+        };
+        // The understory is fully transparent at 355 m. Keep a reserve
+        // for the next descent, without building, uploading and priming
+        // a second forest mesh throughout the entire 2 km terrain band.
+        let shrubs = if previous.is_some_and(|o| o.understory) {
+            620.
+        } else {
+            460. + descent.min(145.)
+        };
+        let (close, understory) = if p.body == 2 && band == 2 {
+            (
+                site.is_some() || clearance < limit,
+                site.is_some() || clearance < shrubs,
+            )
+        } else {
+            (false, false)
+        };
         Self {
             p,
             chart,
-            site,
+            pads,
             band,
+            close,
+            understory,
+            clearance: eye_clearance.unwrap_or(ahead),
+            track: DVec3::ZERO,
         }
     }
+    fn same_layout(self, next: Self) -> bool {
+        self.p.body == next.p.body
+            && self.pads == next.pads
+            && self.band == next.band
+            && self.close == next.close
+            && self.understory == next.understory
+    }
     fn needs(self, next: Self) -> bool {
-        if self.p.body != next.p.body || self.site != next.site || self.band != next.band {
+        if !self.same_layout(next) {
             return true;
         }
         let distance = self.p.up.distance(next.p.up) * next.p.radius();
-        if distance <= 10. {
+        // At walking height a ten-metre step can replace more than half
+        // the grass in a dense forest. Limit this extra work to close
+        // Earth patches. Above 110 m the original spacing takes over.
+        let close = next.p.body == 2 && next.close;
+        if distance <= if close { 4.5 } else { 10. } {
             return false;
         }
-        let clearance = (next.p.altitude - height(next.p.body, next.p.up)).max(0.);
-        distance > 10. + clearance * 0.25
+        let clearance = next.clearance;
+        let step = 10. + clearance * 0.25;
+        distance
+            > if close {
+                step.min(4.5 + clearance * 0.30)
+            } else {
+                step
+            }
+    }
+    // A job can finish after a brake, reversal or pull-up. If the
+    // resident still covers the new target, avoid uploading a different
+    // layout or flying backwards through a redundant crossfade. Never
+    // skip the first completed improvement during steady forward travel.
+    fn stale(self, active: Self, goal: Self) -> bool {
+        if self.p.body != 2 || self.pads != active.pads {
+            return false;
+        }
+        if !active.needs(goal) {
+            return !self.same_layout(goal)
+                || self.p.up.distance_squared(goal.p.up) > active.p.up.distance_squared(goal.p.up);
+        }
+        // A sharp reversal can put the new target beyond the opposite
+        // edge of the resident. A completed job on the wrong side would
+        // increase the gap for an entire handoff. Preserve layout changes.
+        self.track.dot(goal.track) < -0.25
+            && self.same_layout(active)
+            && active.same_layout(goal)
+            && (self.p.up - active.p.up).dot(goal.p.up - active.p.up) < 0.
     }
 }
 fn transition(p: Position) -> f32 {
@@ -645,6 +731,7 @@ fn transition(p: Position) -> f32 {
 }
 mod stream;
 pub(super) use ocean::Sea;
+pub(super) use stream::coverage_bundle;
 pub(super) use stream::{Ground, install};
 pub(super) use vegetation::Foliage;
 
@@ -699,21 +786,208 @@ mod tests {
 #[cfg(test)]
 mod handover {
     use super::*;
+
+    #[test]
+    fn walking_off_the_apron_advances_the_fine_rings_without_a_jump() {
+        let p = sites::orbit(2, sites::CORSICA);
+        let pad = Landing::at(p);
+        let mut old = Plan::new(p, Some(pad), None);
+        for i in 1..=60 {
+            let mut walker = p;
+            walker.altitude = pad.level;
+            walker.advance(DVec3::X * f64::from(i));
+            let next = Plan::new(walker, Some(pad), Some(old));
+            let advance = p.radius() * next.p.up.distance(old.p.up);
+            assert!(advance < 3.);
+            if i < 19 {
+                assert!(pad.distance(next.p.up) < 0.001);
+            }
+            if i >= 43 {
+                assert!(next.p.up.distance(walker.up) < 1e-8);
+            }
+            old = next;
+        }
+    }
+
+    #[test]
+    fn deposit_masks_preserve_rock_snow_glacier_and_sand_ramps() {
+        let cover = |h, d| biome_weights(h, 4300., 0., 0.93, d, 0., 0.);
+        assert_eq!(cover(350., 0.), (0., 0.93));
+        assert_eq!(cover(350., 1.), (0., 2.));
+        assert_eq!(cover(5100., 0.).0, -1.);
+        assert_eq!(cover(5100., -1.).0, -2.);
+        let mut previous = cover(5000., -1.).0;
+        for i in 0..=100 {
+            let weight = cover(5000., -1. + i as f32 / 100.).0;
+            assert!((previous..=previous + 0.011).contains(&weight));
+            previous = weight;
+        }
+        assert_eq!(biome_weights(42., 4400., 0.9, 0.1, 0., 0., 0.), (0.9, 0.1));
+    }
+
+    #[test]
+    fn walking_triggers_smaller_steps_only_inside_the_meadow_band() {
+        let needs = |agl, d| {
+            let mut p = sites::orbit(2, sites::CORSICA);
+            p.altitude = height(2, p.up) + agl;
+            let current = Plan::new(p, None, None);
+            p.advance(DVec3::X * d);
+            p.altitude = height(2, p.up) + agl;
+            current.needs(Plan::new(p, None, Some(current)))
+        };
+        assert!(!needs(1.7, 4.9));
+        assert!(needs(1.7, 5.1));
+        assert!(!needs(145., 46.));
+        assert!(needs(145., 47.));
+    }
+
+    #[test]
+    fn understory_has_upload_headroom_without_churning_over_the_canopy() {
+        let p = sites::orbit(2, 2);
+        let base = height(2, p.up);
+        let at = |h| Position {
+            altitude: base + h,
+            ..p
+        };
+        let high = Plan::new(at(610.), None, None);
+        assert!(!high.understory && !high.close);
+        let down = Plan::new(at(459.), None, Some(high));
+        assert!(high.needs(down) && down.understory && !down.close);
+        assert!(!down.needs(Plan::new(at(610.), None, Some(down))));
+        assert!(down.needs(Plan::new(at(625.), None, Some(down))));
+        let fast = Plan::forecast(at(600.), Pads::default(), Some(high), 500.);
+        assert!(fast.understory && !fast.close);
+        assert!(!fast.needs(Plan::new(at(600.), None, Some(fast))));
+        assert!(Plan::new(at(610.), Some(Landing::at(p)), None).understory);
+    }
+
+    #[test]
+    fn vertical_flight_does_not_rebuild_grass_at_the_terrain_threshold() {
+        let mut p = sites::orbit(2, sites::CORSICA);
+        let baseline = height(2, p.up);
+        p.altitude = baseline + 1499.;
+        let low = Plan::new(p, None, None);
+        assert_eq!(low.band, 2);
+        assert!(!low.close);
+        assert!(Plan::new(p, Some(Landing::at(p)), None).close);
+        p.altitude = baseline + 184.;
+        let near = Plan::new(p, None, Some(low));
+        assert!(low.needs(near) && near.close);
+        p.altitude = baseline + 225.;
+        assert!(!near.needs(Plan::new(p, None, Some(near))));
+        // From 1,499 m the descent crosses the understory boundary
+        // first. At 225 m tree uploads are needed, grass still is not.
+        let shrubs = Plan::new(p, None, Some(low));
+        assert!(low.needs(shrubs) && shrubs.understory && !shrubs.close);
+        assert!(!shrubs.needs(Plan::new(p, None, Some(shrubs))));
+        p.altitude = baseline + 246.;
+        let leaving = Plan::new(p, None, Some(near));
+        assert!(near.needs(leaving) && !leaving.close && leaving.understory);
+    }
+
+    #[test]
+    fn lunar_descent_has_three_bounded_mesh_builds() {
+        let mut p = Position::anchor(3);
+        let ground = height(3, p.up);
+        let mut previous = None;
+        let mut costs = Vec::new();
+        // A stationary descent from 45 km to a low hover. Count actual
+        // mesh submissions, including the seams between the 2:1 rings.
+        for agl in (10..=45_000).rev().step_by(10) {
+            p.altitude = ground + f64::from(agl);
+            let next = Plan::new(p, None, previous);
+            if previous.is_some_and(|o| !o.needs(next)) {
+                continue;
+            }
+            let patch = build(next);
+            assert!(patch.sea.is_none() && patch.plants.is_none() && patch.foliage.is_none());
+            let count = |mesh: &Mesh| mesh.indices().unwrap().len() / 3;
+            let terrain = count(&patch.ground);
+            let rocks = patch.rocks.as_ref().map_or(0, count);
+            assert!(rocks <= rocks::MAX_TRIANGLES);
+            eprintln!("Luna {agl} m AGL: {terrain} terrain + {rocks} rock triangles");
+            costs.push(terrain);
+            previous = Some(next);
+        }
+        assert_eq!(costs, [73_440, 84_480, 95_520]);
+    }
+
+    #[test]
+    fn descending_in_place_refines_every_rocky_world_without_band_chatter() {
+        for body in [0, 1, 3, 4] {
+            let mut p = Position::anchor(body);
+            let terrain = height(body, p.up);
+            p.altitude = terrain + 20_000.;
+            let high = Plan::new(p, None, None);
+            assert_eq!(high.band, 0);
+            p.altitude = terrain + 8000.;
+            let mid = Plan::new(p, None, Some(high));
+            assert!(high.needs(mid) && mid.band == 1);
+            p.altitude = terrain + 13_000.;
+            assert!(!mid.needs(Plan::new(p, None, Some(mid))));
+            p.altitude = terrain + 600.;
+            let near = Plan::new(p, None, Some(mid));
+            assert!(mid.needs(near) && near.band == 2);
+            p.altitude = terrain + 1750.;
+            assert!(!near.needs(Plan::new(p, None, Some(near))));
+            p.altitude = terrain + 2300.;
+            assert!(near.needs(Plan::new(p, None, Some(near))));
+        }
+    }
+
+    #[test]
+    fn cliff_and_scrub_pigments_have_no_coastal_colour_step() {
+        let n = nav::normal(42., 8.7);
+        let tint = |h| Vec4::from_array(pigment(2, n, h).0);
+        for h in [114., 155., 196.] {
+            assert!(tint(h - 0.01).distance(tint(h + 0.01)) < 0.001);
+        }
+        assert!(coastal_weight(0.92, 40.) > 0. && coastal_weight(0.92, 40.) < 1.);
+    }
+
+    #[test]
+    fn remote_lunar_patch_omits_debris_and_encodes_terrain_not_eye_height() {
+        use bevy::mesh::VertexAttributeValues;
+        let mut p = Position::anchor(3);
+        p.altitude = 45_000.;
+        let mesh = generate(p, Vec2::ZERO, None);
+        assert!(mesh.rocks.is_none());
+        let Some(VertexAttributeValues::Float32x4(colors)) =
+            mesh.ground.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("missing regolith elevation");
+        };
+        let positions = mesh
+            .ground
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .unwrap()
+            .as_float3()
+            .unwrap();
+        let (point, color) = positions
+            .iter()
+            .zip(colors)
+            .find(|(v, _)| v[0].abs() < 0.1 && v[2].abs() < 0.1)
+            .unwrap();
+        let decoded = (color[3] - 0.5) * 65536.;
+        assert!((decoded - point[1]).abs() < 0.004);
+        assert!((f64::from(decoded) - height(3, p.up)).abs() < 0.004);
+    }
+
     #[test]
     fn vertical_descent_prepares_surface_detail_without_lateral_motion() {
         let mut p = sites::orbit(2, sites::CORSICA);
         let landing = Some(Landing::at(p));
         p.altitude = 178_000.;
-        assert_eq!(sampling_band(p, None), 0);
-        assert_eq!(sampling_band(p, landing), 2);
+        assert_eq!(Plan::new(p, None, None).band, 0);
+        assert_eq!(Plan::new(p, landing, None).band, 2);
         let patch = generate(p, Vec2::ZERO, landing);
         assert!(patch.plants.is_some() && patch.foliage.is_some());
         assert!(patch.rocks.unwrap().count_vertices() > 3000);
         p.altitude = 12_000.;
-        assert_eq!(sampling_band(p, None), 1);
+        assert_eq!(Plan::new(p, None, None).band, 1);
         p.altitude = 480.;
-        assert_eq!(sampling_band(p, None), 2);
-        assert_eq!(sampling_band(p, landing), 2);
+        assert_eq!(Plan::new(p, None, None).band, 2);
+        assert_eq!(Plan::new(p, landing, None).band, 2);
     }
 
     #[test]

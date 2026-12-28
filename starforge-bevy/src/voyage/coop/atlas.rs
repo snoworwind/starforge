@@ -2,7 +2,7 @@
 use super::*;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Atlas {
-    names: BTreeMap<u16, Entry>,
+    names: BTreeMap<u32, Entry>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
@@ -17,9 +17,10 @@ pub(in crate::voyage) enum Action {
     Verify,
 }
 pub(super) fn valid(w: &World) -> bool {
-    w.atlas.names.len() <= 16
+    w.atlas.names.len() <= sites::TOTAL
         && w.atlas.names.iter().all(|(&bit, e)| {
             bit.is_power_of_two()
+                && bit.trailing_zeros() < sites::TOTAL as u32
                 && clean(&e.name, 12)
                 && w.pilots.contains_key(&e.author)
                 && e.checked.is_none_or(|i| w.pilots.contains_key(&i))
@@ -66,7 +67,7 @@ pub(super) fn cards(w: &World, me: Id, live: &Live) -> Vec<Card> {
     let p = live.online.get(&me).copied().unwrap_or_default();
     let mut out = vec![Card::new(
         "勘测索引",
-        format!("{} / 16 站", w.atlas.names.len()),
+        format!("{} / {} 站", w.atlas.names.len(), sites::TOTAL),
         "在下方选天体与地标，标记后回到驾驶座。对准航点，按 J 跃迁，L 降落，离舰后长按 R 采样。\n\n在这里给队伍的测站起一个名字。任何人都能在原地按 V 布设三点测线，回到同一张卡复核。独航时勘测和复核可以由同一人完成。地名和私人记录不变。",
     )];
     for (b, body) in BODIES.iter().enumerate().take(5) {

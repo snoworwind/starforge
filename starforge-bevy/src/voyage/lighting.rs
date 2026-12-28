@@ -1,6 +1,6 @@
 //! Ship-local luminaires. Lens origins match the machined housings in
 //! voyage_hull_detail.py. Local light stays in hull coordinates during a bank.
-use super::{Flight, Passport, terrain};
+use super::{Flight, Passport, reflections::Reflections, terrain};
 use bevy::{camera::Exposure, light::NotShadowCaster, prelude::*};
 
 #[derive(Component, Copy, Clone, PartialEq, Debug)]
@@ -17,6 +17,9 @@ pub(super) enum Lamp {
 
 #[derive(Component)]
 pub(super) struct Overhead;
+
+#[derive(Component)]
+pub(super) struct Lens(LinearRgba);
 
 // Task pools are aimed across the surfaces, clear of the underside of
 // the ceiling strips. Fade the light before retiring its shadow map.
@@ -93,16 +96,20 @@ pub(super) fn install(
     }
     let lens = meshes.add(Sphere::new(1.).mesh().uv(16, 10));
     let mut mount = |lamp: Lamp, at: Vec3, normal: Vec3, size: Vec3, lit: LinearRgba| {
+        let dye = lit.to_vec3();
+        let glass = dye * (0.075 / dye.max_element()) + Vec3::splat(0.006);
         let material = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.12, 0.16, 0.19),
+            base_color: Color::linear_rgb(glass.x, glass.y, glass.z),
             emissive: lit,
-            perceptual_roughness: 0.22,
-            metallic: 0.24,
+            perceptual_roughness: 0.13,
+            reflectance: 0.51,
             ..default()
         });
         commands.spawn((
             ChildOf(root),
             lamp,
+            Lens(lit),
+            Visibility::Inherited,
             Mesh3d(lens.clone()),
             MeshMaterial3d(material),
             Transform::from_translation(at).with_scale(size),
@@ -193,6 +200,7 @@ fn flashing(elapsed: f64) -> bool {
 pub(super) fn animate(
     flight: Res<Flight>,
     pass: Res<Passport>,
+    reflections: Option<Res<Reflections>>,
     exposure: Single<&Exposure, With<Camera3d>>,
     strips: Query<&MeshMaterial3d<StandardMaterial>, With<Overhead>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -201,6 +209,7 @@ pub(super) fn animate(
         &mut Visibility,
         Option<&mut SpotLight>,
         Option<&mut PointLight>,
+        Option<(&Lens, &MeshMaterial3d<StandardMaterial>)>,
     )>,
 ) {
     let a = &flight.avionics;
@@ -229,12 +238,15 @@ pub(super) fn animate(
     let flood = a.flood.enabled(h);
     // Compensate astronomical exposure, while retaining a brighter pool at
     // dusk. Dim the floods at touchdown to avoid blowing out the regolith.
-    let incident = super::solar_flux(p.body, pass.log.utc).clamp(0.004, 6.8);
+    let warp = flight.warp();
+    let incident = super::solar_flux(p.body, pass.log.utc)
+        .clamp(0.004, 6.8)
+        .lerp(0.5, warp);
     let gain = (incident * (exposure.ev100 - 13.18).exp2()).sqrt();
     let deck = super::rooms::position(&pass.log);
     let cabin_gain = (exposure.ev100 - 13.18).exp2();
     let reentry = super::entry::thermal_load(&pass.log, &flight);
-    for (lamp, mut vis, spot, flash) in &mut fixtures {
+    for (lamp, mut vis, spot, flash, lens) in &mut fixtures {
         let active = match lamp {
             Lamp::Window => deck.is_some(),
             Lamp::Reentry => reentry > 0.01 && (flight.cockpit || deck.is_some()),
@@ -246,6 +258,19 @@ pub(super) fn animate(
             Lamp::Port | Lamp::Starboard => a.beacon,
             Lamp::Strobe => a.beacon && flashing(pass.log.elapsed),
         };
+        // The optical cover still reflects the sky between flashes. Only
+        // hide the light source, and update the material on switch edges.
+        if let Some((lens, handle)) = lens {
+            let emission = if active { lens.0 } else { LinearRgba::BLACK };
+            if materials
+                .get(&handle.0)
+                .is_some_and(|m| m.emissive != emission)
+                && let Some(mut material) = materials.get_mut(&handle.0)
+            {
+                material.emissive = emission;
+            }
+            continue;
+        }
         vis.set_if_neq(if active {
             Visibility::Inherited
         } else {
@@ -276,9 +301,6 @@ pub(super) fn animate(
             }
         }
         if let Some(mut light) = flash {
-            // Diffuse planet light through the port falls off with the
-            // apparent area of the disk and vanishes over the night side.
-            // The sun itself is already shadowed by the hull geometry.
             let intensity = if !active {
                 0.
             } else if *lamp == Lamp::Reentry {
@@ -288,20 +310,16 @@ pub(super) fn animate(
                 light.color = Color::srgb(1., 0.34 + 0.28 * reentry, 0.10 + 0.14 * reentry);
                 640_000. * reentry * reentry * flicker * cabin_gain
             } else if *lamp == Lamp::Window {
-                let body = &super::BODIES[p.body];
-                let disk = (body.radius / (body.radius + h)).powi(2) as f32;
-                let sun = super::nav::sun(p.body, pass.log.utc);
-                let day = (p.up.dot(sun) as f32 + 0.18).clamp(0., 1.);
-                light.color = match p.body {
-                    1 | 4 => Color::srgb(1., 0.71, 0.49),
-                    2 | 7 | 8 => Color::srgb(0.56, 0.78, 1.),
-                    _ => Color::srgb(0.91, 0.90, 0.86),
-                };
-                342_000.
-                    * disk
-                    * day
-                    * cabin_gain
-                    * super::nav::eclipse(p.body, p.world(), pass.log.utc)
+                let hull = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, flight.bank);
+                let rgb = reflections
+                    .as_ref()
+                    .map_or(Vec3::ZERO, |r| r.port_light(p.body, hull))
+                    .lerp(Vec3::new(0.058, 0.16, 0.34), warp);
+                let peak = rgb.max_element();
+                let tint = rgb / peak.max(0.001);
+                light.color = Color::linear_rgb(tint.x, tint.y, tint.z);
+                // Roll off direct reflections from sunlit ice and water.
+                342_000. * cabin_gain * peak / (0.38 + peak)
             } else {
                 185_000. * gain
             };

@@ -8,6 +8,8 @@ the dark throat and the articulated jaws need to read even with power off.
 from itertools import pairwise
 
 EXIT = 38.94
+INJECTOR = 37.245
+JET_LENGTH = 10.4
 GUNMETAL = "404955"
 TITANIUM = "838e98"
 OXIDE = "765747"
@@ -44,6 +46,7 @@ def _skin(g, a, b, mat, colour, inward=False):
 
 
 def _chamber(g, p):
+    # The main shell and nozzle rim remain in the distant squad mesh.
     # The forward half mates to drive_block at the existing cross section.
     # The outer casing necks in; a separate refractory liner then flares out
     # to meet the lip. Dark rings make the recessed depth legible in sunlight.
@@ -54,20 +57,20 @@ def _chamber(g, p):
         (32.04, 1.275, 1.178, .456, g.METAL, TITANIUM),
         (32.18, 1.267, 1.158, .452, g.METAL, OXIDE),
         (32.34, 1.237, 1.126, .445, g.METAL, g.BLACK),
-        (33.45, 1.194, .979, .417, g.CARBON, g.DARK),
-        (35.73, 1.114, .724, .351, g.METAL, GUNMETAL),
-        (36.36, 1.097, .609, .266, g.METAL, g.BLACK),
-        (36.78, 1.126, .553, .257, g.METAL, OXIDE),
-        (37.91, 1.181, .512, .248, g.METAL, GUNMETAL),
-        (38.72, 1.210, .498, .236, g.METAL, g.DARK),
-        (38.81, 1.194, .479, .231, g.METAL, TITANIUM),
-        (38.84, 1.182, .463, .220, g.METAL, GUNMETAL),
-        (38.84, 1.107, .374, .193, g.METAL, g.DARK),
-        (38.79, 1.092, .358, .188, g.METAL, "856e5a"),
-        (38.75, 1.088, .352, .186, g.METAL, "242c39"),
-        (37.51,  .983, .297, .157, g.CARBON, "0a101c"),
-        (37.29,  .966, .284, .145, g.METAL, "2d4057"),
-        (37.21,  .952, .264, .129, g.CARBON, g.BLACK),
+        (33.45, 1.194, .979, .417, g.HULL, g.DARK),
+        (35.73, 1.114, .724, .351, g.HULL, GUNMETAL),
+        (36.36, 1.097, .609, .266, g.HULL, g.BLACK),
+        (36.78, 1.126, .553, .257, g.HULL, OXIDE),
+        (37.91, 1.181, .512, .248, g.HULL, GUNMETAL),
+        (38.72, 1.210, .498, .236, g.HULL, g.DARK),
+        (38.81, 1.194, .479, .231, g.HULL, TITANIUM),
+        (38.84, 1.182, .463, .220, g.HULL, GUNMETAL),
+        (38.84, 1.107, .374, .193, g.HULL, g.DARK),
+        (38.79, 1.092, .358, .188, g.HULL, "856e5a"),
+        (38.75, 1.088, .352, .186, g.HULL, "242c39"),
+        (37.51,  .983, .297, .157, g.HULL, "0a101c"),
+        (37.29,  .966, .284, .145, g.HULL, "2d4057"),
+        (37.21,  .952, .264, .129, g.HULL, g.BLACK),
     )
     ring = _ring(p, *stations[0][:4])
     g.face(g.METAL, g.DARK, ring, g.NEG_Z)
@@ -75,10 +78,10 @@ def _chamber(g, p):
         end = _ring(p, z, w, h, cut)
         _skin(g, ring, end, mat, tint, z < ring[0][2])
         ring = end
-    g.face(g.CARBON, "05090e", ring, g.Z)
+    g.face(g.HULL, "05090e", ring, g.Z)
 
 
-def _injectors(g, p, r):
+def _injectors(g, p, s):
     """A single white-hot slit behind dark, separately cooled vanes."""
     # Recessed injector tile, blue light falling off into the black liner.
     # Colours on the strip are linear vertex values, not sRGB swatches.
@@ -94,7 +97,7 @@ def _injectors(g, p, r):
     def pixel(end, band):
         u, gain = end
         v, colour = band
-        point = p(u, v * (.091 + .081 * gain), 37.245)
+        point = p(u, v * (.091 + .081 * gain), INJECTOR)
         return point, (*[round(c * gain) for c in colour], 255)
 
     for a, b in pairwise(ends):
@@ -102,79 +105,102 @@ def _injectors(g, p, r):
             pts, tint = zip(pixel(a, c), pixel(b, c), pixel(b, d), pixel(a, d))
             g.face(g.LAMP, list(tint), pts, g.Z)
 
+    # Comb teeth folded out of the liner intercept the blue spill. Their
+    # leading and trailing edges share the same four corners at each fold.
     for side in (-1, 1):
-        # Paired combs stand proud of the liner. The narrow end faces
-        # pick up blue spill without a second frame of luminous trim.
-        for i in range(-7, 8):
-            u = i * .116
-            h = .096 + .003 * abs(i)
-            foot = p(u * 1.012, side * .223, 37.457)
-            tip = p(u, side * h, 37.314)
-            g.girder(g.METAL, "2a3542", foot, tip, .062 * r, .087)
-            g.girder(g.LAMP, "275687", p(u - .022, side*h, 37.371),
-                     p(u + .022, side*h, 37.371), .022)
-        # Louvres open toward the jet. The stepped, hot inner edges are
-        # visible from behind, the black gaps from an oblique direction.
-        normal = g.unit((0, -side, .46))
-        for j in range(4):
-            z = 37.52 + j * .302
-            low = .197 + j * .029
-            w = .818 + j * .033
-            panel = [p(x*w, side*v, z+dz) for x, v, dz in (
-                (-1., low+.115, 0.), (1., low+.115, 0.),
-                (.958, low, .208), (-.958, low, .208))]
-            g.plate(g.METAL, ("233249", "203042", "1e2531", "191e26")[j],
-                    panel, normal, .059, .021)
-            for k in (-1, 1):
-                g.girder(g.METAL, "425367", p(.034*k, side*low, z+.215),
-                         p(.872*k*w, side*low, z+.215), .028, .036)
+        for i in range(-6, 7):
+            u = i*.132
+            edge = .119+.016*(abs(i)/6)**2
+            root = [p(u+k*.036, side*.306, 37.526) for k in (-1, 1)]
+            bend = [p(u+k*.031, side*(edge+.032), 37.442) for k in (-1, 1)]
+            tip = [p(u+k*.023, side*edge, 37.396) for k in (-1, 1)]
+            g.face(g.METAL, "2b4964", [*root, *reversed(bend)], g.Z)
+            g.face(g.LAMP, "487f9e", [*bend, *reversed(tip)], g.Z)
+            for k in (0, 1):
+                heel = p(u+(2*k-1)*.036, side*.301, 37.278)
+                g.face(g.METAL, GUNMETAL, [root[k], bend[k], tip[k], heel],
+                       g.mul(g.X, (2*k-1)*s))
+
+        # Three overlapping liner steps. A folded inner edge catches
+        # reflected light inside the recess, even from far off the jet axis.
+        for j in range(3):
+            z = 37.54+j*.397
+            low = .207+j*.04
+            w = .844+j*.044
+            folds = [[p(k*w*scale, side*(low+dh), z+dz) for k in (-1, 1)]
+                     for dz, dh, scale in ((0., .103, 1.), (.25, 0., .951),
+                                           (.292, .01, .96), (.346, .101, 1.))]
+            for (a, b), c in zip(pairwise(folds), ("182837", "526578", "293643")):
+                g.face(g.METAL, c, [*a, *reversed(b)], g.mul(g.Y, -side))
 
 
-def _jaws(g, p, r):
-    """Pitch-vectoring flaps and their telescoping actuators."""
+def _jaws(g, p, r, slope, s):
+    """Segmented vectoring flaps with an integral cooling channel per shoe."""
     for sign in (-1, 1):
-        # Each jaw is a row of independently replaceable shingled plates.
-        # The tilted return is visible from the aft camera as a bevel.
-        n = g.unit((0., sign, .106*r))
-        for i in range(-5, 6):
-            u = i*.173
-            end = 38.828 - .037*abs(i) + (.041 if i % 2 else 0.)
-            plate = [
-                p(u + x, sign*y, z) for x, y, z in (
-                    (-.077, .686, 35.31), (.077, .686, 35.31),
-                    (.084, .545, end-.172), (.068, .502, end),
-                    (-.084, .502, end))
-            ]
-            tone = (GUNMETAL, "555f68", "343a43")[abs(i) % 3]
-            g.plate(g.METAL, tone, plate, n, .076*r, .048)
-            g.girder(g.METAL, "222c37", p(u, .676*sign, 36.348),
-                     p(u, .607*sign, end-.128), .044*r, .032*r)
-            # Burnished lips separated by black refractory gaps.
-            rim = [p(u+x, sign*y, z) for x, y, z in (
-                (-.081, .468, 38.831), (.081, .468, 38.831),
-                (.069, .387, 38.831), (-.069, .387, 38.831))]
-            g.plate(g.METAL, "493f3b" if i % 3 else "6f6257", rim, g.Z, .104, .022)
+        # A single bent plate runs from the drive casing, over the wrist,
+        # and back into the throat. The centreline of each cooling slot is
+        # parallel to the exhaust despite the cant of the engine.
+        n = g.unit((-s*slope*sign, sign, .08*r))
+        for i in range(-3, 4):
+            u = i*.258
+            crown = .013 * (3-abs(i))
+            height = .558 + crown
+            tone = ("858a8a", "515a63", "686b6c", "94897d")[abs(i)]
+            folds = (
+                (35.59, .716, .119), (36.49, .673, .124),
+                (38.48, height+.031, .124), (38.858, height, .111),
+                (38.969, .488, .097), (38.969, .401, .096),
+                (38.869, .362, .085), (38.692, .349, .092),
+            )
+            rows = [[p(u+k*w, sign*h, z) for k in (-1, 1)] for z, h, w in folds]
+            for (a, b), colour in zip(pairwise(rows), (
+                    GUNMETAL, tone, "393c44", "827466", None, TITANIUM, "273043")):
+                if colour:
+                    g.face(g.METAL, colour, [*a, *reversed(b)], g.Z)
+            # A rib transfers load into the common liner under each flap.
+            for k in (0, 1):
+                out = g.mul(g.X, (2*k-1)*s)
+                foot = [p(u+(2*k-1)*.098, sign*h, z) for h, z in (
+                    (.621, 35.59), (.568, 36.49), (.475, 38.48), (.42, 38.765))]
+                for j in range(3):
+                    g.face(g.METAL, "2b3038", [rows[j][k], rows[j+1][k],
+                                               foot[j+1], foot[j]], out)
+                for a, b in pairwise(rows[3:]):
+                    g.face(g.METAL, "574d47", [foot[-1], a[k], b[k]], out)
+            window = [p(u+x, sign*y, 38.923) for x,y in (
+                (-.077,.463), (.077,.463), (.064,.425), (-.064,.425))]
+            line = [p(u+x, sign*y, 38.907) for x,y in (
+                (-.057,.449), (.057,.449), (.053,.437), (-.053,.437))]
+            # Inset the luminous strip in a real socket. Join the lip,
+            # carbon liner and light at shared edges, leaving no overlay.
+            rim = [*rows[4], *reversed(rows[5])]
+            for j in range(4):
+                k = (j+1)%4
+                g.face(g.METAL, "765f51", [rim[j],rim[k],window[k],window[j]],g.Z)
+                g.face(g.CARBON, g.BLACK, [window[j],window[k],line[k],line[j]],g.Z)
+            g.face(g.LAMP, "467494", line, g.Z)
+        # Twin jacks are pivoted on trunnions. The bores and ends of the
+        # polished piston rods are captive, with no buried closing discs.
         for k in (-1, 1):
-            u = k*.512
-            # Open channels between ceramic fairings expose the push rods.
+            u = k*.516
             a = p(u, sign*1.112, 34.42)
             b = p(u, sign*.679, 38.072)
             g.girder(g.CARBON, g.BLACK, g.along(a, n, -.19),
                      g.along(b, n, -.152), .219*r, .188)
             for point in (a, b):
-                g.tube(g.METAL, GUNMETAL, g.along(point, g.X, -.122*r),
-                       g.along(point, g.X, .122*r), .073*r, count=10)
-                g.tube(g.METAL, TITANIUM, g.along(point, g.X, -.126*r),
-                       g.along(point, g.X, .126*r), .043*r, count=8)
+                g.tube(g.METAL, GUNMETAL, g.along(point, g.X, -.114*r),
+                       g.along(point, g.X, .114*r), .081*r, count=10)
+                g.tube(g.METAL, TITANIUM, g.along(point, g.X, -.119*r),
+                       g.along(point, g.X, .119*r), .043*r, count=8)
             g.tube(g.METAL, GUNMETAL, a, g.mix(a, b, .641), .067*r, count=10)
-            g.tube(g.METAL, TITANIUM, g.mix(a, b, .612), b, .038*r, count=9)
+            g.tube(g.METAL, TITANIUM, g.mix(a, b, .612), b, .038*r, count=9, cap=False)
             for t in (.169, .578):
                 g.tube(g.METAL, BRASS, g.mix(a, b, t), g.mix(a, b, t+.067),
                        .072*r, count=9)
             for d in (-1, 1):
                 offset = g.mul(g.X, d*.091*r)
                 g.tube(g.METAL, OXIDE if d == 1 else g.STEEL,
-                       g.add(a, offset), g.add(b, offset), .018*r, count=7)
+                       g.add(a, offset), g.add(b, offset), .018*r, count=7, cap=False)
 
 
 def _fairings(g, p, r):
@@ -208,35 +234,67 @@ def _fairings(g, p, r):
         down = g.cross(right, n)
         g.sticker(g.along(deck(0., 36.571), n, .144*r), right, down,
                   .414*r, .339, 14, n)
-        for d in (-1, 1):
-            pts = [deck(d*x,z) for x,z in (
-                (.604,31.74), (.785,31.74), (1.006,33.21),
-                (1.096,35.83), (.992,37.24), (.719,37.93),
-                (.651,37.72), (.593,34.56))]
-            g.plate(g.METAL, GUNMETAL, pts, n, .065*r, .047)
-            top = [g.along(g.mix(q,g.mean(pts),.037),n,.061*r) for q in pts]
-            g.plate(g.HULL, g.light, top, n, .094*r, .091)
-            for z, thick, c in ((33.67,.334,RED), (34.081,.094,BRASS)):
-                stripe = [g.along(deck(d*u, z+dz), n, .157*r)
-                          for u,dz in ((.661,0.),(.965,.43),(.965,.43+thick),(.661,thick))]
-                g.face(g.HULL, c, stripe, n)
-            # Recessed access strip, scuffed on the bolted side. Keep
-            # the large tile forward uninterrupted except for faded paint.
-            patch = [g.along(deck(d*u, z), n, .156*r) for u,z in (
-                (.688,34.88), (.918,35.04), (.936,36.37), (.808,36.966),
-                (.687,36.48))]
-            g.plate(g.METAL, "716b60", patch, n, .031, .011)
-            gasket = g.mean(patch)
-            lid = [g.along(g.mix(q,gasket,.086),n,.027) for q in patch]
-            g.plate(g.HULL, "bfb49d" if d == 1 else g.skin, lid, n, .036, .014)
-            for j in range(3):
-                z = 35.346 + j*.165
-                a, b = [g.along(deck(d*u, z), n, .156*r+.069) for u in (.743,.854)]
-                g.girder(g.CARBON, g.DARK, a, b, .075, .032)
-            for z in (32.31, 36.62):
-                a = g.along(deck(d*.748, z), n, .152*r)
-                g.tube(g.METAL, g.DARK, a, g.along(a,n,.03), .082, count=8)
-                g.tube(g.METAL, TITANIUM, a, g.along(a,n,.047), .043, count=6)
+
+
+def _corner(g, p, s, d, sign):
+    """Continuous ceramic corner from the shoulder to the exhaust lip.
+
+    Local section has a dark undercut against the jack, two bright rolling
+    bevels and an abraded lower lip following the outside of the chamber.
+    The top and side covers used to end at independent, crossing planes.
+    """
+    # z, inside u, outside u, crown height, lower edge
+    rows = (
+        (31.35, .624, 1.217, 1.301, .612),
+        (32.07, .615, 1.268, 1.373, .611),
+        (33.41, .621, 1.281, 1.266, .584),
+        (34.26, .630, 1.314, 1.161, .544),
+        (36.27, .649, 1.328, .957, .479),
+        (37.77, .763, 1.314, .763, .384),
+        (38.51, .906, 1.307, .629, .326),
+        (38.89, .983, 1.239, .557, .304),
+    )
+    sections = []
+    for z, a, b, h, lo in rows:
+        sections.append([p(d*(a+t*(b-a)), sign*(lo+v*(h-lo)), z) for t,v in (
+            (0., .473), (0., .839), (.106, .98), (.235, 1.),
+            (.529, .918), (.919, .317), (1., .125), (1., 0.), (.46, -.085))])
+    for i,(a,b) in enumerate(pairwise(sections)):
+        centre = g.mean(a+b)
+        for k, colour in enumerate((g.GRAPHITE, g.skin, g.light, g.light,
+                                    g.skin, g.shade, g.DARK, GUNMETAL)):
+            if i in (0, 6):
+                colour = TITANIUM if k in (1, 2, 5) else g.shade
+            if i == 5 and k in (3, 4):
+                colour = "b7ad96"
+            quad = [a[k], a[k+1], b[k+1], b[k]]
+            norm = g.unit(g.sub(g.mean(quad), centre))
+            if i == 2 and k in (1, 2, 3, 4):
+                # Keep the two-colour band in the actual curved sheet.
+                for t,v,tint in ((0.,.612,g.accent),(.612,.811,BRASS),(.811,1.,g.accent)):
+                    band = [g.mix(a[k+j],b[k+j],f) for j,f in ((0,t),(1,t),(1,v),(0,v))]
+                    g.face(g.HULL,tint,band,norm)
+            elif k == 2 and i in (3, 4):
+                # Follow the narrow rolled edge from the brass band to the
+                # heat-stained lip, on both sides of each actuator race.
+                g.face(g.PAINT, g.WHITE, quad, norm)
+            else:
+                g.face(g.HULL, colour, quad, norm)
+    for sec, axis in ((sections[0], g.NEG_Z), (sections[-1], g.Z)):
+        g.face(g.HULL, g.shade, sec, axis)
+    # Dark nickel service cover set into the adjacent chine.
+    a,b = sections[3:5]
+    n = g.unit(g.mul(g.cross(g.sub(b[4], a[4]), g.sub(a[5], a[4])), s*d*sign))
+    def panel(u,v):
+        return g.mix(g.mix(a[4],a[5],u), g.mix(b[4],b[5],u), v)
+    cover = [g.along(panel(u,v), n, -.061) for u,v in (
+        (.148,.109),(.684,.109),(.843,.248),(.843,.873),(.287,.873),(.148,.729))]
+    g.plate(g.METAL, GUNMETAL, cover, n, .135, .038)
+    for j in range(3):
+        t = .273+j*.176
+        p0 = g.along(panel(.302,t), n, .078)
+        p1 = g.along(panel(.704,t+.073), n, .078)
+        g.girder(g.METAL, TITANIUM if j!=1 else BRASS, p0, p1, .124, .108)
 
 
 def _radiators(g, s, p, r):
@@ -254,32 +312,34 @@ def _radiators(g, s, p, r):
         g.plate(g.CARBON, g.BLACK, web, normal, .095*r, .054)
         for j in range(10):
             z = 32.02+j*.367
-            blade = [pad(1.243, v, z+dz) for v,dz in (
-                (-.527,0.), (-.484,.163), (.498,.569), (.571,.479), (.496,.331))]
-            g.plate(g.METAL, GUNMETAL if j % 3 else "626870",
-                    blade, normal, .069*r, .037)
-        for sign in (-1, 1):
-            n = g.unit((s*side, sign*.806, .17*r))
-            pts = [pad(u, sign*v, z) for u,v,z in (
-                (.694,1.190,32.27), (1.188,.659,32.27),
-                (1.245,.514,35.315), (1.185,.418,37.88),
-                (1.048,.695,37.19), (.811,1.024,34.28))]
-            g.plate(g.HULL, g.skin, pts, n, .099*r, .089)
-            # Dark backing closes the pocket beneath the removable cheek.
-            inset = [g.along(q, n, -.22*r) for q in pts]
-            g.plate(g.METAL, GUNMETAL, inset, n, .227*r, .062)
-            g.girder(g.METAL, OXIDE, pad(1.253, sign*.607, 32.749),
-                     pad(1.281, sign*.496, 35.71), .083, .099)
+            # Form the exposed edge and both returns from one bent sheet.
+            folds = [[pad(u, v, z+t+offset) for v,offset in ((-.527,0.),(.527,.364))]
+                     for t,u in ((0.,1.239),(.072,1.312),(.156,1.312),(.204,1.239))]
+            for (a,b),tint in zip(pairwise(folds), (g.DARK, TITANIUM if j%3==0 else GUNMETAL, g.GRAPHITE)):
+                g.face(g.METAL,tint,[*a,*reversed(b)],normal)
+            for index in (0,1):
+                g.face(g.METAL,g.GRAPHITE,[edge[index] for edge in folds],g.mul(g.Y,2*index-1))
         leaf = [pad(1.196, v, z) for v,z in (
             (-.352,35.847), (.436,36.123), (.514,37.756),
             (.302,38.779), (-.172,38.779), (-.394,37.93))]
         g.plate(g.HULL, g.shade, leaf, normal, .103*r, .081)
         pivot = pad(1.25, .022, 36.864)
-        for projection, radius, colour, sides in (
-            (.081, .232, g.DARK, 16), (.093, .173, TITANIUM, 12),
-            (.102, .143, GUNMETAL, 12), (.117, .083, BRASS, 8)):
-            g.tube(g.METAL, colour, pivot, g.along(pivot, normal, r*projection),
-                   r*radius, count=sides)
+        # Turn the whole bearing as one open-backed profile. The flat
+        # annuli now meet the cylinder walls without overlapping end discs.
+        def circle(offset, radius):
+            centre = g.along(pivot,normal,offset*r)
+            return [g.add(centre,(0.,r*radius*g.cos(i*g.tau/12),r*radius*g.sin(i*g.tau/12)))
+                    for i in range(12)]
+        front = circle(.039,.231)
+        for offset, radius, tint in (
+                (.076,.231,g.DARK),(.09,.196,TITANIUM),(.09,.157,TITANIUM),
+                (.097,.132,GUNMETAL),(.097,.092,g.DARK),(.114,.074,BRASS)):
+            back = circle(offset,radius)
+            for j in range(12):
+                quad = [front[j-1],front[j],back[j],back[j-1]]
+                g.face(g.METAL,tint,quad,g.sub(g.mean(quad),pivot))
+            front = back
+        g.face(g.METAL, g.DARK, front, normal)
         for j in range(6):
             z = 37.633+j*.171
             g.girder(g.METAL, g.DARK, pad(1.303,-.144,z),
@@ -302,15 +362,18 @@ def _radiators(g, s, p, r):
 def _plume(g, p):
     """Compact blue core, expansion fan and two dim shock cells.
 
-    Animated stretches are entirely behind EXIT. Low opacity at the edges
-    preserves the dark jaws in the rear view even under additive blending.
+    A recessed feed connects each aperture to its injector even from
+    oblique angles. The mesh stretches about INJECTOR in ships.rs.
     """
+    feed = (INJECTOR-EXIT) / JET_LENGTH
     for stations in (
-        ((0., .919, .103, (13, 87, 219, 41)),
-         (.082, .995, .138, (10, 71, 205, 23)),
-         (.255, 1.023, .148, (5, 46, 162, 9)),
-         (.451, 1.044, .163, (4, 36, 158, 0))),
-        ((0., .841, .051, (143, 212, 248, 103)),
+        ((feed, .817, .073, (10, 74, 203, 21)),
+         (0., .919, .103, (13, 87, 219, 41)),
+         (.082, 1.015, .153, (10, 71, 205, 23)),
+         (.255, 1.089, .184, (5, 46, 162, 9)),
+         (.451, 1.137, .206, (4, 36, 158, 0))),
+        ((feed, .793, .024, (171, 223, 249, 85)),
+         (0., .841, .051, (143, 212, 248, 103)),
          (.063, .794, .057, (86, 176, 244, 79)),
          (.269, .522, .024, (38, 118, 235, 42)),
          (.402, .605, .042, (10, 83, 215, 22)),
@@ -319,9 +382,21 @@ def _plume(g, p):
          (1., .087, .007, (4, 34, 133, 0))),
     ):
         for (z0, w0, h0, c0), (z1, w1, h1, c1) in pairwise(stations):
-            a = _ring(p, EXIT+z0*10.4, w0, h0, h0*.84)
-            b = _ring(p, EXIT+z1*10.4, w1, h1, h1*.84)
+            a = _ring(p, EXIT+z0*JET_LENGTH, w0, h0, h0*.84)
+            b = _ring(p, EXIT+z1*JET_LENGTH, w1, h1, h1*.84)
             _skin(g, a, b, g.PLUME, [c0, c0, c1, c1])
+
+    # Five filaments taper toward the first shock cell. Fade the sides
+    # per vertex so the filaments merge into the fan at a distance.
+    for i in range(-2, 3):
+        end = 3.53 - .51*abs(i)
+        for offset in (-1, 1):
+            tail = (29, 118, 212, 0)
+            core = (131, 214, 251, 101)
+            strip = [p(u*i + dx*offset, .017, z) for u, dx, z in (
+                (.327, 0., INJECTOR), (.327, .061, INJECTOR),
+                (.168, .012, EXIT+end), (.168, 0., EXIT+end))]
+            g.face(g.PLUME, [core, tail, tail, tail], strip, g.Y)
 
 
 def engine(g, s, x, y, r):
@@ -337,11 +412,198 @@ def engine(g, s, x, y, r):
         return p(u, v + u*slope, z)
 
     _chamber(g, swept)
-    _injectors(g, swept, r)
-    _jaws(g, swept, r)
+    _injectors(g, swept, s)
+    _jaws(g, swept, r, slope, s)
     _fairings(g, p, r)
-    _radiators(g, s, p, r)
+    for d in (-1, 1):
+        for sign in (-1, 1):
+            _corner(g, swept, s, d, sign)
+    _radiators(g, s, swept, r)
     _plume(g, swept)
+
+
+def _dorsal_radiator(g, s, skin):
+    """A pair of canted heat rejection blades, rooted in the saddle.
+
+    Coordinate u is measured across the keel. The flat sides lean away
+    from the registration plate, leaving it visible from the chase rig.
+    All heights refer to ship space so the root can follow each deck.
+    """
+    # z, crest elevation. The courier folds aft, the freight hauler has
+    # a low load-bearing extraction beam, the booster has a narrow high
+    # peak, and the mining ship's larger heat exchanger sits further fore.
+    cant, stations = (
+        (.37, ((15.82, 7.53), (19.97, 8.21), (24.26, 10.26),
+               (27.16, 11.35), (29.62, 11.18), (30.24, 8.26), (30.96, 7.48))),
+        (.10, ((15.82, 7.53), (17.39, 8.66), (19.22, 9.34),
+               (23.16, 9.34), (26.91, 9.34), (28.88, 8.53), (29.82, 7.48))),
+        (.49, ((17.26, 7.53), (20.74, 8.17), (24.82, 9.14),
+               (29.21, 11.64), (30.67, 11.64), (31.12, 8.44), (31.62, 7.48))),
+        (.16, ((14.41, 7.53), (16.29, 8.79), (17.94, 10.16),
+               (21.91, 10.16), (25.65, 9.51), (28.06, 8.92), (29.88, 7.48))),
+    )[g.variant]
+    normal = g.unit((s, -cant, 0.))
+
+    def point(u, y, z):
+        return (s*(4.73 + u + cant*(y-7.12)), y, z)
+
+    def side(d, y, z, offset=0.):
+        return g.along(point(d*.422, y, z), normal, d*offset)
+
+    # One continuous structural skin. At range all the primary facets
+    # remain in HULL. The attachment skirt terminates inside the deck.
+    rows = []
+    for z, y in stations:
+        row = []
+        for d in (-1, 1):
+            x = 4.73+d*.722
+            row.append([(s*x, skin(x, z)-.123, z), point(d*.683, 7.011, z),
+                        point(d*.422, 7.214, z), side(d, y-.18, z),
+                        point(d*.307, y, z)])
+        rows.append(row)
+    for j, (a, b) in enumerate(pairwise(rows)):
+        (z0, h0), (z1, h1) = stations[j:j+2]
+        n = g.unit((0., z1-z0, h0-h1))
+        for k, d in enumerate((-1, 1)):
+            out = g.mul(normal, d)
+            for m, tint in enumerate((g.shade, g.skin, g.DARK, g.light)):
+                g.face(g.HULL, tint, [a[k][m], a[k][m+1], b[k][m+1], b[k][m]], out)
+            # Individually removable armour caps. Leave a recessed bank
+            # between them for the dark, open cooling fins.
+            if j not in (2, 3):
+                outline = [(z0, 7.214), (z1, 7.214), (z1, h1-.18), (z0, h0-.18)]
+                face = [side(d, y, z) for z, y in outline]
+                centre = g.mean(face)
+                tone = g.shade if j == 4 else g.light if j == 1 else g.skin
+                g.plate(g.HULL, tone, [g.mix(p, centre, .045) for p in face], out, .092, .054)
+        top = [a[0][-1], a[1][-1], b[1][-1], b[0][-1]]
+        g.face(g.HULL, g.GRAPHITE, top, n)
+        inset = [g.mix(q, g.mean(top), .039) for q in top]
+        g.plate(g.HULL, g.accent if j == 3 else g.light, inset, n, .088, .041)
+        if j in (2, 3):
+            # Each blade locks into a graphite header and a copper return
+            # rail. Turned-over trailing edges catch backlight. Skip the
+            # hidden bottom of every folded section.
+            count = round((z1-z0) * (2.7 if g.variant == 3 else 2.))
+            for d in (-1, 1):
+                for i in range(count):
+                    t = (i+.5)/count
+                    z = z0+(z1-z0)*t
+                    h = h0+(h1-h0)*t-.311
+                    bottom = side(d, 7.34, z)
+                    tip = side(d, h, z)
+                    rear = g.along(g.along(bottom, normal, d*.132), g.Z, .134)
+                    upper = g.along(g.along(tip, normal, d*.132), g.Z, .134)
+                    tint = "ae784b" if g.variant == 3 else GUNMETAL
+                    g.face(g.METAL, tint, [bottom, rear, upper, tip], g.mul(normal, d))
+                    g.face(g.METAL, TITANIUM, [rear, g.along(rear, g.Z, .071),
+                           g.along(upper, g.Z, .071), upper], g.mul(normal, d))
+                for y0, y1, tint in ((7.282, 7.282, BRASS), (h0-.236, h1-.236, g.skin)):
+                    g.girder(g.METAL, tint, side(d, y0, z0, .037),
+                             side(d, y1, z1, .037), .137, .128)
+            # Exposed longitudinal thermal break along the crown.
+            for u in (-.148, .148):
+                a, b = [g.along(point(u, y, z), n, .087) for y, z in ((h0, z0), (h1, z1))]
+                g.girder(g.METAL, g.GRAPHITE, g.mix(a, b, .069), g.mix(a, b, .931), .108, .059)
+    for row, n in ((rows[0], g.NEG_Z), (rows[-1], g.Z)):
+        for a, b in pairwise(zip(*row)):
+            g.face(g.HULL, g.shade, [*a, *reversed(b)], n)
+
+    # Keep-clear placard on the removable leading cheek. Local up follows
+    # the lean of the blade, with text facing outward on both sides.
+    z, h = stations[1]
+    dz = stations[2][0]-z
+    g.sticker(side(1, (h+7.034)*.5, z+.52*dz, .101), g.mul(g.Z, -s),
+              g.unit((-s*cant, -1., 0.)), min(1.65, .71*dz), .534, 14, normal)
+
+    # A transverse reinforcing rib splits the two louvre banks. The
+    # interrupted luminous marker remains visible in eclipse from aft.
+    for d in (-1, 1):
+        for i in (2, 3, 4):
+            z, h = stations[i]
+            a, b = side(d, 7.24, z, .051), side(d, h-.19, z, .051)
+            g.girder(g.HULL, g.accent if i == 3 else g.skin, a, b, .185, .222)
+            for t in (.161, .815):
+                p = g.mix(a, b, t)
+                g.tube(g.METAL, g.STEEL, g.along(p, normal, .097*d),
+                       g.along(p, normal, .135*d), .067, count=6)
+    z0, h0 = stations[4]
+    z1, h1 = stations[5]
+    back = g.unit((0., z1-z0, h0-h1))
+    for lo, hi, tint in ((.11, .16, g.accent), (.22, .68, g.ICE), (.73, .81, g.ICE)):
+        a = g.along(point(0., h0, z0), back, .092)
+        b = g.along(point(0., h1, z1), back, .092)
+        g.girder(g.LAMP if tint == g.ICE else g.HULL, tint,
+                 g.mix(a, b, lo), g.mix(a, b, hi), .235, .098)
+
+    # Bridge the tall aft end into the engine deck. A broad return duct
+    # hides the square end of the keel and slopes down towards the nozzle.
+    start = stations[-1][0]
+    end = 33.26
+    shoulder = start+.29
+    axis = 4.73*s
+    skirt = [
+        (start-.36, axis, .866, skin(5.53, start-.36)-.206, 7.194),
+        (shoulder, axis, 1.064, skin(5.73, shoulder)-.216, 7.184),
+        (end, axis, .907, skin(5.57, end)-.216, 5.808),
+        (end+.24, axis, .703, skin(5.38, end+.24)-.216, 5.621),
+    ]
+    g.hull(g.HULL, [g.shade, g.skin, g.GRAPHITE], skirt, .319)
+    along = g.unit((0., 5.808-7.184, end-shoulder))
+    tilt = g.cross(along, g.X)
+    length = (end-shoulder)/along[2]
+    axes = g.X, tilt, along
+    centre = g.along((axis, 7.184, shoulder), along, length*.5)
+    g.box(g.CARBON, g.BLACK, centre, (1.17, .198, length-.143), axes, .3, .052)
+    for i in range(5):
+        p = g.along(centre, along, (.167*length)*(i-2))
+        lip = g.along(p, tilt, .132)
+        g.girder(g.METAL, BRASS if i == 4 else TITANIUM,
+                 g.along(lip, g.X, -.487), g.along(lip, g.X, .487), .097, .105)
+    # Ports in the aft-facing end plate remain readable from astern.
+    for x in (-.267, .267):
+        p = (axis+x, 5.353, end+.231)
+        g.tube(g.METAL, GUNMETAL, p, g.along(p, g.Z, .064), .164, .137, count=8)
+        g.tube(g.LAMP, g.ICE, g.along(p, g.Z, .061), g.along(p, g.Z, .072), .083)
+    # Wing feet sit on a nickel flange with exposed clamp blocks. These
+    # transfer the bending load into the two longitudinal deck frames.
+    for k in (1, 2, 4):
+        z = stations[k][0]
+        for d in (-1, 1):
+            p = (s*(4.73+d*.714), 6.853, z)
+            g.box(g.HULL, g.GRAPHITE, p, (.462, .488, .637), cut=.42, bevel=.048)
+            g.box(g.METAL, TITANIUM, g.along(p, g.Y, .229), (.299, .096, .436), cut=.54)
+            g.tube(g.METAL, g.DARK, g.along(p, g.Y, .262),
+                   g.along(p, g.Y, .334), .081, count=6)
+
+
+def _heat_shields(g, s, skin):
+    """Shingled, replaceable ablative liner between the motors and keel."""
+    # Tie the sloping surfaces to the actual shoulder mesh of each frame.
+    # The inner lip remains clear of the return duct. The outer lip ends
+    # where the inboard motor's ceramic fairing takes over.
+    rows = []
+    for z, a, b, h in ((29.12, 5.991, 6.841, .21), (30.67, 6.066, 7.421, .44),
+                       (31.95, 6.131, 8.346, .52), (33.23, 6.025, 8.097, .35),
+                       (33.96, 5.812, 7.363, .12)):
+        rows.append([(s*x, skin(x, z)+offset, z)
+                     for x, offset in ((a, -.18), (a+.137, h), (b-.14, h-.05), (b, -.201))])
+    for i, (a, b) in enumerate(pairwise(rows)):
+        for j in (0, 2):
+            g.face(g.HULL, g.shade, [a[j], a[j+1], b[j+1], b[j]], g.Y)
+        panel = [a[1], a[2], b[2], b[1]]
+        g.face(g.HULL, g.DARK, panel, g.Y)
+        centre = g.mean(panel)
+        inset = [g.mix(p, centre, .062) for p in panel]
+        tint = (g.skin, g.light, g.shade, g.GRAPHITE)[i]
+        g.plate(g.HULL, tint, inset, g.Y, .154, .073)
+        # Thin hot-side copper strip and stepped retaining clips.
+        if i == 2:
+            for t in (.27, .421, .572):
+                p, q = [g.along(g.mix(x, y, t), g.Y, .171) for x, y in ((a[1], b[1]), (a[2], b[2]))]
+                g.girder(g.METAL, BRASS, g.mix(p, q, .139), g.mix(p, q, .861), .089, .075)
+    for row, normal in ((rows[0], g.NEG_Z), (rows[-1], g.Z)):
+        g.face(g.HULL, g.DARK, row, normal)
 
 
 def motor_armour(g, s):
@@ -362,6 +624,9 @@ def motor_armour(g, s):
                     if a[0]*s <= x <= b[0]*s:
                         return g.mix(a, b, (s*x-a[0])/(b[0]-a[0]))[1]
         raise ValueError(("Cowl outside shoulder", x, z))
+
+    _dorsal_radiator(g, s, skin)
+    _heat_shields(g, s, skin)
 
     # A swept leading edge opens to a broad crown, then tapers into the
     # thrust block. The crease on the inboard side is deliberately steeper.

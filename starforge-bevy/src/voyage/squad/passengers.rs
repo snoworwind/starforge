@@ -453,14 +453,25 @@ fn footsteps_under_the_lunar_lift_survive_two_different_aprons() {
     h.pass.log.ship = sites::orbit(3, 1);
     land(&mut h.pass.log);
     let ship = h.pass.log.ship;
-    g.pass.log.ship = ship;
-    g.pass.log.ship.advance(DVec3::X * 100.);
-    land(&mut g.pass.log);
-    g.pass.log.mode = Mode::Walk;
     let mut boots = ship;
     place(ship, &mut boots, OUTER, ships::PLATFORM_FLOOR);
-    boots.altitude =
-        terrain::local_height(3, boots.up, Some(terrain::Landing::at(g.pass.log.ship)));
+    // Find a second stand on the revised lunar relief with a genuinely
+    // different support plane under the captain's lift.
+    for step in 0..32 {
+        let angle = f64::from(step) * std::f64::consts::TAU / 32.;
+        g.pass.log.ship = ship;
+        g.pass
+            .log
+            .ship
+            .advance(DVec3::new(angle.cos(), 0., angle.sin()) * 100.);
+        land(&mut g.pass.log);
+        boots.altitude =
+            terrain::local_height(3, boots.up, Some(terrain::Landing::at(g.pass.log.ship)));
+        if boots.world().distance(boarding::pad(ship)) > 5. {
+            break;
+        }
+    }
+    g.pass.log.mode = Mode::Walk;
     g.pass.log.walker = Some(boots);
     assert!(g.pass.log.valid());
     assert!(boots.world().distance(boarding::pad(ship)) > 5.);

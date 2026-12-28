@@ -4,17 +4,19 @@
 use super::{GameState, Passport, Position, nav, sky};
 use bevy::{
     asset::RenderAssetUsages,
-    image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, TextureError},
+    core_pipeline::prepass::DepthPrepass,
+    image::{ImageAddressMode, ImageFilterMode, ImageSampler, TextureError},
     light::{NotShadowCaster, NotShadowReceiver},
     prelude::*,
     render::render_resource::{AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat},
     shader::ShaderRef,
     transform::TransformSystems,
 };
+use std::sync::{Arc, OnceLock};
 
 pub(super) fn install(app: &mut App) {
     app.add_plugins(MaterialPlugin::<Deck>::default())
-        .add_systems(OnEnter(GameState::Voyage), spawn)
+        .add_systems(OnEnter(GameState::Voyage), spawn.after(super::scene::enter))
         .add_systems(
             PostUpdate,
             update
@@ -25,17 +27,21 @@ pub(super) fn install(app: &mut App) {
 
 #[derive(Clone, Copy, Debug, Default, ShaderType)]
 struct Weather {
-    shell: Vec4,    // radius, observer altitude, cloud base, top
-    shape: Vec4,    // coverage threshold, extinction / m, bank width, billow width
-    sun: Vec4,      // local direction, transmitted daylight
-    direct: Vec4,   // sunlight colour, max view samples
-    ambient: Vec4,  // diffuse fill, distance falloff
-    horizon: Vec4,  // local haze, visibility fade at orbital handover
-    rotation: Vec4, // east/up/south to body-fixed
-    wind: Vec4,     // independent periodic offsets for map and volume
-    jump: Vec4,     // extinction of the exterior, progress
+    shell: Vec4,       // radius, observer altitude, cloud base, top
+    shape: Vec4,       // coverage threshold, extinction / m, bank width, billow width
+    sun: Vec4,         // local direction, inverse body radius
+    direct: Vec4,      // overhead sunlight colour, max view samples
+    dusk: Vec4,        // grazing sunlight colour, inverse atmospheric scale
+    ambient: Vec4,     // diffuse fill, distance falloff
+    horizon: Vec4,     // local haze, visibility fade at orbital handover
+    rotation: Vec4,    // east/up/south to body-fixed
+    wind: Vec4,        // independent periodic offsets for map and volume
+    circulation: Vec4, // slow synoptic and planetary drift, Earth fronts
+    jump: Vec4,        // extinction of the exterior, progress
     to_hull: Vec4,
-    sampling: Vec4, // initial spacing, vertical attenuation, range blur, extinction
+    sampling: Vec4, // initial spacing, vertical attenuation, texels / m, load pressure
+    occultor: Vec4,
+    solar_disc: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
@@ -81,7 +87,7 @@ fn repeat() -> ImageSampler {
 // Periodic three-dimensional turbulence. Four bands of smooth value noise
 // are combined once on an asset worker. The GPU needs only one linear tap.
 const SIDE: usize = 64;
-fn billows() -> Image {
+fn billows() -> Vec<u8> {
     let mut values = vec![0f32; SIDE.pow(3)];
     let mut seed = 0x4a83c9b5u32;
     for (period, gain) in [(4, 0.48), (8, 0.27), (16, 0.16), (32, 0.09)] {
@@ -121,6 +127,18 @@ fn billows() -> Image {
             }
         }
     }
+    values
+        .into_iter()
+        .map(|v| (128. + 408. * v) as u8)
+        .collect()
+}
+
+// The weather projection amplifies a single 8-bit interpolation step
+// into kilometres of horizontal displacement. Some drivers quantize
+// filtered UNORM samples to that precision. Store the same texels as
+// half floats to keep the hardware trilinear path continuous.
+fn weather_volume(noise: &[u8]) -> Image {
+    let lut: [_; 256] = std::array::from_fn(|i| half::f16::from_f32(i as f32 / 255.).to_le_bytes());
     let mut image = Image::new(
         Extent3d {
             width: SIDE as u32,
@@ -128,38 +146,68 @@ fn billows() -> Image {
             depth_or_array_layers: SIDE as u32,
         },
         TextureDimension::D3,
-        values
-            .into_iter()
-            .map(|v| (128. + 408. * v) as u8)
-            .collect(),
-        TextureFormat::R8Unorm,
+        noise.iter().flat_map(|&v| lut[v as usize]).collect(),
+        TextureFormat::R16Float,
         RenderAssetUsages::RENDER_WORLD,
     );
     image.sampler = repeat();
     image
 }
 
-pub(super) fn banks(server: &AssetServer) -> Handle<Image> {
-    server
-        .load_builder()
-        .with_settings(|s: &mut ImageLoaderSettings| {
-            s.is_srgb = false;
-            s.asset_usage = RenderAssetUsages::RENDER_WORLD;
-            s.sampler = repeat();
-        })
-        .load("voyage/sky/banks.png")
+// One weather pyramid shared by the sky, globe and cloud pass. A pixel
+// can span tens of kilometres in orbit, far beyond the 210 m base texel.
+// Its channels encode moisture and erosion, not sRGB colours. Average
+// their linear values so changing mip does not redefine cloud coverage.
+fn bank_map(volume: &OnceLock<Vec<u8>>) -> Result<Image, TextureError> {
+    let data = include_bytes!("../../assets/voyage/sky/banks.png");
+    let mut image = super::planets::decode(data, "png", false, true)?;
+    image.sampler = repeat();
+    image.sampler.get_or_init_descriptor().mipmap_filter = ImageFilterMode::Linear;
+    pack_fronts(&mut image, volume.get_or_init(billows));
+    Ok(image)
+}
+
+// The distant globe can see this texture but not the 3D volume. Its
+// weather_noise() reads two adjacent slices from unused alpha at mip 0.
+// Give each slice a wrapped border for bilinear filtering. Leave all
+// RGB channels and their mip chain untouched.
+fn pack_fronts(map: &mut Image, noise: &[u8]) {
+    assert_eq!((map.width(), map.height()), (1024, 1024));
+    let pixels = map.data.as_mut().unwrap();
+    for z in 0..SIDE {
+        let corner = 128 * ((z / 8) * 1024 + z % 8);
+        for y in 0..SIDE + 2 {
+            let row = corner + y * 1024;
+            let src = (z * SIDE + (y + SIDE - 1) % SIDE) * SIDE;
+            for x in 0..SIDE + 2 {
+                pixels[(row + x) * 4 + 3] = noise[src + (x + SIDE - 1) % SIDE];
+            }
+        }
+    }
+}
+
+pub(super) fn banks(server: &AssetServer) -> (Handle<Image>, Handle<Image>) {
+    // The two workers may start in either order. Share generation only
+    // for this load. The temporary 256 KiB copy dies with the last task.
+    let volume = Arc::new(OnceLock::new());
+    let shared = volume.clone();
+    let map = server.add_async(async move { bank_map(&shared) });
+    let noise = server.add_async(async move {
+        Ok::<_, TextureError>(weather_volume(volume.get_or_init(billows)))
+    });
+    (map, noise)
 }
 
 fn spawn(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<Deck>>,
-    server: Res<AssetServer>,
+    scene: Res<super::scene::Scene>,
 ) {
     let deck = materials.add(Deck {
         weather: default(),
-        banks: banks(&server),
-        billows: server.add_async(async { Ok::<_, TextureError>(billows()) }),
+        banks: scene.weather.clone(),
+        billows: scene.billows.clone(),
     });
     let mesh = Sphere::new(72.)
         .mesh()
@@ -193,7 +241,12 @@ pub(super) fn local_weather(body: usize, altitude: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
+#[cfg(test)]
 fn weather(p: Position, seconds: f64) -> Option<Weather> {
+    sampled_weather(p, seconds, 0.)
+}
+
+fn sampled_weather(p: Position, seconds: f64, pressure: f32) -> Option<Weather> {
     let altitude = p.altitude as f32;
     let opacity = local_weather(p.body, altitude);
     if opacity <= 0. {
@@ -236,18 +289,13 @@ fn weather(p: Position, seconds: f64) -> Option<Weather> {
     };
     let frame = p.frame();
     let sun = (frame.transpose() * nav::sun(p.body, seconds)).as_vec3();
-    let day = ((sun.y + 0.082) * 6.5).clamp(0., 1.) * nav::eclipse(p.body, p.world(), seconds);
-    let direct = dusk.lerp(noon, (sun.y * 3.5).clamp(0., 1.));
+    let shadow = super::shadow::Shadow::new(p.body, seconds);
     let haze = sky::ambient_horizon(p, seconds, sun.y)
         .to_linear()
         .to_vec3();
     // A downward path from orbit traverses only a few scale heights of
     // actual air. Vacuum beyond the atmosphere contributes no extra haze.
-    let scale = match p.body {
-        1 => 19_700.,
-        4 => 10_800.,
-        _ => 8_400.,
-    };
+    let scale = sky::atmosphere(p.body)?.scale;
     let layers = ((altitude - (base + top) * 0.5) / scale).max(0.);
     let air = if layers > 0.001 {
         -(-layers).exp_m1() / layers
@@ -258,40 +306,56 @@ fn weather(p: Position, seconds: f64) -> Option<Weather> {
     // denser integration while the orbital pass avoids subpixel sampling.
     let far = ((altitude - top) / 360_000.).clamp(0., 1.);
     let far = far * far * (3. - 2. * far);
-    // At 290 km a 1080p pixel spans ~245 m. Keep the kilometre
-    // billows resolved, only filter the finer octave.
-    let footprint = if p.body == 2 {
-        ((altitude - top).max(0.) / 1_850_000.).sqrt().min(1.)
-    } else {
-        far.sqrt()
-    };
     let count = samples * (1. - 0.39 * far);
+    // Changing the sample lattice as GPU load fluctuates makes static
+    // clouds boil. Only relax secondary lighting and erosion fetches.
     let first = distance * 1.12 * 0.128 / (1.128_f32.powf(count) - 1.);
-    let sampling = Vec4::new(first, air, footprint, 1.9 / distance);
+    let sampling = Vec4::new(first, air, 1024. / shape.z, pressure);
     let phase = |period| (seconds / period as f64).fract() as f32;
     Some(Weather {
         shell: Vec4::new(p.radius() as f32, altitude, base, top),
         shape,
-        sun: sun.extend(day),
-        direct: direct.extend(count.ceil()),
-        ambient: (ambient * (0.017 + 0.983 * day)).extend(distance),
+        sun: sun.extend(1. / p.radius() as f32),
+        direct: noon.extend(count.ceil()),
+        dusk: dusk.extend(1. / scale),
+        ambient: ambient.extend(distance),
         horizon: haze.extend(opacity),
         rotation: Quat::from_mat3(&frame.as_mat3()).to_array().into(),
         wind: Vec4::new(phase(9230), phase(25_390), phase(1650), phase(3270)),
+        circulation: Vec4::new(
+            phase(57_900),
+            phase(112_000),
+            phase(420_000),
+            if p.body == 2 { 1. } else { 0. },
+        ),
         jump: Vec4::ZERO,
         to_hull: Vec4::W,
         sampling,
+        occultor: shadow.occultor,
+        solar_disc: shadow.solar_disc,
     })
 }
 
 fn update(
     pass: Res<Passport>,
     f: Res<super::Flight>,
-    eye: Single<&Transform, (With<Camera3d>, Without<MeshMaterial3d<Deck>>)>,
+    time: Res<Time<Real>>,
+    settings: Res<crate::save::Settings>,
+    quality: Res<crate::visual::ResolvedQuality>,
+    capture: Option<Res<crate::visual::FixedCapture>>,
+    mut pacing: Local<crate::visual::FramePacing>,
+    ground: Res<super::terrain::Ground>,
+    eye: Single<(&Transform, Has<DepthPrepass>), (With<Camera3d>, Without<MeshMaterial3d<Deck>>)>,
     mut decks: Query<(&MeshMaterial3d<Deck>, &mut Transform, &mut Visibility)>,
     mut materials: ResMut<Assets<Deck>>,
 ) {
-    let mut conditions = weather(pass.log.eye(), pass.log.utc);
+    let mut conditions = if quality.clouds.effective {
+        let adaptive = settings.adaptive_effects && capture.is_none() && f.arrival.is_none();
+        let pressure = pacing.voyage_cloud_pressure(time.delta_secs(), adaptive);
+        sampled_weather(ground.pads.eye(&pass.log), pass.log.utc, pressure)
+    } else {
+        None
+    };
     if let Some(progress) = super::jump::visual_progress(&f) {
         let ship = pass.log.ship;
         let params = conditions.get_or_insert_with(Weather::default);
@@ -307,8 +371,16 @@ fn update(
             continue;
         };
         visibility.set_if_neq(Visibility::Inherited);
-        transform.translation = eye.translation;
-        transform.scale = Vec3::splat(if params.jump.x > 0. { 480. / 72. } else { 1. });
+        transform.translation = eye.0.translation;
+        // Without a depth prepass the actual hull must occlude the proxy.
+        // Allow the longest orbit arm plus stern and hot exhaust.
+        transform.scale = Vec3::splat(if params.jump.x > 0. {
+            480. / 72.
+        } else if !eye.1 {
+            (eye.0.translation.length() + 62.).max(72.) / 72.
+        } else {
+            1.
+        });
         if let Some(mut material) = materials.get_mut(handle) {
             material.weather = params;
         }
@@ -318,6 +390,38 @@ fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weather_pyramid_wraps_and_averages_the_full_front() {
+        let volume = OnceLock::new();
+        let mut image = bank_map(&volume).unwrap();
+        assert_eq!(image.texture_descriptor.mip_level_count, 11);
+        let descriptor = image.sampler.get_or_init_descriptor();
+        assert_eq!(descriptor.address_mode_u, ImageAddressMode::Repeat);
+        assert_eq!(descriptor.address_mode_v, ImageAddressMode::Repeat);
+        assert_eq!(descriptor.mipmap_filter, ImageFilterMode::Linear);
+        let texels = image.data.unwrap();
+        let noise = volume.into_inner().unwrap();
+        for z in 0..SIDE {
+            let u = (z % 8) * 128;
+            let v = (z / 8) * 128;
+            for (x, y) in [(0, 0), (1, 1), (32, 47), (64, 64), (65, 17), (41, 65)] {
+                let i = ((v + y) * 1024 + u + x) * 4 + 3;
+                let j = (z * 64 + (y + 63) % 64) * 64 + (x + 63) % 64;
+                assert_eq!(texels[i], noise[j]);
+            }
+        }
+        for i in 0..3 {
+            let mean = texels[..1024 * 1024 * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| u32::from(px[i]))
+                .sum::<u32>()
+                / (1024 * 1024);
+            assert!(mean.abs_diff(u32::from(texels[texels.len() - 4 + i])) < 4);
+        }
+    }
 
     #[test]
     fn shells_and_fades_are_in_metres() {
@@ -364,9 +468,7 @@ mod tests {
             p.altitude = h;
             let w = weather(p, 0.).unwrap();
             assert_eq!(w.horizon.w, 1.);
-            if h <= 290_000. {
-                assert!(w.sampling.z < 0.4);
-            }
+            assert!((w.sampling.z * w.shape.z - 1024.).abs() < 0.001);
         }
     }
 
@@ -391,10 +493,42 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_clouds_preserve_the_entire_sampling_lattice() {
+        let mut pacing = crate::visual::FramePacing::default();
+        let mut previous = 0.;
+        for frame in 0..360 {
+            let pressure = pacing.voyage_cloud_pressure(1. / 34., true);
+            if frame < 90 {
+                assert_eq!(pressure, 0.);
+            }
+            assert!((previous..=previous + 0.04).contains(&pressure));
+            previous = pressure;
+            for body in [1, 2, 4] {
+                let mut p = Position::anchor(body);
+                p.altitude = f64::from(frame) * 370.;
+                let full = weather(p, 0.).unwrap();
+                let w = sampled_weather(p, 0., pressure).unwrap();
+                assert_eq!(w.sampling.w, pressure);
+                assert_eq!(w.sampling.truncate(), full.sampling.truncate());
+                assert_eq!(w.direct, full.direct);
+            }
+        }
+        assert!(previous > 0.999);
+        assert_eq!(pacing.voyage_cloud_pressure(1. / 20., false), 0.);
+    }
+
+    #[test]
     fn volume_has_continuous_edges_and_interior_variation() {
-        let image = billows();
+        let v = billows();
+        let image = weather_volume(&v);
         assert_eq!(image.texture_descriptor.dimension, TextureDimension::D3);
-        let v = image.data.unwrap();
+        assert_eq!(image.texture_descriptor.format, TextureFormat::R16Float);
+        let pixels = image.data.unwrap();
+        assert_eq!(pixels.len(), 2 * v.len());
+        for (&sample, &bytes) in v.iter().zip(pixels.as_chunks::<2>().0) {
+            let filtered = half::f16::from_le_bytes(bytes).to_f32();
+            assert!((filtered - f32::from(sample) / 255.).abs() < 0.00025);
+        }
         assert_eq!(v.len(), SIDE.pow(3));
         let mut energy = [0usize; 3];
         let mut seam = [0usize; 3];

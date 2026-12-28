@@ -321,7 +321,9 @@ fn copilot_can_steer_boost_and_brake_but_captain_has_priority() {
     );
     input(&mut app, Some(KeyS), 10);
     let f = app.world().resource::<Flight>();
-    assert!(f.velocity.z > 0. && (f.thrust - 1.).abs() < 0.001);
+    // Reversing under the captain's authority cannot fire the main plume.
+    assert!(f.velocity.z > 0.);
+    assert_eq!(f.thrust, 0.);
     let reverse_speed = f.velocity.length();
     send(&mut app, forward);
     input(&mut app, Some(KeyX), 5);

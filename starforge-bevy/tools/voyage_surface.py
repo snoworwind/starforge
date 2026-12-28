@@ -71,6 +71,9 @@ def begin(g):
     # imprints of those moving parts into the stationary walls.
     g.cabin_start = {i: (len(b.verts), len(b.faces))
                      for i, b in enumerate(g.batches)}
+    # Interior and exterior use independent index buffers at export.
+    for material in (g.METAL, g.CARBON, g.LAMP):
+        g.batches[material].lookup.clear()
 
 
 def apply(g):

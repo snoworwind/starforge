@@ -159,7 +159,8 @@ fn expedition_chart_approach_eva_sample_reboard_and_return() {
     input(&mut app, None, 10);
     assert_eq!(log(&app).mode, Mode::Landed);
     input(&mut app, Some(Space), 8);
-    input(&mut app, None, 85);
+    let ascent = Course::Ascent { from: site };
+    input(&mut app, None, (ascent.duration() * 10.).ceil() as usize);
     assert_eq!(log(&app).mode, Mode::Flight);
     assert!((log(&app).ship.altitude - site.altitude - 80.).abs() < 1e-4);
     input(&mut app, Some(Space), 85);
@@ -394,8 +395,41 @@ fn physical_round_trip_preserves_both_files_and_source_identity() {
 }
 
 #[test]
+fn refocusing_and_dismissing_the_chart_ignore_cursor_warps() {
+    for chart in [false, true] {
+        let mut app = simulation();
+        let before = log(&app).ship;
+        let focus = |app: &mut App, value| {
+            let world = app.world_mut();
+            world
+                .query::<&mut Window>()
+                .single_mut(world)
+                .unwrap()
+                .focused = value;
+        };
+        if !chart {
+            focus(&mut app, false);
+        }
+        input(&mut app, chart.then_some(KeyM), 4);
+        focus(&mut app, true);
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseMotion>()
+            .delta = Vec2::splat(300.);
+        let mut wheel = AccumulatedMouseScroll::default();
+        wheel.delta.y = 1.;
+        app.insert_resource(wheel);
+        input(&mut app, chart.then_some(Escape), 3);
+        assert_eq!(log(&app).ship.yaw, before.yaw);
+        assert_eq!(log(&app).ship.pitch, before.pitch);
+        assert_eq!(app.world().resource::<Flight>().cruise, 0.);
+        input(&mut app, None, 1);
+        assert_ne!(log(&app).ship.yaw, before.yaw);
+        assert!(app.world().resource::<Flight>().cruise > 0.);
+    }
+}
+
+#[test]
 fn cruise_follows_altitude_and_does_not_steer_when_inspecting() {
-    use bevy::input::mouse::AccumulatedMouseScroll;
     let mut sim = simulation();
     let mut wheel = AccumulatedMouseScroll::default();
     wheel.delta.y = 2.;
@@ -407,6 +441,12 @@ fn cruise_follows_altitude_and_does_not_steer_when_inspecting() {
         .delta = Vec2::ZERO;
     input(&mut sim, Some(KeyX), 1);
     assert_eq!(sim.world().resource::<Flight>().cruise, 0.);
+    assert!(
+        sim.world()
+            .resource::<Flight>()
+            .notice
+            .contains("巡航已取消")
+    );
     let before = log(&sim).ship;
     sim.world_mut()
         .resource_mut::<AccumulatedMouseMotion>()
@@ -421,6 +461,64 @@ fn cruise_follows_altitude_and_does_not_steer_when_inspecting() {
         let floor = clearance_floor(ship, 0.2, None);
         assert!(floor > terrain::height(i, ship.up) + ships::GROUND_CLEARANCE as f64);
     }
+}
+
+#[test]
+fn inspection_preserves_cruise_and_keeps_zoom_momentum_off_the_throttle() {
+    let mut app = simulation();
+    app.world_mut().resource_mut::<Flight>().cruise = 0.4;
+    let mut wheel = AccumulatedMouseScroll::default();
+    wheel.delta.y = 2.;
+    app.insert_resource(wheel);
+    let before = log(&app).ship;
+    input(&mut app, Some(KeyP), 2);
+    assert!(app.world().resource::<Flight>().zoom < 0.);
+    app.world_mut()
+        .resource_mut::<AccumulatedMouseMotion>()
+        .delta = Vec2::splat(200.);
+    input(&mut app, Some(KeyP), 1);
+    app.world_mut()
+        .resource_mut::<AccumulatedMouseMotion>()
+        .delta = Vec2::ZERO;
+    input(&mut app, None, 4);
+    let after = log(&app).ship;
+    assert_eq!(app.world().resource::<Flight>().cruise, 0.4);
+    assert_eq!((after.yaw, after.pitch), (before.yaw, before.pitch));
+    assert!(before.world().distance(after.world()) > 100.);
+    app.world_mut()
+        .resource_mut::<AccumulatedMouseScroll>()
+        .delta = Vec2::ZERO;
+    input(&mut app, None, 2);
+    app.world_mut()
+        .resource_mut::<AccumulatedMouseScroll>()
+        .delta = Vec2::Y;
+    input(&mut app, None, 1);
+    assert_eq!(app.world().resource::<Flight>().cruise, 0.5);
+}
+
+#[test]
+fn opposing_keys_cancel_cruise_and_height_hold_even_with_wheel_input() {
+    let mut app = simulation();
+    let altitude = log(&app).ship.altitude;
+    let mut f = app.world_mut().resource_mut::<Flight>();
+    f.cruise = 0.5;
+    f.avionics.hold = Some(altitude);
+    let mut wheel = AccumulatedMouseScroll::default();
+    wheel.delta.y = 2.;
+    app.insert_resource(wheel);
+    for key in [KeyW, KeyS, Space, ControlLeft] {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(key);
+    }
+    app.update();
+    let f = app.world().resource::<Flight>();
+    assert!(f.avionics.hold.is_none());
+    assert_eq!(f.cruise, 0.);
+    assert_eq!(f.velocity, Vec3::ZERO);
+    assert!(f.notice.contains("巡航已取消"));
+    input(&mut app, None, 3);
+    assert_eq!(app.world().resource::<Flight>().cruise, 0.);
 }
 
 #[test]
@@ -512,7 +610,6 @@ fn descent_spends_time_in_weather_and_lands_on_all_rocky_bodies() {
 
 #[test]
 fn cockpit_freelook_and_zoom_do_not_steer_or_change_throttle() {
-    use bevy::input::mouse::AccumulatedMouseScroll;
     let mut sim = simulation();
     input(&mut sim, Some(KeyF), 1);
     let before = log(&sim).ship;
@@ -600,8 +697,67 @@ fn click(app: &mut App, id: usize, frames: usize) {
 }
 
 #[test]
+fn braking_or_reversing_cancels_old_throttle_clicks_and_scroll_tails() {
+    for key in [KeyX, KeyS] {
+        let mut app = seated();
+        point_at(&mut app, 6);
+        let left = MouseButton::Left;
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(left);
+        input(&mut app, None, 1);
+        assert_eq!(app.world().resource::<Flight>().helm.pressed, Some(6));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+        input(&mut app, Some(key), 1);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(left);
+        input(&mut app, None, 1);
+        assert_eq!(app.world().resource::<Flight>().cruise, 0.);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+
+        let mut wheel = AccumulatedMouseScroll::default();
+        wheel.delta.y = 1.;
+        app.insert_resource(wheel);
+        input(&mut app, Some(key), 1);
+        input(&mut app, None, 4);
+        assert_eq!(app.world().resource::<Flight>().cruise, 0.);
+        app.insert_resource(AccumulatedMouseScroll::default());
+        input(&mut app, None, 2);
+        app.insert_resource(wheel);
+        input(&mut app, None, 1);
+        assert_eq!(app.world().resource::<Flight>().cruise, 0.05);
+    }
+}
+
+#[test]
+fn trackpad_pixels_accumulate_as_detents_only_on_the_hovered_dial() {
+    use bevy::input::mouse::MouseScrollUnit;
+    let mut app = seated();
+    let mut ratio = MouseScrollPixelsPerLine::default();
+    *ratio = 48.;
+    app.insert_resource(ratio)
+        .insert_resource(AccumulatedMouseScroll {
+            unit: MouseScrollUnit::Pixel,
+            delta: Vec2::Y * 12.,
+        });
+    point_at(&mut app, 6);
+    input(&mut app, None, 3);
+    assert_eq!(app.world().resource::<Flight>().cruise, 0.);
+    point_at(&mut app, 8);
+    input(&mut app, None, 3);
+    assert_eq!(app.world().resource::<Flight>().pilot_zoom, 0.);
+    input(&mut app, None, 1);
+    assert_eq!(app.world().resource::<Flight>().pilot_zoom, 2.);
+    assert_eq!(app.world().resource::<Flight>().cruise, 0.);
+}
+
+#[test]
 fn flight_deck_mouse_operates_real_thrust_brakes_lights_and_optics() {
-    use bevy::input::mouse::AccumulatedMouseScroll;
     let mut app = seated();
     let before = log(&app).ship;
     app.world_mut()
@@ -648,6 +804,142 @@ fn flight_deck_mouse_operates_real_thrust_brakes_lights_and_optics() {
     input(&mut app, Some(Escape), 1);
     let f = app.world().resource::<Flight>();
     assert!(!f.helm.active() && f.panel == Panel::None);
+}
+
+#[test]
+fn keyboard_and_console_brakes_override_held_thrust_until_each_key_is_released() {
+    for cockpit in [false, true] {
+        let mut app = seated();
+        let p = &mut app.world_mut().resource_mut::<Passport>().log.ship;
+        p.yaw = 0.;
+        p.pitch = 0.;
+        input(&mut app, Some(KeyW), 5);
+        let speed = app.world().resource::<Flight>().velocity.length();
+        assert!(speed > 1000.);
+        if cockpit {
+            point_at(&mut app, 0);
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(MouseButton::Left);
+        } else {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyX);
+        }
+        app.update();
+        assert!(app.world().resource::<Flight>().avionics.braking);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .reset_all();
+        input(&mut app, Some(KeyW), 9);
+        let f = app.world().resource::<Flight>();
+        assert!(f.avionics.braking && f.velocity.length() < speed * 0.02);
+
+        // A fresh side command is accepted immediately. The old forward
+        // key is still held, so forward velocity must continue decaying.
+        let previous = f.velocity.z.abs();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyD);
+        app.update();
+        let f = app.world().resource::<Flight>();
+        assert!(!f.avionics.braking && f.velocity.x > 100.);
+        assert!(f.velocity.z.abs() < previous);
+        input(&mut app, None, 1);
+        input(&mut app, Some(KeyW), 1);
+        assert!(app.world().resource::<Flight>().velocity.z < -1000.);
+    }
+}
+
+#[test]
+fn abort_while_holding_thrust_or_leaving_the_seat_retains_control_at_hover() {
+    let mut app = simulation();
+    input(&mut app, Some(KeyL), 30);
+    let before = log(&app).ship.world();
+    for key in [KeyW, KeyE, KeyX] {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(key);
+    }
+    app.update();
+    input(&mut app, Some(KeyW), 5);
+    assert!(app.world().resource::<Flight>().course.is_none());
+    assert!(log(&app).walker.is_none());
+    assert_eq!(log(&app).ship.world(), before);
+}
+
+#[test]
+fn seat_interaction_does_not_release_braked_keys_during_cruise() {
+    let mut app = simulation();
+    input(&mut app, Some(KeyW), 3);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyX);
+    app.update();
+    let mut wheel = AccumulatedMouseScroll::default();
+    wheel.delta.y = 1.;
+    app.insert_resource(wheel);
+    input(&mut app, Some(KeyW), 1);
+    app.insert_resource(AccumulatedMouseScroll::default());
+    assert_eq!(app.world().resource::<Flight>().thrust, 0.1);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyE);
+    app.update();
+    input(&mut app, Some(KeyW), 2);
+    assert!(log(&app).walker.is_none());
+    assert_eq!(app.world().resource::<Flight>().thrust, 0.1);
+    input(&mut app, None, 1);
+    input(&mut app, Some(KeyW), 1);
+    assert_eq!(app.world().resource::<Flight>().thrust, 1.);
+}
+
+#[test]
+fn takeoff_needs_a_fresh_hold_after_touchdown_or_braking() {
+    let mut app = simulation();
+    let course = Course::Descent {
+        from: log(&app).ship,
+    };
+    let mut f = app.world_mut().resource_mut::<Flight>();
+    f.set_course(course);
+    f.progress = 1. - 0.3 / course.duration();
+    input(&mut app, Some(Space), 15);
+    assert_eq!(log(&app).mode, Mode::Landed);
+    assert_eq!(app.world().resource::<Flight>().liftoff, 0.);
+    input(&mut app, None, 1);
+    input(&mut app, Some(Space), 4);
+    assert!(app.world().resource::<Flight>().liftoff > 0.);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyX);
+    app.update();
+    input(&mut app, Some(Space), 10);
+    assert_eq!(log(&app).mode, Mode::Landed);
+    assert_eq!(app.world().resource::<Flight>().liftoff, 0.);
+    input(&mut app, None, 1);
+    input(&mut app, Some(Space), 7);
+    assert!(matches!(
+        app.world().resource::<Flight>().course,
+        Some(Course::Ascent { .. })
+    ));
+}
+
+#[test]
+fn holding_an_inactive_landing_switch_across_touchdown_cannot_relaunch() {
+    let mut app = seated();
+    let from = log(&app).ship;
+    let course = Course::Descent { from };
+    let mut f = app.world_mut().resource_mut::<Flight>();
+    f.set_course(course);
+    f.progress = 1. - 0.3 / course.duration();
+    click(&mut app, 20, 12);
+    assert_eq!(log(&app).mode, Mode::Landed);
+    assert!(app.world().resource::<Flight>().course.is_none());
+    click(&mut app, 20, 9);
+    assert!(matches!(
+        app.world().resource::<Flight>().course,
+        Some(Course::Ascent { .. })
+    ));
 }
 
 #[test]
@@ -807,16 +1099,42 @@ fn lighting_switches_drive_actual_lamps_and_lenses() {
         .spawn((Overhead, MeshMaterial3d(deck.clone())));
     app.world_mut()
         .spawn((Camera3d::default(), Exposure { ev100: 13.18 }));
-    let nose = app
-        .world_mut()
-        .spawn((Lamp::Forward, SpotLight::default()))
-        .id();
-    let belly = app
-        .world_mut()
-        .spawn((Lamp::Approach, SpotLight::default()))
-        .id();
+    let world = app.world_mut();
+    let ship = world.spawn_empty().id();
+    world.resource_scope(|w, mut materials: Mut<Assets<StandardMaterial>>| {
+        lighting::install(
+            &mut w.commands(),
+            ship,
+            &mut Assets::default(),
+            &mut materials,
+            0,
+        );
+    });
+    world.flush();
     app.add_systems(Update, lighting::animate.after(fly));
     input(&mut app, None, 1);
+    let world = app.world_mut();
+    let mut beams = world.query_filtered::<(Entity, &Lamp), With<SpotLight>>();
+    let mut beam = |lamp| beams.iter(world).find(|(_, l)| **l == lamp).unwrap().0;
+    let nose = beam(Lamp::Forward);
+    let belly = beam(Lamp::Approach);
+    let mut lenses = world.query::<(Entity, &Lamp, &MeshMaterial3d<StandardMaterial>)>();
+    let (lens, _, handle) = lenses
+        .iter(world)
+        .find(|(_, l, _)| **l == Lamp::Forward)
+        .unwrap();
+    let handle = handle.0.clone();
+    let emission = |app: &App| {
+        assert_eq!(
+            app.world().get::<Visibility>(lens),
+            Some(&Visibility::Inherited)
+        );
+        app.world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(&handle)
+            .unwrap()
+            .emissive
+    };
     let color = |app: &App| {
         app.world()
             .resource::<Assets<StandardMaterial>>()
@@ -829,10 +1147,12 @@ fn lighting_switches_drive_actual_lamps_and_lenses() {
     let day = color(&app);
     assert_eq!(output(&app, nose), 0.);
     assert_eq!(output(&app, belly), 0.);
+    assert_eq!(emission(&app), LinearRgba::BLACK);
     click(&mut app, 24, 1);
     click(&mut app, 25, 1);
     click(&mut app, 27, 1);
     assert!(output(&app, nose) > 0. && output(&app, belly) > 0.);
+    assert!(emission(&app).blue > 1.);
     let night = color(&app);
     assert!(night.green < day.green / 10. && night.red > 5. * night.blue);
     click(&mut app, 5, 1);
@@ -1294,3 +1614,62 @@ fn a_pause_separates_two_holds_and_an_archive_key_is_not_a_scan() {
     assert_ne!(log(&app).orbital, 0);
 }
 mod aboard;
+
+#[test]
+fn terrain_guard_does_not_spend_the_strafe_budget_on_a_blocked_descent() {
+    let mut app = simulation();
+    let mut p = Position::anchor(3);
+    p.altitude = terrain::height(p.body, p.up) + f64::from(ships::GROUND_CLEARANCE) + 7.;
+    p.pitch = 0.;
+    let mut f = app.world_mut().resource_mut::<Flight>();
+    f.apron = Some(terrain::Landing::at(p));
+    f.avionics.hold = Some(p.altitude - 3.);
+    f.avionics.limit = 0.1;
+    app.world_mut().resource_mut::<Passport>().log.ship = p;
+    input(&mut app, Some(KeyD), 3);
+    let v = app.world().resource::<Flight>().velocity;
+    assert!(v.xz().length() > 0.8 && v.y.abs() < 0.02, "{v}");
+}
+
+#[test]
+fn rejected_abort_does_not_steal_the_first_post_launch_climb() {
+    let mut app = simulation();
+    let mut from = log(&app).ship;
+    from.altitude = terrain::height(from.body, from.up) + f64::from(ships::GROUND_CLEARANCE);
+    let mut f = app.world_mut().resource_mut::<Flight>();
+    f.set_course(Course::Ascent { from });
+    f.progress = 0.97;
+    let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+    keys.press(Space);
+    keys.press(KeyX);
+    app.update();
+    assert!(app.world().resource::<Flight>().course.is_some());
+    input(&mut app, None, 1);
+    input(&mut app, Some(Space), 3);
+    let f = app.world().resource::<Flight>();
+    assert!(f.course.is_none() && f.velocity.y > 0.);
+}
+
+#[test]
+fn same_frame_repress_unlocks_translation_but_a_new_brake_wins() {
+    for brake in [false, true] {
+        let mut app = simulation();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.press(KeyW);
+        keys.press(KeyX);
+        app.update();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        keys.release(KeyX);
+        keys.release(KeyW);
+        keys.press(KeyW);
+        if brake {
+            keys.press(KeyX);
+        }
+        app.update();
+        assert_eq!(
+            app.world().resource::<Flight>().velocity == Vec3::ZERO,
+            brake
+        );
+    }
+}

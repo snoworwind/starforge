@@ -254,8 +254,7 @@ mod tests {
     #[test]
     fn mulberry32_matches_js() {
         let mut r = Rng::new(12345);
-        // Golden values captured from the archived JS generator
-        // (`../legacy-web/tools/golden.mjs`).
+        // Golden values captured from the original mulberry32 reference.
         let expected = [
             0.979_728_3,
             0.30675226,

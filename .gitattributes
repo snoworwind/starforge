@@ -4,9 +4,5 @@
 *.wgsl text eol=lf
 *.wesl text eol=lf
 Cargo.lock text eol=lf
-
-# The legacy JavaScript implementation is retained for reference/tests but
-# should not be counted as project source by GitHub Linguist.
-legacy-web/**/*.js linguist-vendored
 *.glb binary
 *.wav binary

@@ -103,16 +103,8 @@ cargo run --locked -- --smoke
 cargo run --locked -- --capture-tour target/tour
 ```
 
-- [Native project guide](starforge-bevy/README.md) · [Playtests](starforge-bevy/PLAYTEST_GUIDE.md) · [Art style](starforge-bevy/art/style-guide.md)
+- [Native project guide](starforge-bevy/README.md) · [Playtests](starforge-bevy/PLAYTEST_GUIDE.md) · [Art style](starforge-bevy/art/style-guide.md) · [Art plans](starforge-bevy/docs/art-overhaul/README.md)
 - [Release guide](starforge-bevy/RELEASING.md) — A `v*` tag matching the Cargo version triggers GitHub Actions to run checks and tests and publish a Windows x64 ZIP with SHA-256 checksums.
-- [Web archive](legacy-web/) — The former Three.js game, Node.js server and browser tests are retained for reference. The native build runs independently.
-
-<details>
-<summary>Migration and design references</summary>
-
-[Migration report](starforge-bevy/MIGRATION_REPORT.md) · [Port specification](STARFORGE_BEVY_PORT_SPEC.md) · [Data](SPEC_data.md) · [Player](SPEC_player.md) · [World](SPEC_world.md) · [Textures](TEXTURES_SPEC.md) · [Art plans](starforge-bevy/docs/art-overhaul/README.md)
-
-</details>
 
 ## License
 

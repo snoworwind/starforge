@@ -107,16 +107,8 @@ cargo run --locked -- --smoke
 cargo run --locked -- --capture-tour target/tour
 ```
 
-- [主工程与技术说明](starforge-bevy/README.md) · [测试指南](starforge-bevy/PLAYTEST_GUIDE.md) · [美术规范](starforge-bevy/art/style-guide.md)
+- [主工程与技术说明](starforge-bevy/README.md) · [测试指南](starforge-bevy/PLAYTEST_GUIDE.md) · [美术规范](starforge-bevy/art/style-guide.md) · [美术规划](starforge-bevy/docs/art-overhaul/README.md)
 - [发布指南](starforge-bevy/RELEASING.md)　推送与 Cargo 版本匹配的 `v*` 标签后，GitHub Actions 会检查、测试并发布 Windows x64 压缩包和 SHA-256 校验文件。
-- [旧版 Web 归档](legacy-web/)　保留 Three.js 游戏、Node.js 服务器和浏览器测试，供迁移核对。原生版本独立运行。
-
-<details>
-<summary>迁移与设计资料</summary>
-
-[迁移报告](starforge-bevy/MIGRATION_REPORT.md) · [移植规格](STARFORGE_BEVY_PORT_SPEC.md) · [数据](SPEC_data.md) · [玩家](SPEC_player.md) · [世界](SPEC_world.md) · [纹理](TEXTURES_SPEC.md) · [美术规划](starforge-bevy/docs/art-overhaul/README.md)
-
-</details>
 
 ## 许可
 

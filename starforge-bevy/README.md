@@ -285,10 +285,6 @@ Windows x64 版本由 GitHub Actions 在推送 `v*` 版本标签后自动构建�
 
 [资源登记簿](CREDITS.md) 列出了可复现的生成器、素材目录与字体许可。[美术规范](art/style-guide.md) 说明色板、尺度与图集策略。早期版本的下载清单及规划仅用于迁移核对。
 
-## 迁移状态
-
-核心玩法与最后一轮缺口已完成迁移：原生联机、生态天气与云层、访客泊站、空间站护盾、交互式星图和曲速星线均由 Bevy/Rust 实现。旧 Three.js/Node.js 版本只在 `../legacy-web/` 中归档，不参与新版本运行。
-
 ## 技术栈
 
 - [Bevy 0.20.1](https://bevy.org)（MIT/Apache-2.0）—— ECS、PBR、窗口、音频、GLB 场景；
@@ -296,7 +292,7 @@ Windows x64 版本由 GitHub Actions 在推送 `v*` 版本标签后自动构建�
 - [rodio](https://crates.io/crates/rodio)（MIT/Apache-2.0）—— 自定义 `Decodable` 音频源，程序化音乐/氛围直接流式合成进 Bevy 音频混音器；
 - `src/mesh_shader.rs` 使用 Bevy 材质管线描述符生成 Mesh Shader 管线，复用 PBR 片元阶段。地形、水面、云层、角色和轨道模型共享 `geometry.wesl`，阴影和预通道也走网格着色器。每个工作组处理同一实例的最多 32 个三角形。
 - 区块建网、LOD 与实例分批在 CPU 上运行。绘制直接读取 Bevy 网格缓冲区，关闭基于索引间接绘制的 GPU 实例预处理。UI 和全屏后处理独立执行。
-- 程序化噪声（复刻原版 mulberry32 / 2D Perlin / 3D 值噪声，含 JS 黄金值回归测试）；
+- 程序化噪声（mulberry32 / 2D Perlin / 3D 值噪声，含黄金值回归测试）；
 - 体素网格逐顶点环境光遮蔽与 PolyBLEP/Freeverb 等实时音频算法；
 - 字体：Starforge UI SC，基于 [Noto Sans SC](https://github.com/google/fonts) 的字重 460 静态实例（SIL OFL 1.1）。
 
@@ -317,7 +313,7 @@ src/
 ├── app.rs          # 单一插件装配、启动参数解析、统一资源清单与启动同步、启动相机
 ├── visual/         # 视觉契约与基础设施：VisualFrame、CelestialLighting、能力/画质、生命周期、设置、统一诊断
 ├── visual_qa/      # 确定性视觉 QA 场景（S01/S02/S06）、manifest/metrics/diagnostics 报告
-├── data.rs         # 方块/物品/配方/科技/生态 + 任务线/贸易/飞船等级/星系生成（data.js 1:1）
+├── data.rs         # 方块/物品/配方/科技/生态 + 任务线/贸易/飞船等级/星系生成
 ├── world.rs        # 地形生成、区块、网格（含环境光遮蔽）、射线、RLE、远景地形
 ├── structures/     # G01 稳定结构计划/随机流/AABB 查询与有界缓存（diag 见 plan/query）
 ├── player.rs       # 移动/液体/喷气背包/采矿激光/放置/快捷栏/生存/镜头

@@ -509,7 +509,7 @@ mod tests {
         .unwrap();
         assert_eq!((data.width(), data.height()), (2048, 1024));
         let px = data.data.unwrap();
-        assert!(px.chunks_exact(4).all(|v| v[1] == 0));
+        assert!(px.as_chunks::<4>().0.iter().all(|v| v[1] == 0));
         let land = |lat: f32, lon: f32| {
             let x = ((0.5 + lon / 360.) * 2048.) as usize;
             let y = ((0.5 - lat / 180.) * 1024.) as usize;

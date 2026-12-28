@@ -292,10 +292,10 @@ fn update(
     mut materials: ResMut<Assets<Deck>>,
 ) {
     let mut conditions = weather(pass.log.eye(), pass.log.utc);
-    if matches!(f.course, Some(super::Course::Passage { .. })) {
+    if let Some(progress) = super::jump::visual_progress(&f) {
         let ship = pass.log.ship;
         let params = conditions.get_or_insert_with(Weather::default);
-        params.jump = Vec4::new(super::jump::envelope(f.progress), f.progress, 0., 0.);
+        params.jump = Vec4::new(super::jump::envelope(progress), progress, 0., 0.);
         params.to_hull = Quat::from_euler(EulerRot::YXZ, ship.yaw, ship.pitch, f.bank)
             .inverse()
             .to_array()

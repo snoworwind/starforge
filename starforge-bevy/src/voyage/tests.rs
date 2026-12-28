@@ -3,7 +3,7 @@
 use super::*;
 use KeyCode::*;
 
-fn input(app: &mut App, key: Option<KeyCode>, frames: usize) {
+pub(super) fn input(app: &mut App, key: Option<KeyCode>, frames: usize) {
     for i in 0..frames {
         let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
         if i == 0 {
@@ -17,10 +17,10 @@ fn input(app: &mut App, key: Option<KeyCode>, frames: usize) {
         app.update();
     }
 }
-fn log(app: &App) -> &Journal {
+pub(super) fn log(app: &App) -> &Journal {
     &app.world().resource::<Passport>().log
 }
-fn simulation() -> App {
+pub(super) fn simulation() -> App {
     let mut app = App::new();
     let mut time = Time::<()>::default();
     time.advance_by(std::time::Duration::from_millis(100));
@@ -68,6 +68,9 @@ fn plotting_a_target_never_engages_drive_and_guidance_can_be_cleared() {
     input(&mut app, Some(KeyG), 1);
     assert!(!app.world().resource::<Flight>().guidance);
     input(&mut app, Some(KeyM), 1);
+    input(&mut app, Some(Tab), 1);
+    input(&mut app, Some(KeyG), 1);
+    assert!(!app.world().resource::<Flight>().guidance);
     input(&mut app, Some(Tab), 1);
     input(&mut app, Some(Escape), 1);
     assert!(app.world().resource::<Flight>().guidance);
@@ -232,7 +235,11 @@ fn isolated_saves(name: &str) -> bool {
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
-    let folder = std::env::temp_dir().join(format!("starforge-{name}-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!(
+        "starforge-{}-{}",
+        name.replace("::", "-"),
+        std::process::id()
+    ));
     std::fs::create_dir(&folder).unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &format!("voyage::tests::{name}"), "--nocapture"])
@@ -359,6 +366,9 @@ fn physical_round_trip_preserves_both_files_and_source_identity() {
     let mut solar = simulation();
     solar.insert_resource(pass);
     input(&mut solar, Some(KeyR), 20);
+    input(&mut solar, Some(KeyK), 1);
+    story_action(&mut solar, missions::Command::Decide(0, 0));
+    input(&mut solar, Some(KeyK), 1);
     input(&mut solar, Some(KeyI), 1);
     input(&mut solar, Some(KeyW), 30);
     let request = solar.world().resource::<crate::flow::WorldRequest>();
@@ -373,6 +383,12 @@ fn physical_round_trip_preserves_both_files_and_source_identity() {
     assert_eq!(player.credits, 845);
     let journal = Passport::open(slot, &player.appearance, &player.player_ship.model).unwrap();
     assert_eq!(journal.log.orbital, 4);
+    let ops = &journal.log.ops;
+    assert_eq!((ops.step, ops.receipt, ops.credits), (1, true, 70));
+    assert_eq!(
+        missions::rows(&journal.log, missions::Page::Archive).len(),
+        1
+    );
     assert_eq!(journal.variant, 2);
     assert_eq!(read(), before);
 }
@@ -986,6 +1002,7 @@ fn vault_files_surface_samples_without_assigning_unvisited_landmarks() {
     }
 }
 
+mod crew;
 #[path = "touch_tests.rs"]
 mod touch_tests;
 
@@ -994,7 +1011,7 @@ fn radio_blocks_flight_commands_while_editing_text() {
     let mut app = simulation();
     input(&mut app, Some(KeyO), 1);
     let before = log(&app).ship.world();
-    for key in [KeyW, KeyO, KeyM, KeyJ, KeyI, KeyL, Digit5, Enter] {
+    for key in [KeyW, KeyO, KeyK, KeyM, KeyJ, KeyI, KeyL, Digit5, Enter] {
         input(&mut app, Some(key), 2);
         let f = app.world().resource::<Flight>();
         assert!(f.panel == Panel::Radio && f.course.is_none() && f.gate.is_none());
@@ -1005,3 +1022,275 @@ fn radio_blocks_flight_commands_while_editing_text() {
     input(&mut app, Some(KeyM), 1);
     assert!(app.world().resource::<Flight>().panel == Panel::Chart);
 }
+
+#[test]
+fn mission_desk_owns_keyboard_and_pauses_the_local_flight_clock() {
+    let mut app = simulation();
+    input(&mut app, Some(KeyL), 4);
+    let before = log(&app).ship.world();
+    let elapsed = log(&app).elapsed;
+    input(&mut app, Some(KeyK), 1);
+    for key in [KeyW, KeyX, KeyM, KeyJ, KeyO, KeyI, Digit5, KeyL, KeyE, KeyR] {
+        input(&mut app, Some(key), 2);
+        let f = app.world().resource::<Flight>();
+        assert!(f.panel == Panel::Missions && matches!(f.course, Some(Course::Descent { .. })));
+        assert_eq!(f.target, 2);
+        assert_eq!(before, log(&app).ship.world());
+        assert_eq!(elapsed, log(&app).elapsed);
+    }
+    input(&mut app, Some(Escape), 1);
+    assert!(app.world().resource::<Flight>().panel == Panel::None);
+    input(&mut app, None, 1);
+    assert!(log(&app).elapsed > elapsed);
+    input(&mut app, Some(Escape), 1);
+    app.world_mut().resource_mut::<Flight>().action = Some(Action::Missions);
+    input(&mut app, None, 1);
+    assert!(app.world().resource::<Flight>().panel == Panel::Missions);
+    input(&mut app, Some(KeyK), 1);
+    assert!(app.world().resource::<Flight>().panel == Panel::None);
+}
+
+// Click only an action the real terminal offers, then let fly consume it
+// on the next update just as it would after an egui frame.
+fn story_action(app: &mut App, command: missions::Command) {
+    let f = app.world().resource::<Flight>();
+    assert!(f.panel == Panel::Missions);
+    let sheet = missions::sheet(log(app), f, missions::Page::Story, 0).unwrap();
+    assert!(
+        sheet
+            .actions
+            .iter()
+            .any(|a| a.enabled && a.command == command),
+        "missing {command:?} on {}",
+        sheet.title
+    );
+    app.world_mut().resource_mut::<Flight>().desk.pending = Some(command);
+    input(app, None, 1);
+    assert!(app.world().resource::<Flight>().desk.pending.is_none());
+}
+
+#[test]
+fn story_from_earth_record_to_mare_tranquillitatis_field_sample() {
+    use missions::Command::{Continue, Decide, Mark};
+    let mut app = simulation();
+    input(&mut app, Some(KeyR), 18);
+    assert_eq!(log(&app).orbital, 1 << 2);
+    input(&mut app, Some(KeyK), 1);
+    story_action(&mut app, Decide(0, 0));
+    assert!(log(&app).ops.receipt);
+    story_action(&mut app, Continue(1));
+    assert!(!log(&app).ops.receipt);
+    story_action(&mut app, Mark(missions::Focus::Story));
+    let f = app.world().resource::<Flight>();
+    assert!(f.panel == Panel::None && f.guidance && f.course.is_none());
+    assert_eq!((f.target, f.site()), (3, 1));
+    assert_eq!(log(&app).ship.body, 2);
+
+    align_jump(&mut app);
+    input(&mut app, Some(KeyJ), 1);
+    assert!(matches!(
+        app.world().resource::<Flight>().course,
+        Some(Course::Passage { .. })
+    ));
+    input(&mut app, None, 85);
+    assert_eq!(log(&app).ship.body, 3);
+    assert_eq!(sites::near(log(&app).ship), Some(1));
+    input(&mut app, Some(KeyL), 1);
+    input(&mut app, None, 710);
+    assert_eq!(log(&app).mode, Mode::Landed);
+    for (key, ticks) in [
+        (KeyE, 30),
+        (KeyW, 32),
+        (KeyE, 45),
+        (KeyA, 65),
+        (KeyE, 45),
+        (KeyA, 26),
+    ] {
+        input(&mut app, Some(key), ticks);
+    }
+    assert_eq!(log(&app).mode, Mode::Walk);
+    assert!(!boarding::inside(log(&app)));
+    assert_eq!(log(&app).sites, 0);
+    input(&mut app, Some(KeyR), 18);
+    assert_eq!(log(&app).sites, sites::flag(3, 1));
+    input(&mut app, Some(KeyK), 1);
+    story_action(&mut app, Decide(1, 0));
+    let ops = &log(&app).ops;
+    assert_eq!((ops.step, ops.receipt, ops.credits), (2, true, 180));
+    assert!(log(&app).valid());
+    story_action(&mut app, Continue(2));
+    input(&mut app, Some(KeyK), 1);
+    // Traverse 65 m on the actual surface, return to the airlock and walk
+    // from the outer lift to the cargo cabinet without moving the ship.
+    input(&mut app, Some(KeyA), 260);
+    input(&mut app, Some(KeyR), 18);
+    assert_eq!(missions::field_log(log(&app), 3, 1), "剖面 2/2");
+    input(&mut app, Some(KeyD), 286);
+    input(&mut app, Some(KeyE), 45);
+    assert!(boarding::inside(log(&app)));
+    input(&mut app, Some(KeyD), 52);
+    input(&mut app, Some(KeyW), 43);
+    input(&mut app, Some(KeyA), 28);
+    operate(&mut app, rooms::Station::Archive);
+    let saved = serde_json::to_vec(log(&app)).unwrap();
+    app.world_mut().resource_mut::<Passport>().log = serde_json::from_slice(&saved).unwrap();
+    assert!(log(&app).valid());
+    input(&mut app, Some(KeyK), 1);
+    story_action(&mut app, Decide(2, 1));
+    assert_eq!(log(&app).ops.step, 3);
+}
+
+#[test]
+fn failed_settlement_keeps_the_ledger_and_the_unreadable_file_intact() {
+    if !isolated_saves("failed_settlement_keeps_the_ledger_and_the_unreadable_file_intact") {
+        return;
+    }
+    let mut pass = Passport::preview("earth", false);
+    pass.home = Some("late-light".into());
+    let file = journal::path("late-light");
+    missions::scan(&mut pass.log);
+    assert!(pass.checkpoint());
+    let before = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"damaged").unwrap();
+    let mut flight = Flight::default();
+    let decision = missions::Command::Decide(0, 0);
+    assert!(!missions::execute(&mut pass, &mut flight, decision));
+    assert_eq!(pass.log.ops.step, 0);
+    assert_eq!(pass.log.ops.credits, 0);
+    assert_eq!(pass.log.ops.rep, [0; 3]);
+    assert!(!pass.log.ops.receipt);
+    assert_eq!(std::fs::read(&file).unwrap(), b"damaged");
+    std::fs::write(&file, before).unwrap();
+    assert!(missions::execute(&mut pass, &mut flight, decision));
+    assert_eq!(journal::read(&file).unwrap().unwrap().ops.credits, 70);
+    assert!(!missions::execute(&mut pass, &mut flight, decision));
+}
+
+#[test]
+fn closing_the_desk_preserves_a_submitted_order_and_shows_failures() {
+    let mut app = simulation();
+    input(&mut app, Some(KeyR), 18);
+    input(&mut app, Some(KeyK), 1);
+    app.world_mut().resource_mut::<Flight>().desk.pending = Some(missions::Command::Decide(0, 0));
+    input(&mut app, Some(KeyK), 1);
+    assert_eq!(log(&app).ops.step, 1);
+    assert!(app.world().resource::<Flight>().panel == Panel::None);
+    input(&mut app, Some(KeyK), 1);
+    app.world_mut().resource_mut::<Flight>().desk.pending = Some(missions::Command::Decide(0, 0));
+    input(&mut app, Some(Escape), 1);
+    let f = app.world().resource::<Flight>();
+    assert!(f.panel == Panel::Missions && !f.notice.is_empty());
+    assert_eq!(log(&app).ops.credits, 70);
+}
+
+#[test]
+fn return_gate_can_always_be_closed_below_opening_height() {
+    let mut app = simulation();
+    let p = &mut app.world_mut().resource_mut::<Passport>().log.ship;
+    let ground = terrain::height(p.body, p.up);
+    p.altitude = ground + 1100.;
+    input(&mut app, Some(KeyI), 1);
+    assert!(app.world().resource::<Flight>().gate.is_some());
+    app.world_mut().resource_mut::<Passport>().log.ship.altitude = ground + 900.;
+    input(&mut app, Some(KeyI), 1);
+    assert!(app.world().resource::<Flight>().gate.is_none());
+    input(&mut app, Some(KeyI), 1);
+    assert!(app.world().resource::<Flight>().gate.is_none());
+}
+
+#[test]
+fn a_plotted_mission_survives_save_resume_and_explicit_clear() {
+    use missions::Command::{Continue, Decide, Mark};
+    if !isolated_saves("a_plotted_mission_survives_save_resume_and_explicit_clear") {
+        return;
+    }
+    let mut app = simulation();
+    let name = "charted";
+    app.world_mut().resource_mut::<Passport>().home = Some(name.into());
+    let file = journal::path(name);
+    input(&mut app, Some(KeyR), 18);
+    input(&mut app, Some(KeyK), 1);
+    story_action(&mut app, Decide(0, 0));
+    story_action(&mut app, Continue(1));
+    story_action(&mut app, Mark(missions::Focus::Story));
+    assert_eq!(journal::read(&file).unwrap().unwrap().plotted, Some((3, 1)));
+    input(&mut app, Some(F5), 1);
+    let mut restored = journal::read(&file).unwrap().unwrap();
+    let mut f = Flight::default();
+    f.restore_chart(&restored);
+    assert_eq!(f.plotted(), Some((3, 1)));
+    assert!(f.course.is_none());
+    input(&mut app, Some(KeyG), 1);
+    input(&mut app, Some(F5), 1);
+    restored = journal::read(&file).unwrap().unwrap();
+    f.restore_chart(&restored);
+    assert_eq!(f.plotted(), None);
+    assert_eq!(f.target, 2);
+    for route in [(9, 0), (3, 3), (8, 1), (usize::MAX, usize::MAX)] {
+        restored.plotted = Some(route);
+        assert!(!restored.valid());
+    }
+}
+
+#[test]
+fn a_new_signature_cannot_inherit_exposure_time_from_before_opening_the_desk() {
+    let mut app = simulation();
+    input(&mut app, Some(KeyR), 15);
+    assert!(app.world().resource::<Flight>().scan > 0.9);
+    input(&mut app, Some(KeyK), 1);
+    app.world_mut().resource_mut::<Flight>().desk.pending = Some(missions::Command::Sign(2, 0));
+    input(&mut app, Some(KeyK), 1);
+    input(&mut app, Some(KeyR), 2);
+    assert_eq!(log(&app).orbital, 0);
+    input(&mut app, Some(KeyR), 15);
+    assert_ne!(log(&app).orbital, 0);
+}
+
+#[test]
+fn opening_cabin_records_does_not_move_the_saved_waypoint() {
+    for (station, key) in [(rooms::Station::Archive, 4), (rooms::Station::ProbeBay, 2)] {
+        let mut p = Passport::preview("earth", false);
+        let mut f = Flight::default();
+        f.plot((3, 2));
+        rooms::activate(&mut p, &mut f, station, Some(key));
+        assert_eq!(f.chart_preview, Some(2));
+        assert!(f.save(&mut p, false));
+        assert_eq!(p.log.plotted, Some((3, 2)));
+        let mut reloaded = Flight::default();
+        reloaded.restore_chart(&p.log);
+        assert_eq!(reloaded.plotted(), Some((3, 2)));
+    }
+}
+
+#[test]
+fn a_pause_separates_two_holds_and_an_archive_key_is_not_a_scan() {
+    let mut app = simulation();
+    land(&mut app.world_mut().resource_mut::<Passport>().log);
+    for (key, frames) in [(Space, 6), (KeyE, 5)] {
+        input(&mut app, Some(key), frames);
+        input(&mut app, Some(KeyK), 1);
+        input(&mut app, None, 1);
+        input(&mut app, Some(KeyK), 1);
+        input(&mut app, Some(key), 1);
+        let f = app.world().resource::<Flight>();
+        assert!(f.course.is_none() && !f.boarding.busy());
+        assert_eq!(log(&app).mode, Mode::Landed);
+        input(&mut app, None, 1);
+    }
+    input(&mut app, Some(Space), 7);
+    assert!(app.world().resource::<Flight>().course.is_some());
+
+    let mut app = simulation();
+    input(&mut app, Some(KeyK), 1);
+    input(&mut app, Some(KeyR), 1);
+    let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+    keys.clear();
+    keys.press(KeyK);
+    app.update();
+    input(&mut app, Some(KeyR), 22);
+    assert_eq!(log(&app).orbital, 0);
+    input(&mut app, None, 1);
+    input(&mut app, Some(KeyR), 22);
+    assert_ne!(log(&app).orbital, 0);
+}
+mod aboard;

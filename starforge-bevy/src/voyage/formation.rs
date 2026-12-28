@@ -1,7 +1,10 @@
-//! Other expeditions in the current body's reference frame. Interpolate
-//! between the last two radio updates in double precision, then subtract the
-//! current eye position. An origin reset must never move a stationary pilot.
-use super::{Course, Flight, GameState, Passport, Position, ships, squad::Squad, suit, terrain};
+//! Interpolate ships and walkers relative to the planet, and crew relative
+//! to their deck. Only the final pose is expressed in the observer's frame.
+use super::{
+    Flight, GameState, Passport, Position, scene, ships,
+    squad::{Peer, Squad},
+    suit, terrain,
+};
 use bevy::{
     math::{DQuat, DVec3},
     prelude::*,
@@ -9,32 +12,36 @@ use bevy::{
 use std::time::Instant;
 
 const TICK: f64 = 1. / 15.;
+mod deck;
+pub(super) use deck::{Aboard, shared_lifts};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Model {
     Ship(usize, [u8; 3]),
     Suit([u8; 3]),
+    Crew(u32, [u8; 3]), // Captain's connection and the wearer's own trim.
 }
 
 impl Model {
     fn reach(self) -> f64 {
         match self {
             Self::Ship(..) => 15_000.,
-            Self::Suit(..) => 1100.,
+            Self::Suit(..) | Self::Crew(..) => 1100.,
         }
     }
     fn jump(self) -> f64 {
         match self {
             Self::Ship(..) => 1800.,
-            Self::Suit(..) => 6.,
+            Self::Suit(..) | Self::Crew(..) => 6.,
         }
     }
 }
 
 #[derive(Clone, Copy)]
 struct Frame {
-    world: DVec3,
+    point: DVec3,
     rotation: DQuat,
+    hip_drop: f32,
 }
 
 impl Frame {
@@ -47,13 +54,14 @@ impl Frame {
             None => DQuat::from_rotation_y(p.yaw as f64),
         };
         Self {
-            world: p.world(),
+            point: p.world(),
             rotation: DQuat::from_mat3(&p.frame()) * attitude,
+            hip_drop: 0.,
         }
     }
 
     fn relative(self, eye: Position) -> Transform {
-        Transform::from_translation(eye.offset(self.world).as_vec3())
+        Transform::from_translation(eye.offset(self.point).as_vec3())
             .with_rotation((DQuat::from_mat3(&eye.frame()).inverse() * self.rotation).as_quat())
     }
 }
@@ -71,38 +79,112 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    fn hull(id: u32, peer: &Peer) -> Self {
+        let p = peer.pose;
+        Self {
+            id,
+            model: Model::Ship(p.variant, p.paint),
+            frame: Frame::at(p.ship, Some(p.bank)),
+            body: p.ship.body,
+            seq: peer.seq,
+            received: peer.received,
+            landed: p.landed,
+            thrust: p.thrust,
+        }
+    }
+
+    fn parked(self, at: Position) -> Self {
+        let landed = at.body < 5
+            && at.pitch == 0.
+            && (at.altitude - terrain::height(at.body, at.up) - f64::from(ships::GROUND_CLEARANCE))
+                .abs()
+                < 0.01;
+        Self {
+            frame: Frame::at(at, Some(0.)),
+            body: at.body,
+            landed,
+            thrust: 0.,
+            ..self
+        }
+    }
+
+    fn queue(self, eye: Position, pending: &mut Vec<Self>) {
+        if !matches!(self.model, Model::Crew(..)) {
+            // Hysteresis keeps a ship skirting the visibility limit resident.
+            if self.body != eye.body
+                || eye.world().distance(self.frame.point) > 1.07 * self.model.reach()
+            {
+                return;
+            }
+            // Keep only one hull for peers sharing an unmodified spawn.
+            if matches!(self.model, Model::Ship(..))
+                && pending.iter().any(|s| {
+                    matches!(s.model, Model::Ship(..))
+                        && self.frame.point.distance(s.frame.point) < 50.
+                })
+            {
+                return;
+            }
+        }
+        pending.push(self);
+    }
+
     fn continues(self, next: &Self) -> bool {
         self.id == next.id
             && self.model == next.model
             && self.body == next.body
             && next.received >= self.received
-            && (next.seq > self.seq || (next.seq == self.seq && next.received == self.received))
+            && (next.seq > self.seq
+                || (next.seq == self.seq
+                    && (next.received == self.received || matches!(self.model, Model::Crew(..)))))
     }
 
     // Project only the display pose. Each pilot's landing apron flattens a
     // different patch, and interpolating two corrected heights still cuts
     // through curved ground. Leave the radio samples and gait unchanged.
     fn on_surface(self, mut frame: Frame, eye: Position, site: Option<terrain::Landing>) -> Frame {
-        if matches!(self.model, Model::Suit(..)) {
-            let up = frame.world.normalize();
-            frame.world = up * (eye.radius() + terrain::local_height(eye.body, up, site));
+        if self.landed && matches!(self.model, Model::Ship(..)) {
+            // Feet and the remote ladder share the observer's apron until
+            // the actual boarding transaction changes reference frames.
+            let foot = frame.point
+                + frame.rotation * DVec3::new(10.9, -f64::from(ships::GROUND_CLEARANCE), -12.);
+            let up = foot.normalize();
+            frame.point +=
+                up * (eye.radius() + terrain::local_height(eye.body, up, site) - foot.length());
+        } else if matches!(self.model, Model::Suit(..)) {
+            let up = frame.point.normalize();
+            frame.point = up * (eye.radius() + terrain::local_height(eye.body, up, site));
         }
         frame
     }
 
     fn visible(self, frame: Frame, own_ship: Position, eye: Position, camera: Vec3) -> bool {
-        let delta = eye.offset(frame.world).as_vec3();
+        let delta = eye.offset(frame.point).as_vec3();
         match self.model {
             Model::Ship(..) => {
                 // Two pilots can begin at exactly the same orbital anchor.
                 // Also keep the external chase camera out of a passing hull.
-                frame.world.distance(own_ship.world()) > f64::from(ships::LENGTH)
-                    && delta.distance_squared(camera) > 43_f32.powi(2)
+                // Full length is a safe horizontal separation. In a stack of
+                // nearly level ships it would also erase the shuttle left
+                // hovering above a landing. Keep a margin on both hull axes.
+                let offset = frame.point - own_ship.world();
+                let separated = offset.length() > f64::from(ships::LENGTH)
+                    || (offset
+                        .dot(Frame::at(own_ship, Some(0.)).rotation * DVec3::Y)
+                        .abs()
+                        > 52.
+                        && offset.dot(frame.rotation * DVec3::Y).abs() > 52.);
+                separated
+                    && ((self.landed && eye.world().distance(own_ship.world()) > 1.)
+                        || delta.distance_squared(camera) > 43_f32.powi(2))
             }
-            Model::Suit(..) => {
+            Model::Suit(..) | Model::Crew(..) => {
+                // Test the eye against the suit's own axis, including a
+                // rolled bridge and a horizontal bunk.
+                let local = frame.relative(eye).rotation.inverse() * (camera - delta);
                 delta.length_squared() > 0.7_f32.powi(2)
-                    && (delta.xz().distance_squared(camera.xz()) > 0.62_f32.powi(2)
-                        || (delta.y + 0.95 - camera.y).abs() > 1.14)
+                    && (local.xz().length_squared() > 0.62_f32.powi(2)
+                        || (local.y - 0.95).abs() > 1.14)
             }
         }
     }
@@ -126,19 +208,26 @@ impl Track {
         }
         (
             Frame {
-                world: self.from.world.lerp(target.world, t),
+                point: self.from.point.lerp(target.point, t),
                 rotation: self.from.rotation.slerp(target.rotation, t),
+                hip_drop: self.from.hip_drop.lerp(target.hip_drop, t as f32),
             },
-            (target.world - self.from.world) / TICK,
+            (target.point - self.from.point) / TICK,
         )
     }
 
     fn push(&mut self, next: Snapshot) {
-        if next.seq == self.to.seq {
+        // The authenticated cabin and planetary samples travel in separate
+        // datagrams. Receiving one must not restart the other's interpolation.
+        if next.received == self.to.received && matches!(next.model, Model::Crew(..)) {
+            self.to.seq = next.seq;
+            return;
+        }
+        if next.seq == self.to.seq && !matches!(next.model, Model::Crew(..)) {
             return;
         }
         let current = self.sample(next.received).0;
-        self.from = if current.world.distance(next.frame.world) > next.model.jump()
+        self.from = if current.point.distance(next.frame.point) > next.model.jump()
             || next.received.duration_since(self.to.received).as_secs_f32() > 0.5
         {
             next.frame
@@ -152,7 +241,61 @@ impl Track {
 #[derive(Component)]
 pub(super) struct Remote {
     track: Track,
+    support: deck::Support,
+    // Last displayed feet and attitude, in deck or planetary coordinates.
+    shown: Frame,
     parts: Option<ships::RemoteParts>,
+}
+
+impl Remote {
+    // Cabin and surface updates arrive independently. Either can be first
+    // at the lift lip, so sequence equality is valid across the boundary.
+    fn crossing(&self, next: Snapshot, hull: Frame) -> Option<Frame> {
+        let old = self.track.to;
+        if old.id != next.id
+            || old.body != next.body
+            || !old.landed
+            || !next.landed
+            || next.seq < old.seq
+        {
+            return None;
+        }
+        let converted = match (old.model, next.model) {
+            (Model::Crew(_, a), Model::Suit(b)) if a == b => {
+                Aboard::new(old.id, self.shown).on(hull)
+            }
+            (Model::Suit(a), Model::Crew(_, b)) if a == b => {
+                let inverse = hull.rotation.inverse();
+                Frame {
+                    point: inverse * (self.shown.point - hull.point),
+                    rotation: inverse * self.shown.rotation,
+                    hip_drop: self.shown.hip_drop,
+                }
+            }
+            _ => return None,
+        };
+        (converted.point.distance(next.frame.point) <= next.model.jump()).then_some(converted)
+    }
+
+    fn animate(&mut self, actor: &mut suit::Suit, frame: Frame, eye: Position, dt: f32) {
+        // The interpolation can finish between two display frames. Integrate
+        // the displacement actually drawn, using the animation clock.
+        let delta = frame.point - self.shown.point;
+        let velocity = if delta.length() <= self.track.to.model.jump() {
+            delta / f64::from(dt)
+        } else {
+            DVec3::ZERO
+        };
+        if matches!(self.track.to.model, Model::Crew(..)) {
+            actor.rebase(self.shown.point.as_vec3(), self.shown.rotation.as_quat());
+            actor.velocity = velocity.as_vec3();
+        } else {
+            let last = self.shown.relative(eye);
+            actor.rebase(last.translation, last.rotation);
+            actor.velocity = (eye.frame().transpose() * velocity).as_vec3();
+        }
+        self.shown = frame;
+    }
 }
 
 /// Roots own all their children and all interpolation state. Thus neither
@@ -160,6 +303,7 @@ pub(super) struct Remote {
 pub(super) fn sync(
     mut commands: Commands,
     squad: Res<Squad>,
+    time: Res<Time>,
     pass: Res<Passport>,
     flight: Option<Res<Flight>>,
     camera: Single<&Transform, With<Camera3d>>,
@@ -170,73 +314,99 @@ pub(super) fn sync(
     mut pending: Local<Vec<Snapshot>>,
 ) {
     let now = Instant::now();
+    let dt = time.delta_secs().clamp(0.0001, 0.1);
     let eye = pass.log.eye();
     let own = pass.log.ship;
+    let hull = Frame::at(own, Some(flight.as_ref().map_or(0., |f| f.bank)));
     let camera = camera.translation;
     pending.clear();
-    for (&id, peer) in &squad.peers {
-        let p = peer.pose;
-        if p.ship.body != eye.body {
-            continue;
-        }
-        let mut queue = |pos: Position, model: Model, bank| {
-            // Hysteresis keeps a ship skirting the visibility limit resident.
-            if eye.world().distance(pos.world()) > 1.07 * model.reach() {
-                return;
-            }
-            let frame = Frame::at(pos, bank);
-            // Keep only one hull for peers sharing an unmodified spawn.
-            if bank.is_some()
-                && pending.iter().any(|s| {
-                    matches!(s.model, Model::Ship(..)) && frame.world.distance(s.frame.world) < 50.
-                })
-            {
-                return;
-            }
-            pending.push(Snapshot {
-                id,
-                model,
-                frame,
-                body: pos.body,
-                seq: peer.seq,
-                received: peer.received,
-                landed: p.landed,
-                thrust: p.thrust,
-            });
-        };
-        queue(p.ship, Model::Ship(p.variant, p.paint), Some(p.bank));
-        if let Some(walker) = p.walker {
-            queue(walker, Model::Suit(p.trim), None);
-        }
-    }
+    deck::gather(&squad, &pass, &mut pending);
 
-    // Match scene::sync, including an interrupted approach or ascent.
-    let site = if pending.iter().any(|s| matches!(s.model, Model::Suit(..))) {
-        let flight = flight.as_deref();
-        (pass.log.ground()
-            || matches!(
-                flight.and_then(|f| f.course),
-                Some(Course::Ascent { .. } | Course::Descent { .. })
-            ))
-        .then(|| terrain::Landing::at(own))
-        .or_else(|| flight.and_then(|f| f.apron))
+    let site = if pending
+        .iter()
+        .any(|s| s.landed || matches!(s.model, Model::Suit(..)))
+    {
+        scene::landing_site(&pass.log, flight.as_deref())
     } else {
         None
     };
 
-    // Match the bounded roster (seven teammates, two models each). An absent
-    // ID, sequence rollback, new livery or body switch removes the old rig.
+    let project = |next: Snapshot, mut frame: Frame, support: &mut deck::Support| {
+        if matches!(next.model, Model::Crew(..)) {
+            // Draw both sets of boots on this client's actual platform.
+            // Preserve the lateral walk and never move the network sample.
+            if let Some((cabin, _)) = squad.cabins.get(&next.id) {
+                let riding = flight.as_ref().and_then(|f| {
+                    let (car, _) = f.boarding.ride()?;
+                    let walker = pass.log.walker?;
+                    f.boarding
+                        .same_lift(next.id, cabin)
+                        .then(|| (car, super::boarding::deck::local(own, walker).y))
+                });
+                if let Some(floor) = support.floor(riding, cabin) {
+                    frame.point.y = f64::from(floor);
+                }
+            }
+            let member = Aboard::new(next.id, frame);
+            (member.on(hull), Some(member))
+        } else {
+            *support = default();
+            (next.on_surface(frame, eye, site), None)
+        }
+    };
+    // An absent ID, a new captain, sequence rollback, new livery or body
+    // switch removes the old rig, including all its joints.
     for (entity, mut remote, actor) in &mut roots {
-        let Some(index) = pending.iter().position(|s| remote.track.to.continues(s)) else {
+        let found = pending.iter().enumerate().find_map(|(i, next)| {
+            if remote.track.to.continues(next) {
+                Some((i, None))
+            } else if pass.log.ground() {
+                remote.crossing(*next, hull).map(|last| (i, Some(last)))
+            } else {
+                None
+            }
+        });
+        let Some((index, crossing)) = found else {
             commands.entity(entity).despawn();
             continue;
         };
         let next = pending.swap_remove(index);
-        remote.track.push(next);
-        let (frame, velocity) = remote.track.sample(now);
-        let frame = next.on_surface(frame, eye, site);
+        if let Some(last) = crossing {
+            remote.shown = last;
+            remote.track = Track {
+                from: last,
+                to: next,
+            };
+        } else {
+            remote.track.push(next);
+        }
+        let mut sample = remote.track.sample(now).0;
+        if matches!(next.model, Model::Crew(..))
+            && squad.cabins.get(&next.id).is_some_and(|(c, _)| {
+                !c.seated && c.rest.is_none() && c.motion.is_none() && c.ride.is_none()
+            })
+            && remote.shown.hip_drop == 0.
+        {
+            // A long frame can drain several strides in one update. Keep
+            // authority and the network track untouched. Ease only the rig.
+            sample.point = super::boarding::deck::catch_up(
+                remote.shown.point.as_vec3(),
+                sample.point.as_vec3(),
+                dt,
+            )
+            .as_dvec3();
+        }
+        let (frame, member) = project(next, sample, &mut remote.support);
         if let Some(mut actor) = actor {
-            actor.velocity = (eye.frame().transpose() * velocity).as_vec3();
+            if let Some(member) = member {
+                commands.entity(entity).insert(member);
+                remote.animate(&mut actor, sample, eye, dt);
+            } else {
+                if crossing.is_some() {
+                    commands.entity(entity).remove::<Aboard>();
+                }
+                remote.animate(&mut actor, frame, eye, dt);
+            }
         }
         if let Some(parts) = &mut remote.parts {
             parts.update(&mut commands, next.landed, next.thrust);
@@ -252,8 +422,9 @@ pub(super) fn sync(
     }
 
     for next in pending.drain(..) {
-        let frame = next.on_surface(next.frame, eye, site);
-        if eye.world().distance(frame.world) > next.model.reach()
+        let mut support = deck::Support::default();
+        let (frame, member) = project(next, next.frame, &mut support);
+        if eye.world().distance(frame.point) > next.model.reach()
             || !next.visible(frame, own, eye, camera)
         {
             continue;
@@ -266,7 +437,7 @@ pub(super) fn sync(
                 parts.update(&mut commands, next.landed, next.thrust);
                 (root, Some(parts))
             }
-            Model::Suit(trim) => (
+            Model::Suit(trim) | Model::Crew(_, trim) => (
                 suit::spawn(
                     &mut commands,
                     &mut meshes,
@@ -277,10 +448,18 @@ pub(super) fn sync(
                 None,
             ),
         };
+        let shown = if let Some(member) = member {
+            commands.entity(root).insert(member);
+            next.frame
+        } else {
+            frame
+        };
         commands.entity(root).insert((
             DespawnOnExit(GameState::Voyage),
             frame.relative(eye),
             Remote {
+                support,
+                shown,
                 track: Track {
                     from: next.frame,
                     to: next,
@@ -292,166 +471,4 @@ pub(super) fn sync(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    fn snapshot(p: Position) -> Snapshot {
-        Snapshot {
-            id: 2,
-            model: Model::Ship(0, [0; 3]),
-            body: p.body,
-            frame: Frame::at(p, Some(0.)),
-            seq: 20,
-            received: Instant::now(),
-            landed: false,
-            thrust: 0.,
-        }
-    }
-
-    #[test]
-    fn smooth_in_planet_frame_across_yaw_wrap_and_observer_rebase() {
-        let mut p = Position::anchor(2);
-        p.yaw = 179_f32.to_radians();
-        p.pitch = 0.;
-        let first = snapshot(p);
-        let mut track = Track {
-            from: first.frame,
-            to: first,
-        };
-        let mut next = first;
-        next.seq += 1;
-        next.received += Duration::from_millis(66);
-        let mut other = p;
-        other.advance(DVec3::X * 12.);
-        other.yaw = -p.yaw;
-        next.frame = Frame::at(other, Some(0.));
-        track.push(next);
-        let (frame, v) = track.sample(next.received + Duration::from_secs_f64(TICK / 2.));
-        assert!((frame.relative(p).translation.x - 6.).abs() < 1e-4);
-        assert!((frame.relative(other).translation.x + 6.).abs() < 1e-4);
-        assert!((frame.relative(p).rotation * Vec3::NEG_Z).z > 0.999);
-        assert!((v.length() - 180.).abs() < 1e-4);
-        let (stopped, v) = track.sample(next.received + Duration::from_secs(1));
-        assert_eq!(stopped.world, other.world());
-        assert_eq!(v, DVec3::ZERO);
-    }
-
-    #[test]
-    fn jump_resets_interpolation_and_peer_replacement_invalidates_rig() {
-        let p = Position::anchor(2);
-        let first = snapshot(p);
-        assert!(!first.visible(first.frame, p, p, Vec3::ZERO));
-        let mut track = Track {
-            from: first.frame,
-            to: first,
-        };
-        let mut next = first;
-        next.seq += 1;
-        next.received += Duration::from_millis(66);
-        next.frame.world += DVec3::X * 3000.;
-        assert!(first.continues(&next));
-        assert!(!next.continues(&first));
-        track.push(next);
-        let (jumped, velocity) = track.sample(next.received);
-        assert_eq!(jumped.world, next.frame.world);
-        assert_eq!(velocity, DVec3::ZERO);
-        assert!(next.visible(jumped, p, p, Vec3::ZERO));
-        assert!(!first.continues(&Snapshot { body: 4, ..next }));
-        assert!(!first.continues(&Snapshot {
-            model: Model::Suit([0; 3]),
-            ..next
-        }));
-        assert!(!first.continues(&Snapshot {
-            seq: first.seq,
-            ..next
-        }));
-    }
-
-    #[test]
-    fn fleet_spawn_cull_and_disconnect_own_only_remote_entities() {
-        use super::super::squad::{Peer, Pose};
-        use bevy::{asset::AssetPlugin, mesh::skinning::SkinnedMeshInverseBindposes};
-        let mut app = App::new();
-        let mut pass = Passport::preview("earth", false);
-        pass.log.ship.altitude =
-            terrain::height(2, pass.log.ship.up) + f64::from(ships::GROUND_CLEARANCE);
-        let own = pass.log.ship;
-        let mut peer = Peer {
-            name: "Test".into(),
-            pose: Pose {
-                ship: own,
-                walker: None,
-                landed: false,
-                variant: 1,
-                paint: [15; 3],
-                trim: [56; 3],
-                bank: 0.,
-                thrust: 0.5,
-            },
-            received: Instant::now(),
-            seq: 7,
-        };
-        peer.pose.ship.advance(DVec3::X * 17_000.);
-        let mut squad = Squad::default();
-        squad.peers.insert(2, peer);
-        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
-            .init_asset::<Mesh>()
-            .init_asset::<StandardMaterial>()
-            .init_asset::<Image>()
-            .init_asset::<SkinnedMeshInverseBindposes>()
-            .insert_resource(pass)
-            .insert_resource(squad)
-            .add_systems(Update, (sync, suit::animate).chain());
-        app.world_mut()
-            .spawn((Camera3d::default(), Transform::IDENTITY));
-        let mut roots = app.world_mut().query_filtered::<Entity, With<Remote>>();
-        let mut visuals = app.world_mut().query::<&Mesh3d>();
-        app.update();
-        assert_eq!(roots.iter(app.world()).count(), 0);
-        {
-            let mut squad = app.world_mut().resource_mut::<Squad>();
-            let p = squad.peers.get_mut(&2).unwrap();
-            p.pose.ship = own;
-            p.pose.ship.advance(DVec3::X * 150.);
-            p.pose.walker = Some(p.pose.ship);
-            p.pose.landed = true;
-            p.seq += 1;
-            p.received = Instant::now();
-        }
-        app.update();
-        let first: Vec<_> = roots.iter(app.world()).collect();
-        assert_eq!(first.len(), 2);
-        // The remote packet places the boots at ship height. Both the
-        // initial spawn and subsequent updates should follow our terrain.
-        let mut boots = app
-            .world_mut()
-            .query_filtered::<&Transform, With<suit::Suit>>();
-        for _ in 0..2 {
-            let offset = boots.single(app.world()).unwrap().translation.as_dvec3();
-            let world = own.world() + own.frame() * offset;
-            let floor = terrain::local_height(own.body, world.normalize(), None);
-            assert!((world.length() - own.radius() - floor).abs() < 0.001);
-            app.update();
-        }
-        assert!(visuals.iter(app.world()).count() > 0);
-        let mut local = app
-            .world_mut()
-            .query_filtered::<Entity, Or<(With<ships::Drive>, With<PointLight>)>>();
-        assert_eq!(local.iter(app.world()).count(), 0);
-        {
-            let mut squad = app.world_mut().resource_mut::<Squad>();
-            let p = squad.peers.get_mut(&2).unwrap();
-            p.seq = 1;
-            p.received = Instant::now();
-            p.pose.walker = None;
-        }
-        app.update();
-        assert_eq!(roots.iter(app.world()).count(), 1);
-        assert!(first.iter().all(|&e| app.world().get_entity(e).is_err()));
-        app.world_mut().resource_mut::<Squad>().peers.clear();
-        app.update();
-        assert_eq!(roots.iter(app.world()).count(), 0);
-        assert_eq!(visuals.iter(app.world()).count(), 0);
-    }
-}
+mod tests;

@@ -141,20 +141,17 @@ pub(super) fn enter(
     }
     let mut flight = Flight {
         arrival: Some(Arrival::default()),
-        target: pass.log.ship.body,
         boom: Vec2::new(0., 0.235),
         checkpoint: pass.log.elapsed,
         ..default()
     };
-    if let Some(site) = flight.waypoint.get_mut(pass.log.ship.body) {
-        *site = sites::near(pass.log.ship).unwrap_or(0);
-    }
+    flight.restore_chart(&pass.log);
     flight.notify(if rooms::position(&pass.log).is_some() {
         "主甲板   ·   WASD 行走   ·   靠近亮屏按 E 操作"
     } else if pass.home.is_some() {
-        "已连接太阳系   /   M 打开星图"
+        "已连接太阳系   /   K 任务终端   ·   M 星图"
     } else {
-        "太阳系试航   /   M 打开星图"
+        "太阳系试航   /   K 任务终端   ·   M 星图"
     });
     commands.insert_resource(flight);
     commands.insert_resource(terrain::Ground::default());
@@ -413,6 +410,23 @@ fn haze(body: usize, clearance: f64, air: f32, mist: f32, range: f32) -> f32 {
     column * edge * mist / range
 }
 
+// The terrain and remote walkers must use the same flattened landing site.
+pub(super) fn landing_site(log: &Journal, flight: Option<&Flight>) -> Option<terrain::Landing> {
+    let vertical = flight.is_some_and(|f| {
+        if f.crew.aboard() {
+            matches!(f.crew.transit, 2 | 3)
+        } else {
+            matches!(
+                f.course,
+                Some(Course::Ascent { .. } | Course::Descent { .. })
+            )
+        }
+    });
+    (log.ground() || vertical)
+        .then(|| terrain::Landing::at(log.ship))
+        .or_else(|| flight.and_then(|f| f.apron))
+}
+
 pub(super) fn sync(
     mut commands: Commands,
     pass: Res<Passport>,
@@ -438,13 +452,7 @@ pub(super) fn sync(
     let tangent = Quat::from_mat3(&local.as_mat3());
     let sun = (local * nav::sun(p.body, seconds)).as_vec3();
     let irradiance = solar_flux(p.body, seconds);
-    let site = (log.ground()
-        || matches!(
-            f.course,
-            Some(Course::Ascent { .. } | Course::Descent { .. })
-        ))
-    .then(|| terrain::Landing::at(log.ship))
-    .or(f.apron);
+    let site = landing_site(log, Some(&f));
     let (cam, fov) = camera_pose(p, log.mode, &f, site);
     let (cam, fov) = boarding::camera(log, &f, cam, fov);
     let ground_level = terrain::local_height(p.body, p.up, site);
@@ -460,11 +468,7 @@ pub(super) fn sync(
     } else {
         0.
     };
-    let warp = if matches!(f.course, Some(Course::Passage { .. })) {
-        jump::envelope(f.progress)
-    } else {
-        0.
-    };
+    let warp = jump::visual_progress(&f).map_or(0., jump::envelope);
     let depth = haze(p.body, clearance, air, mist, range) * (1. - warp);
     let fog = DistanceFog {
         color: sky::ambient_horizon(p, seconds, sun.y),
@@ -557,10 +561,17 @@ pub(super) fn sync(
         spin * Quat::from_euler(EulerRot::YXZ, log.ship.yaw, log.ship.pitch, f.bank),
     );
     commands.entity(scene.ship).insert(vessel);
+    // Walking between decks must not change the landing gear's extension.
     let gear = if log.ground() {
         1.
     } else {
-        (1. - clearance as f32 / 72.).clamp(0., 1.)
+        let height = if walk {
+            let ship = log.ship;
+            ship.altitude - terrain::local_height(ship.body, ship.up, site)
+        } else {
+            clearance
+        };
+        (1. - height as f32 / 72.).clamp(0., 1.)
     };
     let thrust = f.engine_power(log);
     ships::set_thrust(
@@ -594,10 +605,15 @@ pub(super) fn sync(
         commands.entity(scene.lens).insert(Visibility::Hidden);
     }
     // Only the local body and its resolvable companion need full texture sets.
+    let destination = if f.crew.aboard() {
+        jump::passenger_destination(&f.crew)
+    } else {
+        None
+    };
     for (id, slot) in scene.globes.iter_mut().enumerate() {
         let companion = matches!((p.body, id), (2, 3) | (3, 2));
-        let warming =
-            matches!(f.course,Some(Course::Passage{from,to,..}) if id==to.body || id==from.body);
+        let warming = destination == Some(id)
+            || matches!(f.course, Some(Course::Passage { from, to, .. }) if id == to.body || id == from.body);
         if id != p.body && !companion && !warming {
             if let Some(e) = slot.take() {
                 commands.entity(e).try_despawn();

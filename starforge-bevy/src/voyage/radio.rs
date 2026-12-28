@@ -41,7 +41,9 @@ fn role(s: &Squad) -> &'static str {
 }
 
 fn can_meet(log: &Journal, f: &Flight) -> bool {
-    !log.ground()
+    !f.crew.aboard()
+        && !f.bridge.linked()
+        && !log.ground()
         && log.walker.is_none()
         && !f.boarding.busy()
         && f.course.is_none()
@@ -328,7 +330,12 @@ impl Console {
                     };
                     ui.painter()
                         .text(at(397.), Align2::RIGHT_CENTER, range, font.clone(), TEXT);
-                    let button = egui::Button::new(RichText::new("会合").font(font).color(SIGNAL))
+                    let label = if ship.body != log.ship.body && missions::loaded(log) {
+                        "标记"
+                    } else {
+                        "会合"
+                    };
+                    let button = egui::Button::new(RichText::new(label).font(font).color(SIGNAL))
                         .fill(DARK)
                         .stroke(Stroke::new(1., RULE));
                     let target = Rect::from_center_size(at(446.), vec2(68., 30.) * self.k);
@@ -349,7 +356,7 @@ impl Console {
             13.,
             if allowed { SOFT } else { AMBER },
             if allowed {
-                "同位时舰体会重叠隐藏。选择「会合」可移至友舰侧后方。"
+                "「会合」移至友舰侧后方。载货跨星时请先标记并跃迁。"
             } else {
                 "请在驾驶座上自由飞行，结束自动航段并关闭虫洞后再会合。"
             },
@@ -438,7 +445,10 @@ pub(super) fn panel(
                 if s.connected() { SIGNAL } else { AMBER },
                 role(s),
             );
-            let status = c.rect(230., 11., 520., 54.);
+            if c.button(ui, c.rect(626., 21., 125., 34.), "远征   F8", true, true) {
+                f.bridge.desk = true;
+            }
+            let status = c.rect(230., 11., 385., 54.);
             let line = c.p.layout(
                 format!("本舰暂停   ·   {}", s.status),
                 FontId::proportional(14. * k),
@@ -510,8 +520,40 @@ pub(super) fn overlay(
     } else {
         "O    编队   ·   连接中".into()
     };
+    let c = &f.crew;
+    let station = if c.aboard() {
+        if c.seal != 0 {
+            Some("已封舱   ·   等待起飞".into())
+        } else if c.delegated && !f.boarding.copilot() {
+            Some("已获授权   ·   到舰桥副座按 E".into())
+        } else if c.delegated && c.automatic {
+            Some("自动航段   ·   松开飞控键".into())
+        } else if c.delegated && c.require_release {
+            Some("副座接管   ·   请先松开飞控键".into())
+        } else {
+            None
+        }
+    } else if c.lock && pass.log.ground() {
+        Some("起飞联锁   ·   F8 核对人数".into())
+    } else if !c.pilot.is_empty() {
+        let state = if c.braking {
+            "主座制动"
+        } else if c.remote.is_some() {
+            "已接入"
+        } else {
+            "等待副座"
+        };
+        Some(format!("副驾   {}   ·   {state}", c.pilot))
+    } else if !c.manifest.is_empty() {
+        Some(format!("同舰 {} 人   ·   F8 席位", c.manifest.len() + 1))
+    } else {
+        None
+    };
     let mut next = right;
-    for line in std::iter::once(&channel).chain(s.chat.back().filter(|_| s.recent > 0.)) {
+    for line in std::iter::once(&channel)
+        .chain(station.as_ref())
+        .chain(s.chat.back().filter(|_| s.recent > 0.))
+    {
         let text = p.layout(
             line.clone(),
             FontId::proportional(14. * k),
@@ -535,13 +577,42 @@ pub(super) fn overlay(
     }
     let eye = pass.log.eye();
     let safe = viewport.shrink2(vec2(14., 107.) * k);
-    for peer in s.peers.values() {
+    // The scan/collection notice is on a different HUD layer. Its centre
+    // is also a common projection for a companion a few metres ahead.
+    if pass.log.mode == Mode::Walk && (!f.notice.is_empty() || f.scan > 0.) {
+        let center = viewport.center_top() + vec2(0., inset + 103. * k);
+        occupied.push(Rect::from_center_size(center, vec2(450., 64.) * k));
+    }
+    for (&id, peer) in &s.peers {
         // The renderer suppresses duplicate hulls at the shared orbital spawn.
         let distinct =
             peer.pose.ship.world().distance(pass.log.ship.world()) > f64::from(ships::LENGTH);
-        for (target, lift, label, ink) in [
-            (distinct.then_some(peer.pose.ship), 14., "舰", SIGNAL),
-            (peer.pose.walker, 2.25, "舱外", AMBER),
+        let ramp =
+            (pass.log.mode == Mode::Walk && peer.pose.landed && s.office.open_ramp(id).is_some())
+                .then(|| {
+                    let mut foot = peer.pose.ship;
+                    boarding::deck::place(
+                        foot,
+                        &mut foot,
+                        boarding::deck::OUTER,
+                        ships::PLATFORM_FLOOR,
+                    );
+                    foot.altitude = terrain::local_height(
+                        foot.body,
+                        foot.up,
+                        Some(terrain::Landing::at(pass.log.ship)),
+                    );
+                    foot
+                });
+        let invite = if ramp.is_some() && boarding::to_ramp(eye, peer.pose.ship) <= 5. {
+            "F6 登舰"
+        } else {
+            "右舷外梯"
+        };
+        for (target, lift, label, ink, is_ramp) in [
+            (ramp, 1.2, invite, AMBER, true),
+            (distinct.then_some(peer.pose.ship), 14., "舰", SIGNAL, false),
+            (peer.pose.walker, 2.25, "舱外", AMBER, false),
         ] {
             let Some(target) = target else { continue };
             let Some(point) = marker(eye, target, lift) else {
@@ -554,10 +625,14 @@ pub(super) fn overlay(
                 continue;
             }
             let pin = viewport.center() + viewport.size() * vec2(ndc.x, -ndc.y) * 0.5;
-            if !safe.contains(pin) {
+            if !safe.contains(pin) || occupied.iter().any(|r| r.contains(pin)) {
                 continue;
             }
-            let range = distance(eye.world().distance(target.world()));
+            let range = distance(if is_ramp {
+                boarding::to_ramp(eye, peer.pose.ship)
+            } else {
+                eye.world().distance(target.world())
+            });
             let text = p.layout_no_wrap(
                 format!("{}  ·  {label}   {range}", peer.name),
                 FontId::proportional(13.5 * k),

@@ -78,6 +78,7 @@ fn the_platform_and_boot_stay_together_on_each_planet() {
             let mut m = Transit {
                 action,
                 start: q,
+                slot: None,
                 yaw: 0.,
                 pitch: 0.,
                 time: 0.,
@@ -141,4 +142,61 @@ fn valid_movement_is_independent_of_frame_rate_and_rejects_wall_saves() {
         walker(&mut log, Vec2::new(8., -12.), Deck::Bridge);
         assert!(!stable(&log));
     }
+}
+
+#[test]
+fn shared_lifts_keep_eight_suits_clear_of_each_other_and_both_landings() {
+    for (centre, opposite) in [(OUTER, Deck::Ground), (INNER, Deck::Bridge)] {
+        let offset = |slot| lift_offset(centre == OUTER, slot);
+        assert_eq!(offset(None), Vec2::ZERO);
+        for index in 0..8 {
+            let q = centre + offset(Some(index));
+            assert!(Deck::Passage.clear(q) && opposite.clear(q), "{q}");
+            for other in 0..index {
+                assert!(offset(Some(index)).distance(offset(Some(other))) > 0.75);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_early_arrival_stays_on_the_same_car_until_our_next_landing() {
+    let mut log = parked(3);
+    walker(&mut log, INNER, Deck::Bridge);
+    let mut f = Flight::default();
+    f.crew.lift_slot = Some(1);
+    share_lift(&log, &mut f, 2, (LiftRide::InnerDown, 0));
+    let mut cabin = squad::Cabin {
+        enabled: true,
+        local: Some([0., TRANSFER, -12.49, 0.]),
+        ..default()
+    };
+    assert!(f.boarding.same_lift(2, &cabin));
+    assert!(!f.boarding.same_lift(3, &cabin));
+    cabin.local = Some([2., TRANSFER, -12.49, 0.]);
+    assert!(!f.boarding.same_lift(2, &cabin));
+    cabin.local = Some([0., BRIDGE, -12.49, 0.]);
+    assert!(!f.boarding.same_lift(2, &cabin));
+}
+
+#[test]
+fn recovering_from_a_stall_walks_the_trunk_without_cutting_across_chairs() {
+    // Measured between consecutive pilot frames 297 and 298 in finalpair.
+    let mut point = Vec3::new(0., BRIDGE, -11.51);
+    let target = Vec3::new(0., BRIDGE, -14.195);
+    for _ in 0..3 {
+        let next = deck::catch_up(point, target, 0.1);
+        assert!((0.8..0.91).contains(&point.distance(next)));
+        point = next;
+    }
+    assert_eq!(point, target);
+    let left = Vec3::new(-1.2, BRIDGE, -17.8);
+    let right = left.with_x(1.2);
+    assert_eq!(deck::catch_up(left, right, 0.1), right);
+    let car = target.with_y(BRIDGE - 0.75);
+    assert_eq!(deck::catch_up(point, car, 0.1), car);
+    assert_eq!(
+        deck::catch_up(point, point - Vec3::Z * 5., 0.1),
+        point - Vec3::Z * 5.
+    );
 }

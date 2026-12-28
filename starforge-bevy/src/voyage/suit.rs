@@ -31,14 +31,28 @@ fn bind() -> [Vec3; JOINTS] {
 #[derive(Component)]
 pub(super) struct Suit {
     pub(super) airborne: bool,
-    /// Velocity in the same axes as the root transform, for camera-relative
-    /// origin resets where the root does not translate.
+    /// Velocity in the animation frame. Crew use the moving deck's axes,
+    /// surface walkers use the observer's tangent frame.
     pub(super) velocity: Vec3,
     /// Set to one on a ladder or steep boarding ramp. Zero is a normal walk.
     pub(super) boarding: f32,
     joints: [Entity; JOINTS],
     previous: Option<(Vec3, Quat)>,
     motion: Motion,
+}
+
+impl Suit {
+    pub(super) fn gait_phase(&self) -> f32 {
+        self.motion.phase
+    }
+
+    // Keep the animation history in the same axes as this frame's pose.
+    // A hidden suit still starts fresh when it becomes visible again.
+    pub(super) fn rebase(&mut self, point: Vec3, rotation: Quat) {
+        if let Some(previous) = &mut self.previous {
+            *previous = (point, rotation);
+        }
+    }
 }
 
 pub(super) fn spawn(
@@ -134,6 +148,7 @@ struct Motion {
     climb: f32,
     recoil: f32,
     falling: bool,
+    hip_drop: f32,
 }
 
 fn smooth(x: f32) -> f32 {
@@ -227,20 +242,30 @@ impl Motion {
         let frame = Quat::from_rotation_y(self.bearing);
         let direction = frame.inverse() * self.direction;
         let (shift, beat) = (self.phase * TAU).sin_cos();
-        let weight = self.gait;
+        let sitting = (self.hip_drop / 0.25).min(1.);
+        let weight = self.gait * (1. - sitting);
         let sway = shift * weight;
         let reach = beat * weight;
         let rest_weight = (1. - weight) * (1. - self.airborne);
         let squat = weight * (0.026 + 0.041 * beat * beat + self.climb * 0.045) + self.recoil;
-        let mut hips = PELVIS + Vec3::new(-sway * 0.017, -squat, 0.);
+        let mut hips = PELVIS + Vec3::new(-sway * 0.017, -squat - self.hip_drop, 0.);
         let twist = 0.067 * reach * (-direction.z);
         let pelvis = Quat::from_rotation_y(-twist);
         // Extend the stride by lowering the hip before toe-off, including
         // fast strafes. Otherwise the support foot lifts on long steps.
-        let feet = [
+        let mut feet = [
             self.foot(direction, rest[8], 0.),
             self.foot(direction, rest[14], 0.5),
         ];
+        // Bend at the hips, knees and ankles while the soles stay on the
+        // floor. The higher mess seats leave less room to extend the shins.
+        if sitting > 0. {
+            for ((foot, pitch), ankle) in feet.iter_mut().zip([8, 14]) {
+                let planted = rest[ankle] - Vec3::Z * (0.34 + 0.4 * self.hip_drop);
+                *foot = foot.lerp(planted, sitting);
+                *pitch *= 1. - sitting;
+            }
+        }
         for (leg, (sole, _)) in [6, 12].into_iter().zip(feet) {
             let hip = hips + pelvis * (rest[leg] - PELVIS);
             let reach =
@@ -279,10 +304,15 @@ impl Motion {
                 + weight * 0.21
                 + weight * self.run * 0.76
                 + self.airborne * 0.39
+                + sitting * 1.23
                 + grab * 0.73;
             let arm = upper
-                * Quat::from_rotation_x(swing * (0.39 + self.run * 0.16) + grab - elbow * 0.29)
-                * Quat::from_rotation_z(side * (0.039 + self.airborne * 0.39 + self.climb * 0.11));
+                * Quat::from_rotation_x(
+                    swing * (0.39 + self.run * 0.16) + grab - elbow * 0.29 + 0.45 * sitting,
+                )
+                * Quat::from_rotation_z(
+                    side * (0.039 + self.airborne * 0.39 + self.climb * 0.11 + 0.12 * sitting),
+                );
             let lower = arm * Quat::from_rotation_x(elbow);
             let elbow_at = shoulder + arm * (rest[base + 1] - rest[base]);
             let wrist = elbow_at + lower * (rest[base + 2] - rest[base + 1]);
@@ -342,22 +372,33 @@ pub(super) fn animate(
         &Visibility,
         &mut Suit,
         Has<super::formation::Remote>,
+        Option<&super::formation::Aboard>,
     )>,
     mut joints: Query<&mut Transform, Without<Suit>>,
 ) {
     let dt = time.delta_secs().clamp(0.0001, 0.1);
-    for (root, visibility, mut pilot, remote) in &mut pilots {
+    for (root, visibility, mut pilot, remote, member) in &mut pilots {
         if *visibility == Visibility::Hidden {
             pilot.previous = None;
             continue;
         }
-        let current = (root.translation, root.rotation);
+        // A turn of the hull must not turn a stationary crew member's hips
+        // or make them start walking. Compare only deck-relative poses.
+        let (point, rotation, hip_drop) = member.map_or(
+            (root.translation, root.rotation, 0.),
+            super::formation::Aboard::pose,
+        );
+        let current = (point, rotation);
         if let Some((last, old)) = pilot.previous.replace(current)
             && last.distance_squared(current.0) < 4.
+            // Getting into a bunk or chair moves the whole rig between
+            // supports. It is not a sprint across the intervening aisle.
+            && (member.is_none() || (hip_drop == 0. && pilot.motion.hip_drop == 0.
+                && (rotation * Vec3::Y).y > 0.99 && (old * Vec3::Y).y > 0.99))
         {
             // Camera motion also moves remote roots. A stationary teammate
             // must keep a true zero velocity when the observer walks past.
-            let delta = root.rotation.inverse()
+            let delta = rotation.inverse()
                 * if remote || pilot.velocity.length_squared() > 1e-6 {
                     pilot.velocity * dt
                 } else {
@@ -370,6 +411,7 @@ pub(super) fn animate(
         } else {
             pilot.motion = Motion::default();
         }
+        pilot.motion.hip_drop = hip_drop;
         let pose = pilot.motion.pose(time.elapsed_secs());
         for (&joint, tf) in pilot.joints.iter().zip(pose) {
             if let Ok(mut bone) = joints.get_mut(joint) {
@@ -432,6 +474,25 @@ mod tests {
                         assert_eq!(pose[8].rotation, Quat::IDENTITY);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pilot_and_mess_chairs_keep_knees_bent_and_boots_planted() {
+        for hip_drop in [0.25, 0.47] {
+            let pose = Motion {
+                hip_drop,
+                ..default()
+            }
+            .pose(0.);
+            assert!((pose[0].translation.y - (PELVIS.y - hip_drop)).abs() < 1e-4);
+            for i in [6, 12] {
+                let knee = pose[i + 1].translation;
+                let boot = pose[i + 2].translation;
+                assert!((boot.y - BOOT_Y).abs() < 1e-4);
+                assert!(knee.z < -0.34 && boot.z < -0.4);
+                assert!(pose[i - 1].translation.z < -0.25);
             }
         }
     }

@@ -6,8 +6,8 @@ pub(super) const GROUND: f32 = -ships::GROUND_CLEARANCE;
 pub(super) const APRON: f32 = ships::PLATFORM_FLOOR;
 pub(super) const TRANSFER: f32 = ships::LOWER_DECK;
 pub(super) const BRIDGE: f32 = ships::UPPER_DECK;
-pub(super) const INNER: Vec2 = Vec2::new(0., -12.);
-pub(super) const OUTER: Vec2 = Vec2::new(10.90, -12.);
+pub(in crate::voyage) const INNER: Vec2 = Vec2::new(0., -12.);
+pub(in crate::voyage) const OUTER: Vec2 = Vec2::new(10.90, -12.);
 pub(super) const STANDING: Vec2 = Vec2::new(0., -17.35);
 pub(super) const SEAT: Vec2 = Vec2::new(0., -18.68);
 pub(super) const EYE: f32 = 1.55;
@@ -19,6 +19,17 @@ pub(super) enum Deck {
     Ground,
     Passage,
     Bridge,
+}
+
+/// Signed distance from the rectangular lip before the boot transition.
+fn platform_edge(p: Vec2) -> f32 {
+    let d = (p - OUTER).abs() - Vec2::new(1.50, 1.08);
+    d.max_element()
+}
+
+pub(in crate::voyage) fn on_platform(log: &Journal) -> bool {
+    log.walker
+        .is_some_and(|p| platform_edge(local(log.ship, p).xz()) < 0.31)
 }
 
 impl Deck {
@@ -42,9 +53,7 @@ impl Deck {
         match self {
             Self::Ground => {
                 // Taper the 17 cm platform lip over the boot's stride.
-                let dx = (p.x - OUTER.x).abs() - 1.50;
-                let dz = (p.y - OUTER.y).abs() - 1.08;
-                APRON.lerp(GROUND, smooth(dx.max(dz) / 0.31))
+                APRON.lerp(GROUND, smooth(platform_edge(p) / 0.31))
             }
             Self::Passage => TRANSFER,
             Self::Bridge => BRIDGE,
@@ -85,7 +94,7 @@ fn rect(delta: Vec2, x: f32, z: f32, radius: f32) -> bool {
 /// Coordinates match tools/voyage_deck.py and voyage_rooms.py. Rectangular
 /// walkable bays include the suit margin and trim. Portal strips overlap the
 /// adjoining bays, so diagonal strides can slide along the door returns.
-fn lower_deck(q: Vec2) -> bool {
+pub(in crate::voyage) fn lower_deck(q: Vec2) -> bool {
     let x = q.x.abs();
     let z = q.y;
     if x <= 0.83 && (-12.0..=6.65).contains(&z) {
@@ -181,4 +190,46 @@ pub(in crate::voyage) fn place(ship: Position, p: &mut Position, q: Vec2, y: f32
     p.up = v.normalize();
     p.east = (p.east - p.up * p.up.dot(p.east)).normalize();
     p.altitude = v.length() - ship.radius();
+}
+
+/// Spread a short correction over a few rendered steps. Limit the
+/// correction to a clear path on one level. A join, a lift movement or
+/// an unseen turn around furniture cannot be replayed as a straight walk.
+pub(in crate::voyage) fn catch_up(start: Vec3, end: Vec3, dt: f32) -> Vec3 {
+    let distance = start.distance(end);
+    let stride = (dt * 9.).clamp(0.20, 0.90);
+    if distance <= stride || distance > 3.8 || (start.y - end.y).abs() > 0.01 {
+        return end;
+    }
+    let deck = Deck::at(end);
+    if deck == Deck::Ground || (deck.height(end.xz()) - end.y).abs() > 0.01 {
+        return end;
+    }
+    let steps = (distance / 0.12).ceil() as u32;
+    if (0..=steps).any(|i| !deck.clear(start.xz().lerp(end.xz(), i as f32 / steps as f32))) {
+        return end;
+    }
+    start.lerp(end, stride / distance)
+}
+
+/// A pair can walk straight through the pressure door on separate sides.
+/// Larger crews stand in staggered rows to clear the shaft and stanchions.
+pub(in crate::voyage) fn lift_offset(outer: bool, slot: Option<usize>) -> Vec2 {
+    let Some(slot) = slot else { return Vec2::ZERO };
+    if outer {
+        let (x, dz) = [(-0.28, 0.41), (0.45, 0.64), (-1., 0.64), (1.18, 0.41)][(slot / 2) % 4];
+        Vec2::new(x, if slot % 2 == 0 { -dz } else { dz })
+    } else {
+        let (x, z) = [
+            (0., -0.49),
+            (0., 0.49),
+            (-0.77, -0.76),
+            (0.77, 0.76),
+            (-0.77, 0.76),
+            (0.77, -0.76),
+            (-0.77, 0.),
+            (0.77, 0.),
+        ][slot % 8];
+        Vec2::new(x, z)
+    }
 }

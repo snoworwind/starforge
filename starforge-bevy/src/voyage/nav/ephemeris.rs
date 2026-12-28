@@ -295,6 +295,32 @@ mod tests {
     }
 
     #[test]
+    fn late_light_dispatch_times_use_moving_receivers() {
+        // 2093-02-28 08:00 UTC. Keep a common barycentric origin across the
+        // emission and reception epochs (the Sun itself also moves).
+        let start = 3_886_646_400.;
+        let light_time = |from, to, t| {
+            let emit = series(from, tdb(t));
+            let mut delay = 0.;
+            for _ in 0..5 {
+                let arrival = tdb(t + delay);
+                let mut receiver = series(to, arrival);
+                if to == 2 {
+                    receiver -= series(3, arrival) / (1. + EARTH_MOON_MASS_RATIO);
+                }
+                delay = emit.distance(receiver) / 299_792_458.;
+            }
+            delay
+        };
+        let relay = light_time(8, 6, start);
+        let down = light_time(6, 2, start + relay + 480.);
+        let direct = light_time(8, 2, start + 360.);
+        let legs = [relay, down, direct].map(|x| x.round() as i32);
+        assert_eq!(legs, [11848, 4200, 14551]);
+        assert_eq!(legs[0] + 480 + legs[1] - 360 - legs[2], 26 * 60 + 57);
+    }
+
+    #[test]
     fn record_boundaries_and_clock_limits_are_safe() {
         for slot in 0..10 {
             let step = f64::from(DATA[slot * 20 + 4]) * DAY;

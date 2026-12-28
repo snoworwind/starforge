@@ -2,9 +2,9 @@
 // Free look never changes the ship's actual lock cone.
 use super::*;
 
-pub(super) fn draw(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
+pub(super) fn draw(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) -> Box2 {
     if log.walker.is_some() || log.ground() || f.helm.active() {
-        return;
+        return Box2::NOTHING;
     }
     let p = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
@@ -16,8 +16,10 @@ pub(super) fn draw(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
         let font = FontId::proportional(15. * s);
         let galley = p.layout_no_wrap(text, font, ink);
         let rect = Box2::from_center_size(pos, galley.size());
-        p.rect_filled(rect.expand2(vec2(7., 4.) * s), 3, pane(200));
+        let frame = rect.expand2(vec2(7., 4.) * s);
+        p.rect_filled(frame, 3, pane(200));
         p.galley(rect.min, galley, ink);
+        frame
     };
     if let Some(Course::Passage { to, .. }) = f.course {
         let t = f.progress;
@@ -42,10 +44,10 @@ pub(super) fn draw(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
         let a = at + vec2(-100., 20.) * s;
         p.line_segment([a, a + vec2(200., 0.) * s], Stroke::new(2., RULE));
         p.line_segment([a, a + vec2(200. * t, 0.) * s], Stroke::new(2., SKY));
-        return;
+        return Box2::NOTHING;
     }
     if !f.guidance || f.course.is_some() || f.inspecting {
-        return;
+        return Box2::NOTHING;
     }
     let ship = log.ship;
     let target = jump::solve(log, f);
@@ -119,7 +121,7 @@ pub(super) fn draw(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
     } else {
         36.
     };
-    label(
+    let text = label(
         at + vec2(0., dy * s),
         format!(
             "{}   {}   {:.1}°",
@@ -129,4 +131,5 @@ pub(super) fn draw(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
         ),
         ink,
     );
+    text.union(Box2::from_center_size(at, vec2(52., 52.) * s))
 }

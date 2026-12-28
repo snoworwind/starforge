@@ -23,7 +23,7 @@ const DEM: [&[u8; 1440 * 720 * 2]; 5] = [
     include_bytes!("dem/moon.bin"),
     include_bytes!("dem/mars.bin"),
 ];
-fn elevation(body: usize, n: DVec3) -> f64 {
+pub(super) fn elevation(body: usize, n: DVec3) -> f64 {
     let (lat, lon) = lat_lon(n);
     let x = lon * 4. + 719.5;
     let y = 359.5 - lat * 4.;

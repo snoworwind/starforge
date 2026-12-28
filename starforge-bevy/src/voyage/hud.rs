@@ -2,10 +2,15 @@
 use super::*;
 #[path = "hud_jump.rs"]
 mod jump_glass;
+#[path = "hud_missions.rs"]
+mod mission_desk;
+#[path = "hud_transect.rs"]
+mod transect;
 use bevy_egui::{
     EguiContexts,
     egui::{self, Align2, Color32 as Ink, FontId, Painter, Pos2, Rect as Box2, Stroke, Ui, vec2},
 };
+pub(super) use mission_desk::Desk;
 use std::f32::consts::TAU;
 
 const SKY: Ink = Ink::from_rgb(111, 223, 236);
@@ -48,8 +53,37 @@ pub(super) fn draw(
     if viewport.width() < 100. || viewport.height() < 100. {
         return;
     }
+    if flight.panel == Panel::Radio && flight.bridge.desk {
+        coop::panel(ctx, viewport, &mut squad, &mut flight);
+        return;
+    }
+    if flight.panel == Panel::None && (flight.bridge.linked() || flight.crew.missing) {
+        let text = if flight.crew.missing {
+            "等待舰长同步   ·   F8 离舰归船   ·   O 通信".to_owned()
+        } else if flight.bridge.suspended {
+            "等待友舰位置   ·   F8 离席或放缆    ·    O 通信".to_string()
+        } else {
+            format!(
+                "{}  /  正在拖带本舰    ·    F8 放缆    ·    O 通信",
+                flight.bridge.link
+            )
+        };
+        let p = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            "sol.joined".into(),
+        ));
+        let box2 = Box2::from_center_size(viewport.center_top() + vec2(0., 45.), vec2(520., 46.));
+        p.rect_filled(box2, 4, pane(230));
+        p.text(box2.center(), CENTER, text, FontId::proportional(16.), SKY);
+        return;
+    }
     if flight.panel == Panel::None && flight.arrival.is_none() && !flight.hidden {
-        jump_glass::draw(ctx, viewport, &passport.log, &flight);
+        let marker = jump_glass::draw(ctx, viewport, &passport.log, &flight);
+        mission_desk::tracker(ctx, viewport, &passport.log, &flight, marker);
+        if !flight.instruments.surveying() {
+            transect::draw(ctx, viewport, &passport.log, &flight, camera.single().ok());
+        }
+        missions::instruments::draw(ctx, viewport, &passport.log, &flight);
         radio::overlay(
             ctx,
             viewport,
@@ -59,10 +93,9 @@ pub(super) fn draw(
             camera.single().ok(),
         );
     }
-    let (w, h) = match flight.panel {
+    match flight.panel {
         Panel::Radio => {
             radio::panel(ctx, viewport, &mut squad, &passport, &mut flight);
-            return;
         }
         Panel::None => {
             if let Some(a) = &flight.arrival {
@@ -77,10 +110,17 @@ pub(super) fn draw(
                 }
                 instruments(ctx, viewport, &passport, &flight);
             }
-            return;
         }
+        _ => console(ctx, viewport, &passport, &mut flight),
+    }
+}
+
+fn console(ctx: &egui::Context, viewport: Box2, passport: &Passport, flight: &mut Flight) {
+    let (w, h) = match flight.panel {
         Panel::Chart => (1056., 572.),
+        Panel::Missions => mission_desk::SIZE,
         Panel::Pause => (744., 472.),
+        _ => return,
     };
     let scale = ((viewport.width() - 28.) / w)
         .min((viewport.height() - 28.) / h)
@@ -110,8 +150,9 @@ pub(super) fn draw(
             );
             deck.fill([26., 0., 68., 3.], SKY);
             match flight.panel {
-                Panel::Chart => chart(ui, &deck, &passport.log, &mut flight),
-                Panel::Pause => pause(ui, &deck, &passport, &mut flight),
+                Panel::Chart => chart(ui, &deck, &passport.log, flight),
+                Panel::Missions => mission_desk::panel(ui, &deck, passport, flight),
+                Panel::Pause => pause(ui, &deck, passport, flight),
                 Panel::None | Panel::Radio => {}
             }
         });
@@ -283,6 +324,86 @@ fn arrival(ctx: &egui::Context, view: Box2, id: usize, a: &scene::Arrival) {
     );
 }
 
+fn cabin_route(d: &Deck, width: f32, y: f32, log: &Journal, f: &Flight) {
+    let x = width - 239.;
+    d.fill([x, y, 220., 40.], pane(190));
+    let crew = &f.crew;
+    let phase = match crew.transit {
+        1 => Some("跃迁"),
+        2 => Some("下降"),
+        3 => Some("起飞"),
+        _ => None,
+    };
+    if let Some(phase) = phase.filter(|_| crew.aboard()) {
+        let body = if crew.transit == 1 {
+            jump::passenger_destination(crew)
+        } else {
+            Some(log.ship.body)
+        };
+        let label = body.map_or_else(
+            || phase.to_owned(),
+            |id| format!("{phase}   /   {}", BODIES[id].name),
+        );
+        d.p.with_clip_rect(d.area([x + 12., y, 105., 20.])).text(
+            d.pos(x + 12., y + 10.),
+            LEFT,
+            &crew.captain,
+            FontId::proportional(d.s * 12.),
+            SOFT,
+        );
+        d.mono(
+            x + 207.,
+            y + 10.,
+            RIGHT,
+            12.,
+            SKY,
+            format!("ETA  {} s", crew.eta),
+        );
+        d.text(x + 12., y + 28., LEFT, 14., TEXT, label);
+        d.mono(
+            x + 207.,
+            y + 28.,
+            RIGHT,
+            13.,
+            TEXT,
+            format!("{:.0}%", crew.progress * 100.),
+        );
+        d.fill([x, y + 38., 220. * crew.progress, 2.], SKY);
+        return;
+    }
+    let route = if crew.aboard() {
+        format!(
+            "{}  /  {}",
+            crew.captain.chars().take(9).collect::<String>(),
+            if log.ground() { "已着陆" } else { "同舰" }
+        )
+    } else if let Some(course) = f.course {
+        let destination = match course {
+            Course::Passage { to, .. } => to.body,
+            _ => log.ship.body,
+        };
+        let eta = (1. - f.progress) * course.duration() / rooms::course_rate(log, f);
+        d.fill([x, y + 38., 220. * f.progress, 2.], SKY);
+        format!(
+            "{}   /   {}    {:03.0} s",
+            course.label(),
+            BODIES[destination].name,
+            eta.ceil()
+        )
+    } else if log.ground() {
+        format!("{}   /   已着陆", BODIES[log.ship.body].name)
+    } else if f.cruise > 0. {
+        format!(
+            "巡航    {:.0}%   /   {}",
+            f.cruise * 100.,
+            distance(f.velocity.length() as f64) + "/s"
+        )
+    } else {
+        format!("{}   /   自动悬停", BODIES[log.ship.body].name)
+    };
+    d.text(width - 32., y + 20., RIGHT, 14., TEXT, route);
+}
+
 // A small, bow-up plan replaces orbital flight instruments while on foot.
 // Positions and azimuth come from the cabin frame even during planet handoff.
 fn interior(d: &Deck, width: f32, height: f32, log: &Journal, f: &Flight) {
@@ -374,6 +495,9 @@ fn interior(d: &Deck, width: f32, height: f32, log: &Journal, f: &Flight) {
         for station in rooms::STATIONS {
             d.p.circle_filled(at(station.face().0), 2.3 * d.s, AMBER);
         }
+        if let Some(pin) = missions::deck_pin(log) {
+            d.p.circle_stroke(at(pin), 6.0 * d.s, Stroke::new(1.6 * d.s, SKY));
+        }
         let dir = Quat::from_rotation_y(walker.yaw - log.ship.yaw) * Vec3::NEG_Z;
         // Match the port and the two seats on the printed, bow-up plan.
         d.p.line_segment(
@@ -396,34 +520,7 @@ fn interior(d: &Deck, width: f32, height: f32, log: &Journal, f: &Flight) {
             Stroke::NONE,
         ));
     }
-    let route = if let Some(course) = f.course {
-        let destination = match course {
-            Course::Passage { to, .. } => to.body,
-            _ => log.ship.body,
-        };
-        let eta = (1. - f.progress) * course.duration() / rooms::course_rate(log, f);
-        format!(
-            "{}   /   {}    {:03.0} s",
-            course.label(),
-            BODIES[destination].name,
-            eta.ceil()
-        )
-    } else if log.ground() {
-        format!("{}   /   已着陆", BODIES[log.ship.body].name)
-    } else if f.cruise > 0. {
-        format!(
-            "巡航    {:.0}%   /   {}",
-            f.cruise * 100.,
-            distance(f.velocity.length() as f64) + "/s"
-        )
-    } else {
-        format!("{}   /   自动悬停", BODIES[log.ship.body].name)
-    };
-    d.fill([width - 239., y, 220., 40.], pane(190));
-    d.text(width - 32., y + 20., RIGHT, 14., TEXT, route);
-    if f.course.is_some() {
-        d.fill([width - 239., y + 38., 220. * f.progress, 2.], SKY);
-    }
+    cabin_route(d, width, y, log, f);
     let mid = width * 0.5;
     let (mut hint, mut sub) = boarding::hints(log, f);
     let hand = &f.hand;
@@ -441,7 +538,7 @@ fn interior(d: &Deck, width: f32, height: f32, log: &Journal, f: &Flight) {
             );
             match hit {
                 touch::Hit::Panel(station, key) => {
-                    hint = station.help(key, f.course.is_some());
+                    hint = station.help_for(key, f);
                     sub = if hand.active {
                         "左键操作   ·   Esc 收回鼠标"
                     } else {
@@ -457,6 +554,9 @@ fn interior(d: &Deck, width: f32, height: f32, log: &Journal, f: &Flight) {
                     sub = "E   操作   ·   鼠标环视";
                 }
                 touch::Hit::Lift => hint = "长按左键或 E   启动升降梯",
+                touch::Hit::Pilot if f.crew.aboard() => {
+                    hint = "主座由舰长保留   ·   请使用左右副座"
+                }
                 touch::Hit::Pilot => hint = "长按左键或 E   入座驾驶",
             }
         } else if hand.active {
@@ -466,7 +566,7 @@ fn interior(d: &Deck, width: f32, height: f32, log: &Journal, f: &Flight) {
             d.p.circle_filled(cursor, 1.65 * d.s, Ink::from_white_alpha(172));
             sub = "左键操作   ·   C / 左 Alt 移动指针";
         }
-    } else if f.boarding.settled() {
+    } else if f.boarding.settled() && !(f.crew.aboard() && f.boarding.copilot()) {
         sub = "鼠标环视   ·   左键或 E 起身";
     }
     d.fill([mid - 171., height - 91., 342., 68.], pane(198));
@@ -901,9 +1001,23 @@ fn pilot(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
     } else if reentry > 0.14 && !f.helm.active() {
         line(y, "大气再入   ·   热防护生效", AMBER, reentry);
     } else if f.course.is_some() && !f.helm.active() {
-        line(y, "自动驾驶   ·   长按 E 离座", SKY, f.progress);
+        let message = if matches!(f.course, Some(Course::Descent { .. })) {
+            "自动降落   ·   X 中止降落   ·   长按 E 离座"
+        } else {
+            "自动驾驶   ·   长按 E 离座"
+        };
+        line(y, message, SKY, f.progress);
     } else if f.liftoff > 0. {
-        line(y, "保持按住空格起飞", AMBER, f.liftoff / 0.65);
+        line(
+            y,
+            if f.crew.seal != 0 && !f.crew.ready {
+                "保持空格   ·   等待舱门确认"
+            } else {
+                "保持按住空格起飞"
+            },
+            AMBER,
+            (f.liftoff / 0.65).min(1.),
+        );
     } else if !f.helm.active() && f.scan > 0. && f.scan < 1. {
         line(y, "轨道观测", SKY, f.scan);
     } else if f.course.is_none()
@@ -1179,13 +1293,16 @@ fn chart(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
         f.action = Some(Action::Resume);
     }
     d.rule(25., 70., 1006.);
-    let mut selected = f.target;
+    let initial = f.chart_preview.unwrap_or(f.target);
+    let mut selected = initial;
     orbits(ui, d, log, &mut selected);
-    if f.course.is_none() && selected != f.target {
+    if f.course.is_none() && selected != initial {
+        f.chart_preview = None;
         f.target = selected;
         f.guidance = true;
     }
-    let id = f.target;
+    let id = f.chart_preview.unwrap_or(f.target);
+    let mut site = f.waypoint.get(id).copied().unwrap_or(0);
     let b = &BODIES[id];
     let bit = 1 << id;
     d.text(670., 110., LEFT, 28., TEXT, b.name);
@@ -1202,17 +1319,18 @@ fn chart(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
         && d.button(
             ui,
             [670., 134., 169., 30.],
-            &format!("{}   ›", sites::get(id, f.site()).label),
+            &format!("{}   ›", sites::get(id, site).label),
             false,
             true,
         )
     {
         f.guidance = true;
         f.cycle();
+        site = f.site();
     } else if id >= 5 {
         d.text(670., 150., LEFT, 17., SKY, b.site);
     }
-    let waypoint = sites::get(id, f.site());
+    let waypoint = sites::get(id, site);
     d.mono(
         1029.,
         150.,
@@ -1223,7 +1341,7 @@ fn chart(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
     );
     d.paragraph(670., 173., 356., 15., waypoint.field);
     d.rule(670., 238., 360.);
-    let km = jump::solve(log, f).km;
+    let km = jump::solve_to(log, id, site).km;
     for (i, (key, value)) in [
         ("航程   RANGE", format!("{km:.0} km")),
         ("半径   RADIUS", format!("{:.0} km", b.radius / 1000.)),
@@ -1241,7 +1359,17 @@ fn chart(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
         d.mono(1029., y, RIGHT, 15., TEXT, value);
     }
     d.rule(670., 365., 360.);
-    d.text(670., 388., LEFT, 14., SOFT, "探索记录   /   FIELD LOG");
+    d.text(670., 388., LEFT, 14., SOFT, "探索记录");
+    if id < 5 {
+        d.text(
+            787.,
+            388.,
+            LEFT,
+            13.,
+            SKY,
+            missions::field_log(log, id, site),
+        );
+    }
     let c = &log.cabin;
     d.text(
         1029.,
@@ -1259,7 +1387,7 @@ fn chart(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
         ("轨道观测", log.orbital),
         (
             "地表采样",
-            if id < 5 && log.sites & sites::flag(id, f.site()) != 0 {
+            if id < 5 && log.sites & sites::flag(id, site) != 0 {
                 bit
             } else {
                 0
@@ -1283,10 +1411,10 @@ fn chart(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
             if done { SKY } else { SOFT },
             if !enabled {
                 "无固体表面"
-            } else if done
-                && (i == 1 && c.observations & bit != 0 || i == 2 && c.specimens & bit != 0)
-            {
-                "已归档"
+            } else if done && i == 1 {
+                missions::chart_observation(log, id)
+            } else if done && i == 2 {
+                missions::chart_sample(log, id, site)
             } else if done {
                 "已收录"
             } else {
@@ -1294,6 +1422,14 @@ fn chart(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
             },
         );
     }
+    d.text(
+        670.,
+        475.,
+        LEFT,
+        12.5,
+        SKY,
+        missions::instruments::chart(log, id, site),
+    );
     d.rule(25., 489., 1006.);
     d.text(
         26.,
@@ -1355,6 +1491,7 @@ fn pause(ui: &mut Ui, d: &Deck, pass: &Passport, f: &mut Flight) {
     d.rule(26., 71., 692.);
     for (i, (action, label)) in [
         (Action::Resume, "继续探索     Esc"),
+        (Action::Missions, "任务终端     K"),
         (Action::Chart, "星图与探索记录"),
         (Action::Save, "保存航行记录"),
         (Action::Exit, "返回主菜单"),
@@ -1365,7 +1502,7 @@ fn pause(ui: &mut Ui, d: &Deck, pass: &Passport, f: &mut Flight) {
         let enabled = !matches!(action, Action::Save) || (!trial && !transit);
         if d.button(
             ui,
-            [26., 96. + i as f32 * 68., 247., 51.],
+            [26., 94. + i as f32 * 54., 247., 44.],
             label,
             i == 0,
             enabled,
@@ -1373,7 +1510,9 @@ fn pause(ui: &mut Ui, d: &Deck, pass: &Passport, f: &mut Flight) {
             f.action = Some(action);
         }
     }
-    let status = if trial {
+    let status = if f.pending_checkpoint.is_some() {
+        "上次保存失败，退出时将重试"
+    } else if trial {
         "试航结束后进度将清除"
     } else if transit {
         "当前退出将保留上次存档"
@@ -1390,7 +1529,7 @@ fn pause(ui: &mut Ui, d: &Deck, pass: &Passport, f: &mut Flight) {
         ("M  /  1–9  /  G", "星图   /   选星   /   收起航点"),
         ("J   /   L", "对准后跃迁   /   自动降落"),
         ("长按 E", "离座、乘梯或就座"),
-        ("R", "按住观测或采样"),
+        ("R  /  V  /  K", "按住采样  /  科研仪器  /  任务终端"),
         ("I   /   W", "开闭虫洞  (1 km 以上)   /   穿越"),
         ("F5   /   Esc", "存档   /   暂停或关闭"),
     ]

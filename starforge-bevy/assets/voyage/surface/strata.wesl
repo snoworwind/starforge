@@ -18,7 +18,17 @@ import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @group(constants::MATERIAL_BIND_GROUP) @binding(105) var<uniform> earth: u32;
 
 fn strata(uv: vec2f) -> vec4f {
-    return textureSample(rock, grain_sampler, uv) - vec4f(0.5);
+    // This is a linear UNORM map. A degenerate anisotropic footprint
+    // on a magnified chart can yield non-finite channels on software
+    // Vulkan. Do not propagate one bad lookup into every finer UV, the
+    // normal and the albedo. Recover only that texel from the same tile.
+    let grain = textureSample(rock, grain_sampler, uv);
+    if any(bitcast<vec4u>(grain) > vec4u(0x3f800000u)) {
+        let size = vec2i(textureDimensions(rock, 0));
+        let pixel = clamp(vec2i(fract(uv) * vec2f(size)), vec2i(0), size - vec2i(1));
+        return textureLoad(rock, pixel, 0) - vec4f(0.5);
+    }
+    return grain - vec4f(0.5);
 }
 
 @fragment

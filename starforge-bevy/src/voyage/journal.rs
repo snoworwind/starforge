@@ -12,6 +12,10 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub(super) struct Journal {
     version: u8,
+    /// A borrowed deck is a live coordinate frame. Never serialize it as
+    /// the owner's personal position, including saves issued by equipment.
+    #[serde(skip)]
+    pub berth: Option<Berth>,
     pub ship: Position,
     pub walker: Option<Position>,
     pub mode: Mode,
@@ -25,7 +29,22 @@ pub(super) struct Journal {
     pub sites: u16,
     #[serde(default)]
     pub cabin: super::rooms::Manifest,
+    #[serde(default)]
+    pub ops: super::missions::Operations,
+    // Only an explicitly plotted destination survives a checkpoint. This is
+    // a chart marker, never a running course or an instruction to warp.
+    #[serde(default)]
+    pub plotted: Option<(usize, usize)>,
     pub kilometres: f64,
+    #[serde(default)]
+    pub track: super::coop::Track,
+}
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Berth {
+    pub ship: Position,
+    pub walker: Option<Position>,
+    pub mode: Mode,
+    pub chart: Option<(usize, usize)>,
 }
 pub(super) fn utc_now() -> f64 {
     std::time::SystemTime::now()
@@ -36,6 +55,7 @@ impl Journal {
     pub fn new(body: usize) -> Self {
         Self {
             version: 1,
+            berth: None,
             ship: Position::anchor(body),
             walker: None,
             mode: Mode::Flight,
@@ -46,17 +66,33 @@ impl Journal {
             samples: 0,
             sites: 0,
             cabin: default(),
+            ops: default(),
+            plotted: None,
             kilometres: 0.,
+            track: default(),
+        }
+    }
+    pub(super) fn return_to_ship(&mut self) {
+        if let Some(b) = self.berth.take() {
+            self.ship = b.ship;
+            self.walker = b.walker;
+            self.mode = b.mode;
+            self.plotted = b.chart;
         }
     }
     pub fn valid(&self) -> bool {
         self.version == 1
+            && self.track.valid()
             && self.ship.valid()
+            && self
+                .plotted
+                .is_none_or(|(b, i)| b < BODIES.len() && i < super::sites::count(b).max(1))
             && (0.0..1e12).contains(&self.elapsed)
             && (0.0..1e15).contains(&self.kilometres)
             && self.visits < 512
             && self.samples < 32
             && self.cabin.valid(self)
+            && self.ops.valid(self)
             && self.orbital < 512
             && (self.mode == Mode::Flight || self.ship.body < 5)
             && (self.ship.body < 5 || self.ship.altitude >= self.ship.radius() * 0.08)
@@ -144,6 +180,8 @@ fn save(file: &Path, log: &Journal) -> io::Result<()> {
 
 #[derive(Resource)]
 pub(super) struct Passport {
+    #[cfg(test)]
+    pub test_path: Option<PathBuf>,
     pub home: Option<String>,
     pub variant: usize,
     pub paint: Color,
@@ -177,6 +215,8 @@ impl Passport {
             arrival
         };
         Ok(Self {
+            #[cfg(test)]
+            test_path: None,
             home: Some(home.into()),
             variant,
             paint: color(&appearance.suit),
@@ -209,6 +249,8 @@ impl Passport {
             super::disembark(&mut log);
         }
         Self {
+            #[cfg(test)]
+            test_path: None,
             home: None,
             variant: 0,
             paint: Color::srgb(0.87, 0.31, 0.10),
@@ -217,8 +259,23 @@ impl Passport {
         }
     }
     pub fn checkpoint(&self) -> bool {
+        self.write_journal(&self.log)
+    }
+    pub(super) fn write_journal(&self, log: &Journal) -> bool {
+        let mut home;
+        let log = if log.berth.is_some() {
+            home = log.clone();
+            home.return_to_ship();
+            &home
+        } else {
+            log
+        };
+        #[cfg(test)]
+        if let Some(file) = &self.test_path {
+            return save(file, log).is_ok();
+        }
         if let Some(home) = &self.home
-            && let Err(e) = save(&path(home), &self.log)
+            && let Err(e) = save(&path(home), log)
         {
             error!("Could not save Sol expedition: {e}");
             return false;

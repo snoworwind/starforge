@@ -3,6 +3,10 @@
 use super::{boarding::deck, *};
 use serde::{Deserialize, Serialize};
 
+mod crew;
+pub(super) use crew::{Snapshot, execute, mirror, snapshot};
+use crew::{Survey, visiting};
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Manifest {
@@ -28,6 +32,9 @@ enum Drive {
 }
 
 impl Manifest {
+    pub(super) fn probe(&self) -> Option<(usize, f32)> {
+        self.probe.as_ref().map(|p| (p.body, p.remaining))
+    }
     pub fn valid(&self, log: &Journal) -> bool {
         self.observations & !log.orbital == 0
             && self.specimens & !log.samples == 0
@@ -46,6 +53,7 @@ pub(super) struct Systems {
     // Travel multiplier. Zero restores the normal on-foot pace.
     rest: f32,
     in_berth: bool,
+    remote: Option<Snapshot>,
 }
 
 const SURVEY: f32 = 12.;
@@ -110,18 +118,26 @@ pub(super) fn window_preview(log: &mut Journal) {
     log.walker = Some(p);
 }
 
+fn drive(log: &Journal, f: &Flight) -> Drive {
+    f.rooms.remote.map_or(log.cabin.drive, |s| s.drive)
+}
+
+pub(super) fn auxiliary(log: &Journal, f: &Flight) -> bool {
+    f.rooms.remote.map_or(log.cabin.auxiliary, |s| s.auxiliary)
+}
+
 pub(super) fn course_rate(log: &Journal, f: &Flight) -> f32 {
     // Give an unseated crew time to walk a full circuit. The berth and
     // returning to the controls both advance the existing path in order.
     let pace = if f.rooms.rest > 0. {
         f.rooms.rest
-    } else if log.walker.is_some() {
+    } else if log.walker.is_some() && f.crew.manifest.is_empty() {
         0.10
     } else {
         1.
     };
     if matches!(f.course, Some(Course::Passage { .. })) {
-        pace * match log.cabin.drive {
+        pace * match drive(log, f) {
             Drive::Transit => 1.5,
             Drive::Precision => 0.75,
             Drive::Normal => 1.,
@@ -131,16 +147,19 @@ pub(super) fn course_rate(log: &Journal, f: &Flight) -> f32 {
     }
 }
 
-pub(super) fn thrust(log: &Journal, _f: &Flight) -> f32 {
-    let base = match log.cabin.drive {
+pub(super) fn thrust(log: &Journal, f: &Flight) -> f32 {
+    let base = match drive(log, f) {
         Drive::Normal => 1.,
         Drive::Transit => 1.3,
         Drive::Precision => 0.45,
     };
-    base * if log.cabin.auxiliary { 1.25 } else { 1. }
+    base * if auxiliary(log, f) { 1.25 } else { 1. }
 }
 
 pub(super) fn tick(log: &mut Journal, f: &mut Flight, dt: f32) {
+    if visiting(f) {
+        return;
+    }
     if f.rooms.rest > 0. {
         let staying = if f.rooms.in_berth {
             f.boarding.settled() && f.boarding.place().is_some_and(boarding::Place::berth)
@@ -152,7 +171,7 @@ pub(super) fn tick(log: &mut Journal, f: &mut Flight, dt: f32) {
         }
     }
     if let Some(probe) = log.cabin.probe.as_mut() {
-        probe.remaining -= dt;
+        probe.remaining -= dt * log.ops.probe_rate();
         if probe.remaining <= 0. {
             let body = probe.body;
             log.orbital |= 1 << body;
@@ -167,6 +186,12 @@ pub(super) fn tick(log: &mut Journal, f: &mut Flight, dt: f32) {
 
 pub(super) fn hints(log: &Journal, f: &Flight, q: Vec2) -> (&'static str, &'static str) {
     match nearby(q) {
+        Some(Bunk) if visiting(f) && f.rooms.remote.is_some_and(|s| s.course.is_some()) => {
+            ("E   查询抵达时间", "仅舰长可加快航程")
+        }
+        Some(Bunk) if visiting(f) => ("E   查询下次日出", "值勤计时由舰长控制"),
+        Some(Archive) if visiting(f) => ("E   封存舰上观测与样本", "只处理舰长已有的记录"),
+        Some(ProbeBay) if visiting(f) => ("E   部署探针 / 查询进度", "回传至舰长的观测档案"),
         Some(Bunk) if f.rooms.rest > 0. => ("E   结束休整", "离开铺位也会恢复正常航速"),
         Some(Bunk) if f.course.is_some() => ("E   休整至抵达", "加快当前航程"),
         Some(Bunk) => ("E   休息至下一时段", "推进值勤计时，天象跟随 UTC"),
@@ -262,8 +287,48 @@ impl Station {
                 "切换辅助推进",
             ],
         };
-        labels[key.unwrap_or(5)]
+        labels[key.filter(|&i| i < 5).unwrap_or(5)]
     }
+}
+
+fn sunrise(log: &Journal, f: &mut Flight) {
+    let day = BODIES[log.ship.body].day.abs() * 86400.;
+    // Look for the next upward horizon crossing in the same
+    // body-fixed solar model used by the rendered sky.
+    let period = match log.ship.body {
+        0 => 175.94,
+        1 => 116.75,
+        3 => 29.53,
+        _ => day / 86400.,
+    } * 86400.;
+    let light = |dt| nav::sun(log.ship.body, log.utc + dt).dot(log.ship.up);
+    let step = period / 288.;
+    let Some(i) =
+        (1..=290).find(|&i| light((i - 1) as f64 * step) <= 0. && light(i as f64 * step) > 0.)
+    else {
+        f.notify("当前位置下个昼夜没有日出");
+        return;
+    };
+    let mut hi = i as f64 * step;
+    let mut lo = hi - step;
+    for _ in 0..20 {
+        let mid = (hi + lo) * 0.5;
+        if light(mid) > 0. {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    f.notify(format!(
+        "距当地日出约 {:.2} 小时   ·   天象跟随 UTC",
+        hi / 3600.
+    ));
+}
+
+fn can_launch(ship: Position, mode: Mode, f: &Flight) -> bool {
+    mode == Mode::Flight
+        && f.course.is_none()
+        && ship.altitude - terrain::height(ship.body, ship.up) >= 1000.
 }
 
 fn rest(log: &mut Journal, f: &mut Flight, key: Option<usize>) {
@@ -284,41 +349,8 @@ fn rest(log: &mut Journal, f: &mut Flight, key: Option<usize>) {
         });
         return;
     }
-    let day = BODIES[log.ship.body].day.abs() * 86400.;
     let hours = match key {
-        Some(4) => {
-            // Look for the next upward horizon crossing in the same
-            // body-fixed solar model used by the rendered sky.
-            let period = match log.ship.body {
-                0 => 175.94,
-                1 => 116.75,
-                3 => 29.53,
-                _ => day / 86400.,
-            } * 86400.;
-            let light = |dt| nav::sun(log.ship.body, log.utc + dt).dot(log.ship.up);
-            let step = period / 288.;
-            let Some(i) = (1..=290)
-                .find(|&i| light((i - 1) as f64 * step) <= 0. && light(i as f64 * step) > 0.)
-            else {
-                f.notify("当前位置下个昼夜没有日出");
-                return;
-            };
-            let mut hi = i as f64 * step;
-            let mut lo = hi - step;
-            for _ in 0..20 {
-                let mid = (hi + lo) * 0.5;
-                if light(mid) > 0. {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            f.notify(format!(
-                "距当地日出约 {:.2} 小时   ·   天象跟随 UTC",
-                hi / 3600.
-            ));
-            return;
-        }
+        Some(4) => return sunrise(log, f),
         Some(i @ 0..=3) => [1., 3., 6., 12.][i],
         _ => 3.,
     };
@@ -330,6 +362,12 @@ fn rest(log: &mut Journal, f: &mut Flight, key: Option<usize>) {
 
 /// Shortcut, LCD and individual hardware keys share the same command path.
 pub(super) fn activate(pass: &mut Passport, f: &mut Flight, station: Station, key: Option<usize>) {
+    if key.is_some_and(|i| i >= 5) {
+        return;
+    }
+    if visiting(f) {
+        return crew::operate(&pass.log, f, station, key);
+    }
     let log = &mut pass.log;
     let c = &mut log.cabin;
     if let Some(i) = key {
@@ -352,7 +390,7 @@ pub(super) fn activate(pass: &mut Passport, f: &mut Flight, station: Station, ke
                 return;
             }
             (Archive, 4) | (ProbeBay, 2) => {
-                f.target = log.ship.body;
+                f.chart_preview = Some(log.ship.body);
                 f.panel = Panel::Chart;
                 return;
             }
@@ -365,9 +403,7 @@ pub(super) fn activate(pass: &mut Passport, f: &mut Flight, station: Station, ke
                 return;
             }
             (ProbeBay, 0) => {
-                let p = log.ship;
-                let agl = p.altitude - terrain::height(p.body, p.up);
-                f.notify(if !log.ground() && f.course.is_none() && agl >= 1000. {
+                f.notify(if can_launch(log.ship, log.mode, f) {
                     "发射许可   ·   检查数据后按 GO 部署"
                 } else {
                     "发射锁定   ·   需离地 1 km 以上并结束自动航段"
@@ -423,14 +459,18 @@ pub(super) fn activate(pass: &mut Passport, f: &mut Flight, station: Station, ke
         }
         Archive => {
             let before = c.files();
+            let mut observations = 0;
+            let mut sites = 0;
             if key != Some(1) {
                 c.observations = log.orbital;
+                observations = log.ops.file_observations();
             }
             if key != Some(0) {
                 c.specimens = log.samples;
+                sites = log.ops.seal_samples(log.sites);
             }
             f.notify(format!(
-                "新增 {} 份档案   ·   已封存 {} 份观测 / {} 份样本",
+                "新增 {} 份档案   ·   更新 {observations} 站读数 / {sites} 处地标   ·   已封存 {} 份观测 / {} 份样本",
                 c.files() - before,
                 c.observations.count_ones(),
                 c.specimens.count_ones()
@@ -442,14 +482,11 @@ pub(super) fn activate(pass: &mut Passport, f: &mut Flight, station: Station, ke
                 f.notify(format!(
                     "{}探针正在测绘   ·   剩余 {:.0} 秒",
                     BODIES[probe.body].name,
-                    probe.remaining.ceil()
+                    (probe.remaining / log.ops.probe_rate()).ceil()
                 ));
             } else if log.orbital & (1 << body) != 0 {
                 f.notify("该天体已有观测记录   ·   前往归档台封存");
-            } else if log.mode != Mode::Flight
-                || f.course.is_some()
-                || log.ship.altitude - terrain::height(body, log.ship.up) < 1000.
-            {
+            } else if !can_launch(log.ship, log.mode, f) {
                 f.notify("请在航段结束并且离地超过 1 km 时部署");
             } else {
                 c.probe = Some(Probe {
@@ -457,8 +494,9 @@ pub(super) fn activate(pass: &mut Passport, f: &mut Flight, station: Station, ke
                     remaining: SURVEY,
                 });
                 f.notify(format!(
-                    "{}探针已释放   ·   12 秒后自动回传",
-                    BODIES[body].name
+                    "{}探针已释放   ·   {:.1} 秒后自动回传",
+                    BODIES[body].name,
+                    SURVEY / log.ops.probe_rate()
                 ));
             }
         }
@@ -508,8 +546,7 @@ pub(super) enum Indicator {
 }
 
 impl Station {
-    fn indicators(self, c: &Manifest, f: &Flight) -> [Indicator; 5] {
-        let a = &f.avionics;
+    fn indicators(self, c: &Snapshot, f: &Flight) -> [Indicator; 5] {
         std::array::from_fn(|i| {
             let hit = super::touch::Hit::Panel(self, Some(i));
             if f.hand.flash.is_some_and(|(button, _)| button == hit) {
@@ -519,10 +556,12 @@ impl Station {
                 return Indicator::Hover;
             }
             let active = match self {
-                Bunk => [1., 3., 6., 12., 2.][i] == f.rooms.rest,
-                Lights => i == if !a.lights { 2 } else { usize::from(a.night) },
+                Bunk => c
+                    .course
+                    .is_some_and(|(_, _, rest)| [1, 3, 6, 12, 2][i] == rest),
+                Lights => i == if !c.lights { 2 } else { usize::from(c.night) },
                 Archive => false,
-                ProbeBay => i == 4 && c.probe.is_some(),
+                ProbeBay => i == 4 && matches!(c.probe, Survey::Measuring(..)),
                 Reactor => {
                     i == match c.drive {
                         Drive::Normal => 0,
@@ -531,7 +570,7 @@ impl Station {
                     }
                 }
                 Booster if i < 2 => i == usize::from(c.auxiliary),
-                Booster => (a.limit - [0.25, 0.5, 1.][i - 2]).abs() < 0.001,
+                Booster => c.limit == [25, 50, 100][i - 2],
             };
             if active {
                 Indicator::Active
@@ -543,47 +582,37 @@ impl Station {
 }
 
 pub(super) fn readings(log: &Journal, f: &Flight) -> [Reading; 6] {
-    let c = &log.cabin;
+    let c = &Snapshot::read(log, f);
     let body = BODIES[log.ship.body].code;
-    let files = log.orbital.count_ones() + log.samples.count_ones();
-    let gain = (100. * thrust(log, f) * f.avionics.limit).round() as u32;
-    let (value, detail, level) = if let Some(course) = f.course {
-        let eta = (1. - f.progress) * course.duration() / course_rate(log, f);
+    let files = u32::from(c.observations + c.specimens);
+    let gain = (thrust(log, f) * f32::from(c.limit)).round() as u32;
+    let (value, detail, level) = if let Some((eta, progress, rest)) = c.course {
         (
-            format!("{:.0} S", eta.ceil()),
-            if f.rooms.rest > 0. {
-                "RESTING"
-            } else {
-                "ETA / AUTO"
-            },
-            (100. * f.progress) as u32,
+            format!("{eta} S"),
+            if rest > 0 { "RESTING" } else { "ETA / AUTO" },
+            u32::from(progress),
         )
+    } else if visiting(f) {
+        (body.to_owned(), "SUNRISE / UTC", 100)
     } else {
         (body.to_owned(), "REST / 3 LOCAL H", 100)
     };
-    let lights = &f.avionics;
-    let (mode, light) = if !lights.lights {
+    let (mode, light) = if !c.lights {
         ("RESERVE", 2)
-    } else if lights.night {
+    } else if c.night {
         ("NIGHT", 56)
     } else {
         ("DAY", 100)
     };
-    let probe = if let Some(p) = &c.probe {
-        (
-            format!("{} S", p.remaining.ceil()),
-            BODIES[p.body].code,
-            (100. * (1. - p.remaining / SURVEY)) as u32,
-        )
-    } else if log.orbital & (1 << log.ship.body) != 0 {
-        ("ON FILE".into(), body, 100)
-    } else if f.course.is_some()
-        || log.ground()
-        || log.ship.altitude - terrain::height(log.ship.body, log.ship.up) < 1000.
-    {
-        ("LOCKED".into(), body, 0)
-    } else {
-        ("READY".into(), body, 100)
+    let probe = match c.probe {
+        Survey::Measuring(b, seconds, progress) => (
+            format!("{seconds} S"),
+            BODIES[b as usize].code,
+            u32::from(progress),
+        ),
+        Survey::Recorded => ("ON FILE".into(), body, 100),
+        Survey::Locked => ("LOCKED".into(), body, 0),
+        Survey::Ready => ("READY".into(), body, 100),
     };
     [
         Reading {
@@ -597,15 +626,15 @@ pub(super) fn readings(log: &Journal, f: &Flight) -> [Reading; 6] {
             keys: Lights.indicators(c, f),
             title: "02 / LIGHTS",
             value: mode.into(),
-            detail: format!("PANEL   {:.0}%", lights.brightness * 100.),
+            detail: format!("PANEL   {}%", c.brightness),
             level: light,
         },
         Reading {
             keys: Archive.indicators(c, f),
             title: "03 / VAULT",
-            value: format!("{:02} / 14", c.files()),
-            detail: format!("{} PENDING", files - c.files()),
-            level: c.files() * 100 / 14,
+            value: format!("{files:02} / 14"),
+            detail: format!("{} PENDING", c.pending),
+            level: files * 100 / 14,
         },
         Reading {
             keys: ProbeBay.indicators(c, f),
@@ -630,8 +659,11 @@ pub(super) fn readings(log: &Journal, f: &Flight) -> [Reading; 6] {
             keys: Booster.indicators(c, f),
             title: "06 / AUX",
             value: if c.auxiliary { "ONLINE" } else { "OFFLINE" }.into(),
-            detail: format!("LIMIT   {:.0}%", f.avionics.limit * 100.),
+            detail: format!("LIMIT   {}%", c.limit),
             level: if c.auxiliary { 100 } else { 0 },
         },
     ]
 }
+
+#[cfg(test)]
+mod tests;

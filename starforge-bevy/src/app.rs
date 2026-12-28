@@ -43,6 +43,7 @@ pub struct LaunchOptions {
     pub voyage_walk: bool,
     pub capture_tour: Option<PathBuf>,
     pub capture_descent: Option<PathBuf>,
+    pub crew_check: Option<PathBuf>,
     pub play: bool,
     pub clouds_off: bool,
     pub climate_on: bool,
@@ -78,6 +79,7 @@ impl LaunchOptions {
             smoke: has("--smoke"),
             voyage: has("--voyage").then(|| value_of("--voyage").unwrap_or_default()),
             voyage_walk: has("--voyage-walk"),
+            crew_check: value_of("--crew-check").map(PathBuf::from),
             capture_descent: value_of("--capture-descent").map(PathBuf::from),
             capture_tour: value_of("--capture-tour").map(PathBuf::from),
             play: has("--play"),
@@ -411,6 +413,10 @@ pub fn run() {
                 .set(bevy::render::RenderPlugin {
                     // Never photograph a placeholder while compiling the first terrain pipeline.
                     synchronous_pipeline_compilation: options.capture_descent.is_some()
+                        || options
+                            .crew_check
+                            .as_ref()
+                            .is_some_and(|p| p.join("capture").exists())
                         || options.capture_tour.is_some()
                         || options.playtest.is_some(),
                     ..default()
@@ -436,7 +442,11 @@ pub fn run() {
                             .playtest
                             .as_ref()
                             .map(|p| p.window_resolution())
-                            .unwrap_or(if gate_check { (640, 360) } else { (1280, 720) })
+                            .unwrap_or(if gate_check || options.crew_check.is_some() {
+                                (640, 360)
+                            } else {
+                                (1280, 720)
+                            })
                             .into(),
                         present_mode: PresentMode::AutoVsync,
                         ..default()
@@ -448,6 +458,7 @@ pub fn run() {
         || options.playtest.is_some()
         || options.capture_tour.is_some()
         || options.capture_descent.is_some()
+        || options.crew_check.is_some()
         || options.smoke
     {
         app.insert_resource(crate::visual::FixedCapture);
@@ -582,7 +593,24 @@ pub fn run() {
     if gate_check {
         crate::voyage::check::install(&mut app);
     }
-    if let Some(dir) = options.capture_descent.clone() {
+    if let Some(ref dir) = options.crew_check {
+        if gate_check
+            || options.smoke
+            || options.play
+            || options.playtest.is_some()
+            || options.visual_qa.is_some()
+            || options.voyage.is_some()
+            || options.capture_descent.is_some()
+            || options.capture_tour.is_some()
+        {
+            eprintln!("Run --crew-check separately from other flight modes");
+            std::process::exit(2);
+        }
+        if let Err(error) = crate::voyage::crew_check::install(&mut app, dir) {
+            eprintln!("crew-check: {error}");
+            std::process::exit(2);
+        }
+    } else if let Some(dir) = options.capture_descent.clone() {
         if options.play
             || options.smoke
             || options.voyage.is_some()

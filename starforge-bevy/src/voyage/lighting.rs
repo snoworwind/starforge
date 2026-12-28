@@ -29,7 +29,7 @@ const WORK: [(Vec3, Vec3); 3] = [
     ),
 ];
 
-fn wing_z(variant: usize) -> f32 {
+pub(super) fn wing_z(variant: usize) -> f32 {
     [25.22, 20., 22.95, 19.39][variant.min(3)]
 }
 

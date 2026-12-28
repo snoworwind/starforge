@@ -67,10 +67,51 @@ impl Maneuver {
     }
 }
 
+/// Crew inside the call zone share a car. Its normalized progress never
+/// grants a seat, moves an off-pad player, or overrides a launch seal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub(super) enum LiftRide {
+    InnerUp,
+    InnerDown,
+    OuterUp,
+    OuterDown,
+}
+
+impl LiftRide {
+    pub(super) fn destination(self) -> f32 {
+        match self {
+            Self::InnerUp => BRIDGE,
+            Self::InnerDown | Self::OuterUp => TRANSFER,
+            Self::OuterDown => APRON,
+        }
+    }
+
+    fn action(self) -> Maneuver {
+        match self {
+            Self::InnerUp => Maneuver::InnerUp,
+            Self::InnerDown => Maneuver::InnerDown,
+            Self::OuterUp => Maneuver::OuterUp,
+            Self::OuterDown => Maneuver::OuterDown,
+        }
+    }
+    pub(super) fn valid(self, phase: u8, [x, y, z, _]: [f32; 4]) -> bool {
+        let q = Vec2::new(x, z);
+        let (pad, from, to) = match self {
+            Self::InnerUp => (inner_pad(q), TRANSFER, BRIDGE),
+            Self::InnerDown => (inner_pad(q), BRIDGE, TRANSFER),
+            Self::OuterUp => (outer_pad(q), APRON, TRANSFER),
+            Self::OuterDown => (outer_pad(q), TRANSFER, APRON),
+        };
+        let t = smooth((f32::from(phase) / 255. - 0.16) / 0.84);
+        pad && (y - from.lerp(to, t)).abs() < 0.045
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Transit {
     action: Maneuver,
     start: Vec2,
+    slot: Option<usize>,
     yaw: f32,
     pitch: f32,
     time: f32,
@@ -128,7 +169,10 @@ impl Transit {
                     InnerUp => (INNER, TRANSFER, BRIDGE),
                     _ => (INNER, BRIDGE, TRANSFER),
                 };
-                let q = self.start.lerp(centre, smooth(self.progress() / 0.16));
+                let offset = lift_offset(centre == OUTER, self.slot);
+                let q = self
+                    .start
+                    .lerp(centre + offset, smooth(self.progress() / 0.16));
                 place(ship, p, q, from.lerp(to, self.travel()));
             }
         }
@@ -142,6 +186,7 @@ pub(super) struct Boarding {
     pending: Option<Maneuver>,
     release: bool,
     motion: Option<Transit>,
+    companions: Vec<u32>,
     posture: Option<posture::Posture>,
     step: f32,
     left: bool,
@@ -149,8 +194,39 @@ pub(super) struct Boarding {
 }
 
 impl Boarding {
+    // After a slow render the remote client may already be parked on
+    // the destination floor. Retain only verified co-riders still on the
+    // pad, never a bystander waiting for the car on that floor.
+    pub(super) fn same_lift(&self, id: u32, c: &squad::Cabin) -> bool {
+        let Some((car, _)) = self.ride() else {
+            return false;
+        };
+        if let Some((other, _)) = c.ride {
+            return other == car;
+        }
+        self.companions.contains(&id) && c.local.is_some_and(|p| car.valid(255, p))
+    }
+    pub(super) fn ride(&self) -> Option<(LiftRide, u8)> {
+        let m = self.motion?;
+        let car = match m.action {
+            Maneuver::InnerUp => LiftRide::InnerUp,
+            Maneuver::InnerDown => LiftRide::InnerDown,
+            Maneuver::OuterUp => LiftRide::OuterUp,
+            Maneuver::OuterDown => LiftRide::OuterDown,
+            _ => return None,
+        };
+        Some((car, (m.progress() * 255.).round() as u8))
+    }
     fn stride(&self) -> f32 {
         0.72 + 0.53 * (self.velocity.xz().length() / 6.2).powi(2)
+    }
+
+    // A partly held key belongs to the old input context. An actual
+    // boarding motion, once committed, resumes from its existing pose.
+    pub(super) fn interrupt_hold(&mut self, down: bool) {
+        self.pending = None;
+        self.held = 0.;
+        self.release = down;
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -187,6 +263,41 @@ impl Boarding {
     }
 }
 
+// Each pilot flattens a different apron. Compare projected ground
+// points in millimetres, then let the owner's lift supply the actual height.
+pub(super) fn ground_point(ship: Position, world: DVec3) -> [i64; 3] {
+    (world.normalize() * ship.radius() * 1000.)
+        .round()
+        .as_i64vec3()
+        .to_array()
+}
+pub(super) fn ramp_range(a: [i64; 3], b: [i64; 3]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (*x as f64 - y as f64).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        / 1000.
+}
+pub(super) fn to_ramp(boots: Position, ship: Position) -> f64 {
+    ramp_range(
+        ground_point(boots, boots.world()),
+        ground_point(ship, pad(ship)),
+    )
+}
+pub(super) fn pad(ship: Position) -> DVec3 {
+    global(ship, OUTER, APRON)
+}
+// A captain verifies the reported support plane, including the interior
+// lift shaft, before releasing the landing struts.
+pub(super) fn pressurized([x, y, z, _]: [f32; 4]) -> bool {
+    let feet = Vec3::new(x, y, z);
+    let deck = Deck::at(feet);
+    x <= 8.4
+        && deck != Deck::Ground
+        && ((deck.clear(feet.xz()) && (deck.height(feet.xz()) - y).abs() < 0.08)
+            || (inner_pad(feet.xz()) && (TRANSFER - 0.08..=BRIDGE + 0.08).contains(&y)))
+}
 pub(super) fn inside(log: &Journal) -> bool {
     log.walker
         .is_some_and(|p| Deck::at(local(log.ship, p)) != Deck::Ground)
@@ -218,7 +329,17 @@ pub(super) fn target(log: &Journal) -> DVec3 {
     };
     let q = local(log.ship, p);
     match Deck::at(q) {
-        Deck::Ground => global(log.ship, OUTER, APRON),
+        Deck::Ground => {
+            let dz = q.z - OUTER.y;
+            let waypoint = if q.x < 12.8 && dz.abs() > 0.9 {
+                Vec2::new(ships::AIRLOCK.x, OUTER.y + 2.35 * dz.signum())
+            } else if dz.abs() > 0.9 || q.x < OUTER.x - 1.45 {
+                ships::AIRLOCK.xz()
+            } else {
+                OUTER
+            };
+            global(log.ship, waypoint, APRON)
+        }
         Deck::Passage if !log.ground() || q.z > -10.5 => global(log.ship, INNER, TRANSFER),
         Deck::Passage => {
             let face = Quat::from_rotation_y(p.yaw - log.ship.yaw) * Vec3::NEG_Z;
@@ -241,6 +362,35 @@ pub(super) fn hints(log: &Journal, f: &Flight) -> (&'static str, &'static str) {
         return (m.action.label(), "移动中   ·   请站稳");
     }
     if let Some(posture) = f.boarding.posture {
+        if f.crew.aboard() && f.boarding.settled() {
+            if f.boarding.copilot() {
+                return match &f.crew {
+                    c if c.missing => (
+                        "舰长信号中断   ·   操纵暂停",
+                        "松开飞控键   ·   等待重新同步",
+                    ),
+                    c if c.seal != 0 => ("已封舱   ·   等待起飞", "保持就座   ·   松开飞控键"),
+                    c if c.automatic => (
+                        match c.transit {
+                            2 => "自动降落   ·   等待起落架锁定",
+                            3 => "自动起飞   ·   等待悬停",
+                            _ => "自动航段   ·   手动操纵暂停",
+                        },
+                        "松开飞控键   ·   鼠标环视",
+                    ),
+                    c if !c.delegated => ("副座   ·   E 离座", "舰长在 F8 选择乘员，授权副座驾驶"),
+                    c if c.require_release => ("等待副驾接管", "请先松开全部飞控键"),
+                    _ if log.ground() => ("已着陆   ·   E 离座下船", "全员回舱后长按空格起飞"),
+                    _ => (
+                        "副驾操纵   ·   WASD 平移   方向键转向   X 制动",
+                        "空格 / Ctrl 升降   ·   按住 L 着陆   ·   E 离座",
+                    ),
+                };
+            }
+            if f.boarding.place().is_some_and(Place::berth) {
+                return ("铺位   ·   E 起身", "R   查询日出或航段");
+            }
+        }
         return posture.hints();
     }
     if let Some(place) = aim(log) {
@@ -259,6 +409,9 @@ pub(super) fn hints(log: &Journal, f: &Flight) -> (&'static str, &'static str) {
     match Maneuver::available(log) {
         Some(Maneuver::Stand) if !log.ground() => ("按住 E   离开驾驶座", "飞行中   ·   气闸锁定"),
         Some(Maneuver::Stand) => ("按住 E   离开驾驶座", "按住空格起飞"),
+        Some(Maneuver::Sit) if f.crew.aboard() => {
+            ("主座由舰长保留", "左右两侧各有一张副座   ·   看向座面按 E")
+        }
         Some(Maneuver::Sit) => ("按住 E   入座驾驶", "沿舰桥向后前往内梯"),
         Some(Maneuver::InnerDown) => ("按住 E   下降至主甲板", "内梯   /   舰桥层"),
         Some(Maneuver::InnerUp) => ("按住 E   上升至舰桥", "往船尾   ·   生活舱 / 货舱 / 动力舱"),
@@ -269,10 +422,61 @@ pub(super) fn hints(log: &Journal, f: &Flight) -> (&'static str, &'static str) {
             match Deck::at(q) {
                 Deck::Bridge => ("前方驾驶席   ·   后方内梯", "WASD   舰桥步行"),
                 Deck::Passage => rooms::hints(log, f, q.xz()),
-                Deck::Ground => ("按住 R   采集样本", "登舰请走上右舷升降台"),
+                Deck::Ground => (
+                    "按住 R   采集样本",
+                    "绕到右舷外侧   ·   从两根黄柱间走上平台",
+                ),
             }
         }
     }
+}
+
+// A standing companion on the same pad travels on the first call.
+// A late snapshot cannot pull a player onto a car already in the shaft.
+pub(super) fn share_lift(log: &Journal, f: &mut Flight, id: u32, (car, phase): (LiftRide, u8)) {
+    let action = car.action();
+    let time = f32::from(phase) * action.duration() / 255.;
+    if let Some(m) = &mut f.boarding.motion {
+        if m.action == action && !f.boarding.companions.contains(&id) {
+            f.boarding.companions.push(id);
+        }
+        // Only catch up. Never play a packet backwards or use the
+        // rounded phase of our own reflected command as a new clock.
+        if m.action == action && time > m.time + 0.03 {
+            // Close a long scheduling gap over several frames. A late
+            // update cannot teleport a platform through an entire deck.
+            m.time = time.min(m.time + 0.16);
+        }
+        return;
+    }
+    if phase > 48
+        || f.boarding.posture.is_some()
+        || f.gate.is_some()
+        || f.panel != Panel::None
+        || f.crew.lift_slot.is_none()
+        || f.crew.missing
+        || Maneuver::available(log) != Some(action)
+        || (action == Maneuver::OuterDown && f.crew.seal != 0)
+    {
+        return;
+    }
+    let Some(p) = log.walker else { return };
+    f.boarding.interrupt_hold(true);
+    f.boarding.velocity = Vec3::ZERO;
+    f.boarding.step = 0.;
+    f.boarding.climb = 0.;
+    f.scan = 0.;
+    f.boarding.companions.clear();
+    f.boarding.companions.push(id);
+    f.boarding.motion = Some(Transit {
+        action,
+        time,
+        slot: f.crew.lift_slot,
+        start: local(log.ship, p).xz(),
+        yaw: p.yaw,
+        pitch: p.pitch,
+    });
+    f.notify(action.label());
 }
 
 fn finish(pass: &mut Passport, f: &mut Flight, action: Maneuver) {
@@ -289,12 +493,14 @@ fn finish(pass: &mut Passport, f: &mut Flight, action: Maneuver) {
                 "已就座   ·   已接管飞船"
             }
         }
+        Maneuver::InnerUp if f.crew.aboard() => "抵达舰桥   ·   看向左、右副座按 E 入座",
         Maneuver::InnerUp => "抵达舰桥   ·   前往中央驾驶席",
         Maneuver::InnerDown => "主甲板   ·   往船尾进入生活舱、货舱与动力舱",
         Maneuver::OuterUp => "抵达气闸   ·   沿通道前往舰内升降梯",
         Maneuver::OuterDown => "抵达地面   ·   从平台外侧走下",
     };
     f.boarding.motion = None;
+    f.boarding.companions.clear();
     f.cockpit = action == Maneuver::Sit;
     f.boarding.velocity = Vec3::ZERO;
     f.notify(msg);
@@ -359,6 +565,18 @@ pub(super) fn interact(
             return false;
         }
         if let Some(action) = Maneuver::available(&pass.log) {
+            if action == Maneuver::OuterDown && f.crew.seal != 0 {
+                if trigger {
+                    f.notify("起飞检查中   ·   舱门已锁");
+                }
+                return false;
+            }
+            if action == Maneuver::Sit && f.crew.aboard() {
+                if trigger {
+                    f.notify("主座由舰长保留。请坐左右副座，等舰长在 F8 授予操纵权");
+                }
+                return false;
+            }
             if f.boarding.pending != Some(action) {
                 f.boarding.held = 0.;
                 f.boarding.pending = Some(action);
@@ -396,11 +614,13 @@ pub(super) fn interact(
                 let m = Transit {
                     action,
                     start: local(log.ship, *p).xz(),
+                    slot: f.crew.lift_slot,
                     yaw: p.yaw,
                     pitch: p.pitch,
                     time: 0.,
                 };
                 m.pose(log.ship, p);
+                f.boarding.companions.clear();
                 f.boarding.motion = Some(m);
                 f.notify(m.action.label());
                 play(commands, sfx.dock.clone(), 0.28, Some(1.14));
@@ -550,6 +770,8 @@ pub(super) fn walk(
             let mut q = slide(deck, point.xz(), d);
             if log.mode == Mode::Flight {
                 q.x = q.x.min(SEALED);
+            } else if f.crew.seal != 0 && point.x <= 8.4 && deck != Deck::Ground {
+                q.x = q.x.min(8.35);
             }
             let blocked = (q - point.xz() - d).abs();
             let mut local_velocity = basis * v.as_dvec3();

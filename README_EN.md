@@ -4,11 +4,15 @@
 
 **SOL expedition** · Start in Earth orbit from the main menu or open a wormhole with `I` during solo spaceflight in the voxel universe. Press `M` for the star chart and `J` for transit. Over solid ground, press `L` to land or `X` to abort the descent. The descent from the starting Earth orbit takes about 71 seconds. Watch the clouds give way to ridges, layered rock and scree as you approach the surface.
 
+**[Joint expedition (Chinese guide)](starforge-bevy/docs/voyage/expedition.md)** · Earth and the Moon recorded the same flash. Press `F8` to claim the Earth station, hold `R` in orbit and submit the exposure before leaving. Fly all eight chapters solo or press `O` to split the observations with friends, invest in nine ports and add stations to the shared chart.
+
+**Late Light** · Press `K` in SOL to open the original single-player mission desk. Hold `R` in Earth orbit to recover the first signal from a seed vault near Neptune. Trace its journey through twelve chapters, take contracts from three clients, and decide how to reopen the seed routes. Four independent eight-chapter stories are available from the start. Press `V` to operate survey instruments. Use the mission desk to trade and manufacture cargo across nine ports. [Mission walkthrough in Chinese](starforge-bevy/docs/voyage/missions.md)
+
 Hold `E` to leave the pilot seat, then hold it again at each lift to reach the surface. Hold `R` to survey or collect samples. Back at the controls, hold Space to lift off into an 80 m hover. Climb above 1 km and press `I` to open a return wormhole. [Flight guide and data sources (Chinese)](starforge-bevy/docs/voyage/README.md)
 
 ![In-game view of the return wormhole from Earth orbit](starforge-bevy/docs/voyage/transit.webp)
 
-STARFORGE combines a voxel sandbox for solo and multiplayer expeditions with a separate solar system for solo or LAN flights. SOL focuses on exploration and has no mining or inventory. Both universes run in Rust and Bevy. The fleet below belongs to the voxel universe.
+STARFORGE combines a voxel sandbox for solo and multiplayer expeditions with a separate solar system for solo or LAN flights. SOL focuses on exploration, research and trade. Both universes run in Rust and Bevy. The fleet below belongs to the voxel universe.
 
 ![Fleet and station preview rendered offline from game meshes](starforge-bevy/docs/expedition/fleet.webp)
 
@@ -79,12 +83,15 @@ The native renderer supports voxel indirect lighting, volumetric sunlight and cl
 
 Press `O` in either universe to host or join a room. Each universe has its own rooms and saves.
 
-- **SOL** supports up to eight pilots including the host on a trusted LAN. Create a room, then share the host’s LAN IPv4 address, UDP port and six-digit code. The default entry `127.0.0.1:17890` works for clients on the same computer. On another computer, replace `127.0.0.1` with the host’s LAN address. There is no public relay. Chat with your group or select “会合” (Rendezvous) during manual flight to move your own ship near a teammate. Each pilot keeps their own ship and progress. Leaving SOL disconnects you. If the host leaves, the room closes.
+- **[SOL rooms (Chinese guide)](starforge-bevy/docs/voyage/joint-lan.md)** support up to eight pilots including the host. Share the host’s LAN IPv4 address, UDP port and six-digit code privately. Use `127.0.0.1:17890` only on the host computer. Connections are unencrypted and have no public relay. Play only on a trusted LAN. If the host leaves, the room closes.
+- **[Flying together in SOL (Chinese guide)](starforge-bevy/docs/voyage/aboard.md)** · The captain opens boarding with `F8`. Join via `F8` in manual flight within 5 km above the same body, or walk within 5 m of the landed ship’s starboard lift and press `F6`. Walk the decks, run the ship’s systems or fly from a side seat with the captain’s permission. After landing, collect your own samples and return inside before liftoff. Your own ship and cargo stay where you boarded.
 - **Voxel** rooms support up to 32 players over UDP. Use matching terrain generators and network protocol 8. The host handles world edits. Guild progress is local to each player.
 
 Create a character and world on first launch. The voxel universe uses version 10 saves and cannot import older formats. Press `F5` to save your character, buildings and machine inventories together with the world.
 
-When backing up a world, copy both `<world>.world.sfw` and the hidden `.<world>.world.sfw.bak` from `saves/worlds/`. If the main voxel save is damaged, the game offers to restore a valid backup. Back up `saves/voyage/` as well for SOL.
+When backing up a world, copy both `<world>.world.sfw` and the hidden `.<world>.world.sfw.bak` from `saves/worlds/`. If the main voxel save is damaged, the game offers to restore a valid backup.
+
+A saved SOL voyage creates a separate `.expedition` file when you first open the expedition desk, host a room or try to join one. The host saves the team’s investigation and trading assets. Leaving a room restores your local expedition. Your `K` story choices, credits and cargo stay local. You cannot transfer funds or cargo between `K` and `F8`. Back up the entire `saves/voyage/` directory.
 
 ## Development and releases
 

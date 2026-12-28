@@ -1,6 +1,6 @@
 //! Small, opt-in Sol expeditions on a trusted LAN. Each pilot owns their
-//! vehicle. Only a host can assign callsigns, roster IDs or relay snapshots.
-//! No inventory, local save path or editable world data crosses this socket.
+//! vehicle. Only the host can assign callsigns, relay poses and publish the
+//! shared expedition. A guest contributes requests, never a save or world.
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,13 +11,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod cabin;
+mod sync;
+pub(super) use cabin::Cabin;
+
 const PORT: u16 = 17890;
-const VERSION: u8 = 1;
+const VERSION: u8 = 4;
 const LIMIT: usize = 8;
 const MAX_PACKET: usize = 1200;
 const STEP: Duration = Duration::from_millis(66);
 const TIMEOUT: Duration = Duration::from_secs(15);
 const RETRY: Duration = Duration::from_millis(650);
+const REPORT: Duration = Duration::from_millis(260);
+const MAX_REQUEST: usize = 460;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(super) struct Pose {
@@ -78,6 +84,8 @@ enum Message {
         version: u8,
         code: String,
         name: String,
+        #[serde(default)]
+        identity: u64,
     },
     Welcome {
         id: u32,
@@ -85,15 +93,26 @@ enum Message {
         name: String,
     },
     Denied,
+    ArchiveFull,
     State {
         seq: u64,
         pose: Pose,
+        receipt: Option<sync::Receipt>,
+    },
+    Request {
+        seq: u64,
+        body: String,
     },
     Pilot {
         id: u32,
         name: String,
         seq: u64,
         pose: Pose,
+    },
+    Cabin {
+        id: u32,
+        seq: u64,
+        state: Cabin,
     },
     Say(String),
     Radio(String),
@@ -109,19 +128,75 @@ struct Packet {
     msg: Message,
 }
 
+struct FrameParts {
+    seq: u64,
+    at: Instant,
+    pose: Option<Pose>,
+    request: Option<String>,
+}
+
+#[derive(Default)]
+struct ReportQueue {
+    frames: VecDeque<FrameParts>,
+    last: Option<(u64, Instant)>,
+}
+impl ReportQueue {
+    // UDP can reorder both halves, even across adjacent pose updates.
+    fn pair(
+        &mut self,
+        seq: u64,
+        now: Instant,
+        pose: Option<Pose>,
+        request: Option<String>,
+    ) -> Option<(Pose, String)> {
+        if self
+            .last
+            .is_some_and(|(n, t)| seq <= n || now.duration_since(t) < REPORT / 2)
+        {
+            return None;
+        }
+        self.frames.retain(|f| now.duration_since(f.at) <= REPORT);
+        if let Some(f) = self.frames.iter_mut().find(|f| f.seq == seq) {
+            f.pose = f.pose.or(pose);
+            f.request = f.request.take().or(request);
+            if let (Some(p), Some(body)) = (f.pose, f.request.as_ref()) {
+                let pair = (p, body.clone());
+                self.last = Some((seq, now));
+                self.frames.retain(|f| f.seq > seq);
+                return Some(pair);
+            }
+        } else {
+            if self.frames.len() >= 8 {
+                self.frames.pop_front();
+            }
+            self.frames.push_back(FrameParts {
+                seq,
+                at: now,
+                pose,
+                request,
+            });
+        }
+        None
+    }
+}
 struct Member {
     addr: SocketAddr,
     nonce: u64,
     key: u64,
+    // Stable across connections. Never relay this through the pilot roster.
+    identity: u64,
     name: String,
     seen: Instant,
     last_chat: Option<Instant>,
+    reports: ReportQueue,
+    world: sync::Sender,
 }
 
 enum Role {
     Host {
         members: BTreeMap<u32, Member>,
         next_id: u32,
+        retired: VecDeque<u64>,
     },
     Joining {
         addr: SocketAddr,
@@ -133,13 +208,18 @@ enum Role {
         key: u64,
         id: u32,
         seen: Instant,
+        joined: Instant,
+        unconfirmed: Option<(u64, Instant)>,
+        world: Box<sync::Receiver>,
     },
 }
 
 struct Link {
+    inactivity: Duration,
     socket: UdpSocket,
     role: Role,
     next: Instant,
+    channel: cabin::Channel,
     // IDs never repeat within a room. A delayed snapshot cannot resurrect a
     // wingmate after the host has already announced their departure.
     departed: VecDeque<u32>,
@@ -153,9 +233,12 @@ pub(super) struct Squad {
     pub code: String,
     pub status: String,
     pub peers: BTreeMap<u32, Peer>,
+    pub cabin: Cabin,
+    pub cabins: BTreeMap<u32, (Cabin, Instant)>,
     pub chat: VecDeque<String>,
     pub draft: String,
     pub recent: f32,
+    pub(super) office: coop::Office,
     link: Option<Link>,
 }
 
@@ -178,9 +261,12 @@ impl Default for Squad {
             code: default(),
             status: "离线".into(),
             peers: default(),
+            cabin: default(),
+            cabins: default(),
             chat: default(),
             draft: default(),
             recent: 0.,
+            office: default(),
             link: None,
         }
     }
@@ -218,6 +304,13 @@ fn broadcast_chat(socket: &UdpSocket, members: &BTreeMap<u32, Member>, line: &st
 }
 
 impl Squad {
+    pub fn peer_id(&self) -> Option<u32> {
+        match self.link.as_ref().map(|l| &l.role) {
+            Some(Role::Joining { .. }) => None,
+            Some(Role::Guest { id, .. }) => Some(*id),
+            _ => Some(1),
+        }
+    }
     pub fn online(&self) -> bool {
         self.link.is_some()
     }
@@ -238,6 +331,19 @@ impl Squad {
         self.chat.push_back(text);
     }
     fn start(&mut self, host: bool) -> Result<(), String> {
+        self.listen(host, false)
+    }
+    pub(super) fn check_pair(&mut self, host: bool, capture: bool) -> Result<(), String> {
+        self.listen(host, true)?;
+        // Isolated software-render captures can block in a driver shader
+        // compiler. Preserve only membership. Control and cabin freshness
+        // never receive a grace period. Re-run with --no-shots for timing.
+        if capture && let Some(link) = &mut self.link {
+            link.inactivity = Duration::from_secs(180);
+        }
+        Ok(())
+    }
+    fn listen(&mut self, host: bool, loopback: bool) -> Result<(), String> {
         if self.online() {
             return Err("请先退出当前房间".into());
         }
@@ -262,20 +368,35 @@ impl Squad {
         if !host && (self.code.len() != 6 || !self.code.bytes().all(|b| b.is_ascii_digit())) {
             return Err("请输入六位数字房间码".into());
         }
-        let socket = open(if host { addr.port() } else { 0 })
-            .map_err(|e| format!("无法打开 UDP 端口 · {e}"))?;
+        if !self.office.activate() {
+            return Err(self.office.notice.clone());
+        }
+        let socket = if loopback {
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|socket| {
+                socket.set_nonblocking(true)?;
+                Ok(socket)
+            })
+        } else {
+            open(if host { addr.port() } else { 0 })
+        }
+        .map_err(|e| format!("无法打开 UDP 端口 · {e}"))?;
         let now = Instant::now();
         let role = if host {
             self.code = format!("{:06}", tag() % 1_000_000);
             self.address = format!(
                 "{}:{}",
-                local_ip().unwrap_or(Ipv4Addr::UNSPECIFIED),
+                if loopback {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    local_ip().unwrap_or(Ipv4Addr::UNSPECIFIED)
+                },
                 socket.local_addr().map_err(|e| e.to_string())?.port()
             );
             self.status = "房间已创建".into();
             Role::Host {
                 members: default(),
                 next_id: 2,
+                retired: default(),
             }
         } else {
             self.status = "正在连接房主…".into();
@@ -285,14 +406,19 @@ impl Squad {
                 since: now,
             }
         };
+        self.office.disconnect();
         self.chat.clear();
         self.peers.clear();
+        self.cabin = default();
+        self.cabins.clear();
         self.draft.clear();
         self.recent = 0.;
         self.link = Some(Link {
+            inactivity: TIMEOUT,
             socket,
             role,
             next: now,
+            channel: default(),
             departed: default(),
             seq: 0,
         });
@@ -320,7 +446,10 @@ impl Squad {
                 Role::Joining { .. } => {}
             }
         }
+        self.office.disconnect();
         self.peers.clear();
+        self.cabin = default();
+        self.cabins.clear();
         self.chat.clear();
         self.draft.clear();
         self.recent = 0.;
@@ -365,19 +494,65 @@ impl Squad {
         );
     }
 
+    fn retire(&mut self, departed: &mut VecDeque<u32>, id: u32) {
+        if id <= 1 || departed.contains(&id) {
+            return;
+        }
+        if departed.len() >= 64 {
+            departed.pop_front();
+        }
+        departed.push_back(id);
+        self.peers.remove(&id);
+        self.cabins.remove(&id);
+    }
+    fn install_manifest(&mut self, raw: &[u8], departed: &mut VecDeque<u32>) -> bool {
+        let previous = self.office.peers().clone();
+        if !self.office.install(raw) {
+            return false;
+        }
+        // A peer can send a pose before the first authenticated report.
+        // Only retire IDs previously present in the authoritative roster.
+        for id in previous.into_keys() {
+            if !self.office.peers().contains_key(&id) {
+                self.retire(departed, id);
+            }
+        }
+        true
+    }
+    #[cfg(test)]
     fn poll(&mut self, pose: Pose, now: Instant) {
+        self.drain(now);
+        self.broadcast(pose, now);
+    }
+    fn drain(&mut self, now: Instant) {
         let Some(mut l) = self.link.take() else {
             return;
         };
         let mut bytes = [0; MAX_PACKET + 1];
+        l.channel.begin_drain(now);
         // Bound work even if the network delivers an entire burst in one tick.
         for _ in 0..96 {
             let (size, source) = match l.socket.recv_from(&mut bytes) {
                 Ok(packet) => packet,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    l.channel.drained();
+                    break;
+                }
                 Err(_) => break,
             };
             if size > MAX_PACKET {
+                continue;
+            }
+            if bytes[..size].starts_with(sync::PREFIX) {
+                if let Role::Guest {
+                    addr, key, world, ..
+                } = &mut l.role
+                    && *addr == source
+                {
+                    world.receive(&bytes[..size], *key, now, |raw| {
+                        self.install_manifest(raw, &mut l.departed)
+                    });
+                }
                 continue;
             }
             let Ok(packet) = serde_json::from_slice::<Packet>(&bytes[..size]) else {
@@ -389,33 +564,78 @@ impl Squad {
                 return;
             }
         }
+        if let Role::Guest { unconfirmed, .. } = &mut l.role {
+            match (self.office.ticket(), *unconfirmed) {
+                (Some(id), Some((last, since))) if id == last => {
+                    if now.duration_since(since) > TIMEOUT {
+                        self.link = Some(l);
+                        self.leave();
+                        self.status = "回执超时，结果未确认。重连后先查日志与余额".into();
+                        self.office.notice = self.status.clone();
+                        return;
+                    }
+                }
+                (Some(id), _) => *unconfirmed = Some((id, now)),
+                (None, _) => *unconfirmed = None,
+            }
+        }
         match &mut l.role {
             Role::Joining { since, .. } if now.duration_since(*since) > TIMEOUT => {
+                self.leave();
                 self.status = "连接超时，请检查地址和 UDP 防火墙".into();
                 return;
             }
-            Role::Guest { seen, .. } if now.duration_since(*seen) > TIMEOUT => {
+            Role::Guest { joined, .. }
+                if self.office.waiting() && now.duration_since(*joined) > TIMEOUT =>
+            {
+                self.leave();
+                self.status = "未能同步远征档，请房主检查磁盘与名册后重连".into();
+                return;
+            }
+            Role::Guest { seen, .. } if now.duration_since(*seen) > l.inactivity => {
                 self.leave();
                 self.status = "与房主失去连接".into();
                 return;
             }
-            Role::Host { members, .. } => {
+            Role::Host {
+                members, retired, ..
+            } => {
                 let expired = members
                     .iter()
-                    .filter_map(|(&id, m)| (now.duration_since(m.seen) > TIMEOUT).then_some(id))
+                    .filter_map(|(&id, m)| {
+                        (now.duration_since(m.seen) > l.inactivity).then_some(id)
+                    })
                     .collect::<Vec<_>>();
                 for id in expired {
-                    self.remove(&l.socket, members, id);
+                    self.remove(&l.socket, members, retired, id);
                 }
             }
             _ => self
                 .peers
-                .retain(|_, p| now.duration_since(p.received) < TIMEOUT),
+                .retain(|_, p| now.duration_since(p.received) < l.inactivity),
         }
+        l.channel.expire(self, &l.role, now);
+        self.link = Some(l);
+    }
+
+    fn publish_frame(&mut self, pass: &Passport, f: &Flight, now: Instant) {
+        if !self.online() {
+            return;
+        }
+        if !self.is_host() && self.connected() {
+            self.office.refresh_beacon(pass, f);
+        }
+        self.cabin = crew::advertise(f, pass);
+        self.broadcast(Pose::local(pass, f), now);
+    }
+    fn broadcast(&mut self, pose: Pose, now: Instant) {
+        let Some(mut l) = self.link.take() else {
+            return;
+        };
         if now >= l.next {
             l.seq += 1;
             l.next = now + STEP;
-            match &l.role {
+            match &mut l.role {
                 Role::Joining { addr, nonce, .. } => {
                     send(
                         &l.socket,
@@ -425,12 +645,38 @@ impl Squad {
                             version: VERSION,
                             code: self.code.clone(),
                             name: self.name.clone(),
+                            identity: self.office.token(),
                         },
                     );
                     l.next = now + RETRY;
                 }
-                Role::Guest { addr, key, .. } => {
-                    send(&l.socket, *addr, *key, Message::State { seq: l.seq, pose })
+                Role::Guest {
+                    addr, key, world, ..
+                } => {
+                    let seq = l.seq;
+                    send(
+                        &l.socket,
+                        *addr,
+                        *key,
+                        Message::State {
+                            seq,
+                            pose,
+                            receipt: world.receipt(),
+                        },
+                    );
+                    // Pair a report with the exact position just sent. Keeping
+                    // it separate leaves room for a full EVA pose on the wire.
+                    if world.next_request.is_none_or(|deadline| {
+                        now >= deadline || (self.office.pending() && now + REPORT / 2 >= deadline)
+                    }) {
+                        world.next_request = Some(now + REPORT);
+                        if let Some(raw) = self.office.request()
+                            && (1..=MAX_REQUEST).contains(&raw.len())
+                            && let Ok(body) = String::from_utf8(raw)
+                        {
+                            send(&l.socket, *addr, *key, Message::Request { seq, body });
+                        }
+                    }
                 }
                 Role::Host { members, .. } => {
                     for (&to, m) in members {
@@ -453,16 +699,32 @@ impl Squad {
                                 relay(id, p.name.clone(), p.seq, p.pose);
                             }
                         }
+                        m.world.publish(&self.office, to, m.key, now, |bytes| {
+                            let _ = l.socket.send_to(bytes, m.addr);
+                        });
                     }
                 }
             }
+            l.channel.publish(self, &l.socket, &l.role, l.seq);
         }
         self.link = Some(l);
     }
 
-    fn remove(&mut self, socket: &UdpSocket, members: &mut BTreeMap<u32, Member>, id: u32) {
+    fn remove(
+        &mut self,
+        socket: &UdpSocket,
+        members: &mut BTreeMap<u32, Member>,
+        retired: &mut VecDeque<u64>,
+        id: u32,
+    ) {
         self.peers.remove(&id);
         if let Some(m) = members.remove(&id) {
+            self.office.remove(id);
+            // A delayed handshake must not reserve the departed identity.
+            if retired.len() >= 64 {
+                retired.pop_front();
+            }
+            retired.push_back(m.nonce);
             let note = format!("{} 离开了编队", m.name);
             for to in members.values() {
                 send(socket, to.addr, to.key, Message::Gone(id));
@@ -482,6 +744,9 @@ impl Squad {
         let Packet { tag: token, msg } = packet;
         match &mut l.role {
             Role::Joining { addr, nonce, .. } if *addr == source && token == *nonce => match msg {
+                Message::ArchiveFull => {
+                    return Some("房主的远征名册已满，请使用已登记的航程或另开远征");
+                }
                 Message::Denied => return Some("无法加入，请检查房间码、版本或人数上限"),
                 Message::Welcome { id, key, name } if id >= 2 => {
                     self.name = clean(&name, 16);
@@ -491,6 +756,9 @@ impl Squad {
                         key,
                         id,
                         seen: now,
+                        joined: now,
+                        unconfirmed: None,
+                        world: default(),
                     };
                     l.next = now;
                 }
@@ -501,6 +769,7 @@ impl Squad {
                 key,
                 id,
                 seen,
+                ..
             } if *addr == source && token == *key => match msg {
                 Message::Pilot {
                     id: other,
@@ -508,25 +777,35 @@ impl Squad {
                     seq,
                     pose,
                 } if other != *id && !l.departed.contains(&other) && pose.valid() => {
+                    if other == 1 && self.peers.get(&1).is_none_or(|p| seq > p.seq) {
+                        *seen = now;
+                    }
                     self.pose(other, clean(&name, 16), pose, seq, now);
-                    *seen = now;
+                }
+                Message::Cabin {
+                    id: other,
+                    seq,
+                    state,
+                } if other != *id => {
+                    l.channel.receive(self, other, seq, state, now);
                 }
                 Message::Radio(line) => self.notice(clean(&line, 128)),
                 Message::Gone(other) if other > 1 => {
-                    if l.departed.len() >= 64 {
-                        l.departed.pop_front();
-                    }
-                    l.departed.push_back(other);
-                    self.peers.remove(&other);
+                    self.retire(&mut l.departed, other);
                 }
                 Message::Leave => return Some("房主已关闭编队"),
                 _ => {}
             },
-            Role::Host { members, next_id } => {
+            Role::Host {
+                members,
+                next_id,
+                retired,
+            } => {
                 if let Message::Hello {
                     version,
                     code,
                     name,
+                    identity,
                 } = msg
                 {
                     let mut name = clean(&name, 16);
@@ -534,10 +813,20 @@ impl Squad {
                     if version != VERSION
                         || name.is_empty()
                         || code != self.code
+                        || retired.contains(&token)
+                        || identity == 0
+                        || identity == self.office.token()
+                        || members
+                            .values()
+                            .any(|m| m.identity == identity && m.addr != source)
                         || (members.len() >= LIMIT - 1 && existing.is_none())
-                        || existing.is_some_and(|(_, m)| m.nonce != token)
+                        || existing.is_some_and(|(_, m)| m.nonce != token || m.identity != identity)
                     {
                         send(&l.socket, source, token, Message::Denied);
+                        return None;
+                    }
+                    if !self.office.admits(identity) {
+                        send(&l.socket, source, token, Message::ArchiveFull);
                         return None;
                     }
                     // Replayed greetings after a lost welcome are idempotent.
@@ -561,9 +850,12 @@ impl Squad {
                                 addr: source,
                                 nonce: token,
                                 key: tag(),
+                                identity,
                                 name,
                                 seen: now,
                                 last_chat: None,
+                                reports: default(),
+                                world: default(),
                             },
                         );
                         id
@@ -585,11 +877,29 @@ impl Squad {
                     .iter_mut()
                     .find(|(_, m)| m.addr == source && m.key == token)?;
                 match msg {
-                    Message::State { seq, pose }
-                        if pose.valid() && self.peers.get(&id).is_none_or(|p| seq > p.seq) =>
-                    {
-                        m.seen = now;
-                        self.pose(id, m.name.clone(), pose, seq, now);
+                    Message::State { seq, pose, receipt } if pose.valid() => {
+                        if self.peers.get(&id).is_none_or(|p| seq > p.seq) {
+                            m.seen = now;
+                            m.world.receipt = receipt;
+                            self.pose(id, m.name.clone(), pose, seq, now);
+                        }
+                        if let Some((p, body)) = m.reports.pair(seq, now, Some(pose), None) {
+                            self.office
+                                .ingest(id, m.identity, &m.name, &p, body.as_bytes());
+                        }
+                    }
+                    Message::Request { seq, body } if (1..=MAX_REQUEST).contains(&body.len()) => {
+                        if let Some((p, body)) = m.reports.pair(seq, now, None, Some(body)) {
+                            self.office
+                                .ingest(id, m.identity, &m.name, &p, body.as_bytes());
+                        }
+                    }
+                    Message::Cabin {
+                        id: from,
+                        seq,
+                        state,
+                    } if from == id => {
+                        l.channel.receive(self, id, seq, state, now);
                     }
                     Message::Say(text)
                         if m.last_chat
@@ -603,7 +913,7 @@ impl Squad {
                             self.notice(line);
                         }
                     }
-                    Message::Leave => self.remove(&l.socket, members, id),
+                    Message::Leave => self.remove(&l.socket, members, retired, id),
                     _ => {}
                 }
             }
@@ -615,6 +925,13 @@ impl Squad {
 
 pub(super) fn close(mut s: ResMut<Squad>) {
     s.leave();
+    s.office = default();
+}
+
+// Input is released, seats are resolved and movement is integrated between
+// receiving and sending. A render stall must not give an old command a fresh timestamp.
+pub(super) fn transmit(mut s: ResMut<Squad>, f: Res<Flight>, pass: Res<Passport>) {
+    s.publish_frame(&pass, &f, Instant::now());
 }
 
 pub(super) fn exchange(
@@ -623,15 +940,18 @@ pub(super) fn exchange(
     mut pass: ResMut<Passport>,
     time: Res<Time>,
 ) {
-    if !s.online() {
-        f.rendezvous = None;
-        return;
+    s.office.prepare(&pass);
+    let online = s.online();
+    if online {
+        s.recent = (s.recent - time.delta_secs()).max(0.);
+        s.drain(Instant::now());
     }
-    s.recent = (s.recent - time.delta_secs()).max(0.);
-    s.poll(Pose::local(&pass, &f), Instant::now());
+    coop::update(&mut s, &mut pass, &mut f);
     if !s.online() {
         f.rendezvous = None;
-        f.notify(s.status.clone());
+        if online {
+            f.notify(s.status.clone());
+        }
     } else if let Some(id) = f.rendezvous.take() {
         if let Some(peer) = s.peers.get(&id) {
             if peer.received.elapsed() > Duration::from_secs(2) {
@@ -646,6 +966,10 @@ pub(super) fn exchange(
 }
 
 fn meet(pass: &mut Passport, f: &mut Flight, squad: &Squad, peer: &Peer) {
+    if f.bridge.linked() || f.crew.aboard() {
+        f.notify("请先离开同舰席位或释放拖缆，再会合");
+        return;
+    }
     let log = &mut pass.log;
     if log.ground()
         || log.walker.is_some()
@@ -661,6 +985,19 @@ fn meet(pass: &mut Passport, f: &mut Flight, squad: &Squad, peer: &Peer) {
     let leader = peer.pose.ship;
     if leader.altitude > leader.radius() * 12. {
         f.notify("友舰正在转移，请在抵达后会合");
+        return;
+    }
+    // Preserve free crew rendezvous, but a loaded freighter must actually
+    // cross the distance. An empty rendezvous never replenishes the market.
+    if squad.office.waiting() {
+        f.notify("等远征名册与货舱同步后再会合");
+        return;
+    }
+    if log.ship.body != leader.body && (missions::loaded(log) || squad.office.loaded()) {
+        f.plot((leader.body, sites::near(leader).unwrap_or(0)));
+        f.hidden = false;
+        f.inspecting = false;
+        f.notify("已标记友舰所在天体   ·   载货时请先跃迁，抵达后再会合");
         return;
     }
     let seat = match squad.link.as_ref().map(|l| &l.role) {
@@ -705,7 +1042,11 @@ fn meet(pass: &mut Passport, f: &mut Flight, squad: &Squad, peer: &Peer) {
     }
     f.reset();
     f.apron = None;
-    f.target = p.body;
+    // Meeting a crew changes the ship's position, not an independently
+    // plotted expedition. A loaded cross-world request returns above.
+    if !f.guidance {
+        f.target = p.body;
+    }
     log.visits |= 1 << p.body;
     log.ship = p;
     f.notify(format!("已抵达 {} 附近   ·   手动飞行", peer.name));
@@ -715,7 +1056,7 @@ fn meet(pass: &mut Passport, f: &mut Flight, squad: &Squad, peer: &Peer) {
 mod tests {
     use super::*;
 
-    fn host() -> Squad {
+    pub(super) fn host() -> Squad {
         let mut s = Squad {
             address: "127.0.0.1:0".into(),
             name: "晴空".into(),
@@ -725,7 +1066,7 @@ mod tests {
         assert!(s.is_host(), "{}", s.status);
         s
     }
-    fn client(s: &Squad) -> Squad {
+    pub(super) fn client(s: &Squad) -> Squad {
         let port = s.link.as_ref().unwrap().socket.local_addr().unwrap().port();
         Squad {
             address: format!("127.0.0.1:{port}"),
@@ -734,12 +1075,12 @@ mod tests {
             ..default()
         }
     }
-    fn pose() -> Pose {
+    pub(super) fn pose() -> Pose {
         Pose::local(&Passport::preview("earth", false), &Flight::default())
     }
     // Independent nonblocking loopback sockets. Step the simulation clock
     // without sleeping or reserving a fixed port on the test machine.
-    fn ticks(
+    pub(super) fn ticks(
         host: &mut Squad,
         guests: &mut [Squad],
         local: Pose,
@@ -867,6 +1208,273 @@ mod tests {
     }
 
     #[test]
+    fn expedition_prioritizes_a_pending_order() {
+        let mut h = host();
+        let mut g = client(&h);
+        let p = pose();
+        let mut t = Instant::now();
+        g.join();
+        h.office.beacon(2);
+        g.office.beacon(2);
+        ticks(&mut h, std::slice::from_mut(&mut g), p, p, &mut t);
+        t += REPORT;
+        g.poll(p, t);
+        h.poll(p, t);
+        g.office.set_role(2);
+        t += 2 * STEP;
+        g.poll(p, t);
+        h.poll(p, t);
+        assert_eq!(h.office.crew_roles(), [0, 2]);
+    }
+    #[test]
+    fn expedition_pairs_reversed_reports_exactly_once() {
+        let mut q = ReportQueue::default();
+        let mut t = Instant::now();
+        let p = pose();
+        for seq in [2, 4, 6] {
+            assert!(q.pair(seq, t, None, Some(seq.to_string())).is_none());
+            assert_eq!(q.pair(seq, t, Some(p), None).unwrap().1, seq.to_string());
+            t += REPORT;
+            assert!(q.pair(seq, t, None, Some("duplicate".into())).is_none());
+            assert!(q.pair(seq, t, Some(p), None).is_none());
+        }
+        for seq in [7, 8] {
+            q.pair(seq, t, Some(p), None);
+        }
+        assert_eq!(
+            q.pair(7, t, None, Some("delayed".into())).unwrap().1,
+            "delayed"
+        );
+        assert!(
+            q.pair(8, t + 2 * REPORT, None, Some("expired".into()))
+                .is_none()
+        );
+        for seq in 10..100 {
+            q.pair(seq, t + 2 * REPORT, Some(p), None);
+        }
+        assert_eq!(q.frames.len(), 8);
+    }
+
+    #[test]
+    fn expedition_survives_lost_requests_and_replies_and_rejoins_by_identity() {
+        let mut h = host();
+        let mut g = [client(&h), client(&h)];
+        let mut t = Instant::now();
+        let p = pose();
+        h.office.beacon(2);
+        for c in &mut g {
+            c.join();
+            assert_eq!(c.peer_id(), None);
+            c.office.beacon(2);
+        }
+        ticks(&mut h, &mut g, p, p, &mut t);
+        let me = g[0].office.me();
+        let other = g[1].office.me();
+        assert!(me > 1 && other > 1 && me != other);
+        let old = g[0].peer_id().unwrap();
+        g[0].office.set_role(1);
+        g[1].office.set_role(2);
+
+        // Discard one outbound report, then the first reply after it retries.
+        let drain = |s: &Squad, want_world: bool| {
+            let mut bytes = [0; MAX_PACKET + 1];
+            let mut found = false;
+            while let Ok((n, _)) = s.link.as_ref().unwrap().socket.recv_from(&mut bytes) {
+                assert!(n <= MAX_PACKET);
+                found |= if want_world {
+                    bytes[..n].starts_with(sync::PREFIX)
+                } else {
+                    matches!(
+                        serde_json::from_slice::<Packet>(&bytes[..n]),
+                        Ok(Packet {
+                            msg: Message::Request { .. },
+                            ..
+                        })
+                    )
+                };
+            }
+            assert!(found);
+        };
+        t += REPORT;
+        g[0].poll(p, t);
+        drain(&h, false);
+        g[1].poll(p, t);
+        h.poll(p, t);
+        assert_eq!(h.office.crew_roles()[me as usize - 1], 0);
+        t += REPORT;
+        for c in &mut g {
+            c.poll(p, t);
+        }
+        h.poll(p, t);
+        drain(&g[0], true);
+        assert_eq!(g[0].office.my_role(), Some(0));
+        ticks(&mut h, &mut g, p, p, &mut t);
+        let roles = h.office.crew_roles();
+        assert_eq!(roles[me as usize - 1], 1);
+        assert_eq!(roles[other as usize - 1], 2);
+        assert!(g.iter().all(|c| c.office.crew_roles() == roles));
+
+        let identity = g[0].office.token();
+        g[0].leave();
+        assert_eq!(g[0].office.crew_roles(), [0]);
+        ticks(&mut h, &mut g, p, p, &mut t);
+        g[0].name = "返航".into();
+        g[0].join();
+        g[0].office.beacon(2);
+        ticks(&mut h, &mut g, p, p, &mut t);
+        assert_ne!(g[0].peer_id(), Some(old));
+        assert_eq!(g[0].office.token(), identity);
+        assert_eq!(g[0].office.me(), me);
+        assert_eq!(g[0].office.my_role(), Some(1));
+        assert_eq!(h.office.crew_roles(), roles);
+        h.leave();
+        ticks(&mut h, &mut g, p, p, &mut t);
+        assert!(
+            g.iter()
+                .all(|c| !c.online() && c.office.crew_roles() == [0])
+        );
+    }
+
+    #[test]
+    fn active_identity_is_bound_and_old_connection_cannot_reopen_a_seat() {
+        let mut h = host();
+        let mut g = client(&h);
+        let host_addr = g.address.parse().unwrap();
+        let mut t = Instant::now();
+        let p = pose();
+        g.join();
+        let nonce = match g.link.as_ref().unwrap().role {
+            Role::Joining { nonce, .. } => nonce,
+            _ => unreachable!(),
+        };
+        ticks(&mut h, std::slice::from_mut(&mut g), p, p, &mut t);
+        let code = h.code.clone();
+        let hello = |identity| Message::Hello {
+            version: VERSION,
+            code: code.clone(),
+            name: "备用机".into(),
+            identity,
+        };
+        let impostor = open(0).unwrap();
+        let secret = g.office.token();
+        let old = g.link.as_ref().unwrap();
+        let key = match old.role {
+            Role::Guest { key, .. } => key,
+            _ => unreachable!(),
+        };
+        send(&impostor, host_addr, tag(), hello(secret));
+        send(&old.socket, host_addr, nonce, hello(secret ^ 1));
+        h.poll(p, t);
+        let Role::Host { members, .. } = &h.link.as_ref().unwrap().role else {
+            unreachable!()
+        };
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[&g.peer_id().unwrap()].identity, secret);
+        g.leave();
+        h.poll(p, t);
+        send(&impostor, host_addr, nonce, hello(secret));
+        h.poll(p, t);
+        g.join();
+        ticks(&mut h, std::slice::from_mut(&mut g), p, p, &mut t);
+        assert!(g.connected());
+        let id = g.peer_id().unwrap();
+        send(
+            &g.link.as_ref().unwrap().socket,
+            host_addr,
+            key,
+            Message::Leave,
+        );
+        h.poll(p, t);
+        assert!(h.peers.contains_key(&id));
+    }
+
+    #[test]
+    fn loaded_meet_refuses_to_move_a_parked_or_towed_ship() {
+        let mut s = Squad::default();
+        let wing = Passport::preview("mars", false);
+        s.pose(
+            1,
+            "A".into(),
+            Pose::local(&wing, &Flight::default()),
+            1,
+            Instant::now(),
+        );
+        for tow in [true, false] {
+            let mut pass = Passport::preview("earth", false);
+            let mut f = Flight::default();
+            let target = f.target;
+            f.bridge.tow = tow;
+            f.bridge.suspended = !tow;
+            let before = serde_json::to_vec(&pass.log).unwrap();
+            meet(&mut pass, &mut f, &s, &s.peers[&1]);
+            assert_eq!(target, f.target);
+            assert_eq!(before, serde_json::to_vec(&pass.log).unwrap());
+        }
+    }
+    #[test]
+    fn loaded_meet_plots_only_and_empty_meet_never_advances_the_market() {
+        let mut s = Squad::default();
+        let wing = Passport::preview("mars", false);
+        s.pose(
+            1,
+            "A".into(),
+            Pose::local(&wing, &Flight::default()),
+            1,
+            Instant::now(),
+        );
+        for loaded in [true, false] {
+            let mut pass = Passport::preview("earth", false);
+            let mut f = Flight::default();
+            if loaded {
+                let cmd = missions::sheet(&pass.log, &f, missions::Page::Market, 0)
+                    .unwrap()
+                    .actions[0]
+                    .command;
+                assert!(missions::execute(&mut pass, &mut f, cmd));
+            }
+            assert_eq!(missions::loaded(&pass.log), loaded);
+            let before = serde_json::to_vec(&pass.log.ops).unwrap();
+            meet(&mut pass, &mut f, &s, &s.peers[&1]);
+            assert_eq!(f.target, wing.log.ship.body);
+            assert_eq!(
+                pass.log.ship.body,
+                if loaded { 2 } else { wing.log.ship.body }
+            );
+            assert_eq!(before, serde_json::to_vec(&pass.log.ops).unwrap());
+        }
+    }
+
+    #[test]
+    fn meeting_a_friend_keeps_the_remote_site_through_a_save_and_resume() {
+        let mut squad = Squad::default();
+        let wing = Passport::preview("earth", false);
+        squad.pose(
+            1,
+            "A".into(),
+            Pose::local(&wing, &Flight::default()),
+            1,
+            Instant::now(),
+        );
+        for start in ["earth", "moon"] {
+            let mut pass = Passport::preview(start, false);
+            let mut f = Flight::default();
+            let site = (4, 1);
+            f.plot(site);
+            meet(&mut pass, &mut f, &squad, &squad.peers[&1]);
+            assert_eq!(pass.log.ship.body, 2);
+            assert!(pass.log.ship.world().distance(wing.log.ship.world()) > 100.);
+            assert_eq!(f.plotted(), Some(site));
+            assert!(f.save(&mut pass, true));
+            let log: Journal =
+                serde_json::from_slice(&serde_json::to_vec(&pass.log).unwrap()).unwrap();
+            assert!(log.valid());
+            let mut resumed = Flight::default();
+            resumed.restore_chart(&log);
+            assert_eq!(resumed.plotted(), Some(site));
+        }
+    }
+
+    #[test]
     fn rendezvous_is_optional_spaced_and_does_not_copy_progress() {
         let mut s = Squad::default();
         let mut wing = Passport::preview("earth", true);
@@ -901,3 +1509,9 @@ mod tests {
         assert_eq!(wing.log.ship.world(), was);
     }
 }
+
+#[cfg(test)]
+mod expedition_tests;
+
+#[cfg(test)]
+mod passengers;

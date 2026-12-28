@@ -4,7 +4,7 @@
 use super::*;
 use std::f32::consts::FRAC_PI_2;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub(in crate::voyage) enum Place {
     Lower,
     Upper,
@@ -40,7 +40,7 @@ impl Place {
         }
     }
 
-    fn eye(self) -> Vec3 {
+    pub(in crate::voyage) fn eye(self) -> Vec3 {
         match self {
             Lower => Vec3::new(-6.62, -1.77, -4.88),
             Upper => Vec3::new(-6.62, -0.643, -4.88),
@@ -51,9 +51,66 @@ impl Place {
         }
     }
 
+    // Reconstruct the camera path from the original aisle position. Only
+    // the eye's position drives the rig. Looking around does not swivel
+    // the wearer's hips or move the helmet off the pillow.
+    pub(in crate::voyage) fn crew_pose(
+        self,
+        [x, y, z, yaw]: [f32; 4],
+        phase: u8,
+    ) -> (Vec3, Quat, f32) {
+        let t = f32::from(phase) / 255.;
+        let posture = Posture {
+            place: self,
+            phase: t,
+            leaving: false,
+            gaze: Vec2::ZERO,
+            start: Vec3::new(x, y + EYE, z),
+            yaw,
+            pitch: 0.,
+        };
+        let eye = posture.view().0.translation;
+        let span = |a, b| smooth((t - a) / (b - a));
+        let turn = |target: f32, weight: f32| {
+            let arc = (target - yaw + PI).rem_euclid(TAU) - PI;
+            Quat::from_rotation_y(yaw + arc * weight)
+        };
+        if self.berth() {
+            // Crouch at the lower opening. Roll onto the mattress with
+            // the boots still in the aisle, then swing them in past the
+            // footboard as the helmet slides back onto the pillow.
+            let recline = span(if self == Upper { 0.47 } else { 0.34 }, 0.82);
+            let pivot = span(0.68, 0.99);
+            let rotation = turn(PI + 1.02, span(0., 0.52))
+                * Quat::from_rotation_y(-1.02 * pivot)
+                * Quat::from_rotation_x(FRAC_PI_2 * recline);
+            let helmet = eye - Vec3::Y * (0.075 * recline);
+            let axis = rotation * Vec3::Y;
+            let height = EYE.lerp(1.66, recline);
+            // Keep the boots planted until the torso has tilted far
+            // enough to straighten the knees without crossing the floor.
+            let drop = (height - (helmet.y - TRANSFER) / axis.y.max(0.1)).max(0.);
+            let point = helmet - axis * (height - drop);
+            (point, rotation, drop)
+        } else {
+            let mess = matches!(self, Forward | Aft);
+            let (heading, floor, depth) = if mess {
+                (FRAC_PI_2, TRANSFER, 0.25)
+            } else {
+                (0., BRIDGE, 0.47)
+            };
+            let sit = span(if mess { 0.60 } else { 0.66 }, 1.);
+            let mut point = eye.with_y(y.lerp(floor, sit));
+            if mess {
+                point.x -= 0.06 * sit;
+            }
+            (point, turn(heading, span(0., 0.90)), depth * sit)
+        }
+    }
+
     // A ray into another room, through the mess table, or past the
     // separating bulkhead cannot pull the player out of their aisle.
-    fn approach(self, feet: Vec3) -> bool {
+    pub(in crate::voyage) fn approach(self, feet: Vec3) -> bool {
         match self {
             Port | Starboard => {
                 Deck::at(feet) == Deck::Bridge
@@ -153,6 +210,18 @@ impl Boarding {
         self.posture.map(|p| p.place)
     }
 
+    // Reuse the exact start for every sample. Rounding a carried walker's
+    // position across a chair centreline could flip the approach midway.
+    pub(in crate::voyage) fn posture_anchor(&self) -> Option<[f32; 4]> {
+        let p = self.posture?;
+        Some([p.start.x, p.start.y - EYE, p.start.z, p.yaw.rem_euclid(TAU)])
+    }
+
+    pub(in crate::voyage) fn posture_motion(&self) -> Option<(Place, u8)> {
+        let p = self.posture?;
+        (!self.settled()).then_some((p.place, (p.phase * 255.).round() as u8))
+    }
+
     pub(in crate::voyage) fn seated_view(&self) -> Option<(Vec2, Vec2)> {
         let (eye, _) = self.posture?.view();
         Some((eye.translation.xz(), eye.forward().xz().normalize_or_zero()))
@@ -160,6 +229,10 @@ impl Boarding {
 
     pub(in crate::voyage) fn settled(&self) -> bool {
         self.posture.is_some_and(|p| !p.leaving && p.phase >= 1.)
+    }
+
+    pub(in crate::voyage) fn copilot(&self) -> bool {
+        self.settled() && matches!(self.place(), Some(Port | Starboard))
     }
 }
 
@@ -273,6 +346,15 @@ pub(super) fn update(
     dt: f32,
 ) -> bool {
     if let Some(mut posture) = f.boarding.posture {
+        // A teammate may finish taking this place while we are still
+        // approaching it. Retrace our path instead of clipping into them.
+        if !posture.leaving
+            && (f.crew.yield_seat
+                || (posture.phase < 1. && f.crew.occupied.contains(&posture.place)))
+        {
+            posture.leaving = true;
+            f.notify("队友已先到位   ·   正在返回过道");
+        }
         if trigger || clicked.is_some() {
             posture.leaving = true;
         }
@@ -303,6 +385,14 @@ pub(super) fn update(
     let feet = local(log.ship, p);
     if !place.approach(feet) {
         return false;
+    }
+    if f.crew.occupied.contains(&place) {
+        f.notify(if place.berth() {
+            "队友正在使用这个铺位"
+        } else {
+            "这个座位已有队友就座"
+        });
+        return true;
     }
     f.boarding.posture = Some(Posture {
         place,
@@ -382,6 +472,7 @@ mod tests {
                 last = eye;
             }
             assert!(f.boarding.settled());
+            assert_eq!(f.boarding.copilot(), matches!(which, Port | Starboard));
             assert!(last.distance(which.eye()) < 0.001);
             assert!(log.valid());
 
@@ -412,7 +503,67 @@ mod tests {
                 update(&log, &mut f, false, None, Vec2::ZERO, dt);
             }
             assert!(f.boarding.place().is_none());
+            assert!(!f.boarding.copilot());
             assert!(initial.distance(local(log.ship, log.walker.unwrap())) < 0.001);
+        }
+    }
+
+    #[test]
+    fn only_settled_poses_claim_a_place_on_the_wire() {
+        let mut pass = Passport::preview("earth", false);
+        for place in [Lower, Upper, Forward, Aft, Port, Starboard] {
+            pass.log = face(place);
+            let mut f = Flight::default();
+            f.crew.open = true;
+            let sample = |f: &Flight| crate::voyage::crew::advertise(f, &pass);
+            let dt = place.duration() * 0.25;
+            update(&pass.log, &mut f, true, None, Vec2::ZERO, dt);
+            let start = sample(&f);
+            assert_eq!(start.motion, Some((place, 0)));
+            for (exit, phase) in [(false, 64), (false, 128), (true, 64), (false, 0)] {
+                update(&pass.log, &mut f, exit, None, Vec2::ZERO, dt);
+                let c = sample(&f);
+                assert!(c.valid());
+                assert_eq!(c.motion, (phase > 0).then_some((place, phase)));
+                assert_eq!(c.rest, None);
+                assert_eq!(c.controls, [0; 5]);
+            }
+            update(&pass.log, &mut f, true, None, Vec2::ZERO, dt);
+            update(&pass.log, &mut f, false, None, Vec2::ZERO, place.duration());
+            assert_eq!(sample(&f).rest, Some(place));
+            assert_eq!(sample(&f).motion, None);
+            update(&pass.log, &mut f, true, None, Vec2::ZERO, dt);
+            let leaving = sample(&f);
+            assert_eq!(leaving.rest, None);
+            assert_eq!(leaving.motion, Some((place, 191)));
+            assert_eq!(leaving.local, start.local);
+        }
+    }
+
+    #[test]
+    fn occupied_places_block_both_mouse_and_keyboard() {
+        for place in [Port, Starboard, Aft, Forward, Lower, Upper] {
+            let log = face(place);
+            let mut f = Flight::default();
+            f.crew.occupied.push(place);
+            for click in [None, Some(place)] {
+                assert!(update(
+                    &log,
+                    &mut f,
+                    click.is_none(),
+                    click,
+                    Vec2::ZERO,
+                    0.01
+                ));
+                assert_eq!(f.boarding.place(), None);
+            }
+            f.crew.occupied.clear();
+            assert!(update(&log, &mut f, true, None, Vec2::ZERO, 0.01));
+            assert!(!f.boarding.copilot());
+            assert_eq!(f.boarding.place(), Some(place));
+            f.crew.occupied.push(place);
+            assert!(update(&log, &mut f, false, None, Vec2::ZERO, 0.03));
+            assert_eq!(f.boarding.place(), None);
         }
     }
 

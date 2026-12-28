@@ -136,14 +136,18 @@ fn emissions(
     (lamps, plasma)
 }
 
-pub(super) fn spawn(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
+type Livery = (usize, [u8; 3]);
+struct Skin {
+    variant: usize,
+    parts: [(Mesh3d, MeshMaterial3d<StandardMaterial>); PRIMITIVES],
+}
+
+fn skin(
     materials: &mut Assets<StandardMaterial>,
     server: &AssetServer,
     variant: usize,
     tint: Color,
-) -> Entity {
+) -> Skin {
     let path = MODELS.get(variant).copied().unwrap_or(MODELS[3]);
     let paint = livery(materials, server, tint);
     let (lamps, plasma) = emissions(materials);
@@ -159,19 +163,32 @@ pub(super) fn spawn(
         unlit: true,
         ..default()
     });
-    let ship = commands
-        .spawn((
-            Name::new("Voyage airframe"),
-            Transform::IDENTITY,
-            Visibility::Inherited,
-            Target::default(),
-            Drive::default(),
-        ))
-        .with_children(|children| {
-            // Align the pools of reflected light on the vanes with the
-            // individual engine banks. The geometry owns the visible cores.
-            for &(x, y) in drives(variant) {
-                children.spawn((
+    let parts = std::array::from_fn(|primitive| {
+        let label = GltfAssetLabel::Primitive { mesh: 0, primitive };
+        let mesh = server.load(label.from_asset(path));
+        // Bevy's PBR importer exposes the standard material alongside
+        // each GltfMaterial. Override only the livery and light sources.
+        let material = match primitive {
+            PAINT => paint.clone(),
+            SCREENS => displays.clone(),
+            PLUME => plasma.clone(),
+            LAMPS => lamps.clone(),
+            CABIN_LIGHTS => overhead.clone(),
+            _ => server.load(format!("{path}#Material{primitive}/std")),
+        };
+        (Mesh3d(mesh), MeshMaterial3d(material))
+    });
+    Skin { variant, parts }
+}
+
+// Align the pools of reflected light on the vanes with each engine bank.
+fn engine_lights(commands: &mut Commands, ship: Entity, variant: usize) -> Vec<Entity> {
+    drives(variant)
+        .iter()
+        .map(|&(x, y)| {
+            commands
+                .spawn((
+                    ChildOf(ship),
                     Spill::Drive,
                     PointLight {
                         color: Color::srgb(0.39, 0.71, 1.0),
@@ -181,8 +198,116 @@ pub(super) fn spawn(
                         ..default()
                     },
                     Transform::from_xyz(x, y, NOZZLE_Z + 0.74),
+                ))
+                .id()
+        })
+        .collect()
+}
+
+#[derive(Component)]
+pub(super) struct Airframe {
+    home: Skin,
+    paint: [u8; 3],
+    parts: [Entity; PRIMITIVES],
+    engines: Vec<Entity>,
+    visiting: Option<Livery>,
+    pending: Option<(Livery, Skin)>,
+}
+
+/// All four ships share primitive ordering, deck geometry and instruments.
+/// Retain the private hull's handles for an immediate return. Apply a new
+/// set only after its meshes are ready, keeping the cockpit and rig alive.
+pub(super) fn refresh_hull(
+    mut commands: Commands,
+    flight: Res<Flight>,
+    server: Res<AssetServer>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut ships: Query<(Entity, &mut Airframe)>,
+    mut fixtures: Query<(&super::lighting::Lamp, &mut Transform)>,
+) {
+    for (ship, mut frame) in &mut ships {
+        // Landing on an identical hull needs no new materials, GPU bind
+        // groups or bounds. Preserve the already visible cabin.
+        let target = flight
+            .crew
+            .livery
+            .filter(|&key| key != (frame.home.variant, frame.paint));
+        if frame.visiting == target {
+            if frame.pending.is_some() {
+                frame.pending = None;
+            }
+            continue;
+        }
+        if let Some(key @ (variant, [r, g, b])) = target {
+            if frame.pending.as_ref().is_none_or(|(id, _)| *id != key) {
+                frame.pending = Some((
+                    key,
+                    skin(&mut materials, &server, variant, Color::srgb_u8(r, g, b)),
                 ));
             }
+            if frame.pending.as_ref().is_some_and(|(_, skin)| {
+                skin.parts
+                    .iter()
+                    .any(|(mesh, _)| !server.is_loaded_with_dependencies(mesh.0.id()))
+            }) {
+                continue;
+            }
+        }
+        let previous = frame
+            .visiting
+            .map_or(frame.home.variant, |(variant, _)| variant);
+        let loaded = frame.pending.take().filter(|(id, _)| Some(*id) == target);
+        let new = loaded.as_ref().map_or(&frame.home, |(_, skin)| skin);
+        let variant = new.variant;
+        if previous == variant {
+            commands
+                .entity(frame.parts[PAINT])
+                .insert(new.parts[PAINT].1.clone());
+        } else {
+            for (&entity, part) in frame.parts.iter().zip(&new.parts) {
+                commands
+                    .entity(entity)
+                    .insert(part.clone())
+                    .remove::<bevy::camera::primitives::Aabb>();
+            }
+        }
+        if previous != variant {
+            for light in frame.engines.drain(..) {
+                commands.entity(light).despawn();
+            }
+            frame.engines = engine_lights(&mut commands, ship, variant);
+            for (lamp, mut tf) in &mut fixtures {
+                if matches!(
+                    lamp,
+                    super::lighting::Lamp::Port | super::lighting::Lamp::Starboard
+                ) {
+                    tf.translation.z = super::lighting::wing_z(variant);
+                }
+            }
+        }
+        frame.visiting = target;
+    }
+}
+
+pub(super) fn spawn(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    server: &AssetServer,
+    variant: usize,
+    tint: Color,
+) -> Entity {
+    let home = skin(materials, server, variant, tint);
+    let mut parts = [Entity::PLACEHOLDER; PRIMITIVES];
+    let ship = commands
+        .spawn((
+            Name::new("Voyage airframe"),
+            Transform::IDENTITY,
+            Visibility::Inherited,
+            Target::default(),
+            Drive::default(),
+        ))
+        .with_children(|children| {
             // Service lamps are warm to separate the boarding lift from
             // the blue drive lights, especially at the night terminator.
             for s in [-1., 1.] {
@@ -298,20 +423,9 @@ pub(super) fn spawn(
                     Transform::from_xyz(x, 5.035, -19.71),
                 ));
             }
-            for primitive in 0..PRIMITIVES {
-                let label = GltfAssetLabel::Primitive { mesh: 0, primitive };
-                let mesh = server.load(label.from_asset(path));
-                // Bevy's PBR importer exposes the standard material alongside
-                // each GltfMaterial. Override only the livery and light sources.
-                let material = match primitive {
-                    PAINT => paint.clone(),
-                    SCREENS => displays.clone(),
-                    PLUME => plasma.clone(),
-                    LAMPS => lamps.clone(),
-                    CABIN_LIGHTS => overhead.clone(),
-                    _ => server.load(format!("{path}#Material{primitive}/std")),
-                };
-                let mut child = children.spawn((Mesh3d(mesh), MeshMaterial3d(material)));
+            for (primitive, part) in home.parts.iter().enumerate() {
+                let mut child = children.spawn(part.clone());
+                parts[primitive] = child.id();
                 if matches!(primitive, GLASS | PLUME | LAMPS | SCREENS | CABIN_LIGHTS) {
                     child.insert(NotShadowCaster);
                 }
@@ -342,6 +456,16 @@ pub(super) fn spawn(
             }
         })
         .id();
+    let engines = engine_lights(commands, ship, variant);
+    let color = tint.to_srgba();
+    commands.entity(ship).insert(Airframe {
+        home,
+        paint: [color.red, color.green, color.blue].map(|v| (v * 255.).round() as u8),
+        parts,
+        engines,
+        visiting: None,
+        pending: None,
+    });
     super::lighting::install(commands, ship, meshes, materials, variant);
     ship
 }
@@ -497,17 +621,80 @@ fn drives(variant: usize) -> &'static [(f32, f32)] {
     }
 }
 
+fn return_lift(old: f32, target: f32, supported: bool, dt: f32) -> f32 {
+    if supported {
+        target
+    } else {
+        old + (target - old).clamp(-0.52 * dt, 0.52 * dt)
+    }
+}
+
+fn passage_opening(approach: f32, outer: f32) -> f32 {
+    if outer < 1. {
+        return 0.;
+    }
+    approach * approach * (3. - 2. * approach)
+}
+
+fn airlock_opening(request: f32, outer: f32) -> f32 {
+    // Only an empty car returning to the deck can lag the selected height.
+    // Keep the hatch shut until it docks. Riders retain the approach curve.
+    if request > outer {
+        return 0.;
+    }
+    let t = ((request - 0.8) / 0.2).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+#[test]
+fn leaving_a_platform_never_snaps_the_empty_car_to_the_bridge() {
+    let car = return_lift(0., 1., false, 1. / 60.);
+    assert!((0.001..0.01).contains(&car));
+    assert_eq!(return_lift(car, 0.5, true, 1. / 60.), 0.5);
+}
+
+#[test]
+fn airlock_waits_for_empty_car_but_tracks_a_rider_on_final_approach() {
+    let returning = return_lift(0.9, 1., false, 1. / 60.);
+    assert_eq!(passage_opening(1., returning), 0.);
+    assert_eq!(passage_opening(0.5, 1.), 0.5);
+    assert_eq!(passage_opening(1., 1.), 1.);
+    assert_eq!(airlock_opening(1., returning), 0.);
+    assert_eq!(airlock_opening(1., 1.), 1.);
+    assert_eq!(airlock_opening(0., 1.), 0.);
+    assert_eq!(airlock_opening(0.35, 0.35), 0.);
+    assert!((airlock_opening(0.9, 0.9) - 0.5).abs() < 1e-5);
+}
+
 pub(super) fn animate(
+    mut previous: Local<Option<[f32; 2]>>,
     time: Res<Time>,
     flight: Res<Flight>,
     pass: Res<Passport>,
     exposure: Single<&Exposure, With<Camera3d>>,
+    crew: Query<&super::formation::Aboard>,
     mut ships: Query<(&Target, &mut Drive)>,
     mut lights: Query<(&ChildOf, &Spill, &mut PointLight)>,
     mut fixed: Query<(&Spill, &mut Visibility), Without<Moving>>,
     mut parts: Query<(&ChildOf, &Moving, &mut Transform, &mut Visibility)>,
 ) {
-    let (outer, inner) = flight.boarding.lifts(&pass.log);
+    let (mut outer, mut inner, door, supported) =
+        super::formation::shared_lifts(&pass, &flight, crew.iter());
+    if (flight.crew.aboard() || !flight.crew.manifest.is_empty())
+        && let Some([a, b]) = *previous
+    {
+        let dt = time.delta_secs().min(0.1);
+        outer = return_lift(a, outer, supported[0] || flight.boarding.busy(), dt);
+        inner = return_lift(b, inner, supported[1] || flight.boarding.busy(), dt);
+    }
+    *previous = Some([outer, inner]);
+    let opening = if !pass.log.ground() {
+        0.
+    } else if flight.crew.lift_slot.is_some() && !supported[0] {
+        passage_opening(door, outer)
+    } else {
+        airlock_opening(door, outer)
+    };
     // EV100 follows distance to the Sun and sunset. Keep panel lighting at
     // a constant apparent level as the exterior camera adapts.
     let cabin_gain = (exposure.ev100 - 13.18).exp2();
@@ -549,7 +736,7 @@ pub(super) fn animate(
                 let flux = if *core {
                     let load = super::rooms::thrust(&pass.log, &flight);
                     210_000. * load * (1. + 0.038 * (pass.log.elapsed * 2.4).sin() as f32)
-                } else if pass.log.cabin.auxiliary {
+                } else if super::rooms::auxiliary(&pass.log, &flight) {
                     124_000.
                 } else {
                     16_500.
@@ -615,13 +802,7 @@ pub(super) fn animate(
                 true
             }
             Moving::Door(side) => {
-                // Unlock on final approach, then slide each leaf into its jamb.
-                let t = if pass.log.ground() {
-                    ((outer - inner - 0.8) / 0.2).clamp(0., 1.)
-                } else {
-                    0.
-                };
-                transform.translation.z = side * 1.285 * t * t * (3. - 2. * t);
+                transform.translation.z = side * 1.285 * opening;
                 true
             }
             Moving::Exhaust => {
@@ -682,6 +863,101 @@ pub(super) fn filter_livery(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn boarding_swaps_ready_parts_and_restores_the_same_airframe_and_drive() {
+        use bevy::asset::AssetPlugin;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<Image>()
+            .init_resource::<Flight>()
+            .add_systems(
+                Startup,
+                |mut commands: Commands,
+                 server: Res<AssetServer>,
+                 mut meshes: ResMut<Assets<Mesh>>,
+                 mut mats: ResMut<Assets<StandardMaterial>>| {
+                    spawn(
+                        &mut commands,
+                        &mut meshes,
+                        &mut mats,
+                        &server,
+                        0,
+                        Color::WHITE,
+                    );
+                },
+            )
+            .add_systems(Update, refresh_hull);
+        app.update();
+        let ship = app
+            .world_mut()
+            .query_filtered::<Entity, With<Airframe>>()
+            .single(app.world())
+            .unwrap();
+        let original = app.world().get::<Airframe>(ship).unwrap();
+        let panels = original.parts;
+        let coat = original.home.parts[PAINT].1.0.clone();
+        app.world_mut().resource_mut::<Flight>().crew.livery = Some((0, [255; 3]));
+        app.update();
+        let unchanged = app.world().get::<Airframe>(ship).unwrap();
+        assert!(unchanged.pending.is_none() && unchanged.visiting.is_none());
+        assert_eq!(
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(panels[PAINT])
+                .unwrap()
+                .0,
+            coat
+        );
+        let destination = (1, [0, 180, 90]);
+        app.world_mut().get_mut::<Drive>(ship).unwrap().thrust = 0.72;
+        app.world_mut().resource_mut::<Flight>().crew.livery = Some(destination);
+        app.update();
+        // This headless scene has no glTF loader. The original meshes
+        // must stay on screen while the new ones are still unavailable.
+        assert_eq!(app.world().get::<Airframe>(ship).unwrap().visiting, None);
+        let template = app
+            .world()
+            .resource::<AssetServer>()
+            .add(Mesh::from(Cuboid::default()));
+        {
+            let mut airframe = app.world_mut().get_mut::<Airframe>(ship).unwrap();
+            let (_, pending) = airframe.pending.as_mut().unwrap();
+            for (mesh, _) in &mut pending.parts {
+                mesh.0 = template.clone();
+            }
+        }
+        for _ in 0..3 {
+            app.update();
+        }
+        let away = app.world().get::<Airframe>(ship).unwrap();
+        assert_eq!(away.visiting, Some(destination));
+        assert_eq!(away.parts, panels);
+        assert_eq!(away.engines.len(), drives(1).len());
+        assert_ne!(
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(panels[PAINT])
+                .unwrap()
+                .0,
+            coat
+        );
+        app.world_mut().resource_mut::<Flight>().crew.livery = None;
+        app.update();
+        let home = app.world().get::<Airframe>(ship).unwrap();
+        assert_eq!(home.engines.len(), drives(0).len());
+        assert_eq!(app.world().get::<Drive>(ship).unwrap().thrust, 0.72);
+        for (part, (mesh, material)) in panels.into_iter().zip(&home.home.parts) {
+            assert_eq!(app.world().get::<Mesh3d>(part).unwrap().0, mesh.0);
+            assert_eq!(
+                app.world()
+                    .get::<MeshMaterial3d<StandardMaterial>>(part)
+                    .unwrap()
+                    .0,
+                material.0
+            );
+        }
+    }
+
     #[test]
     fn exported_armour_uses_the_full_finish_map_and_tangent_frame() {
         // The importer multiplies both texture channels by the GLB factors.

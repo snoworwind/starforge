@@ -12,8 +12,11 @@ pub(super) struct Solution {
 }
 
 pub(super) fn solve(log: &Journal, f: &Flight) -> Solution {
+    solve_to(log, f.target, f.site())
+}
+pub(super) fn solve_to(log: &Journal, body: usize, site: usize) -> Solution {
     let p = log.ship;
-    let to = sites::orbit(f.target, f.site());
+    let to = sites::orbit(body, site);
     let t = log.utc;
     let relative = if to.body == p.body {
         to.world()
@@ -49,6 +52,9 @@ pub(super) fn initiate(f: &mut Flight, log: &Journal) -> bool {
     if log.walker.is_some() || f.boarding.busy() || log.ground() {
         f.notify("请就座并起飞后再跃迁");
         return false;
+    }
+    if let Some(id) = f.chart_preview.take() {
+        f.target = id;
     }
     let mark_only = f.panel == Panel::Chart || !f.guidance;
     f.panel = Panel::None;
@@ -122,6 +128,21 @@ pub(super) fn passage(from: Position, to: Position, t: f64) -> Position {
     p
 }
 
+// Ignore stale destination fields once the captain ends the jump.
+pub(super) fn passenger_destination(crew: &crew::Watch) -> Option<usize> {
+    crew.destination
+        .filter(|&id| crew.transit == 1 && id < BODIES.len())
+}
+
+// A passenger sees the captain's jump without acquiring a local course.
+pub(super) fn visual_progress(f: &Flight) -> Option<f32> {
+    if f.crew.aboard() {
+        (f.crew.transit == 1).then_some(f.crew.progress)
+    } else {
+        matches!(f.course, Some(Course::Passage { .. })).then_some(f.progress)
+    }
+}
+
 pub(super) fn envelope(t: f32) -> f32 {
     let rise = ((t - IGNITION) / 0.20).clamp(0., 1.);
     let fall = ((1. - t) / 0.38).clamp(0., 1.);
@@ -131,6 +152,21 @@ pub(super) fn envelope(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn passenger_preloads_only_a_valid_active_destination() {
+        let mut watch = crew::Watch::default();
+        watch.destination = Some(4);
+        for phase in [0, 1, 2, 3] {
+            watch.transit = phase;
+            assert_eq!(passenger_destination(&watch), (phase == 1).then_some(4));
+        }
+        watch.transit = 1;
+        watch.destination = Some(BODIES.len());
+        assert_eq!(passenger_destination(&watch), None);
+        watch.destination = None;
+        assert_eq!(passenger_destination(&watch), None);
+    }
+
     #[test]
     fn near_site_has_no_false_occultation_or_long_insertion_leg() {
         let mut log = Journal::new(2);

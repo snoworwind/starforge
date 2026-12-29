@@ -325,12 +325,12 @@ impl Posture {
         )
     }
 
-    pub(super) fn camera(self, log: &Journal, bank: f32) -> (Transform, f32) {
+    pub(super) fn camera(self, log: &Journal, f: &Flight) -> (Transform, f32) {
         let ship = log.ship;
         let (head, fov) = self.view();
         let origin = log.eye();
         let spin = Quat::from_mat3(&(origin.frame().transpose() * ship.frame()).as_mat3());
-        let rotation = spin * Quat::from_euler(EulerRot::YXZ, ship.yaw, ship.pitch, bank);
+        let rotation = spin * scene::hull_rotation(ship, log.mode, f);
         let hull = Transform::from_translation(origin.offset(ship.world()).as_vec3())
             .with_rotation(rotation);
         (hull.mul_transform(head), fov)

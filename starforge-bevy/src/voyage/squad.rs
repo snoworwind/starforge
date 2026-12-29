@@ -34,6 +34,10 @@ pub(super) struct Pose {
     pub paint: [u8; 3],
     pub trim: [u8; 3],
     pub bank: f32,
+    // During capture the visible YXZ angles travel in the normal pose
+    // fields. Keep the deck's navigation frame in the very same datagram.
+    #[serde(default, rename = "a", skip_serializing_if = "Option::is_none")]
+    pub capture_nav: Option<[f32; 2]>,
     pub thrust: f32,
 }
 
@@ -44,22 +48,57 @@ impl Pose {
             let col = c.to_srgba();
             [col.red, col.green, col.blue].map(|v| (v * 255.).round() as u8)
         };
+        let mut ship = log.ship;
+        let mut bank = f.bank;
+        let capture_nav = if f.alignment.is_some() && log.mode == Mode::Flight && !f.crew.aboard() {
+            let navigation = [ship.yaw, ship.pitch];
+            // Keep the near-vertical heading stable before rounding to
+            // the three single-precision protocol angles.
+            let (yaw, pitch, roll) = scene::hull_rotation(ship, log.mode, f)
+                .as_dquat()
+                .normalize()
+                .to_euler(EulerRot::YXZ);
+            (ship.yaw, ship.pitch, bank) = (yaw as f32, pitch as f32, roll as f32);
+            Some(navigation)
+        } else {
+            None
+        };
         Self {
-            ship: log.ship,
+            ship,
             walker: log
                 .walker
-                .filter(|_| log.ground() && !boarding::inside(log) && !f.boarding.busy()),
+                .filter(|_| log.ground() && !boarding::inside(log) && !f.boarding.busy())
+                .map(|mut walker| {
+                    // Peers draw the feet, not the archival support datum.
+                    walker.altitude += f64::from(f.boarding.elevation());
+                    walker
+                }),
             landed: log.ground(),
             variant: pass.variant,
             paint: rgb(pass.paint),
             trim: rgb(pass.trim),
-            bank: f.bank,
+            bank,
+            capture_nav,
             thrust: f.engine_power(log),
         }
     }
+    pub(super) fn deck_frame(&self) -> (Position, Option<Quat>) {
+        let mut ship = self.ship;
+        let rotation = self.capture_nav.map(|[yaw, pitch]| {
+            let q = Quat::from_euler(EulerRot::YXZ, ship.yaw, ship.pitch, self.bank);
+            ship.yaw = yaw;
+            ship.pitch = pitch;
+            q
+        });
+        (ship, rotation)
+    }
+
     fn valid(&self) -> bool {
         let ship = self.ship;
         ship.valid()
+            && self.capture_nav.is_none_or(|[yaw, pitch]| {
+                !self.landed && ship.body < 5 && Position { yaw, pitch, ..ship }.valid()
+            })
             && self.variant < crate::data::SHIP_MODEL_NAMES.len()
             && self.bank.abs() <= 1.6
             && (0.0..=2.).contains(&self.thrust)
@@ -941,12 +980,13 @@ pub(super) fn exchange(
     time: Res<Time>,
 ) {
     s.office.prepare(&pass);
+    let now = Instant::now();
     let online = s.online();
     if online {
         s.recent = (s.recent - time.delta_secs()).max(0.);
-        s.drain(Instant::now());
+        s.drain(now);
     }
-    coop::update(&mut s, &mut pass, &mut f);
+    coop::update_at(&mut s, &mut pass, &mut f, now);
     if !s.online() {
         f.rendezvous = None;
         if online {
@@ -954,7 +994,7 @@ pub(super) fn exchange(
         }
     } else if let Some(id) = f.rendezvous.take() {
         if let Some(peer) = s.peers.get(&id) {
-            if peer.received.elapsed() > Duration::from_secs(2) {
+            if now.saturating_duration_since(peer.received) > Duration::from_secs(2) {
                 f.notify("友舰位置已过期，请等待重新连接");
             } else {
                 meet(&mut pass, &mut f, &s, peer);
@@ -1094,6 +1134,19 @@ mod tests {
             }
             host.poll(local, *time);
         }
+    }
+
+    #[test]
+    fn peer_sees_physical_feet_without_lifting_the_checkpoint() {
+        let pass = Passport::preview("moon", true);
+        let before = pass.log.eye();
+        let mut f = Flight::default();
+        f.boarding.jump_height = 2.25;
+        let wire = Pose::local(&pass, &f);
+        assert!(wire.valid());
+        assert_eq!(wire.walker.unwrap().altitude, before.altitude + 2.25);
+        assert_eq!(pass.log.eye().altitude, before.altitude);
+        assert!(pass.log.valid());
     }
 
     #[test]

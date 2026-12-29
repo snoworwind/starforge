@@ -30,9 +30,9 @@ pub(super) fn preload(app: &mut App) {
 pub(super) struct Scene {
     pub(super) weather: Handle<Image>,
     pub(super) billows: Handle<Image>,
-    ship: Entity,
+    pub(super) ship: Entity,
     wash: wash::Wash,
-    explorer: Entity,
+    pub(super) explorer: Entity,
     lens: Entity,
     key: Entity,
     earth_shadows: bool,
@@ -142,6 +142,13 @@ pub(super) fn enter(
         &server,
         pass.variant,
         pass.paint,
+    );
+    eva_kit::airlock(
+        &mut commands,
+        ship,
+        &mut meshes,
+        &mut materials,
+        &mut images,
     );
     avionics::install(
         &mut commands,
@@ -346,6 +353,57 @@ fn backdrop(p: Position, delta: DVec3, camera: Vec3, spin: Quat) -> Transform {
     )
 }
 
+// A passenger has no local course. The hull, terrain and suspension
+// must agree on both sides of touchdown and liftoff. A lateral transfer
+// also holds a descent course, but has no stationary footprint yet.
+pub(super) fn vertical_approach(f: &Flight) -> bool {
+    if f.diversion.is_some() {
+        return false;
+    }
+    if f.crew.aboard() {
+        matches!(f.crew.transit, 2 | 3)
+    } else {
+        matches!(
+            f.course,
+            Some(Course::Ascent { .. } | Course::Descent { .. })
+        )
+    }
+}
+
+// Keep heading and navigation pitch in the journal. Derive the physical
+// hull frame from the six shoes so that deck, eye and hull settle together.
+pub(super) fn hull_rotation(p: Position, mode: Mode, f: &Flight) -> Quat {
+    if mode == Mode::Flight
+        && f.crew.aboard()
+        && let Some(capture) = f.crew.capture
+    {
+        return capture;
+    }
+    if let Some(a) = &f.alignment
+        && mode == Mode::Flight
+        && !f.crew.aboard()
+    {
+        return Quat::from_rotation_y(p.yaw) * a.attitude();
+    }
+    let flying = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, f.bank);
+    if p.body >= 5 || p.altitude > 40_000. {
+        return flying;
+    }
+    let parked = || Quat::from_rotation_y(p.yaw) * terrain::stance(p);
+    if mode != Mode::Flight {
+        return parked();
+    }
+    if !vertical_approach(f) {
+        return flying;
+    }
+    let weight = terrain::tilt_weight((p.altitude - terrain::height(p.body, p.up)) as f32);
+    if weight > 0. {
+        flying.slerp(parked(), weight)
+    } else {
+        flying
+    }
+}
+
 pub(super) fn camera_pose(
     p: Position,
     mode: Mode,
@@ -357,8 +415,12 @@ pub(super) fn camera_pose(
 
 fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -> (Transform, f32) {
     let walk = mode == Mode::Walk;
-    let rot = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, f.bank);
     if f.cockpit {
+        let rot = if walk {
+            Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, f.bank)
+        } else {
+            hull_rotation(p, mode, f)
+        };
         let (eye, view, fov) = if walk {
             (Vec3::Y * 1.68, rot, 73.)
         } else {
@@ -417,12 +479,23 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
         pitch = pitch.clamp(-0.15, 0.32).lerp(pitch, t as f32);
     }
     let rot = Quat::from_euler(EulerRot::YXZ, p.yaw, pitch, 0.);
-    let arm = if walk {
+    let mut arm = if walk {
         rot * Vec3::new(0.59, 0.41, 3.92)
     } else {
         let orbit = Quat::from_euler(EulerRot::YXZ, f.boom.x, -f.boom.y, 0.);
         rot * orbit * Vec3::Z * reach
     };
+    // Near nadir a centimetre of terrain displacement can move a camera
+    // anchored on a fixed sphere by metres. Keep horizontal leverage over
+    // rough ground, then release the angle limit smoothly above the ridges.
+    if !walk && arm.y < -0.88 * reach && p.body < 5 && p.altitude < 40_000. {
+        let agl = (p.altitude - pads.height(p.body, p.up)) as f32;
+        let blend = ease(f64::from(((agl / reach - 0.98) / 0.25).clamp(0., 1.))) as f32;
+        if let Some(side) = arm.with_y(0.).try_normalize() {
+            let limited = (side * (1.0_f32 - 0.88 * 0.88).sqrt() - Vec3::Y * 0.88) * reach;
+            arm = limited.lerp(arm, blend).normalize_or_zero() * reach;
+        }
+    }
     let mut pos = arm + if walk { Vec3::Y * 1.35 } else { Vec3::ZERO };
     if p.body < 5 && p.altitude < 40_000. {
         let floor = |q: Vec3| {
@@ -548,19 +621,9 @@ fn haze(body: usize, clearance: f64, air: f32, mist: f32, range: f32) -> f32 {
     column * edge * mist / range
 }
 
-// The terrain and remote walkers must use the same flattened landing site.
+// Keep the fine terrain rings fixed while a ship descends or is parked.
 pub(super) fn landing_site(log: &Journal, flight: Option<&Flight>) -> Option<terrain::Landing> {
-    let vertical = flight.is_some_and(|f| {
-        if f.crew.aboard() {
-            matches!(f.crew.transit, 2 | 3)
-        } else {
-            matches!(
-                f.course,
-                Some(Course::Ascent { .. } | Course::Descent { .. })
-            )
-        }
-    });
-    (log.ground() || vertical)
+    (log.ground() || flight.is_some_and(vertical_approach))
         .then(|| terrain::Landing::at(log.ship))
         .or_else(|| flight.and_then(|f| f.apron))
 }
@@ -703,9 +766,8 @@ pub(super) fn sync(
         seconds,
     );
     let spin = Quat::from_mat3(&(local * log.ship.frame()).as_mat3());
-    let vessel = Transform::from_translation(p.offset(log.ship.world()).as_vec3()).with_rotation(
-        spin * Quat::from_euler(EulerRot::YXZ, log.ship.yaw, log.ship.pitch, f.bank),
-    );
+    let vessel = Transform::from_translation(p.offset(log.ship.world()).as_vec3())
+        .with_rotation(spin * hull_rotation(log.ship, log.mode, &f));
     commands.entity(scene.ship).insert(vessel);
     scene.wash.update(
         &mut commands,
@@ -715,8 +777,8 @@ pub(super) fn sync(
             rotation: vessel.rotation,
             camera: cam,
             daylight: visible * sun.y.max(0.),
-            // Particles settle onto the fixed level apron, never onto a
-            // fictitious plane cutting across the ocean or a hillside.
+            grade: Vec2::ZERO,
+            // Ground spray only near the surveyed touchdown point.
             apron: site.map_or(0., |a| (1. - a.distance(p.up) as f32 / 10.).clamp(0., 1.)),
         },
         &pass,
@@ -744,16 +806,29 @@ pub(super) fn sync(
             vessel.rotation.inverse() * (cam.translation - vessel.translation),
         ),
     );
+    let eva = f.boarding.eva_position();
+    let suit_pose = if let (Some(feet), Some(pilot)) = (eva, log.walker) {
+        let facing = Quat::from_rotation_y(pilot.yaw - log.ship.yaw);
+        Transform::from_translation(vessel.transform_point(feet))
+            .with_rotation(vessel.rotation * facing)
+    } else {
+        Transform::from_translation(Vec3::Y * f.boarding.elevation())
+            .with_rotation(Quat::from_rotation_y(p.yaw))
+    };
     commands.entity(scene.explorer).insert((
-        Transform::from_rotation(Quat::from_rotation_y(p.yaw)),
-        if walk && !f.cockpit && !boarding::first_person(log, &f) {
+        suit_pose,
+        if (walk || eva.is_some()) && !f.cockpit && !boarding::first_person(log, &f) {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         },
     ));
     if let Ok(mut actor) = actors.get_mut(scene.explorer) {
-        actor.velocity = if walk {
+        actor.floating = eva.is_some();
+        actor.airborne = eva.is_some() || f.boarding.jump_height > 0.;
+        actor.velocity = if eva.is_some() {
+            vessel.rotation * f.boarding.velocity
+        } else if walk {
             f.boarding.velocity
         } else {
             Vec3::ZERO
@@ -835,6 +910,31 @@ mod tests {
         assert!(gear_extension(floor + 10.) > gear_extension(floor + 45.));
         assert!(gear_extension(floor + 45.) > 0.);
         assert_eq!(gear_extension(floor + 80.), 0.);
+    }
+
+    #[test]
+    fn cockpit_follows_the_inclined_hull_until_clear_of_the_slope() {
+        let mut p = Position::anchor(4);
+        let floor = terrain::height(p.body, p.up);
+        p.pitch = 0.;
+        p.altitude = floor + f64::from(ships::GROUND_CLEARANCE);
+        let f = Flight {
+            cockpit: true,
+            course: Some(Course::Ascent { from: p }),
+            ..default()
+        };
+        let parked = hull_rotation(p, Mode::Landed, &f);
+        assert!((parked * Vec3::Y).y < 0.999);
+        let mut last = parked;
+        for step in 0..=200 {
+            p.altitude = floor + f64::from(ships::GROUND_CLEARANCE) + 0.1 * step as f64;
+            let hull = hull_rotation(p, Mode::Flight, &f);
+            assert!(hull.angle_between(last) < 0.005);
+            let (eye, _) = camera_pose(p, Mode::Flight, &f, None);
+            assert!(eye.translation.distance(hull * ships::COCKPIT) < 0.0001);
+            last = hull;
+        }
+        assert!(last.angle_between(Quat::IDENTITY) < 0.001);
     }
 
     #[test]

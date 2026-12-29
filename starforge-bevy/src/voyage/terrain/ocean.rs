@@ -219,6 +219,19 @@ fn waves(q: DVec3, depth: f32, range: f32) -> Wave {
     wave
 }
 
+// Periodic fourth-order derivative. The two-point stencil suppresses
+// short ripples differently along the texture axes and diagonals.
+fn ripple_gradient(height: &[f32], x: usize, y: usize) -> Vec2 {
+    let at = |i: usize, j: usize| height[(j & (SIDE - 1)) * SIDE + (i & (SIDE - 1))];
+    let diff = |k: usize| {
+        Vec2::new(
+            at(x + k, y) - at(x + SIDE - k, y),
+            at(x, y + k) - at(x, y + SIDE - k),
+        )
+    };
+    (8.0_f32 * diff(1) - diff(2)) * (SIDE as f32 / (12. * std::f32::consts::TAU))
+}
+
 fn ripples() -> Image {
     // A directional wave spectrum in eight bands. Integer frequencies
     // close at the texture seam. Random phase and direction prevent a
@@ -246,13 +259,8 @@ fn ripples() -> Image {
     }
     let mut bytes = Vec::with_capacity(SIDE * SIDE * 4);
     for y in 0..SIDE {
-        let row = |j: usize| &height[(j & (SIDE - 1)) * SIDE..];
         for x in 0..SIDE {
-            let dx = row(y)[(x + 1) % SIDE] - row(y)[(x + SIDE - 1) % SIDE];
-            let dy = row(y + 1)[x] - row(y + SIDE - 1)[x];
-            let n = (Vec2::new(dx, dy) * (-0.5 * SIDE as f32 / std::f32::consts::TAU))
-                .extend(1.)
-                .normalize();
+            let n = (-ripple_gradient(&height, x, y)).extend(1.).normalize();
             bytes.extend_from_slice(&n.to_array().map(|v| (128. + 127.5 * v) as u8));
             bytes.push(255);
         }
@@ -360,6 +368,18 @@ mod tests {
         assert_eq!(breakers[2][0], 3.1);
         assert!(breakers.iter().all(|uv| (0.0..=1.).contains(&uv[1])));
         assert!(breakers.iter().any(|uv| uv[1] > 0.50));
+    }
+
+    #[test]
+    fn periodic_gradient_tracks_short_crests_across_both_seams() {
+        let mut h = vec![0.; SIDE * SIDE];
+        for (i, v) in h.iter_mut().enumerate() {
+            let phase = (i % SIDE * 32 + i / SIDE * 48) % SIDE;
+            *v = (phase as f32 * std::f32::consts::TAU / SIDE as f32).sin();
+        }
+        let g = ripple_gradient(&h, 0, 0);
+        assert!(g.distance(Vec2::new(32., 48.)) < 0.20);
+        assert_eq!(g, ripple_gradient(&h, SIDE, SIDE));
     }
 
     #[test]

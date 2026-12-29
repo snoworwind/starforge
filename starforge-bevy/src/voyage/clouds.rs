@@ -246,6 +246,13 @@ fn weather(p: Position, seconds: f64) -> Option<Weather> {
     sampled_weather(p, seconds, 0.)
 }
 
+// Reduce UTC before dividing to keep sub-frame motion near a period
+// boundary, including before the epoch. The noise volume repeats.
+pub(super) fn wind_phase(seconds: f64, period: i32) -> f32 {
+    let span = f64::from(period);
+    (seconds.rem_euclid(span) / span) as f32
+}
+
 fn sampled_weather(p: Position, seconds: f64, pressure: f32) -> Option<Weather> {
     let altitude = p.altitude as f32;
     let opacity = local_weather(p.body, altitude);
@@ -311,7 +318,7 @@ fn sampled_weather(p: Position, seconds: f64, pressure: f32) -> Option<Weather> 
     // clouds boil. Only relax secondary lighting and erosion fetches.
     let first = distance * 1.12 * 0.128 / (1.128_f32.powf(count) - 1.);
     let sampling = Vec4::new(first, air, 1024. / shape.z, pressure);
-    let phase = |period| (seconds / period as f64).fract() as f32;
+    let phase = |period| wind_phase(seconds, period);
     Some(Weather {
         shell: Vec4::new(p.radius() as f32, altitude, base, top),
         shape,
@@ -320,7 +327,10 @@ fn sampled_weather(p: Position, seconds: f64, pressure: f32) -> Option<Weather> 
         dusk: dusk.extend(1. / scale),
         ambient: ambient.extend(distance),
         horizon: haze.extend(opacity),
-        rotation: Quat::from_mat3(&frame.as_mat3()).to_array().into(),
+        rotation: bevy::math::DQuat::from_mat3(&frame)
+            .as_quat()
+            .to_array()
+            .into(),
         wind: Vec4::new(phase(9230), phase(25_390), phase(1650), phase(3270)),
         circulation: Vec4::new(
             phase(57_900),
@@ -390,6 +400,20 @@ fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weather_phase_is_periodic_on_both_sides_of_epoch() {
+        for period in [
+            7100, 17900, 9230, 25_390, 1650, 3270, 57_900, 112_000, 420_000,
+        ] {
+            let span = f64::from(period);
+            assert_eq!(wind_phase(-0.25, period), wind_phase(span - 0.25, period));
+            assert_eq!(
+                wind_phase(1_000_000. * span + 0.125, period),
+                wind_phase(0.125, period)
+            );
+        }
+    }
 
     #[test]
     fn weather_pyramid_wraps_and_averages_the_full_front() {

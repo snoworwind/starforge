@@ -10,6 +10,7 @@ fn snapshot(p: Position) -> Snapshot {
         seq: 20,
         received: Instant::now(),
         landed: false,
+        lift_shift: 0.,
         thrust: 0.,
     }
 }
@@ -92,6 +93,7 @@ fn fleet_spawn_cull_and_disconnect_own_only_remote_entities() {
             paint: [15; 3],
             trim: [56; 3],
             bank: 0.,
+            capture_nav: None,
             thrust: 0.5,
         },
         received: Instant::now(),
@@ -102,6 +104,7 @@ fn fleet_spawn_cull_and_disconnect_own_only_remote_entities() {
     squad.peers.insert(2, peer);
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
         .init_asset::<Mesh>()
+        .init_asset::<bevy::gltf::Gltf>()
         .init_asset::<StandardMaterial>()
         .init_asset::<Image>()
         .init_asset::<SkinnedMeshInverseBindposes>()
@@ -221,6 +224,7 @@ fn passenger() -> (Passport, Squad, Position) {
         paint: [32; 3],
         trim: [96; 3],
         bank: 0.,
+        capture_nav: None,
         thrust: 0.,
     };
     // Use different permanent and connection IDs. The guest must go
@@ -370,6 +374,7 @@ fn slow_frames_keep_the_same_walking_rig_across_the_outer_lift_in_both_direction
     squad.cabins.get_mut(&7).unwrap().0.park = None;
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
         .init_asset::<Mesh>()
+        .init_asset::<bevy::gltf::Gltf>()
         .init_asset::<StandardMaterial>()
         .init_asset::<Image>()
         .init_asset::<SkinnedMeshInverseBindposes>()
@@ -432,7 +437,22 @@ fn slow_frames_keep_the_same_walking_rig_across_the_outer_lift_in_both_direction
     assert!(speed < 0.001 && phase > 0.);
     let (back, speed, phase) = draw(&mut app, 12.6, true);
     assert_eq!(back, id);
-    assert!((speed - 3.).abs() < 0.01 && phase > 0.);
+    // A positive transmitted height survives the transition back to
+    // the lift. Only a sample below real soil is projected up to it.
+    let mut ground = ship;
+    place(
+        ship,
+        &mut ground,
+        Vec2::new(12.9, -12.),
+        -ships::GROUND_CLEARANCE,
+    );
+    ground.altitude = ground.altitude.max(terrain::height(ground.body, ground.up));
+    let to_lift = crate::voyage::boarding::deck::local(ship, ground).xz() - Vec2::new(12.6, -12.);
+    let expected = to_lift.length() / step.as_secs_f32();
+    assert!(
+        (speed - expected).abs() < 0.01 && phase > 0.,
+        "{speed} vs {expected}"
+    );
     app.world_mut().resource_mut::<Passport>().log.ship.yaw += 0.7;
     assert_eq!(draw(&mut app, 12.6, true).1, 0.);
     assert_ne!(draw(&mut app, 40., false).0, id);
@@ -466,4 +486,86 @@ fn the_side_of_a_parked_wing_remains_visible_on_foot() {
         last = gear;
     }
     assert_eq!(last, 0.);
+}
+
+#[test]
+fn surface_suits_keep_jump_and_rock_elevation_but_reject_invalid_heights() {
+    let mut p = Position::anchor(3);
+    let pads = terrain::Pads::default();
+    let floor = pads.height(p.body, p.up);
+    let mut sample = snapshot(p);
+    sample.model = Model::Suit([0; 3]);
+    for (height, want) in [
+        (0.33, 0.33),
+        (4.69, 4.69),
+        (-0.4, 0.),
+        (10.4, 0.),
+        (2_000., 0.),
+    ] {
+        p.altitude = floor + height;
+        let frame = sample.on_surface(Frame::at(p, None), p, &pads);
+        assert!((frame.point.length() - p.radius() - floor - want).abs() < 0.0001);
+    }
+}
+
+#[test]
+fn remote_lift_uses_only_fresh_vertical_courses_and_never_double_tilts_capture() {
+    use crate::voyage::squad::{Cabin, Pose};
+    let mut ship = Position::anchor(2);
+    ship.pitch = 0.;
+    ship.altitude = terrain::height(ship.body, ship.up) + 16.;
+    let now = Instant::now();
+    let mut squad = Squad::default();
+    squad.peers.insert(
+        2,
+        Peer {
+            name: "test".into(),
+            seq: 1,
+            received: now,
+            pose: Pose {
+                ship,
+                walker: None,
+                landed: false,
+                variant: 0,
+                paint: [0; 3],
+                trim: [0; 3],
+                bank: 0.,
+                capture_nav: None,
+                thrust: 0.,
+            },
+        },
+    );
+    let sample = |s: &Squad, t| {
+        let mut frame = Snapshot::hull(2, &s.peers[&2]);
+        frame.approach(s, t);
+        frame
+    };
+    assert_eq!(sample(&squad, now).lift_shift, 0.);
+    let expected = terrain::tilt_weight(16.) * terrain::lift_shift(ship);
+    for transit in [2, 3] {
+        squad.cabins.insert(
+            2,
+            (
+                Cabin {
+                    enabled: true,
+                    transit,
+                    ..default()
+                },
+                now,
+            ),
+        );
+        assert!((sample(&squad, now).lift_shift - expected).abs() < 1e-5);
+        assert_eq!(
+            sample(&squad, now + crate::voyage::crew::SIGNAL).lift_shift,
+            0.
+        );
+    }
+    let pose = &mut squad.peers.get_mut(&2).unwrap().pose;
+    pose.capture_nav = Some([ship.yaw, ship.pitch]);
+    pose.ship.yaw += 0.3;
+    pose.bank = 0.12;
+    let rotation = Frame::at(pose.ship, Some(pose.bank)).rotation;
+    let visible = sample(&squad, now);
+    assert_eq!(visible.frame.rotation, rotation);
+    assert!((visible.lift_shift - expected).abs() < 1e-5);
 }

@@ -166,11 +166,11 @@ pub(super) fn pick(log: &Journal, f: &Flight, uv: Vec2, size: Vec2) -> Option<Hi
     let ndc = (uv - 0.5) * Vec2::new(2. * size.x / size.y, -2.) * (fov.to_radians() * 0.5).tan();
     let view = camera.rotation * ndc.extend(-1.).normalize();
     let (eye, dir) = if log.ground() {
-        let local = Quat::from_rotation_y(-log.ship.yaw)
+        let local = scene::hull_rotation(log.ship, log.mode, f).inverse()
             * Quat::from_mat3(&(log.ship.frame().transpose() * walker.frame()).as_mat3());
         (q + local * camera.translation, local * view)
     } else {
-        let basis = Quat::from_euler(EulerRot::YXZ, log.ship.yaw, log.ship.pitch, f.bank).inverse();
+        let basis = scene::hull_rotation(log.ship, log.mode, f).inverse();
         (basis * camera.translation, basis * view)
     };
     equipment(q, eye, dir).or_else(|| boarding::aim_ray(log, eye, dir).map(Hit::Furniture))

@@ -52,6 +52,84 @@ def _section(side, station):
     )]
 
 
+def _sheet_uv(g, rect, spin=0):
+    """Use the same four corners for colour, relief and coating."""
+    x, y, w, h = rect
+    uv = [(a/g.TILE, b/g.TILE) for a, b in
+          ((x, y), (x+w, y), (x+w, y+h), (x, y+h))]
+    return uv[spin:] + uv[:spin]
+
+
+def _tray_bank(g, panel, n, side, bay, paint):
+    """Independently sprung thermal carriers above the graphite underlay."""
+    a, b, c, d = panel
+    # The skin twists by up to 56 mm relative to its diagonal between
+    # stations two and three. Bury the feet and follow both transverse
+    # slopes at each rib, keeping a narrow expansion gap in metres.
+    rows = (3, 4, 2, 2)[bay-1]
+    width = .5*(abs(a[0]-b[0]) + abs(d[0]-c[0]))
+    length = d[2]-a[2]
+
+    def profile(i, j, inset, height):
+        u, v = inset/width, inset/length
+        def at(x, y):
+            p = g.mix(g.mix(a, b, x), g.mix(d, c, x), y)
+            return g.along(p, n, height)
+        left, right = i*.5+u, (i+1)*.5-u
+        fore, aft = j/rows+v, (j+1)/rows-v
+        return [at(left, fore), at(right, fore), at(right, aft), at(left, aft)]
+
+    for j in range(rows):
+        for i in range(2):
+            seed = 37*bay+13*i+7*j+side*11+g.variant*19
+            feet = profile(i, j, .009, -.068)
+            face = profile(i, j, .042, .133+.003*sin(seed))
+            centre = g.mean(feet)
+            for k in range(4):
+                # Blackened stainless edging is visible at glancing angles.
+                wall = [feet[k-1], feet[k], face[k], face[k-1]]
+                normal = g.sub(g.mix(feet[k-1], feet[k], .5), centre)
+                g.face(g.METAL, "63686b", wall, normal)
+            # Uneven service life between replacement carriers. Quarter
+            # turns distribute the fill plugs without mirroring tangents.
+            tint = tuple(round(v*(.93+.07*cos(seed))) if k<3 else v
+                         for k,v in enumerate(g.rgba(paint)))
+            uv = _sheet_uv(g, g.voyage_finish.TILE_TRAY, seed % 4)
+            g.face(g.HULL, tint, face, n, uv)
+
+
+def _scarf(g, panel, n, bay):
+    """Folded riveted lap straps and a recessed serial plate on each wing."""
+    a, b, c, d = panel
+    def at(u, v):
+        return g.mix(g.mix(a, b, u), g.mix(d, c, u), v)
+    # Two short straps straddle the service label in the longest bay.
+    for v in ((.235, .765) if bay == 2 else (.5,)):
+        h = 1.36/(d[2]-a[2])
+        w = .146/abs(at(1., v)[0]-at(0., v)[0])
+        corners = [g.along(at(.49+x, v+y), n, -.065) for x,y in
+                   ((-w,-h), (w,-h), (w,h), (-w,h))]
+        g.plate(g.HULL, "dbd9cf", corners, n, .151, .016,
+                uv=_sheet_uv(g, g.voyage_finish.LAP_JOINT))
+    if bay != 2:
+        return
+    # A rigid placard has its own tangent plane. Face outboard on both
+    # cheeks so a mechanic on the wing can read the stencil from below.
+    p = at(.49, .5)
+    right = g.unit(g.sub(at(.49, .6), at(.49, .4)))
+    if g.dot(right, g.cross(g.Y, n)) < 0:
+        right = g.flip(right)
+    up = g.unit(g.cross(n, right))
+    normal = g.cross(right, up)
+    def frame(w, h, offset):
+        q = g.along(p, normal, offset)
+        return [g.along(g.along(q, right, x), up, y)
+                for x,y in ((-w,h), (w,h), (w,-h), (-w,-h))]
+    g.plate(g.METAL, g.STEEL, frame(.569, .102, -.073), normal, .169, .018)
+    uv = _sheet_uv(g, g.voyage_finish.service_strip(g.variant))
+    g.face(g.DECAL, g.WHITE, frame(.524, .055, .099), normal, uv)
+
+
 def _cheek(g, side, rows):
     rings = [_section(side,r) for r in rows]
     for j,(a,b) in enumerate(zip(rings,rings[1:])):
@@ -79,7 +157,12 @@ def _cheek(g, side, rows):
                 elif j==5 and k==2:
                     color = g.accent
                 inset = [g.mix(p,mid,.018) for p in panel]
-                g.plate(g.HULL,color,inset,n,.213 if k==1 else .136,.063)
+                if k == 2 and 1 <= j <= 4:
+                    _tray_bank(g, inset, n, side, j, color)
+                else:
+                    g.plate(g.HULL,color,inset,n,.213 if k==1 else .136,.063)
+            if k == 3 and 1 <= j <= 4:
+                _scarf(g, panel, n, j)
             if k==5:
                 # Two small edge markers rather than lighting the contour.
                 start,end = [g.along(g.mix(r[k],r[h],.5),n,.016) for r in (a,b)]
@@ -133,6 +216,7 @@ def docking_ring(g):
 
     # The stepped seating faces separate the pressure lid from the structure
     # that reacts the clamp loads. All visible cylinders have a rolled lip.
+    seat = None
     for material,tint,y,r1,r2,h in (
         (g.HULL, g.shade,     6.45, 3.81, 3.64, .469),
         (g.HULL, g.skin,      6.91, 3.64, 3.45, .233),
@@ -144,7 +228,13 @@ def docking_ring(g):
         (g.CARBON,g.DARK,     7.67, 2.14, 2.12, .034),
         (g.HULL, g.skin,      7.70, 1.88, 1.82, .11),
     ):
-        g.tube(material,tint,axis(y),axis(y+h),r1,r2,48)
+        # Only the bottom plate has an exposed underside. The other
+        # eight courses seat inside the preceding machined land.
+        if seat is not None:
+            top, radius = seat
+            assert y < top and r1 <= radius, "The blind face would be exposed"
+        g.tube(material,tint,axis(y),axis(y+h),r1,r2,48,seated=seat is not None)
+        seat = y+h, r2
     g.hatch(axis(7.804),1.082)
     for i in range(12):
         angle = tau*i/12
@@ -167,7 +257,70 @@ def docking_ring(g):
                 g.tube(g.METAL,'9e7349',pin(d*.441,7.318,2.607),pin(d*.54,7.351,3.23),.076)
             g.box(g.METAL,g.shade,pin(0,7.364,2.91),(.621,.19,.62),frame,.6,.041)
             g.box(g.LAMP,g.ICE,pin(0,7.47,2.91),(.41,.018,.097),frame)
-        g.tube(g.METAL,g.STEEL,pin(0,7.796,1.51),pin(0,7.855,1.51),.079,count=6)
+        g.tube(g.METAL,g.STEEL,pin(0,7.796,1.51),pin(0,7.855,1.51),.079,count=6,seated=True)
+
+
+def _blanket(g, s, panel, n, station, nx, ny):
+    """A restrained thermal blanket with a recessed hem and a rolled frame."""
+    a, b, c, d = panel
+    def length(x, y):
+        v = g.sub(y, x)
+        return g.dot(v, v)**.5
+
+    width = .5*(length(a, b)+length(d, c))
+    depth = .5*(length(a, d)+length(b, c))
+    def at(u, v, inset, height):
+        # Inset in metres, not a fraction of the often very long panel.
+        u += (1.-2.*u)*inset/width
+        v += (1.-2.*v)*inset/depth
+        return g.along(g.mix(g.mix(a, b, u), g.mix(d, c, u), v), n, height)
+
+    # Keep one grain direction over the whole flexible sheet. Otherwise
+    # dominant-axis UV projection can flip at the folds of a sloping skin.
+    across = g.unit(g.sub(b, a))
+    along = g.unit(g.cross(n, across))
+    def foil(tint, points):
+        uv = [tuple(g.dot(g.sub(p, a), axis)/g.FINISH_SPAN[g.METAL]
+                    for axis in (across, along)) for p in points]
+        g.face(g.METAL, tint, points, n, uv)
+
+    # Graphite seat, brushed wear rail, then the darker clamped-down
+    # edge of the film. Share every rim vertex with the adjacent cell.
+    centre = g.mean(panel)
+    for count, edge in ((nx, lambda u: (u, 0.)), (nx, lambda u: (u, 1.)),
+                        (ny, lambda v: (0., v)), (ny, lambda v: (1., v))):
+        foot = [at(*edge(t), 0., -.026) for t in (0., 1.)]
+        rim = [at(*edge(t), .024, .132) for t in (0., 1.)]
+        wall = [*foot, *reversed(rim)]
+        g.face(g.CARBON, g.GRAPHITE, wall, g.sub(g.mean(wall), centre))
+        for i in range(count):
+            ends = [edge(t/count) for t in (i, i+1)]
+            rows = [[at(*p, inset, h) for p in ends]
+                    for inset, h in ((.024, .132), (.078, .126), (.115, .082))]
+            foil(g.STEEL if i%3 else "89755e", [*rows[0], *reversed(rows[1])])
+            foil("494952", [*rows[1], *reversed(rows[2])])
+
+    # The carrier has silvered covers, the mining ship has amber film
+    # under a darker dust-resistant binding. Vary the attachment tension
+    # without advancing the random stream used for the rest of the ship.
+    shade, face = (("857f76", "bbb6a6"), ("81898d", "c4cdd0"),
+                   ("545d6c", "8895ab"), ("965f32", "cf9858"))[g.variant]
+    def tint(t):
+        return tuple(round(a+(b-a)*t) for a, b in zip(g.rgba(shade), g.rgba(face)))
+    for j in range(ny):
+        for i in range(nx):
+            phase = (i*2.371+j*5.24+station*.731)*s+g.variant
+            peak = at((i+.5+.14*sin(phase))/nx, (j+.5+.127*cos(phase))/ny,
+                      .115, .112+.008*sin(phase*.67))
+            corners = [at(u/nx, v/ny, .115, .082) for u, v in
+                       ((i, j), (i+1, j), (i+1, j+1), (i, j+1))]
+            # Keep the same valley colour in adjacent cells. The sewn
+            # edge is unevenly tensioned and has less specular exposure.
+            ridge = tint(.88+.12*cos(phase))
+            seam = [tint(.11+.11*sin(u*4.2+v*1.3+station+s))
+                    for u, v in ((i, j), (i+1, j), (i+1, j+1), (i, j+1))]
+            for k in range(4):
+                foil([seam[k-1], seam[k], ridge], [corners[k-1], corners[k], peak])
 
 
 def _deflector(g,s):
@@ -211,7 +364,14 @@ def _deflector(g,s):
                     tint = g.shade if j==6 else '97938b'
                 if j==4 and i==3:
                     tint = g.accent
-                g.plate(g.HULL,tint,[g.mix(p,mid,.019) for p in quad],normal,.116,.054)
+                panel = [g.mix(p,mid,.019) for p in quad]
+                # Keep the grille bed, owner stripe and navigation lights
+                # unobstructed. The narrow panels carry fewer restraints.
+                cells = {(3,2):(2,6), (4,3):(2,3), (4,4):(3,4), (4,5):(2,2)}
+                if (i,j) in cells:
+                    _blanket(g, s, panel, normal, j, *cells[i,j])
+                else:
+                    g.plate(g.HULL,tint,panel,normal,.116,.054)
             else:
                 g.face(g.HULL,color,quad,normal)
         # Thin bronzed wear strip on the outer bevel.

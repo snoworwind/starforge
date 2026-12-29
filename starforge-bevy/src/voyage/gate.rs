@@ -56,7 +56,9 @@ impl Portal {
         let end = now - self.center;
         let a = start.dot(self.normal);
         let b = end.dot(self.normal);
-        if a * b > 0. || a == b {
+        // Count the end of a segment, never its start. A frame
+        // ending exactly in the aperture must only trigger once.
+        if a == 0. || a * b > 0. || a == b {
             return false;
         }
         start.lerp(end, a / (a - b)).length_squared() < RADIUS * RADIUS
@@ -236,6 +238,17 @@ pub(super) fn install(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn contact_on_a_frame_boundary_counts_once() {
+        let mut gate = Portal::ahead(DVec3::ZERO, DVec3::Z);
+        let center = gate.center;
+        for sign in [1., -1.] {
+            assert!(gate.cross(center));
+            assert!(!gate.cross(center));
+            assert!(!gate.cross(center + sign * DVec3::Z));
+        }
+    }
+
     #[test]
     fn fast_pass_reversals_and_near_misses() {
         let origin = DVec3::new(-1.2e10, 8e8, 221.);

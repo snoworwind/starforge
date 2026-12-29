@@ -61,6 +61,16 @@ impl Frame {
         }
     }
 
+    fn hull(p: Position, bank: f32, landed: bool) -> Self {
+        let mut frame = Self::at(p, Some(bank));
+        if landed && p.body < 5 {
+            frame.rotation = DQuat::from_mat3(&p.frame())
+                * DQuat::from_rotation_y(p.yaw as f64)
+                * terrain::stance(p).as_dquat();
+        }
+        frame
+    }
+
     fn relative(self, eye: Position) -> Transform {
         Transform::from_translation(eye.offset(self.point).as_vec3())
             .with_rotation((DQuat::from_mat3(&eye.frame()).inverse() * self.rotation).as_quat())
@@ -76,6 +86,7 @@ pub(super) struct Snapshot {
     seq: u64,
     received: Instant,
     landed: bool,
+    lift_shift: f32,
     thrust: f32,
 }
 
@@ -85,12 +96,58 @@ impl Snapshot {
         Self {
             id,
             model: Model::Ship(p.variant, p.paint),
-            frame: Frame::at(p.ship, Some(p.bank)),
+            frame: Frame::hull(p.ship, p.bank, p.landed),
             body: p.ship.body,
             seq: peer.seq,
             received: peer.received,
             landed: p.landed,
+            lift_shift: if p.landed {
+                terrain::lift_shift(p.ship)
+            } else {
+                0.
+            },
             thrust: p.thrust,
+        }
+    }
+
+    // Only a fresh vertical transit has a fixed footprint. Do not
+    // survey passing low flyers or substitute a pilot for a parked hull.
+    fn approach(&mut self, squad: &Squad, now: Instant) {
+        if self.landed || self.body >= 5 || !matches!(self.model, Model::Ship(..)) {
+            return;
+        }
+        let Some(peer) = squad.peers.get(&self.id) else {
+            return;
+        };
+        let pose = peer.pose;
+        let fresh = |t| now.saturating_duration_since(t) < super::crew::SIGNAL;
+        if !fresh(peer.received)
+            || pose.ship.body != self.body
+            || pose.ship.world() != self.frame.point
+            || pose.ship.altitude > 40_000.
+            || squad.office.rides(self.id).is_some()
+        {
+            return;
+        }
+        let (ship, captured) = pose.deck_frame();
+        if captured.is_none()
+            && !squad.cabins.get(&self.id).is_some_and(|(c, t)| {
+                fresh(*t) && c.enabled && c.aboard == 0 && matches!(c.transit, 2 | 3)
+            })
+        {
+            return;
+        }
+        let weight =
+            terrain::tilt_weight((ship.altitude - terrain::height(ship.body, ship.up)) as f32);
+        if weight > 0. {
+            self.lift_shift = terrain::lift_shift(ship) * weight;
+            // During capture the wire angles already include all tilt.
+            if captured.is_none() {
+                self.frame.rotation = self
+                    .frame
+                    .rotation
+                    .slerp(Frame::hull(ship, 0., true).rotation, f64::from(weight));
+            }
         }
     }
 
@@ -101,9 +158,10 @@ impl Snapshot {
                 .abs()
                 < 0.01;
         Self {
-            frame: Frame::at(at, Some(0.)),
+            frame: Frame::hull(at, 0., landed),
             body: at.body,
             landed,
+            lift_shift: if landed { terrain::lift_shift(at) } else { 0. },
             thrust: 0.,
             ..self
         }
@@ -140,20 +198,25 @@ impl Snapshot {
                     && (next.received == self.received || matches!(self.model, Model::Crew(..)))))
     }
 
-    // Project only the display pose. Each pilot's landing apron flattens a
-    // different patch, and interpolating two corrected heights still cuts
-    // through curved ground. Leave the radio samples and gait unchanged.
+    // Reproject the interpolated display pose onto curved ground without
+    // changing the radio samples or the walker's gait.
     fn on_surface(self, mut frame: Frame, eye: Position, pads: &terrain::Pads) -> Frame {
         if self.landed && matches!(self.model, Model::Ship(..)) {
-            // Feet and the remote ladder share the observer's apron until
-            // the actual boarding transaction changes reference frames.
-            let foot = frame.point
-                + frame.rotation * DVec3::new(10.9, -f64::from(ships::GROUND_CLEARANCE), -12.);
-            let up = foot.normalize();
-            frame.point += up * (eye.radius() + pads.height(eye.body, up) - foot.length());
+            // The centre remains at the captain's ground clearance.
+            // Projecting at the ladder would shift all six shoes vertically.
+            let up = frame.point.normalize();
+            frame.point = up
+                * (eye.radius() + pads.height(eye.body, up) + f64::from(ships::GROUND_CLEARANCE));
         } else if matches!(self.model, Model::Suit(..)) {
             let up = frame.point.normalize();
-            frame.point = up * (eye.radius() + pads.height(eye.body, up));
+            let floor = eye.radius() + pads.height(eye.body, up);
+            // The 3.9 m/s launch rises 4.7 m on the Moon. Leave room
+            // for rock support and downhill travel, reject ship-height
+            // packets and never sink boots through local soil.
+            let rise = frame.point.length() - floor;
+            if !(0.0..=6.5).contains(&rise) {
+                frame.point = up * floor;
+            }
         }
         frame
     }
@@ -285,7 +348,7 @@ pub(super) struct Remote {
 impl Remote {
     // Cabin and surface updates arrive independently. Either can be first
     // at the lift lip, so sequence equality is valid across the boundary.
-    fn crossing(&self, next: Snapshot, hull: Frame) -> Option<Frame> {
+    fn crossing(&self, next: Snapshot, hull: Frame, own: Position) -> Option<Frame> {
         let old = self.track.to;
         if old.id != next.id
             || old.body != next.body
@@ -297,12 +360,16 @@ impl Remote {
         }
         let converted = match (old.model, next.model) {
             (Model::Crew(_, a), Model::Suit(b)) if a == b => {
-                Aboard::new(old.id, self.shown).on(hull)
+                Aboard::new(old.id, self.shown).on_lift(hull, own)
             }
             (Model::Suit(a), Model::Crew(_, b)) if a == b => {
                 let inverse = hull.rotation.inverse();
                 Frame {
-                    point: inverse * (self.shown.point - hull.point),
+                    point: super::boarding::deck::nominal(
+                        own,
+                        (inverse * (self.shown.point - hull.point)).as_vec3(),
+                    )
+                    .as_dvec3(),
                     rotation: inverse * self.shown.rotation,
                     hip_drop: self.shown.hip_drop,
                 }
@@ -385,7 +452,11 @@ pub(super) fn sync(
     let nearby = |world: DVec3| eye.world().distance_squared(world) <= SUIT_REACH * SUIT_REACH;
 
     let own = pass.log.ship;
-    let hull = Frame::at(own, Some(flight.as_ref().map_or(0., |f| f.bank)));
+    let mut hull = Frame::hull(own, 0., pass.log.ground());
+    if let Some(f) = flight.as_deref() {
+        hull.rotation = DQuat::from_mat3(&own.frame())
+            * super::scene::hull_rotation(own, pass.log.mode, f).as_dquat();
+    }
     let (pose, viewport, projection) = *camera;
     let camera = pose.translation;
     let pixels = viewport
@@ -398,6 +469,23 @@ pub(super) fn sync(
 
     pending.clear();
     deck::gather(&squad, &pass, &mut pending);
+    for sample in pending.iter_mut() {
+        sample.approach(&squad, now);
+        if matches!(sample.model, Model::Suit(..)) {
+            // Reject bad endpoints before interpolation as well. A
+            // ship-origin placeholder may overlie higher local ground.
+            let mut frame = sample.frame;
+            if squad
+                .peers
+                .get(&sample.id)
+                .is_some_and(|peer| peer.pose.ship.world() == frame.point)
+            {
+                let up = frame.point.normalize();
+                frame.point = up * (eye.radius() + pads.height(eye.body, up));
+            }
+            sample.frame = sample.on_surface(frame, eye, pads);
+        }
+    }
 
     pending.retain(|s| {
         !s.landed
@@ -450,7 +538,7 @@ pub(super) fn sync(
                 }
             }
             let member = Aboard::new(next.id, frame);
-            (member.on(hull), Some(member))
+            (member.on_lift(hull, own), Some(member))
         } else {
             *support = default();
             (next.on_surface(frame, eye, pads), None)
@@ -463,7 +551,9 @@ pub(super) fn sync(
             if remote.track.to.continues(next) {
                 Some((i, None))
             } else if pass.log.ground() {
-                remote.crossing(*next, hull).map(|last| (i, Some(last)))
+                remote
+                    .crossing(*next, hull, own)
+                    .map(|last| (i, Some(last)))
             } else {
                 None
             }
@@ -518,6 +608,7 @@ pub(super) fn sync(
                 view(next.id, frame),
                 if next.landed { 0. } else { next.thrust },
                 next.gear(frame, eye),
+                next.lift_shift,
             );
         }
         let visibility = if next.visible(frame, own, eye, camera) {
@@ -561,6 +652,7 @@ pub(super) fn sync(
                     view(next.id, frame),
                     if next.landed { 0. } else { next.thrust },
                     next.gear(frame, eye),
+                    next.lift_shift,
                 );
                 (root, Some(parts))
             }

@@ -27,10 +27,26 @@ fn sky(d: vec3f) -> vec3f {
     let p = rotate(frame,d);
     let a = 0.73 + 0.10 * lens.y;
     let r = vec3f(cos(a)*p.x - sin(a)*p.y, sin(a)*p.x + cos(a)*p.y, p.z);
-    let u = 0.731 + atan2(-r.x,-r.z)*0.159154943;
-    let v = 0.5 - asin(clamp(r.y,-1.0,1.0))*0.318309886;
-    let shift = 0.137 * sin(3.14159265 * v);
-    let s = textureSampleLevel(stars,star_filter,vec2f(u,v + shift),0.0).rgb * lens.w;
+    // Keep the catalogue's pole convention even for oblique exit rays.
+    // atan2 also handles the slightly non-unit direction of the caustic.
+    let radial = length(r.xz);
+    let meridian = select(-r.z, 1.0, radial == 0.0);
+    let u = fract(0.731 + atan2(-r.x,meridian)*0.159154943);
+    let v = 0.5 - atan2(r.y,max(radial,1e-12))*0.318309886;
+    let row = clamp(v + 0.137 * sin(3.14159265 * v), 0.0, 1.0);
+    var light = textureSampleLevel(stars,star_filter,vec2f(u,row),0.0).rgb;
+    // Exit angles already include the screen-space impact footprint.
+    // Blend the last polar texel without differentiating that width again.
+    let polar_distance = min(row,1.0-row)*f32(textureDimensions(stars).y);
+    if polar_distance < 1.0 {
+        var polar = vec3f(0.0);
+        for (var k=0; k<4; k+=1) {
+            let uv = vec2f((f32(k)+0.5)*0.25,row);
+            polar += textureSampleLevel(stars,star_filter,uv,0.0).rgb;
+        }
+        light = mix(polar*0.25,light,smoothstep(0.0,1.0,polar_distance));
+    }
+    let s = light * lens.w;
     let tint = mix(vec3f(0.78,0.94,1.19),vec3f(1.12,0.99,0.86),lens.y);
     let dust = s * (0.87 + 3.8*s) * tint;
     return dust + vec3f(0.0008,0.0016,0.0036);
@@ -77,8 +93,9 @@ fn scene(ray: vec3f) -> vec3f {
 fn fragment(in: VertexOutput) -> FragmentOutput {
     let ray = normalize(in.world_position.xyz - view.world_position);
     let delta = (sphere.xyz - view.world_position) / sphere.w;
-    let distance_r = max(0.0001,length(delta));
-    let axis = delta / distance_r;
+    let distance_r = length(delta);
+    // At the exact throat centre every outward ray is radial.
+    let axis = select(delta / max(1e-8,distance_r), ray, distance_r < 1e-8);
     let c = dot(axis,ray);
     let side = ray - axis*c;
     let sa = length(side);
@@ -116,7 +133,11 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let halo = exp(-edge*23.);
     let fringe = silver*(0.08+0.74*focus)*(line*1.8+halo*0.29);
     let rim = crest*(halo*0.62 + line*0.95);
-    let color = mix(foreign, near_sky,horizon) + fringe + rim;
+    var color = mix(foreign, near_sky,horizon) + fringe + rim;
+    // Fade the ambiguous axis at the throat in radiance space.
+    if distance_r < 0.18 {
+        color = mix(sky(ray),color,smoothstep(0.0,0.18,distance_r));
+    }
     var out: FragmentOutput;
     let visible = select(smoothstep(0.,0.035,c),1.,distance_r<=1.);
     out.color = vec4f(color,visible*(1.0-smoothstep(1.84,2.01,b)));

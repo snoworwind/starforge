@@ -96,6 +96,9 @@ fn voyage_assets(out: &mut Vec<ArtAsset>) {
         "tread_base",
         "tread_orm",
         "tread_normal",
+        "jack_base",
+        "jack_orm",
+        "jack_normal",
     ] {
         out.push(asset(
             ArtCategory::Texture,
@@ -153,6 +156,13 @@ fn voyage_assets(out: &mut Vec<ArtAsset>) {
     );
     strata.embedded = true;
     out.push(strata);
+    let mut grit = asset(
+        ArtCategory::Texture,
+        "voyage/surface/grit.png",
+        "tools/voyage_grit.py · particle relief, mineral variation and contact margins",
+    );
+    grit.embedded = true;
+    out.push(grit);
     let mut biomes = asset(
         ArtCategory::Texture,
         "voyage/surface/biomes.png",
@@ -590,6 +600,7 @@ mod tests {
                     ("NASA", NASA_MEDIA, true)
                 }
                 "voyage/surface/strata.png"
+                | "voyage/surface/grit.png"
                 | "voyage/surface/biomes.png"
                 | "voyage/surface/catchment.png"
                 | "voyage/sky/banks.png" => ("project", "MIT", true),

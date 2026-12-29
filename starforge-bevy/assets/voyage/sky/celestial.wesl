@@ -30,58 +30,58 @@ fn rotate(q: vec4f, p: vec3f) -> vec3f {
     return p + 2.0 * cross(q.xyz, cross(q.xyz,p)+q.w*p);
 }
 
-fn star_hash(cell: vec3i) -> vec4f {
-    let p = vec3u(cell);
-    var h = (p.x * 0x27d4eb2du) ^ (p.y * 0x165667b1u) ^ (p.z * 0x9e3779b9u);
-    h = (h ^ (h >> 15u)) * 0x85ebca6bu;
-    h = (h ^ (h >> 13u)) * 0xc2b2ae35u;
-    let a = h ^ (h >> 16u);
-    let b = (a * 0x45d9f3bu) ^ (a >> 16u);
-    let c = (b * 0x2c1b3c6du) ^ (b >> 15u);
-    let d = (c * 0x297a2d39u) ^ (c >> 15u);
-    return vec4f(
-        f32(a & 0xffffu) / 65535.0,
-        f32(b & 0xffffu) / 65535.0,
-        f32(c & 0xffffu) / 65535.0,
-        f32(d & 0xffffu) / 65535.0,
-    );
-}
-
-// Crisp procedural point stars anchored in sidereal space so deep space
-// stays sharp at any FOV without JPEG ringing around faint stars.
-fn sharp_stars(p: vec3f, footprint: f32) -> vec3f {
-    var acc = vec3f(0.0);
-    let pixel = max(footprint, 0.000001);
-    for (var layer = 0u; layer < 2u; layer += 1u) {
-        let scale = select(175.0, 340.0, layer == 1u);
-        let q = p * scale;
-        let cell = vec3i(floor(q));
-        let rnd = star_hash(cell + vec3i(i32(layer) * 97, -i32(layer) * 53, i32(layer) * 31));
-        let threshold = select(0.955, 0.925, layer == 1u);
-        if rnd.w > threshold {
-            let center = normalize(vec3f(cell) + 0.18 + 0.64 * rnd.xyz);
-            let dist = length(p - center) / pixel;
-            let mag = pow((rnd.w - threshold) / (1.0 - threshold), 3.2);
-            let core = exp(-dist * dist * 1.45);
-            let temp = rnd.x;
-            let tint = mix(
-                mix(vec3f(0.68, 0.80, 1.0), vec3f(1.0, 0.98, 0.94), smoothstep(0.0, 0.55, temp)),
-                vec3f(1.0, 0.74, 0.52),
-                smoothstep(0.55, 1.0, temp),
-            );
-            let gain = select(1.45, 0.52, layer == 1u);
-            acc += tint * (core * mag * gain);
-        }
-    }
-    // Conserve the flux of unresolved points as a pixel grows.
-    return acc * min(1.0, 0.00000145 / (pixel * pixel));
+// The 4K deep-star survey already includes the unresolved stellar
+// background. Keep real positions across the sidereal seam and when
+// magnifying the field. The unlit hemisphere and eclipses retain a
+// dark-adapted response. Full sunlight suppresses faint objects first.
+fn star_response(field: vec3f, footprint: f32) -> vec3f {
+    let sun_radius = sky.sun.w / 0.00465047;
+    let incident = sun_radius * sun_radius * sky.zenith.w * sky.optical.w;
+    let adaptation = incident / (0.15 + incident);
+    let energy = dot(field, vec3f(0.2126,0.7152,0.0722));
+    let highlights = smoothstep(0.035, 0.65, energy);
+    let daylight = mix(0.025,0.40,highlights);
+    // Fade the faintest catalogue pixels smoothly into the sky
+    // floor. Preserve colour ratios on both sides of the threshold.
+    let shoulder = mix(0.72,1.0,highlights);
+    let gain = mix(shoulder,daylight,adaptation);
+    let recover = 1.0-smoothstep(0.00008,0.00045,footprint);
+    return field * mix(gain,min(1.0,gain*1.8),recover);
 }
 
 fn catalogue(ray: vec3f, footprint: f32) -> vec3f {
     let p = rotate(sky.sidereal, ray);
     // Right ascension increases leftward. RA 0 is at the map centre.
-    let uv = vec2f(0.5 + atan2(p.z,p.x)*0.159154943, 0.5-asin(clamp(p.y,-1.0,1.0))*0.318309886);
-    let starlight = textureSampleLevel(stars,celestial_filter,uv,0.0).rgb;
+    // atan2 retains declination precision when f32 rounds p.y to +/-1.
+    // Canonicalize both sides of the RA seam before integer texel loads.
+    let radial = length(p.xz);
+    let meridian = select(p.x, 1.0, radial == 0.0);
+    let uv = vec2f(fract(0.5 + atan2(p.z,meridian)*0.159154943),
+                   0.5-atan2(p.y,radial)*0.318309886);
+    var starlight = textureSampleLevel(stars,celestial_filter,uv,0.0).rgb;
+    // An angular pixel spans progressively more catalogue columns as
+    // declination rises. Integrate along that axis before tone shaping.
+    // Longitude is periodic; the sampler wraps both taps across RA zero.
+    let span = min(0.25,footprint*0.159154943/max(radial,0.000001));
+    let coverage = span*f32(textureDimensions(stars).x);
+    if coverage > 1.0 {
+        let shift = vec2f(span/3.0,0.0);
+        let left = textureSampleLevel(stars,celestial_filter,uv-shift,0.0).rgb;
+        let right = textureSampleLevel(stars,celestial_filter,uv+shift,0.0).rgb;
+        starlight = mix(starlight,(left+starlight+right)/3.0,smoothstep(1.0,2.4,coverage));
+    }
+    // A footprint straddling a pole spans every right ascension. Blend
+    // to a common cap rather than letting a single column spin in view.
+    let cap = max(footprint, 1.57079633 / f32(textureDimensions(stars).y));
+    let directional = smoothstep(0.0, 2.0*cap, radial);
+    if radial < 2.0*cap {
+        var polar = vec3f(0.0);
+        for (var k=0; k<4; k+=1) {
+            let sample_uv = vec2f((f32(k)+0.5)*0.25, uv.y);
+            polar += textureSampleLevel(stars,celestial_filter,sample_uv,0.0).rgb;
+        }
+        starlight = mix(0.25*polar, starlight, directional);
+    }
     // Keep the unresolved Milky Way continuous. At telescope magnification
     // resolve bright catalogue texels as points at their original sky
     // coordinates instead of magnifying the JPEG interpolation kernel.
@@ -107,12 +107,17 @@ fn catalogue(ray: vec3f, footprint: f32) -> vec3f {
             pin = exp(-1.45 * dot(delta, delta)) * smoothstep(0.07, 0.4, contrast);
         }
         let haze = field / (1.0 + field * 48.0);
-        let resolved = haze + source * source * (2.32 * pin);
+        let resolved = haze + source * source * (2.32 * pin * directional);
         field = mix(resolved, field, smoothstep(0.00013, 0.00045, footprint));
     }
-    return field
-        + sharp_stars(p, footprint)
-        + vec3f(0.00017,0.00031,0.00063);
+    // Weak zodiacal light from interplanetary dust. Project the ecliptic
+    // pole into the equatorial star frame (J2000 obliquity 23.439°).
+    let latitude = abs(dot(p,vec3f(0.0,0.917482,0.397777)));
+    let elongation = length(ray-sky.sun.xyz);
+    let flux = min(1.8,sky.sun.w/0.00465047);
+    let cone = exp(-latitude*9.4-elongation*2.9)*flux*flux;
+    let dust = vec3f(0.008,0.007,0.005)*cone*sky.optical.w*sky.zenith.w;
+    return star_response(field,footprint) + dust + vec3f(0.00011,0.00017,0.00029);
 }
 
 // Curved shell intersection. Factor r_outer²-r_eye² to retain precision
@@ -162,7 +167,11 @@ fn sunlight(ray: vec3f, gap: f32, footprint: f32) -> vec3f {
     }
     // The opaque companion occults the disc. Its penumbra also dims
     // glare outside the silhouette, where the depth test cannot help.
-    let strength = 21.0*disk + sky.zenith.w*sky.optical.w*(2.2*glint + halo*halo*4.2);
+    // Resolve solar limb darkening only when the disc spans several pixels.
+    let radial = min(1.0,gap/apparent);
+    let limb = sqrt(max(0.0,1.0-radial*radial));
+    let photosphere = mix(1.0,0.5+0.75*limb,smoothstep(1.5,5.0,radius/width));
+    let strength = 21.0*disk*photosphere + sky.zenith.w*sky.optical.w*(2.2*glint + halo*halo*4.2);
     return vec3f(1.0,0.946,0.825) * strength;
 }
 

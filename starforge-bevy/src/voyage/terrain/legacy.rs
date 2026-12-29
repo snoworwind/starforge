@@ -15,7 +15,8 @@ pub(in crate::voyage) fn anchored(ship: Position, keel: f64, outside: Option<Pos
             (apron(ship, level, p, land) - p.altitude).abs() < 0.1
         })
     };
-    matches(surface)
+    matches(super::surface)
+        || matches(surface)
         || (ship.body == 2
             && matches(|_, n| {
                 let h = geology::earth_03(n);
@@ -29,7 +30,9 @@ fn apron(ship: Position, level: f64, p: Position, land: f64) -> f64 {
         level,
         radius: ship.radius(),
     };
-    let h = site.adjust(p.up, bed(p.body, land));
+    // Only version 1 saves made before natural landings used this grading.
+    let t = ((site.distance(p.up) - 47.) / 97.).clamp(0., 1.);
+    let h = site.level.lerp(bed(p.body, land), ease(t));
     if p.body == 2 { h.max(0.) } else { h }
 }
 

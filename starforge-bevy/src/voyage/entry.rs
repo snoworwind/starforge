@@ -207,8 +207,24 @@ impl Shock {
     // Parallel transport avoids rolling the wake around its own axis
     // when a sharp turn takes the nose through the old radial axis.
     fn steer(&mut self, direction: Vec3) {
-        let turn = Quat::from_rotation_arc(self.forward, direction);
-        let radial = turn * self.cross;
+        // A reversal has no unique shortest rotation axis. Preserve
+        // the last radial reference instead of choosing a world axis.
+        let separation = (self.forward + direction).length();
+        let radial = if separation < 0.05 {
+            let base = (self.cross - direction * direction.dot(self.cross)).normalize();
+            if separation <= 0.002 {
+                base
+            } else {
+                let transported = Quat::from_rotation_arc(self.forward, direction) * self.cross;
+                let turn = direction
+                    .dot(base.cross(transported))
+                    .atan2(base.dot(transported));
+                let u = (separation - 0.002) / 0.048;
+                Quat::from_axis_angle(direction, turn * u * u * (3. - 2. * u)) * base
+            }
+        } else {
+            Quat::from_rotation_arc(self.forward, direction) * self.cross
+        };
         self.forward = direction;
         self.cross = (radial - direction * direction.dot(radial))
             .try_normalize()
@@ -488,9 +504,29 @@ mod tests {
         assert!(shock.cross.distance(Vec3::Z) < 1e-5);
         shock.steer(Vec3::NEG_Z);
         assert!(shock.cross.distance(Vec3::X) < 1e-5);
+        shock.cross = (Vec3::X + Vec3::Y).normalize();
+        let radial = shock.cross;
         shock.steer(Vec3::Z);
+        assert!(shock.cross.distance(radial) < 1e-5);
+        shock.steer((Vec3::NEG_Z + Vec3::X * 0.0001).normalize());
+        assert!(shock.cross.dot(radial) > 0.99999);
         assert!(shock.cross.is_normalized());
         assert!(shock.cross.dot(shock.forward).abs() < 1e-5);
+    }
+
+    #[test]
+    fn wake_is_continuous_across_near_reversals() {
+        let mut previous = Vec3::X;
+        for step in 0..=60 {
+            let mut shock = Shock {
+                heat: 1.,
+                forward: Vec3::NEG_Z,
+                cross: Vec3::X,
+            };
+            shock.steer(Quat::from_rotation_y(step as f32 * 0.001) * Vec3::Z);
+            assert!(previous.dot(shock.cross) > 0.99);
+            previous = shock.cross;
+        }
     }
 
     #[test]

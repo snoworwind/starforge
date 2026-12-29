@@ -25,7 +25,10 @@ fn local(v: vec3<f32>) -> vec3<f32> {
     return v+2.0*cross(q.xyz,cross(q.xyz,v)+q.w*v);
 }
 fn geographic(n:vec3<f32>) -> vec2<f32> {
-    return vec2<f32>(0.5-atan2(n.z,n.x)*0.159154943,0.5-asin(clamp(n.y,-1.0,1.0))*0.318309886);
+    // Latitude remains resolved when the polar component rounds to ±1.
+    let rho = length(n.xz);
+    let lon = atan2(n.z,select(n.x,1.0,rho==0.0));
+    return vec2f(0.5-lon*0.159154943,0.5-atan2(n.y,rho)*0.318309886);
 }
 fn exposure() -> f32 {
     // Meter each resolved disc independently while retaining real eclipses.
@@ -324,8 +327,7 @@ fn earth(
     let night=1.0-smoothstep(-0.24,-0.02,mu);
     let approach=body.approach.x*smoothstep(0.038,0.42,cos_eye);
 
-    // One shared four-tap reconstruction for land, regional relief and
-    // lowland night lights. Keep distant open water free of DEM reads.
+    // Keep distant open water free of DEM reads.
     var dem=vec3f(0.0);
     var land_n=n;
     var micro_val=0.0;
@@ -333,14 +335,21 @@ fn earth(
     // BA fits a 2:1 grid between the duplicated polar rows. Unlike the
     // coverage channels it also has a wrapping column at either end.
     let dem_size=vec2f(2.0,1.0)*(texels.y-2.0);
-    if land_frac>0.01 || (approach>0.0 && pixel_rad*6371000.0<400.0) { dem=earth_dem_sample(uv,dem_size); }
+    // Packed height bytes have no usable mip chain. Fade their lighting
+    // gradients as the projected footprint crosses multiple cells, but
+    // retain the physical heights used for shoreline and snow placement.
+    let slope_weight=1.0-smoothstep(0.55,1.85,footprint);
+    let needs_region=approach>0.0 && (sea<=0.99 || pixel_rad*6371000.0<400.0);
+    if needs_region || (land_frac>0.01 && day>0.001 && slope_weight>0.0) {
+        dem=earth_dem_sample(uv,dem_size);
+    }
     let h=dem.x;
     if land_frac>0.01 && day>0.001 {
         let east=normalize(vec3<f32>(n.z,0.0,-n.x)+vec3<f32>(0.0,0.000001,0.0));
         let north=cross(n,east);
         let cos_lat=max(0.12,sqrt(max(0.0,1.0-n.y*n.y)));
         let dem_scale=dem_size.x/(6.283185307*6371000.0);
-        let dem_slope=(east*(dem.y/cos_lat)*dem_scale + north*(-dem.z)*dem_scale)*land_frac;
+        let dem_slope=(east*(dem.y/cos_lat)*dem_scale + north*(-dem.z)*dem_scale)*land_frac*slope_weight;
 
         var micro_grad=vec3f(0.0);
         let w1=detail_fade(240.0,pixel_rad);
@@ -364,7 +373,7 @@ fn earth(
             micro_val+=n3.w*w3*0.08;
         }
         let micro_tan=(micro_grad-n*dot(n,micro_grad))*land_frac;
-        let relief_boost=0.08+0.54*smoothstep(420.0,2800.0,h)
+        let relief_boost=0.08+0.54*slope_weight*smoothstep(420.0,2800.0,h)
             +0.28*smoothstep(0.007,0.045,length(dem_slope));
         let normal_delta=dem_slope*2.2+micro_tan*relief_boost;
         land_n=normalize(n-normal_delta*(1.0-approach*0.75));
@@ -413,33 +422,32 @@ fn earth(
     let slant_sun=smoothstep(0.04,1.0,-dot(v,l));
     let dusk=twilight_sky*(twilight*smoothstep(-0.2,-0.025,mu)
         *(0.012+0.084*(1.0-cos_eye))*(0.36+0.64*slant_sun));
-    // Oxygen airglow, subtle night-side city lights, and polar aurora oval.
+    // Oxygen airglow and the polar auroral oval.
     let slant=1.0/sqrt(cos_eye*cos_eye+0.028);
     let airglow=vec3<f32>(0.00038,0.00157,0.00133)*night*slant;
-    var night_lights=vec3<f32>(0.0);
+    var aurora=vec3<f32>(0.0);
     if night>0.001 {
-        let land_mask=smoothstep(0.25,0.85,1.0-sea)*(1.0-smoothstep(0.62,0.82,abs(n.y)))
-            *smoothstep(-20.0,60.0,h)*(1.0-smoothstep(900.0,2100.0,h));
-        if land_mask>0.01 {
-            let metro=rock_noise(n*42.0).w;
-            let town=rock_noise(n*190.0).w;
-            let grid=rock_noise(n*640.0).w;
-            let cluster=smoothstep(0.26,0.68,metro+0.35*town)*smoothstep(0.18,0.64,town+0.42*grid);
-            night_lights+=vec3<f32>(1.0,0.68,0.31)*(cluster*land_mask*0.026*night*(1.0-0.65*approach));
-        }
         let mag_pole=normalize(vec3<f32>(0.15,0.97,0.18));
         let mag_lat=abs(dot(n,mag_pole));
-        let distance=(mag_lat-0.915)/0.026;
-        let oval=exp(-distance*distance);
-        if oval>0.01 {
-            let lon_a=atan2(n.z,n.x);
-            let curtain=0.5+0.5*sin(lon_a*14.0+body.shape.z*0.22+rock_noise(n*12.0).w*5.0);
-            let shimmer=smoothstep(0.32,0.95,curtain)*oval*night*min(slant,2.8);
-            let aur_col=mix(vec3<f32>(0.06,0.78,0.34),vec3<f32>(0.34,0.16,0.72),smoothstep(0.91,0.95,mag_lat));
-            night_lights+=aur_col*(shimmer*0.0042);
+        if mag_lat>0.78 && mag_lat<0.996 {
+            // Advect folds along magnetic parallels, without a longitude
+            // seam. Red oxygen emission peaks above the green curtain.
+            let poleward=cross(mag_pole,n);
+            let phase=body.shape.z*0.023;
+            let drift=poleward*sin(phase)+cross(mag_pole,poleward)*(cos(phase)-1.0);
+            let warped=n+drift;
+            let folds=rock_noise(warped*17.0).w;
+            let arc=(mag_lat-0.929+0.026*folds);
+            let width_a=max(0.008,pixel_rad*0.54);
+            let green=exp(-arc*arc/(width_a*width_a))*(0.008/width_a);
+            let red=exp(-pow(abs(arc-0.012)/0.024,2.0));
+            let filaments=rock_noise(warped*145.0).w*detail_fade(145.0,pixel_rad);
+            let pulse=clamp(0.67+folds*0.57+filaments*0.48,0.0,1.4);
+            aurora=(vec3f(0.05,1.0,0.45)*green+vec3f(0.27,0.039,0.095)*red)
+                *(pulse*night*min(slant,3.4)*0.009);
         }
     }
-    let ground_light=airglow+night_lights+clear*0.002+(diffuse*transmission*day+dusk
+    let ground_light=airglow+aurora+clear*0.002+(diffuse*transmission*day+dusk
         +haze*scattering*(0.21+0.72*max(0.0,mu))*smoothstep(-0.16,0.064,mu))*exposure();
     // A local observer already sees the full volumetric pass.
     if body.approach.y<=0.0 { return ground_light; }

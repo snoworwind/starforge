@@ -14,8 +14,8 @@ from PIL import Image, ImageDraw, ImageFilter
 # door clearances and tool marks need quite different widths.
 (
     PEARL, WARM, ICE, SATIN, TITANIUM, STEEL, CARBON, GAP,
-    EDGE, BRONZE, OXIDE, CERAMIC, SKID, PRIMER, SHIELD,
-) = range(15)
+    EDGE, BRONZE, OXIDE, CERAMIC, SKID, PRIMER, SHIELD, FRIT, REPAIR,
+) = range(17)
 FINISHES = (
     ("ebe9e0", 119, 25),   # ceramic top coats, by production lot
     ("cfc1aa", 154, 53),
@@ -32,8 +32,15 @@ FINISHES = (
     ("9ca19f", 93, 157),   # protective skid
     ("bc8855", 165, 11),
     ("969fa5", 146, 74),   # matte anti-abrasion tape
+    ("c5c6c0", 172, 0),    # silica tiles with a fired glass surface
+    ("e1ded0", 154, 0),    # replacement tiles, not yet heat cycled
 )
+# Reserved windows in the shared 2048² sheets, in texels. The same maps
+# also wrap over the pressure hull, so all markings here are nonverbal.
+TILE_TRAY = (407, 1829, 198, 198)
+LAP_JOINT = (662, 10, 34, 303)
 SLOT_FLOOR, PRESS_RIM, PRESS_FACE = 75, 156, 182
+COUPLINGS = ((129, 795), (492, 756), (1036, 318), (1285, 1800), (1874, 719))
 
 
 def swatch(size):
@@ -291,7 +298,7 @@ def swatch(size):
     hatch(635, 1850, 163, 121, PEARL)
     hatch(1354, 837, 121, 182, WARM)
     hatch(1858, 1425, 111, 98, SATIN)
-    for x, y in ((129, 795), (492, 756), (1036, 318), (1285, 1800), (1874, 719)):
+    for x, y in COUPLINGS:
         coupling(x, y)
     vent(198, 1138, 99, 8)
     vent(707, 354, 110, 5)
@@ -383,6 +390,63 @@ def swatch(size):
                 length = int(4 + 45 * rng.random() ** 3)
                 score.line((a, b, a + int(slope * length), b + length),
                            rng.randint(65, 231), rng.choice((1, 1, 2)))
+    # Short doublers on the wide skins, standing clear of the welded
+    # runs. Each 18 cm strap has two rows of flush 36 mm rivet heads at
+    # half-pitch offset, returning to the unbroken skin between straps.
+    for x, y, count in (
+        (15, 591, 14), (337, 639, 10), (387, 24, 9), (831, 970, 16),
+        (881, 1744, 11), (1173, 133, 12), (1223, 1329, 10),
+        (1673, 824, 15), (1723, 933, 11), (2013, 584, 12),
+    ):
+        height_px = count*20+9
+        paint = index.getpixel((x, y))
+        plate(x, y, 20, height_px, 6, SKID, 174)
+        plate(x+1, y+1, 18, height_px-2, 5, paint, 198)
+        stroke([(x+17,y+7), (x+17,y+height_px-8)], 1, TITANIUM, 184)
+        for i in range(count):
+            for dx, dy in ((5, 0), (13, 10)):
+                u, v = x+dx, y+i*20+9+dy
+                disc(u, v, 2, STEEL, 176)
+                disc(u, v, 1, SATIN, 194)
+                if i in (0, count-1):
+                    ink.line((u+2,v,u+3,v+1), fill=OXIDE, width=1)
+    # A removable five-by-five carrier. The darker fired edges turn
+    # into a compliant gap filler. Each block can expand independently.
+    # Keep edges dielectric, even when chips expose the pale substrate.
+    x, y, w, h = TILE_TRAY
+    plate(x-4, y-4, w+8, h+8, 6, TITANIUM, 181)
+    plate(x, y, w, h, 3, GAP, 143)
+    for i in range(5):
+        for j in range(5):
+            a, b = x+5+38*i, y+5+38*j
+            depth = 189 + (13*i+7*j) % 9
+            tone = REPAIR if (i,j) in ((1,2), (3,4)) else FRIT
+            plate(a, b, 36, 36, 3, FRIT, 173)
+            plate(a+1, b+1, 34, 34, 2, tone, depth)
+            # Fill/inspection plug and the mould's lot witness marks.
+            u = a + (10 if j % 2 else 25)
+            v = b + (10 if i % 2 else 25)
+            disc(u, v, 3, FRIT, depth-10)
+            disc(u, v, 2, tone, depth-4)
+            for k in range(2 + (i+j) % 3):
+                mark = 2*a+35-u+2*k-2
+                tag = 2*b+35-v
+                ink.line((mark, tag, mark, tag+2), fill=SHIELD)
+    # Folded lap strap. Recess the centre gutter between two staggered
+    # rows of plated fasteners, with a protected lifting slot at each end.
+    x, y, w, h = LAP_JOINT
+    plate(x-3, y-3, w+6, h+6, 4, GAP, 121)
+    plate(x, y, w, h, 2, SKID, 183)
+    plate(x+2, y+2, w-4, h-4, 2, TITANIUM, 193)
+    plate(x+12, y+6, 10, h-12, 4, STEEL, 153)
+    plate(x+14, y+8, 6, h-16, 2, GAP, 115)
+    for i in range(10):
+        for dx, stagger in ((7, 0), (26, 12)):
+            pin(x+dx, y+10+30*i+stagger)
+    for d in (23, h-41):
+        plate(x+10, y+d, 14, 18, 3, SATIN, 198)
+        plate(x+13, y+d+3, 8, 12, 2, CARBON, 139)
+        plate(x+13, y+d+9, 8, 3, 0, BRONZE, 185)
     return index, height, cuts
 
 
@@ -411,6 +475,141 @@ def normals(surface, z):
     return normal
 
 
+def scuffs(stock, seed):
+    """Tapered handling marks in UV space, sampled at pixel centres.
+
+    Zero denotes an ineligible surface. Each group of three parallel marks
+    stops at the first change of stock on either side of the contact point.
+    Distances to the tool axis determine both groove depth and raised lips.
+    """
+    h, w = stock.shape
+    groups = max(1, w*h//4300)
+    rng = np.random.default_rng(seed)
+    # Bias some impacts toward the raised edges of removable hardware.
+    x, y = rng.random((2, groups)) * np.array([[w], [h]])
+    fittings = np.flatnonzero(stock == 2)
+    if fittings.size:
+        y[::3], x[::3] = np.divmod(rng.choice(fittings, size=len(y[::3])), w)
+    angle = rng.uniform(-np.pi, np.pi, groups)
+    dx, dy = np.repeat([np.cos(angle), np.sin(angle)], 3, axis=1)
+    spread = np.tile([-1, 0, 1], groups) * rng.uniform(1.7, 3.8, 3*groups)
+    slip = rng.uniform(-4., 4., 3*groups)
+    x = np.repeat(x, 3) - spread*dy + slip*dx
+    y = np.repeat(y, 3) + spread*dx + slip*dy
+
+    # Step once per dominant-axis pixel and integrate perpendicular to
+    # travel. This avoids extra-deep marks where rounding hits twice.
+    step = np.arange(-24, 25)[:, None]
+    t = step / np.maximum(abs(dx), abs(dy))
+    u, v = x + t*dx, y + t*dy
+    ix, iy = np.rint(u).astype(int), np.rint(v).astype(int)
+    material = stock[iy % h, ix % w]
+    centre = material[24]
+    contact = (material == centre) & (centre != 0)
+    contact[:24] = np.logical_and.accumulate(contact[23::-1])[::-1]
+    contact[25:] = np.logical_and.accumulate(contact[25:])
+    half = 5. + 19.*rng.random(len(x))**2
+    load = rng.uniform(.42, 1., len(x)) * (.9 - .08*abs(spread))
+    pressure = contact * sat(1. - (t/half)**2) * load
+    pressure *= rng.uniform(.62, 1., pressure.shape)
+    along_x = abs(dx) >= abs(dy)
+    groove = np.zeros_like(stock, dtype="float32")
+    burr = np.zeros_like(groove)
+    for offset in range(-2, 3):
+        a, b = ix + offset*~along_x, iy + offset*along_x
+        distance = abs((b-v)*dx - (a-u)*dy)
+        pixel = (b % h, a % w)
+        strength = pressure * (stock[pixel] == centre)
+        np.maximum.at(groove, pixel, strength * sat(1. - distance/.96))
+        np.maximum.at(burr, pixel, strength * sat(1. - abs(distance-1.08)/.78))
+    return groove, burr
+
+
+def hull_stock(ids, depth):
+    """Keep pressure seals, deep channels and ceramic shields intact."""
+    painted = (ids <= ICE) & (depth > PRESS_FACE)
+    fittings = np.isin(ids, [TITANIUM, STEEL, SATIN, SKID]) & (depth >= 150)
+    return painted.astype("uint8") + 2*fittings.astype("uint8")
+
+
+def jack_textures(out):
+    """Shared undercarriage atlas, matching voyage_undercarriage.leg_stock.
+
+    Keep the full 224 px circumference periodic around a cylinder. A
+    16 px wrap protects the adjacent finish at the first four mip levels.
+    Derive the tangent normal inside each lot, then bake the actual packed
+    image's slope variance, including the reduction to a single texel.
+    """
+    size = 224
+    rng = np.random.default_rng(6462)
+    y, x = np.indices((size, size), dtype="float32") / size
+    rgb = np.empty((512, 512, 3), dtype=np.uint8)
+    normal = np.empty_like(rgb)
+    orm = np.empty_like(rgb)
+
+    def noise(w, h):
+        return field(rng, size, w, h)
+
+    def finish(col, row, albedo, height, ao, rough, metal, oxide=0.):
+        area = np.s_[256*row:256*(row+1), 256*col:256*(col+1)]
+
+        def tile(channels):
+            data = np.stack(np.broadcast_arrays(*channels), -1)
+            data = np.rint(np.clip(data, 0, 255)).astype("uint8")
+            return np.pad(data, ((16, 16), (16, 16), (0, 0)), mode="wrap")
+
+        rgb[area] = tile([albedo - oxide*k for k in (2, 11, 22)])
+        orm[area] = tile([ao, rough, metal])
+        normal[area] = np.pad(normals(height, 2.), ((16, 16), (16, 16), (0, 0)), mode="wrap")
+
+    # Forged steel. Abrasion exposes reflective lips around darker cuts;
+    # oxide breaks up both the metal response and the specular lobe.
+    grain = noise(162, 87)
+    brush = noise(191, 4)
+    stain = sat(.36*noise(6, 9)+.15*noise(26, 23)-.11)
+    worn, lip = scuffs(np.ones((size, size), dtype="uint8"), 614)
+    finish(0, 0, 211+7*grain+8*brush-38*worn+31*lip-28*stain,
+           .067*grain+.058*brush-.49*worn+.24*lip+.088*stain,
+           252-39*worn-15*stain, 96+9*grain+7*brush+69*stain-33*lip+16*worn,
+           229-141*stain+22*lip, stain)
+
+    # Epoxy paint on seals and clamp bands. Most scratches stop in the
+    # primer, with the deepest few exposing bright metal at the burr.
+    peel = noise(83, 104)
+    dust = sat(.34*noise(7, 8)+.19*noise(51, 74)+.24)
+    cuts, edges = scuffs(np.ones((size, size), dtype="uint8"), 615)
+    bare = sat((cuts-.48)*3.8)
+    finish(1, 0, 225+5*peel-37*dust-28*cuts+26*bare+19*edges,
+           .052*peel-.33*cuts+.17*edges+.04*dust,
+           255-39*cuts, 128+9*peel+46*dust-54*bare,
+           213*bare, dust)
+
+    # Nickel rods. A narrow longitudinal oil film crosses the transverse
+    # turning marks. Keep the highlights wider than a polished mirror.
+    bands = np.sin(2*np.pi*42*y+.27*noise(3, 11))
+    draw = noise(201, 7)
+    oil = sat(.46*noise(20, 3)+.21*noise(7, 8)+.23)
+    finish(0, 1, 242+4*draw+3*bands-16*oil, .027*draw+.022*bands,
+           255-4*oil, 75+8*draw+6*bands-19*oil, 249-27*oil, oil)
+
+    # Moulded pressure pads. Split the wide strip into staggered blocks.
+    # Recessed sipes hold soil, but the broad compressed faces burnish.
+    mould = noise(204, 203)
+    ripple = np.sin(2*np.pi*2*y)
+    slot = np.abs(np.sin(np.pi*(14*x+.38*ripple)))
+    sipe = 1.-sat((slot-.09)*4.2)
+    contact = (1.-sipe)*sat(.53+.26*noise(12, 9))
+    soil = sat(.14+.48*sipe+.19*noise(6, 7))
+    finish(1, 1, 203+11*mould-45*sipe+24*soil+12*contact,
+           .087*mould-.62*sipe+.07*soil, 253-54*sipe,
+           196+10*mould+22*soil-33*contact, 0., soil)
+
+    bias = mip_gloss_loss(normal, orm[..., 1])
+    Image.fromarray(rgb).save(out / "jack_base.png")
+    Image.fromarray(normal).save(out / "jack_normal.png")
+    Image.fromarray(np.dstack([orm, bias])).save(out / "jack_orm.png")
+
+
 def fitting_textures(out):
     """Two smaller sampling scales for the cockpit and close-range hardware.
 
@@ -425,11 +624,12 @@ def fitting_textures(out):
         return field(rng, size, w, h)
 
     def save(name, color, ao, rough, metal, relief):
-        orm = np.stack([ao, rough, metal], -1)
-        for slot, pixels in (("base", color), ("orm", orm)):
-            data = np.rint(np.clip(pixels, 0, 255)).astype("uint8")
-            Image.fromarray(data).save(out / f"{name}_{slot}.png")
-        Image.fromarray(normals(relief, 2.0)).save(out / f"{name}_normal.png")
+        normal = normals(relief, 2.)
+        orm = np.rint(np.clip(np.stack([ao, rough, metal], -1), 0, 255)).astype("uint8")
+        bias = mip_gloss_loss(normal, orm[..., 1])
+        Image.fromarray(np.rint(np.clip(color, 0, 255)).astype("uint8")).save(out / f"{name}_base.png")
+        Image.fromarray(np.dstack([orm, bias])).save(out / f"{name}_orm.png")
+        Image.fromarray(normal).save(out / f"{name}_normal.png")
 
     # Longitudinal draw lines are broken by much finer transverse tooling
     # marks on the shaft. Burnishing and oxide change the width of the
@@ -444,14 +644,26 @@ def fitting_textures(out):
     pass_marks = field(np.random.default_rng(463), size, 3, 53)
     polish = sat(.39 * stroke + .28 * pass_marks + .29)
     oxide = sat(.51 * stain + .19 * feed - .39) * (1 - polish)
-    luma = 241 + 3 * grain + 4 * feed + 2 * turn + 10 * polish + 9 * scuff
+    # A shallow tool-feed pattern across the brushed direction. The wet
+    # crests reflect a narrower strip of sky than the unpolished valleys.
+    # Keep complete windings across V so repeating a long shaft is seamless.
+    phase = np.arange(size, dtype="float32")[:, None] * (2*np.pi*58/size)
+    cut = np.sin(phase + .21*pass_marks + .17*stroke)
+    lathe = cut * (.45 + .55 * polish) * (1-oxide)
+    luma = 241 + 3 * grain + 4 * feed + 2 * turn + 10 * polish + 9 * scuff + 3 * lathe
     color = np.stack([luma - v * oxide for v in (18, 28, 42)], -1)
     rough = 94 + 8 * grain + 7 * feed + 5 * turn + 5 * pass_marks
-    rough += 54 * oxide - 34 * polish - 24 * scuff
+    rough += 54 * oxide - 34 * polish - 24 * scuff - 12 * lathe
     relief = .056 * grain + .066 * feed + .031 * turn + .066 * pass_marks
-    relief += .094 * stain - .125 * scuff
-    save("alloy", color, 255 - 17 * scuff, np.clip(rough, 51, 167),
-         249 - 103 * oxide, relief)
+    relief += .094 * stain - .125 * scuff + .092 * lathe
+    # Handling polishes the lips of a groove and cuts through the oxide.
+    # At a 1.32 m repeat, each fitting texel covers just under 2.6 mm.
+    groove, burr = scuffs(np.ones((size, size), dtype="uint8"), 347)
+    color += (12*burr - 34*groove)[..., None]
+    rough += 28*groove - 37*burr
+    relief += .29*burr - .53*groove
+    save("alloy", color, 255 - 17*scuff - 36*groove, np.clip(rough, 51, 180),
+         249 - 103*oxide*(1.-groove), relief)
 
     # Two-over-two twill under a satin resin coat. Each 8 mm tow bends into
     # the neighbouring crossover. A smoothly varying thread displacement
@@ -469,11 +681,84 @@ def fitting_textures(out):
     color = np.stack([luma, luma, luma], -1)
     rough = 161 - 12 * crown + 10 * over + 8 * satin + 5 * fibre - 28 * wear
     relief = .077 * crown + .015 * fibre + .022 * satin
-    save("fibre", color, 243 + 12 * crown, rough, np.zeros_like(crown), relief)
+    # A broken resin coat scatters more light but never becomes metal.
+    groove, burr = scuffs(np.ones((size, size), dtype="uint8"), 349)
+    color += (26*groove + 9*burr)[..., None]
+    rough += 56*groove - 15*burr
+    relief += .13*burr - .32*groove
+    save("fibre", color, 243 + 12*crown - 25*groove, rough, np.zeros_like(crown), relief)
 
 
-def textures(g):
-    """Bake the armour and shipboard hardware. Signage is built separately."""
+def tool_tracks(ids, depth):
+    """Pressure tracks beside the fixed seams and rotary wear at filler caps."""
+    track, temper, wipe = (np.zeros_like(depth) for _ in range(3))
+    # The overlapping nuggets of a resistance seam weld form a shallow
+    # scalloped impression. Leave clearance for each removable fitting and
+    # stagger the start and stop tabs on the two sides of each joint.
+    for x, start, stop, pitch in (
+        (12, 35, 456, 6), (12, 1038, 1428, 7), (360, 74, 407, 6),
+        (384, 525, 773, 5), (360, 1035, 1468, 7), (384, 1482, 1766, 6),
+        (854, 356, 733, 7), (878, 54, 422, 6), (854, 1493, 1762, 5),
+        (1196, 573, 963, 6), (1220, 291, 625, 7), (1196, 1081, 1611, 5),
+        (1696, 296, 612, 7), (1720, 521, 814, 6), (1696, 1280, 1574, 5),
+        (2036, 935, 1221, 6), (2036, 1450, 1767, 7),
+    ):
+        area = np.s_[start:stop, x-6:x+7]
+        y, dx = np.indices(track[area].shape, dtype="float32")
+        dy = (y + pitch / 2) % pitch - pitch / 2
+        radius = np.hypot(dx - 6, dy)
+        contact = sat(np.minimum(y, stop - start - 1 - y) / 9)
+        contact *= (ids[area] <= ICE) & (depth[area] > PRESS_FACE)
+        track[area] = sat((4.6 - radius) / 2.8) * contact
+        temper[area] = sat(1 - abs(radius - 4.5) / 2.4) * contact
+
+    # Quarter-turn tools polish the exposed shoulders, leaving the rubber
+    # seal, markings and deep sockets untouched. Vary the insertion angle.
+    y, x = np.indices((145, 145), dtype="float32") - 72
+    radius, angle = np.hypot(x, y), np.arctan2(y, x)
+    for i, (a, b) in enumerate(COUPLINGS):
+        area = np.s_[b-72:b+73, a-72:a+73]
+        arc = sat(1.6 * np.cos(2 * angle + i * 2.4) + .35)
+        lap = sat(1 - abs(radius - 51) / 19)
+        rings = .71 + .29 * np.cos(radius * 1.28 + i + .6 * np.sin(3 * angle))
+        shoulder = (ids[area] <= ICE) | (ids[area] == SKID) | (ids[area] == SATIN)
+        wipe[area] = arc * lap * rings * shoulder
+    return track, temper, wipe
+
+
+def mip_gloss_loss(normal, rough):
+    """Per-mip perceptual roughness increments, in Bevy's upload order.
+
+    The squared length of the average unit normal is one minus the total
+    directional variance. Never normalize the averages between levels or
+    the fine scratches disappear from the variance at longer distances.
+    """
+    size = len(rough)
+    assert rough.shape == (size, size) and size > 0 and size & (size - 1) == 0
+    assert normal.shape == (size, size, 3)
+    mean = normal.astype("float32") - 127.5
+    mean /= np.linalg.norm(mean, axis=2, keepdims=True)
+    # glTF ignores ORM alpha. Pack the deltas there so both textures may
+    # arrive in any order, with no extra image, shader or live dependency.
+    alpha = np.full(size * size, 255, dtype="uint8")
+    offset = 0
+    while size > 1:
+        size //= 2
+        mean = mean.reshape(size, 2, size, 2, 3).mean(axis=(1, 3))
+        variance = sat(1 - np.sum(mean * mean, axis=2))
+        # Match planets::orm_mips. Add a conservative share of the slope
+        # variance to GGX width squared (perceptual roughness to the fourth).
+        energy = (rough.astype("int32") ** 2).reshape(size, 2, size, 2).sum(axis=(1, 3))
+        rough = np.rint(.5 * np.sqrt(np.maximum(0, energy - 1).astype("float32")))
+        widened = ((rough / 255) ** 4 + .18 * variance) ** .25
+        delta = np.clip(np.rint(255 * widened - rough), 0, 44).astype("uint8")
+        alpha[offset:offset+size*size] -= delta.ravel()
+        offset += size * size
+    return alpha.reshape(normal.shape[:2])
+
+
+def armour_textures(g):
+    """Bake only the three shared hull maps, without rebuilding geometry."""
     size = g.TILE
     index, height, cuts = swatch(size)
     rng = np.random.default_rng(83)
@@ -524,13 +809,27 @@ def textures(g):
     cloud = .76 * noise(14, 8) + .45 * noise(38, 27)
     mottling = noise(156, 132)
     score = np.asarray(cuts, dtype="float32") / 255
+    track, temper, wipe = tool_tracks(ids, depth)
+    # Coarse overlapping spray passes on ceramic, and narrower dressing
+    # passes on metal. Use separate tooling noise to preserve the paint lots.
+    tooling = np.random.default_rng(792)
+    spray = field(tooling, size, 57, 6)
+    dressing = field(tooling, size, 8, 119)
+    coat = sat(.49 + .41 * spray + .15 * mottling) * (skin & ~drawn)
+    polish = sat(.33 + .42 * dressing + .2 * brush) * (metal > .8)
 
     # A scuff first uncovers a narrow band of primer. Only the deep core
     # reaches conductive metal. Don't put scratches across an open seal.
     damage = lip * (.94 + .26 * mottling + .31 * brush + .16 * cloud)
     damage *= sat(.24 + .57 * lip + .48 * noise(353, 209))
-    damage = np.maximum(damage, 1.29 * score) * (ids != GAP) * (ids != CARBON)
-    exposed = sat((damage - .78) * 3)
+    # Bake the tracks while material IDs are available. An RGB-only
+    # runtime pass cannot distinguish a paint chip from a glass edge.
+    groove, burr = scuffs(hull_stock(ids, depth), 341)
+    damage = np.maximum(damage, 1.29 * score)
+    damage = np.maximum(damage, 1.62*groove)
+    glass = (ids == FRIT) | (ids == REPAIR)
+    dielectric = glass | np.isin(ids, [CARBON, GAP, CERAMIC, OXIDE])
+    exposed = sat((damage - .78) * 3) * ~dielectric
     primer = (sat((damage - .62) * 4.5) - exposed) * skin
 
     # Oxide blooms and deposits at the joint stay outside the exposed lip.
@@ -565,12 +864,23 @@ def textures(g):
     lot = np.where(skin & ~drawn, (depth - 193) / 8, 0)
     grain = 5.2 * cloud + 2.8 * lines + (.69 + 3.1 * metal) * brush + 1.6 * mill
     offset = grain + 12 * lip - 25 * cavity - 18 * residue + 4 * chalk
+    # Slight lot variation in fired tiles persists beyond the last mip
+    # where the expansion gaps themselves can be resolved.
+    firing = glass * np.clip((depth-193)/4., -1., 1.)
+    offset += 11*firing + 17*burr - 28*groove
     offset += 8 * lot - 16 * drawn - 32 * seam - 34 * runnel
     offset -= 11 * (drawn & (depth == PRESS_RIM))
     offset += 9 * buff
+    offset += 7 * coat + 6 * polish + 15 * wipe - 33 * track
     rgb = np.empty((size, size, 3), dtype="uint8")
     for c, burn in enumerate((54, 72, 86)):
         base = palette[ids, c] + offset - heat * burn - oxide * (7, 15, 26)[c]
+        base -= temper * (12, 23, 36)[c]
+        # The gasket already receives geometric occlusion from the red ORM
+        # channel. Baking the entire cavity a second time clips even the
+        # lit edges to the same black as the floor of the vent.
+        seal = palette[GAP, c] + .58 * grain - 6 * cavity - 7 * heat
+        base = np.where(ids == GAP, seal, base)
         base += (palette[PRIMER, c] + grain - base) * primer
         alloy = palette[EDGE, c] - 25 * (1 - metal) + grain
         value = base + (alloy - base) * exposed
@@ -582,24 +892,39 @@ def textures(g):
     rough += 22 * oxide + (6 + 3 * metal) * noise(32, 73) + 2 * mottling
     rough += 24 * runnel + 29 * seam - 15 * lot + 4 * mill - 24 * drawn
     rough += 9 * (drawn & (ids == WARM)) - 19 * buff
+    rough += 23 * coat - 14 * polish - 37 * wipe + 32 * temper - 15 * track
     rough += (palette[PRIMER, 3] - rough) * primer
     rough += (palette[EDGE, 3] - rough) * exposed
     metal += .13 * drawn + .12 * buff * skin
+    metal += (1 - metal) * (.61 * track + .24 * wipe)
     metal += (palette[PRIMER, 4] / 255 - metal) * primer
     metal += (1 - metal) * exposed
+    # Hot edges lose reflectance and pick up a rough, crazed finish.
+    # Never reveal conductive metal beneath the glass coating.
+    metal[dielectric] = 0
+    rough += 24*groove - 49*burr
+    rough += glass * (15*lip + 8*mottling) - 9*firing
     metal *= 1 - sat(.58 * residue + .78 * heat + .27 * oxide + .37 * seam)
-    rgb[..., 0] = 255 - 3 * np.rint(70 * sat(cavity))
+    rgb[..., 0] = 255 - 3 * np.rint(70 * sat(cavity + .052*track + .17*groove))
     rgb[..., 1] = np.clip(np.rint(rough / 4) * 4, 49, 240)
     rgb[..., 2] = np.clip(np.rint(127.5 * metal) * 2, 0, 255)
-    Image.fromarray(rgb).save(g.OUT / "coating.png", compress_level=7)
 
     # The die forms a soft shoulder before the steeper folded edge. The two
     # widths let a changing grazing light find the seam through lower mips.
     surface = .76 * blur(height, .87) + .24 * near + .59 * (mid - far) - 19 * halo
-    surface -= 6 * primer + 12 * exposed
+    surface -= 6*primer + 12*exposed + 27*groove - 14*burr
     surface += 15 * noise(20, 17) + 2.5 * lines + 1.5 * mill
     surface += .86 * metal * brush + .38 * mottling
-    Image.fromarray(normals(surface, normal_z)).save(g.OUT / "thermal.png", compress_level=7)
+    surface += 2.7 * coat + 2 * temper - 11 * track - 2.4 * wipe
+    normal = normals(surface, normal_z)
+    Image.fromarray(normal).save(g.OUT / "thermal.png", compress_level=7)
+    bias = mip_gloss_loss(normal, rgb[..., 1])
+    Image.fromarray(np.dstack([rgb, bias])).save(g.OUT / "coating.png", compress_level=7)
+
+
+def textures(g):
+    """Bake the armour and shipboard hardware. Signage is built separately."""
+    armour_textures(g)
     fitting_textures(g.OUT)
 
 
@@ -748,3 +1073,22 @@ def instruments(atlas, draw, font):
     draw.rectangle((0, 2016, 2047, 2047), fill="#26323c")
     for i, character in enumerate("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-/"):
         draw.text((24*i+12, 2032), character, font=font(26), anchor="mm", fill="#d6dad5")
+
+
+def service_strip(variant):
+    """Sample inside the ink bleed, clear of the adjacent type cells."""
+    return (932+278*variant, 2018, 268, 28)
+
+
+def service_marks(draw, font, registry):
+    """Owner-specific safety markings on the outboard inspection lids."""
+    for i, warning in enumerate(("HOT SKIN", "NO LIFT", "PURGE GAS", "DUST SEAL")):
+        x, y, w, h = service_strip(i)
+        draw.rectangle((x-3,y-2,x+w+3,y+h+1), fill="#232e35")
+        for k in range(3):
+            u = x+2+12*k
+            draw.polygon([(u,y+24), (u+7,y+24), (u+15,y+4), (u+8,y+4)], fill="#e9a55e")
+        draw.text((x+49,y+14), warning, font=font(21), anchor="lm", fill="#ebe8da")
+        draw.line((x+193,y+4,x+193,y+24), fill="#6f8285", width=2)
+        draw.text((x+w-9,y+14), registry[i].split()[-1], font=font(22), anchor="rm",
+                  fill="#aebdc0")

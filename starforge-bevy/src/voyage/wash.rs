@@ -62,6 +62,7 @@ pub(super) struct Frame {
     pub camera: Transform,
     pub daylight: f32,
     pub apron: f32,
+    pub grade: Vec2,
 }
 
 pub(super) struct Wash {
@@ -158,7 +159,7 @@ impl Wash {
         &mut self,
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
-        frame: Frame,
+        mut frame: Frame,
         pass: &Passport,
         f: &Flight,
     ) {
@@ -186,6 +187,17 @@ impl Wash {
         if let Some(last) = self.last_burn
             && let Some(mut mesh) = meshes.get_mut(&self.handle)
         {
+            if frame.apron > 0. && frame.agl < 46. + ships::GROUND_CLEARANCE {
+                // Use a local gradient for all four engine banks and grains.
+                // This avoids a separate geological sample per particle.
+                let probe = |axis| {
+                    let mut p = log.ship;
+                    p.advance(axis * 15.);
+                    super::terrain::height(p.body, p.up) as f32
+                };
+                let slope = |axis: bevy::math::DVec3| (probe(axis) - probe(-axis)) / 30.;
+                frame.grade = Vec2::new(slope(bevy::math::DVec3::X), slope(bevy::math::DVec3::Z));
+            }
             frame.write(
                 &mut mesh,
                 pass.variant,
@@ -204,6 +216,14 @@ fn smooth(x: f32) -> f32 {
 }
 
 impl Frame {
+    // Intersect the actual nozzle axis with the local inclined plane.
+    fn strike(&self, port: Vec3, margin: f32) -> Option<f32> {
+        let down = self.rotation * Vec3::NEG_Y;
+        let closing = self.grade.dot(down.xz()) - down.y;
+        (closing > 0.05)
+            .then(|| ((self.agl + port.y - self.grade.dot(port.xz()) - margin) / closing).max(0.))
+    }
+
     fn write(
         &self,
         mesh: &mut Mesh,
@@ -260,10 +280,16 @@ impl Frame {
             } * (0.085 + self.daylight.sqrt() * 1.15);
             let dust = proximity * load.unwrap_or(gravity / 18.).sqrt();
             for (bank, centre) in centres.into_iter().enumerate() {
-                let floor = centre.with_y(-self.agl + 0.06);
-                // Diffuse spill across the level apron, without twelve lights.
-                let x = Vec3::X * 4.8;
-                let z = Vec3::Z * 3.7;
+                let Some(range) = self.strike(centre, 0.06) else {
+                    for _ in 0..=GRAINS {
+                        quad(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec4::ZERO);
+                    }
+                    continue;
+                };
+                let strike = centre + self.rotation * Vec3::NEG_Y * range;
+                let floor = strike.with_y(-self.agl + 0.06 + self.grade.dot(strike.xz()));
+                let x = Vec3::new(1., self.grade.x, 0.) * 4.8;
+                let z = Vec3::new(0., self.grade.y, 1.) * 3.7;
                 quad(
                     floor - z,
                     floor + z,
@@ -293,7 +319,7 @@ impl Frame {
                     } else {
                         0.5 * gravity * age * (life - age)
                     };
-                    let p = floor + Vec3::new(c * radius, h, s * radius);
+                    let p = floor + x * (c * radius / 4.8) + z * (s * radius / 3.7) + Vec3::Y * h;
                     let extent = (0.8 + 4. * t) * if air { 1.35 } else { 0.81 };
                     let w = right * extent;
                     let v = up * (extent * if air { 0.67 } else { 0.17 });
@@ -317,7 +343,7 @@ impl Frame {
                 let pulse =
                     1. + 0.065 * (time * 24. + (bank as f64 + f64::from(j)) * 2.4).sin() as f32;
                 let length = (1.35 + 4.5 * power) * pulse;
-                let axis = down * length.min((self.agl + p.y - 0.1).max(0.));
+                let axis = down * length.min(self.strike(p, 0.1).unwrap_or(length));
                 quad(
                     p,
                     p + axis,
@@ -415,7 +441,33 @@ mod tests {
             camera: Transform::from_xyz(0., 8., 86.),
             daylight: 0.5,
             apron: 1.,
+            grade: Vec2::ZERO,
         };
+        for angle in [std::f32::consts::FRAC_PI_2, std::f32::consts::PI] {
+            let away = Frame {
+                rotation: Quat::from_rotation_z(angle),
+                ..frame
+            };
+            away.write(&mut mesh, 0, 3, 86400., Some(1.), 0.);
+            let Some(VertexAttributeValues::Float32x4(colors)) =
+                mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+            else {
+                panic!()
+            };
+            let split = 16 * (1 + GRAINS);
+            assert!(colors[..split].iter().all(|c| c[3] == 0.));
+            assert!(colors[split..].iter().any(|c| c[3] > 0.));
+        }
+        let slope = Frame {
+            grade: Vec2::new(0.21, -0.11),
+            rotation: Quat::from_rotation_z(0.2),
+            ..frame
+        };
+        for port in clusters(0) {
+            let p = slope.rotation * port;
+            let hit = p + slope.rotation * Vec3::NEG_Y * slope.strike(p, 0.).unwrap();
+            assert!((hit.y + slope.agl - slope.grade.dot(hit.xz())).abs() < 1e-5);
+        }
         for variant in 0..4 {
             frame.write(&mut mesh, variant, 3, 86400.54, Some(1.), 0.);
             let Some(VertexAttributeValues::Float32x3(points)) =

@@ -211,9 +211,10 @@ pub(super) fn hints(log: &Journal, f: &Flight, q: Vec2) -> (&'static str, &'stat
         None if q.y > -8. && q.x > 1.5 => {
             ("货舱   ·   归档 / 探针", "点击屏幕或按键   ·   E 快捷操作")
         }
-        None if q.y < -10. && q.x > 1.5 && !log.ground() => {
-            ("飞行中   ·   外舱门锁定", "返回内梯前往舰桥")
-        }
+        None if q.y < -10. && q.x > 1.5 && !log.ground() => (
+            "右舷气闸   ·   走到舱门长按 E 出舱",
+            "静止轨道   ·   高度至少 100 km",
+        ),
         None if q.y < -10. && q.x > 1.5 => ("气闸   ·   右舷外梯通地面", "内梯可返回舰桥"),
         None => ("左舷生活舱   /   右舷货舱", "船尾动力舱   ·   船首内梯"),
     }

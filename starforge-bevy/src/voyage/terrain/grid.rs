@@ -3,7 +3,6 @@
 //! All levels are part of one indexed mesh, including the transition strips.
 use super::*;
 use bevy::math::DVec2;
-pub(super) mod apron;
 pub(super) mod shore;
 
 const HALF: i32 = 30;
@@ -62,7 +61,7 @@ impl Chart {
 pub(super) struct Layer {
     origin: Vec2,
     pitch: f32,
-    // Prefix sums address each cell's triangles, including shoreline and apron splits.
+    // Prefix sums address each cell's triangles, including shoreline splits.
     indices: Vec<u32>,
 }
 
@@ -259,6 +258,19 @@ pub(super) fn blend_materials(ground: &mut Batch, blends: &[Blend]) {
     }
 }
 
+/// Crown pigment is added after placement. Morph its signed change
+/// separately so the regional colour and coverage blend exactly once.
+/// Keep the zero mask on excluded ground (snow, bare bars and dunes).
+pub(super) fn blend_canopy(delta: &mut [f32], blends: &[Blend]) {
+    for &Blend { i, a, b, weight } in blends {
+        let i = i as usize;
+        if weight > 0. && delta[i] != 0. {
+            let parent = (delta[a as usize] + delta[b as usize]) * 0.5;
+            delta[i] = delta[i].lerp(parent, weight);
+        }
+    }
+}
+
 /// Samples for props are local to the current patch. The chart and the
 /// exact ground projection can differ by part of a cell on sloping terrain,
 /// so test the neighbouring triangles too, including across a level seam.
@@ -269,20 +281,32 @@ pub(super) fn contact(ground: &Batch, point: Vec2) -> Option<f32> {
 /// Also return the rise along `span` if both ends of the segment lie
 /// on this face. Otherwise the caller must sample each end separately.
 pub(super) fn contact_slope(ground: &Batch, point: Vec2, span: Vec2) -> Option<(f32, Option<f32>)> {
-    sample_face::<false>(ground, point, span)
+    sample_face::<false, false>(ground, point, span).map(|(h, rise, _)| (h, rise))
 }
 
 /// Query the same ice and sand ramps the fragment shader interpolates.
 /// Low maritime glaciers can be hundreds of metres below the tree line.
 pub(super) fn plant_contact(ground: &Batch, point: Vec2) -> Option<f32> {
-    sample_face::<true>(ground, point, Vec2::ZERO).map(|(h, _)| h)
+    sample_face::<true, true>(ground, point, Vec2::ZERO)
+        .and_then(|(h, _, soil)| (soil >= -0.70).then_some(h))
 }
 
-fn sample_face<const PLANT: bool>(
+/// Gravel extends beyond the last reeds to the lip of the water.
+/// Return the interpolated soil ramp alongside height in one triangle
+/// query so the pebbles share the bank's wetness, including at LOD seams.
+pub(super) fn loose_contact(ground: &Batch, point: Vec2) -> Option<(f32, f32)> {
+    sample_face::<true, false>(ground, point, Vec2::ZERO).map(|(h, _, soil)| (h, soil))
+}
+
+fn sample_face<const COVER: bool, const PLANT: bool>(
     ground: &Batch,
     point: Vec2,
     span: Vec2,
-) -> Option<(f32, Option<f32>)> {
+) -> Option<(f32, Option<f32>, f32)> {
+    // Distinguish an empty cell from a hit on barren soil. A root
+    // on ice or dunes has a definitive answer, so do not search all
+    // neighbouring cells in every coarser ring for the same triangle.
+    // Keep the loose-gravel seam search unchanged.
     let sample = |start: u32, end: u32| {
         for tri in ground.idx[start as usize..end as usize].as_chunks::<3>().0 {
             let [a, b, c] = tri.map(|i| Vec3::from_array(ground.positions[i as usize]));
@@ -293,24 +317,30 @@ fn sample_face<const PLANT: bool>(
             let r = d.perp_dot(y) / det;
             let t = x.perp_dot(d) / det;
             if r >= -1e-5 && t >= -1e-5 && r + t <= 1.00001 {
-                if PLANT && !ground.ecology.is_empty() {
+                let mut deposit = 0.;
+                if COVER && !ground.ecology.is_empty() {
                     let [u, v, w] = tri.map(|i| {
                         Vec2::new(ground.ecology[i as usize][1], ground.colors[i as usize][3])
                     });
                     let soil = u + (v - u) * r + (w - u) * t;
-                    if soil.x < -0.32 || !(-0.70..=1.42).contains(&soil.y) {
-                        return None;
+                    deposit = soil.y;
+                    if soil.x < -0.32 || !(-1.10..=1.42).contains(&deposit) {
+                        // Both faces can pass the tolerance test on a
+                        // shared edge. Preserve the neighbour search
+                        // there, especially across a change in pitch.
+                        let interior = r > 1e-4 && t > 1e-4 && r + t < 0.9999;
+                        return (PLANT && interior).then_some(None);
                     }
                 }
                 let h = a.y + (b.y - a.y) * r + (c.y - a.y) * t;
                 if span == Vec2::ZERO {
-                    return Some((h, Some(0.)));
+                    return Some(Some((h, Some(0.), deposit)));
                 }
                 let dr = span.perp_dot(y) / det;
                 let dt = x.perp_dot(span) / det;
                 let inside = r >= dr.abs() && t >= dt.abs() && r + t + (dr + dt).abs() <= 1.;
                 let rise = (b.y - a.y) * dr + (c.y - a.y) * dt;
-                return Some((h, inside.then_some(rise)));
+                return Some(Some((h, inside.then_some(rise), deposit)));
             }
         }
         None
@@ -325,7 +355,7 @@ fn sample_face<const PLANT: bool>(
         if q.min_element() >= 0 && q.max_element() < SIDE {
             let i = (q.y * SIDE + q.x) as usize;
             if let Some(h) = sample(layer.indices[i], layer.indices[i + 1]) {
-                return Some(h);
+                return h;
             }
         }
         for z in (q.y - 1).max(0)..=(q.y + 1).min(SIDE - 1) {
@@ -333,7 +363,7 @@ fn sample_face<const PLANT: bool>(
             let first = layer.indices[(i + (q.x - 1).max(0)) as usize];
             let end = layer.indices[(i + (q.x + 2).min(SIDE)) as usize];
             if let Some(h) = sample(first, end) {
-                return Some(h);
+                return h;
             }
         }
     }
@@ -353,6 +383,21 @@ pub(super) fn plane() -> Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disappearing_leaf_patch_inherits_only_the_change_in_cover() {
+        let mut delta = [0.375, -0.125, -0.25, 0.];
+        let seam = |i, weight| Blend {
+            i,
+            a: 0,
+            b: 1,
+            weight,
+        };
+        blend_canopy(&mut delta, &[seam(2, 0.5), seam(3, 1.)]);
+        assert_eq!(delta, [0.375, -0.125, -0.0625, 0.]);
+        blend_canopy(&mut delta, &[seam(2, 1.)]);
+        assert_eq!(delta[2], 0.125);
+    }
 
     #[test]
     fn a_disappearing_creek_sample_inherits_parent_soil_and_cover() {
@@ -415,6 +460,33 @@ mod tests {
             let at = Vec2::new(0.41, 0.27);
             assert_eq!(contact(&ground, at), Some(0.));
             assert_eq!(plant_contact(&ground, at).is_some(), can_grow);
+        }
+    }
+
+    #[test]
+    fn gravel_follows_the_bare_bar_but_never_the_river_bed() {
+        let mut ground = plane();
+        ground.ecology = vec![[0., 0.]; ground.positions.len()];
+        ground.colors = ground
+            .positions
+            .iter()
+            .map(|[x, _, _]| [1., 1., 1., -x])
+            .collect();
+        for (x, roots, grains) in [
+            (0.65, true, true),
+            (0.91, false, true),
+            (1.09, false, true),
+            (1.20, false, false),
+            (1.49, false, false),
+        ] {
+            let q = Vec2::new(x, 0.36);
+            assert_eq!(plant_contact(&ground, q).is_some(), roots);
+            let contact = loose_contact(&ground, q);
+            assert_eq!(contact.is_some(), grains);
+            if let Some((h, soil)) = contact {
+                assert_eq!(h, 0.);
+                assert!((soil + x).abs() < 1e-5);
+            }
         }
     }
 

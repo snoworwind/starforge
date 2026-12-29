@@ -22,8 +22,10 @@ pub(super) enum Deck {
 }
 
 /// Signed distance from the rectangular lip before the boot transition.
-fn platform_edge(p: Vec2) -> f32 {
-    let d = (p - OUTER).abs() - Vec2::new(1.50, 1.08);
+pub(in crate::voyage) fn platform_edge(p: Vec2) -> f32 {
+    // The handrails narrow the walking corridor, but steel extends
+    // to x=12.55. Never lower boots before they pass its outer face.
+    let d = (p - OUTER).abs() - Vec2::new(1.65, 1.08);
     d.max_element()
 }
 
@@ -171,16 +173,71 @@ pub(super) fn controls(q: Vec2) -> bool {
     q.distance_squared(SEAT) < 1.88 * 1.88 && q.x.abs() < 1.48
 }
 
-pub(super) fn axes(ship: Position) -> DMat3 {
+pub(super) fn level_axes(ship: Position) -> DMat3 {
     ship.frame() * DMat3::from_rotation_y(f64::from(ship.yaw))
 }
 
-pub(in crate::voyage) fn local(ship: Position, p: Position) -> Vec3 {
+// Only a parked hull transfers its tilt into the planet-fixed boot
+// coordinates. During flight the camera and model carry attitude instead.
+// The previous position alone must suffice for carry() at touchdown.
+pub(super) fn axes(ship: Position) -> DMat3 {
+    let level = level_axes(ship);
+    if parked_hull(ship) {
+        level * DMat3::from_quat(terrain::stance(ship).as_dquat().normalize())
+    } else {
+        level
+    }
+}
+
+fn parked_hull(ship: Position) -> bool {
+    ship.pitch == 0.
+        && ship.body < 5
+        && ship.altitude < 40_000.
+        && (ship.altitude
+            - terrain::height(ship.body, ship.up)
+            - f64::from(ships::GROUND_CLEARANCE))
+        .abs()
+            < 0.001
+}
+
+// Keep deck heights and lift phases in crew packets independent of the
+// lower stop. The upper lock is fixed, and the entire ground transition
+// stays in one local chart. Outside it, fade to the ordinary hull frame.
+fn stop_delta(ship: Position, q: Vec2) -> f32 {
+    let edge = platform_edge(q);
+    if edge >= 0.62 || !parked_hull(ship) {
+        return 0.;
+    }
+    terrain::lift_shift(ship) * (1. - smooth((edge - 0.31) / 0.31))
+}
+
+pub(in crate::voyage) fn physical(ship: Position, mut point: Vec3) -> Vec3 {
+    if point.y < TRANSFER {
+        let travel = ((TRANSFER - point.y) / (TRANSFER - APRON)).min(1.);
+        point.y += travel * stop_delta(ship, point.xz());
+    }
+    point
+}
+
+pub(in crate::voyage) fn nominal(ship: Position, mut point: Vec3) -> Vec3 {
+    if point.y < TRANSFER {
+        let shift = stop_delta(ship, point.xz());
+        let travel = ((TRANSFER - point.y) / (TRANSFER - APRON - shift)).min(1.);
+        point.y -= travel * shift;
+    }
+    point
+}
+
+pub(super) fn rigid(ship: Position, p: Position) -> Vec3 {
     (axes(ship).transpose() * (p.world() - ship.world())).as_vec3()
 }
 
+pub(in crate::voyage) fn local(ship: Position, p: Position) -> Vec3 {
+    nominal(ship, rigid(ship, p))
+}
+
 pub(super) fn global(ship: Position, q: Vec2, y: f32) -> DVec3 {
-    ship.world() + axes(ship) * Vec3::new(q.x, y, q.y).as_dvec3()
+    ship.world() + axes(ship) * physical(ship, Vec3::new(q.x, y, q.y)).as_dvec3()
 }
 
 /// The deck is a plane, even on a small moon. Solve for the exact spherical

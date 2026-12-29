@@ -390,7 +390,15 @@ fn report(
             Moving::Transfer(0.) => {
                 actuators[0] = Some(t.translation.y / (UPPER_DECK - LOWER_DECK))
             }
-            Moving::Lift => actuators[1] = Some(t.translation.y / (LOWER_DECK - PLATFORM_FLOOR)),
+            Moving::Lift => {
+                let shift = if log.ground() {
+                    terrain::lift_shift(ship)
+                } else {
+                    0.
+                };
+                actuators[1] =
+                    Some((t.translation.y - shift) / (LOWER_DECK - PLATFORM_FLOOR - shift))
+            }
             Moving::Door(_) => actuators[2] = Some(t.translation.z.abs() / 1.285),
             _ => {}
         }

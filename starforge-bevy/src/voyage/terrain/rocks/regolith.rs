@@ -1,5 +1,5 @@
 //! One deterministic shell of fracture debris per size class. All scatter
-//! lands on the actual rendered triangles, including on graded landing pads.
+//! lands on the actual rendered triangles, independent of landing state.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -88,8 +88,11 @@ struct Clast {
 }
 
 impl Clast {
-    fn emit(self, out: &mut Batch, rng: &mut Seed) {
-        let r = self.size;
+    fn emit(self, ground: &Batch, out: &mut Batch, rng: &mut Seed, fade: f32) {
+        // Shrink the existing piece without reclassifying its fracture
+        // walls or changing the normal seams at the edge of the patch.
+        let small = self.size < 0.38;
+        let r = self.size * fade;
         let (width, thickness, bevel) = match self.body {
             0 => (0.66, 0.61, 0.56), // compact weathered breccia
             1 => (0.77, 0.32, 0.79), // platy basalt
@@ -106,7 +109,6 @@ impl Clast {
         let across = along.perp();
         let shear = Vec2::new(rng.range(-0.17, 0.17), rng.range(-0.17, 0.17));
         let dip = Vec2::new(rng.range(-0.37, 0.37), rng.range(-0.35, 0.35));
-        let small = r < 0.38;
         let mut ring = [[Vec3::ZERO; 3]; 6];
         for (i, edge) in ring.iter_mut().enumerate() {
             let theta = i as f32 * std::f32::consts::TAU / 6. + rng.range(-0.24, 0.24);
@@ -118,53 +120,84 @@ impl Clast {
             };
             let top = v * bevel * rng.range(0.84, 1.13) + shear;
             edge[0] = local(v * 0.87, -1.18 * r);
+            // Keep the footprint buried on a descending scarp. Only the
+            // underside follows the ground, so the top remains rigid.
+            if let Some(y) = contact(ground, (self.foot + edge[0]).xz()) {
+                edge[0].y = edge[0].y.min(y - self.foot.y - 0.06 * r);
+            }
             edge[1] = local(v, height * rng.range(0.08, 0.35));
             edge[2] = local(
                 top,
                 height * (1. + dip.dot(top) + rng.range(-0.08, 0.08)).max(0.46),
             );
         }
-        // Split the cap from the walls. Larger pieces have separately lit
-        // fracture faces and occluded seams at the shoulder. Both UV charts
-        // use the clast's axes, so the pattern survives a patch rebase.
+        // Unroll each wall around the actual shoulder circumference.
+        // Separate the final UV seam even on small fragments. Projecting
+        // the roof across the walls would mirror the normal map and
+        // collapse it along opposite faces of a tall piece.
         let offset = Vec2::new(rng.unit(), rng.unit());
         let inv = 1. / (1.4 + 1.23 * r);
-        let vertex = |out: &mut Batch, d: Vec3, shade: f32| {
-            let plane = Vec2::new(along.dot(d.xz()), across.dot(d.xz()));
-            let uv = offset + (plane + Vec2::new(-0.35, 0.82) * d.y) * inv;
+        let vertex = |out: &mut Batch, d: Vec3, shade: f32, chart: Vec2| {
+            // Near the toe, wind-blown oxide or bright comminuted
+            // material settles into sheltered fractures. Fresh facets
+            // show through higher up, especially on Martian basalt.
+            let dust = (1. - d.y / height).clamp(0., 1.);
+            let stain = match self.body {
+                0 => Vec3::new(1.08, 1.04, 1.07),
+                1 => Vec3::new(1.14, 1.09, 0.83),
+                3 => Vec3::new(1.17, 1.16, 1.11),
+                4 => Vec3::new(1.32, 0.98, 0.78),
+                _ => Vec3::ONE,
+            };
+            let paint = self.colour * Vec3::ONE.lerp(stain, dust * dust);
             out.vertex(
                 self.foot + d,
-                (self.colour * shade).extend(1.).to_array(),
-                uv,
+                (paint * shade).extend(1.).to_array(),
+                offset + chart * inv,
             );
         };
+        let mut arc = 0.;
         let start = out.positions.len() as u32;
+        let first = rng.range(0.74, 1.12);
         for (i, edge) in ring.iter().enumerate() {
             let next = (i + 1) % 6;
-            let value = rng.range(0.74, 1.12);
+            let value = if i == 0 { first } else { rng.range(0.74, 1.12) };
+            let end = arc + edge[1].xz().distance(ring[next][1].xz());
             if small {
-                vertex(out, edge[0], 0.35);
-                vertex(out, edge[2], value);
+                vertex(out, edge[0], 0.35, Vec2::new(arc, -edge[0].y));
+                vertex(out, edge[2], value, Vec2::new(arc, -edge[2].y));
                 let a = start + 2 * i as u32;
-                let b = start + 2 * next as u32;
-                out.idx.extend([a, b, a + 1, a + 1, b, b + 1]);
+                out.idx.extend([a, a + 2, a + 1, a + 1, a + 2, a + 3]);
+                if next == 0 {
+                    vertex(out, ring[0][0], 0.35, Vec2::new(end, -ring[0][0].y));
+                    vertex(out, ring[0][2], first, Vec2::new(end, -ring[0][2].y));
+                }
             } else {
                 let base = out.positions.len() as u32;
                 for (row, stain) in [0.36, 0.75, 1.03].into_iter().enumerate() {
-                    vertex(out, edge[row], value * stain);
-                    vertex(out, ring[next][row], value * stain);
+                    let a = edge[row];
+                    let b = ring[next][row];
+                    vertex(out, a, value * stain, Vec2::new(arc, -a.y));
+                    vertex(out, b, value * stain, Vec2::new(end, -b.y));
                     if row > 0 {
                         let j = base + 2 * row as u32;
                         out.idx.extend([j - 2, j - 1, j, j, j - 1, j + 1]);
                     }
                 }
             }
+            arc = end;
         }
+        let crown = |d: Vec3| Vec2::new(along.dot(d.xz()), across.dot(d.xz()));
         let peak = out.positions.len() as u32;
         let cap = ring.iter().map(|e| e[2]).sum::<Vec3>() / 6.;
-        vertex(out, cap + Vec3::Y * height * rng.range(0.03, 0.23), 1.08);
+        vertex(
+            out,
+            cap + Vec3::Y * height * rng.range(0.03, 0.23),
+            1.08,
+            crown(cap),
+        );
         for (i, edge) in ring.iter().enumerate() {
-            vertex(out, edge[2], rng.range(0.92, 1.08));
+            vertex(out, edge[2], rng.range(0.92, 1.08), crown(edge[2]));
             out.idx
                 .extend([peak, peak + 1 + i as u32, peak + 1 + (i as u32 + 1) % 6]);
         }
@@ -172,17 +205,28 @@ impl Clast {
 }
 
 // The crest is a broken edge rather than a single conical peak. Keep
-// the base buried and both ends below the 7.4 cm apron clearance.
-pub(super) fn flake(out: &mut Batch, at: Vec3, east: Vec2, r: f32, colour: Vec3, rng: &mut Seed) {
+// the base buried and both ends within 7.4 cm of the local surface.
+pub(super) fn flake(
+    ground: &Batch,
+    out: &mut Batch,
+    at: Vec3,
+    east: Vec2,
+    r: f32,
+    colour: Vec3,
+    rng: &mut Seed,
+) {
     let a = out.positions.len() as u32;
     let uv = Vec2::new(rng.unit(), rng.unit());
     let (s, c) = rng.range(0., std::f32::consts::TAU).sin_cos();
     let along = (east * c - east.perp() * s) * r;
     let across = -along.perp() * rng.range(0.49, 0.98);
     let mut vertex = |d: Vec2, height: f32, shade: f32| {
-        let offset = Vec3::new(d.x, height, d.y);
+        // A group of chips may span several triangles. Set each rim
+        // below its own triangle and keep both ridge ends above it.
+        let xz = at.xz() + d;
+        let y = contact(ground, xz).unwrap_or(at.y);
         out.vertex(
-            at + offset,
+            Vec3::new(xz.x, y + height, xz.y),
             (colour * shade).extend(1.).to_array(),
             uv + d * 0.51,
         );
@@ -206,13 +250,21 @@ pub(super) fn flake(out: &mut Batch, at: Vec3, east: Vec2, r: f32, colour: Vec3,
     ]);
 }
 
-pub(in crate::voyage::terrain) fn populate(
-    p: Position,
-    site: &Pads,
-    ground: &Batch,
-    out: &mut Batch,
-    band: u8,
-) {
+pub(in crate::voyage::terrain) fn populate(p: Position, ground: &Batch, out: &mut Batch, band: u8) {
+    deposits(p, ground, out, band, None);
+}
+
+// Flight queries visit only the two coarsest shells. A metre-scale
+// fracture has the same radial anchor whether or not a patch is resident.
+pub(super) fn obstacles(p: Position, reach: f32, out: &mut Batch) {
+    if p.body < 5 && reach.is_finite() && reach > 0. {
+        deposits(p, &Batch::default(), out, 1, Some(reach));
+    }
+}
+
+const OBSTACLE_SIZE: f32 = 0.8;
+
+fn deposits(p: Position, ground: &Batch, out: &mut Batch, band: u8, scan: Option<f32>) {
     let radius = p.radius();
     // The inland pass owns all non-polar Earth debris, including alpine
     // moraine. Avoid enumerating four redundant lattices outside the overlap.
@@ -220,19 +272,32 @@ pub(in crate::voyage::terrain) fn populate(
         return;
     }
     let frame = p.frame().transpose();
-    let origin = height(p.body, p.up);
+    let origin = if scan.is_some() {
+        0.
+    } else {
+        height(p.body, p.up)
+    };
     for (layer, settings) in LAYERS.into_iter().enumerate() {
         if band == 1 && layer < 2 {
             continue;
         }
-        scatter(p, settings, |n, mut rng| {
-            if out.idx.len() / 3 + 30 > MAX_TRIANGLES {
+        let mut shell = settings;
+        if let Some(reach) = scan {
+            // Include centres just outside the query. A maximum clast
+            // extends up to 1.4 times its nominal radius after shear.
+            // Below the mean sphere a metre spans a slightly larger angle.
+            shell.reach = shell
+                .reach
+                .min(f64::from(reach) * 1.01 + shell.pitch * 0.19);
+        }
+        scatter(p, shell, |n, mut rng| {
+            if scan.is_none() && out.idx.len() / 3 + 30 > MAX_TRIANGLES {
                 return false;
             }
             if p.body == 2 && rng.unit() < shelf(n.y) {
                 return true;
             }
-            let fade = if p.body == 2 {
+            let fade = if p.body == 2 && scan.is_none() {
                 fringe((p.up.distance(n) * radius) as f32, settings.reach as f32)
             } else {
                 1.
@@ -241,44 +306,68 @@ pub(in crate::voyage::terrain) fn populate(
                 return true;
             }
             let r = settings.pitch as f32 * (0.027 + 0.102 * rng.unit().powi(3));
-            let clearance = if layer == 0 { 10. } else { 48. + 2. * r };
-            if site.distance(n) < f64::from(clearance) {
+            if scan.is_some() && r < OBSTACLE_SIZE {
                 return true;
             }
-            let r = r * fade;
-            let chip_size = 0.067 * fade + 1.53 * r;
+            let chip_size = (0.067 + 1.53 * r) * fade;
             // Colour and density vary together along striations in the
             // local rock. Keep eligibility independent of the mesh gradient.
             let rock = geology::outcrop(p.body, n * radius);
             let ticket = rng.unit();
+            let mut polar_land = None;
             if p.body == 2 {
                 // Polar erratics follow broken moraine bands. Leave the
                 // clean glacier tongue clear, even on the Greenland sheet.
                 let rubble = 0.30 + 0.91 * rock + 0.49 * noise(n * (radius / 19.)) as f32;
-                if ticket >= rubble || ticket >= rubble - 1.35 * geology::sample(2, n).ice {
+                if ticket >= rubble {
                     return true;
                 }
+                let sample = geology::sample(2, n);
+                if ticket >= rubble - 1.35 * sample.ice {
+                    return true;
+                }
+                polar_land = Some(sample.land);
             } else if ticket > (0.76 + 0.52 * rock).clamp(0.18, 1.) {
                 return true;
             }
-            let q = (frame * ((n - p.up) * (radius + origin))).as_vec3();
-            let Some(y) = contact(ground, q.xz()) else {
-                return true;
+            let distance = if scan.is_none() && r >= OBSTACLE_SIZE {
+                (p.up.distance(n) * radius) as f32
+            } else {
+                f32::INFINITY
             };
-            // Project the radial ray onto the actual patch. On the highest
-            // volcanoes forgetting elevation can move a boulder several metres.
-            // No second traversal if the estimated foot is within 2 mm.
-            let correction = q.xz() * ((y - origin as f32 - q.y) / (radius as f32 + q.y));
-            let (at, y) = if correction.length_squared() > 4e-6 {
-                let at = q.xz() + correction;
-                let Some(y) = contact(ground, at) else {
+            let anchor = || {
+                let h = polar_land.unwrap_or_else(|| surface(p.body, n).1);
+                (frame * (n * (radius + h) - p.up * radius)).as_vec3()
+            };
+            let foot = if scan.is_some() || distance <= 64. {
+                anchor()
+            } else {
+                let q = (frame * ((n - p.up) * (radius + origin))).as_vec3();
+                let Some(y) = contact(ground, q.xz()) else {
                     return true;
                 };
-                (at, y)
-            } else {
-                (q.xz(), y)
+                // Project the radial ray onto the actual patch. On the highest
+                // volcanoes forgetting elevation can move a boulder several metres.
+                // No second traversal if the estimated foot is within 2 mm.
+                let correction = q.xz() * ((y - origin as f32 - q.y) / (radius as f32 + q.y));
+                let (at, y) = if correction.length_squared() > 4e-6 {
+                    let at = q.xz() + correction;
+                    let Some(y) = contact(ground, at) else {
+                        return true;
+                    };
+                    (at, y)
+                } else {
+                    (q.xz(), y)
+                };
+
+                let drawn = Vec3::new(at.x, y, at.y);
+                if distance < 88. {
+                    anchor().lerp(drawn, fade_to_grid(distance))
+                } else {
+                    drawn
+                }
             };
-            if p.body == 2 && y + at.length_squared() / (2. * radius as f32) <= 0. {
+            if p.body == 2 && foot.y + foot.xz().length_squared() / (2. * radius as f32) <= 0. {
                 return true;
             }
             let colour = match p.body {
@@ -291,20 +380,18 @@ pub(in crate::voyage::terrain) fn populate(
                 _ => Vec3::new(0.70, 0.65, 0.61),
             } * (0.63 + 0.24 * rock)
                 * rng.range(0.59, 1.28);
-            let foot = Vec3::new(at.x, y, at.y);
             let east = (frame * nav::east(n)).as_vec3().xz();
             if layer == 0 {
-                flake(out, foot, east, chip_size, colour, &mut rng);
-                // Smaller clasts remain beside their parent. The apron is
-                // still clear for the hull and airlock, and all boot and
-                // gear heights continue to use the unchanged support plane.
-                if site.distance(n) < 43. {
+                flake(ground, out, foot, east, chip_size, colour, &mut rng);
+                // Smaller clasts remain beside their parent in the near field.
+                let near = fringe((p.up.distance(n) * radius) as f32, 43.);
+                if near > 0.05 {
                     for _ in 0..rng.0 % 3 {
                         let d =
                             east * rng.range(-0.63, 0.63) + east.perp() * rng.range(-0.29, 0.29);
-                        let size = chip_size * rng.range(0.29, 0.91);
+                        let size = chip_size * rng.range(0.29, 0.91) * near;
                         let satellite = foot + Vec3::new(d.x, 0., d.y);
-                        flake(out, satellite, east, size, colour * 0.85, &mut rng);
+                        flake(ground, out, satellite, east, size, colour * 0.85, &mut rng);
                     }
                 }
             } else {
@@ -315,7 +402,7 @@ pub(in crate::voyage::terrain) fn populate(
                     body: p.body,
                     east,
                 }
-                .emit(out, &mut rng);
+                .emit(ground, out, &mut rng, fade);
             }
             true
         });
@@ -325,6 +412,55 @@ pub(in crate::voyage::terrain) fn populate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_boulders_retain_the_rendered_fractures_on_all_rocky_worlds() {
+        for body in 0..5 {
+            let mut p = Position::anchor(body);
+            if body == 2 {
+                p.up = nav::normal(70., 25.);
+                p.east = nav::east(p.up);
+            }
+            let mut physical = Batch::default();
+            obstacles(p, 52., &mut physical);
+            assert!(!physical.idx.is_empty(), "no rocks for body {body}");
+            assert_eq!(physical.idx.len() / 90 * 43, physical.positions.len());
+            assert!(
+                physical
+                    .idx
+                    .iter()
+                    .all(|&i| (i as usize) < physical.positions.len())
+            );
+            // Even when fine triangles have not streamed in, the nearest
+            // boulders use exactly the same radial sample and fracture mesh.
+            let mut drawn = Batch::default();
+            populate(p, &Batch::default(), &mut drawn, 1);
+            for boulder in physical.positions.chunks_exact(43) {
+                assert!(
+                    drawn
+                        .positions
+                        .chunks_exact(43)
+                        .any(|group| group == boulder)
+                );
+            }
+            p.altitude += 230.;
+            p.yaw += 1.39;
+            let mut moved = Batch::default();
+            obstacles(p, 52., &mut moved);
+            assert_eq!(physical.positions, moved.positions);
+            assert_eq!(physical.idx, moved.idx);
+        }
+    }
+
+    #[test]
+    fn regolith_obstacles_exclude_gas_giants_and_nonpolar_earth() {
+        let mut out = Batch::default();
+        for body in [2, 5, 6, 7, 8] {
+            obstacles(Position::anchor(body), 72., &mut out);
+        }
+        assert!(out.positions.is_empty());
+        assert!(out.idx.is_empty());
+    }
 
     #[test]
     fn candidate_cells_are_unique_and_survive_axis_changes_and_poles() {
@@ -355,13 +491,21 @@ mod tests {
     }
 
     #[test]
-    fn apron_flakes_sit_below_the_boot_and_face_outward() {
+    fn flakes_sit_below_the_boot_and_face_outward() {
         let mut rng = Seed(972);
         let mut out = Batch::default();
         let foot = Vec3::new(21., 21124., -12.);
         for _ in 0..100 {
             let radius = rng.range(0.03, 0.27);
-            flake(&mut out, foot, Vec2::Y, radius, Vec3::ONE, &mut rng);
+            flake(
+                &Batch::default(),
+                &mut out,
+                foot,
+                Vec2::Y,
+                radius,
+                Vec3::ONE,
+                &mut rng,
+            );
         }
         assert_eq!(out.positions.len(), 700);
         for group in out.positions.as_chunks::<7>().0 {
@@ -380,6 +524,87 @@ mod tests {
     }
 
     #[test]
+    fn satellite_flakes_follow_each_side_of_a_slope_break() {
+        let mut ground = grid::plane();
+        for [x, y, z] in &mut ground.positions {
+            *y = 417. + 0.43 * (*x - 15.).abs() - 0.39 * *z;
+        }
+        let mut out = Batch::default();
+        let mut rng = Seed(9182);
+        // The neighbouring chip starts at its parent's height, even
+        // though its own footprint lies across the transition grid.
+        let at = Vec3::new(15., 417.34, -0.17);
+        for _ in 0..32 {
+            flake(&ground, &mut out, at, Vec2::Y, 0.24, Vec3::ONE, &mut rng);
+        }
+        for (i, &point) in out.positions.iter().enumerate() {
+            let p = Vec3::from_array(point);
+            let above = p.y - contact(&ground, p.xz()).unwrap();
+            if i % 7 < 2 {
+                assert!(above > 0. && above < 0.075);
+            } else {
+                assert!((above + 0.036).abs() < 0.0001);
+            }
+        }
+    }
+
+    #[test]
+    fn fading_a_clast_keeps_its_wall_topology_and_normals() {
+        let sample = |fade| {
+            let mut out = Batch::default();
+            Clast {
+                foot: Vec3::ZERO,
+                size: 0.5,
+                colour: Vec3::ONE,
+                body: 2,
+                east: Vec2::X,
+            }
+            .emit(&Batch::default(), &mut out, &mut Seed(410), fade);
+            out
+        };
+        let full = sample(1.);
+        assert_eq!(full.idx.len() / 3, 30);
+        for fade in [0.761, 0.759, 0.08] {
+            let part = sample(fade);
+            assert_eq!(full.idx, part.idx);
+            assert_eq!(full.positions.len(), part.positions.len());
+            for tri in full.idx.as_chunks::<3>().0 {
+                let normal = |mesh: &Batch| {
+                    let [a, b, c] = tri.map(|i| Vec3::from_array(mesh.positions[i as usize]));
+                    (b - a).cross(c - a).normalize()
+                };
+                assert!(normal(&full).dot(normal(&part)) > 0.99999);
+            }
+        }
+    }
+
+    #[test]
+    fn clast_walls_have_continuous_unmirrored_uv_strips() {
+        for size in [0.07, 0.32, 0.46, 3.1] {
+            for seed in 0..32 {
+                let mut out = Batch::default();
+                Clast {
+                    foot: Vec3::ZERO,
+                    size,
+                    colour: Vec3::ONE,
+                    body: 3,
+                    east: Vec2::X,
+                }
+                .emit(&Batch::default(), &mut out, &mut Seed(seed), 1.);
+                let sides = if size < 0.38 { 12 } else { 24 };
+                for tri in out.idx[..3 * sides].as_chunks::<3>().0 {
+                    let [a, b, c] = tri.map(|i| Vec2::from_array(out.uv[i as usize]));
+                    assert!((b - a).perp_dot(c - a) < 0.);
+                }
+                if size < 0.38 {
+                    assert_eq!(out.positions[..2], out.positions[12..14]);
+                    assert!(out.uv[12][0] > out.uv[0][0]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn clasts_remain_non_degenerate_at_high_volcanic_elevations() {
         for body in 0..5 {
             let mut rng = Seed(41);
@@ -394,7 +619,7 @@ mod tests {
                         body,
                         east: Vec2::X,
                     }
-                    .emit(&mut out, &mut rng);
+                    .emit(&Batch::default(), &mut out, &mut rng, 1.);
                 }
             }
             assert_eq!(out.uv.len(), out.positions.len());

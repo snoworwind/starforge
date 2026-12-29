@@ -21,7 +21,7 @@ impl Pilot {
 
     fn step(&mut self, now: Instant) {
         self.squad.drain(now);
-        coop::update(&mut self.squad, &mut self.pass, &mut self.flight);
+        coop::update_at(&mut self.squad, &mut self.pass, &mut self.flight, now);
         self.squad.publish_frame(&self.pass, &self.flight, now);
     }
 
@@ -70,6 +70,21 @@ fn board(h: &mut Pilot, g: &mut Pilot, t: &mut Instant) {
     sync(h, g, t);
     assert!(g.flight.crew.aboard() && !g.flight.crew.missing);
     assert_eq!(h.flight.crew.manifest.len(), 1);
+}
+
+#[test]
+fn launch_lock_uses_the_packet_clock_even_between_receives() {
+    let (mut h, mut g, mut t) = open(false);
+    board(&mut h, &mut g, &mut t);
+    let id = g.squad.peer_id().unwrap();
+    let received = h.squad.cabins[&id].1;
+    for (age, locked) in [
+        (crew::INPUT, false),
+        (crew::INPUT + Duration::from_millis(1), true),
+    ] {
+        coop::update_at(&mut h.squad, &mut h.pass, &mut h.flight, received + age);
+        assert_eq!(h.flight.crew.lock, locked);
+    }
 }
 
 #[test]
@@ -448,33 +463,24 @@ fn same_frame_claims_do_not_give_two_pilots_one_seat() {
 mod field;
 
 #[test]
-fn footsteps_under_the_lunar_lift_survive_two_different_aprons() {
+fn footsteps_under_the_lunar_lift_use_the_same_ground_for_both_ships() {
     let (mut h, mut g, mut now) = open(false);
     h.pass.log.ship = sites::orbit(3, 1);
     land(&mut h.pass.log);
     let ship = h.pass.log.ship;
     let mut boots = ship;
     place(ship, &mut boots, OUTER, ships::PLATFORM_FLOOR);
-    // Find a second stand on the revised lunar relief with a genuinely
-    // different support plane under the captain's lift.
-    for step in 0..32 {
-        let angle = f64::from(step) * std::f64::consts::TAU / 32.;
-        g.pass.log.ship = ship;
-        g.pass
-            .log
-            .ship
-            .advance(DVec3::new(angle.cos(), 0., angle.sin()) * 100.);
-        land(&mut g.pass.log);
-        boots.altitude =
-            terrain::local_height(3, boots.up, Some(terrain::Landing::at(g.pass.log.ship)));
-        if boots.world().distance(boarding::pad(ship)) > 5. {
-            break;
-        }
-    }
+    g.pass.log.ship = ship;
+    g.pass.log.ship.advance(DVec3::X * 100.);
+    land(&mut g.pass.log);
+    boots.altitude = terrain::height(3, boots.up);
+    assert_eq!(
+        terrain::local_height(3, boots.up, Some(terrain::Landing::at(g.pass.log.ship))),
+        boots.altitude
+    );
     g.pass.log.mode = Mode::Walk;
     g.pass.log.walker = Some(boots);
     assert!(g.pass.log.valid());
-    assert!(boots.world().distance(boarding::pad(ship)) > 5.);
     assert!(boarding::to_ramp(boots, ship) < 0.01);
     sync(&mut h, &mut g, &mut now);
     g.flight.crew.board_key = true;
@@ -520,4 +526,93 @@ fn reboarding_does_not_replay_a_late_panel_press() {
     coop::update(&mut h.squad, &mut h.pass, &mut h.flight);
     assert!((h.flight.avionics.brightness - 0.9).abs() < 1e-4);
     assert!(h.flight.crew.lock);
+}
+
+#[test]
+fn bank_capture_and_abort_follow_the_captain_without_sliding_on_the_deck() {
+    let (mut h, mut g, mut t) = open(false);
+    board(&mut h, &mut g, &mut t);
+    let feet = g.feet();
+    let mut p = Position::anchor(4);
+    p.altitude = terrain::height(p.body, p.up) + f64::from(ships::GROUND_CLEARANCE) + 0.25;
+    p.pitch = -0.16;
+    p.yaw = 5.7;
+    h.pass.log.ship = p;
+    h.flight.set_course(Course::Descent { from: p });
+    h.flight.alignment = handling::Alignment::new(p, 0.26);
+    let keys = ButtonInput::default();
+    for abort in [false, false, true, true] {
+        assert!(h.flight.align_for_descent(abort, &keys, 0.1));
+        sync(&mut h, &mut g, &mut t);
+        let capture = h.flight.alignment.is_some();
+        assert_eq!(g.flight.crew.capture.is_some(), capture);
+        assert_eq!(g.flight.crew.automatic, capture);
+        assert_eq!(g.flight.crew.transit, if capture { 2 } else { 0 });
+        let ship = g.pass.log.ship;
+        assert_eq!((ship.yaw, ship.pitch), (p.yaw, p.pitch));
+        assert!(ship.world().distance(p.world()) < 1e-6);
+        assert!(g.feet().distance(feet) < 0.001);
+        let captain = scene::hull_rotation(p, Mode::Flight, &h.flight);
+        let guest = scene::hull_rotation(ship, Mode::Flight, &g.flight);
+        let remote = g.squad.peers[&1].pose;
+        let observed = Quat::from_euler(
+            EulerRot::YXZ,
+            remote.ship.yaw,
+            remote.ship.pitch,
+            remote.bank,
+        );
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            assert!((captain * axis).distance(guest * axis) < 1e-5);
+            assert!((captain * axis).distance(observed * axis) < 1e-5);
+        }
+    }
+    assert!(g.flight.crew.capture.is_none());
+    assert_eq!(g.flight.bank, 0.26);
+}
+
+#[test]
+fn capture_angle_extension_is_optional_bounded_and_stays_inside_one_packet() {
+    let mut pose = super::tests::pose();
+    let bytes = serde_json::to_vec(&pose).unwrap();
+    assert!(
+        !serde_json::from_slice::<serde_json::Value>(&bytes)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("a")
+    );
+    assert!(
+        serde_json::from_slice::<Pose>(&bytes)
+            .unwrap()
+            .capture_nav
+            .is_none()
+    );
+    pose.ship = Position::anchor(2);
+    pose.landed = false;
+    pose.walker = None;
+    pose.capture_nav = Some([6.1, -0.65]);
+    assert!(pose.valid());
+    let packet = Packet {
+        tag: u64::MAX,
+        msg: Message::Pilot {
+            id: u32::MAX,
+            name: "员".repeat(24),
+            seq: u64::MAX,
+            pose,
+        },
+    };
+    let bytes = serde_json::to_vec(&packet).unwrap();
+    assert!(bytes.len() < MAX_PACKET);
+    let Message::Pilot { pose: copy, .. } = serde_json::from_slice::<Packet>(&bytes).unwrap().msg
+    else {
+        panic!()
+    };
+    assert_eq!(copy.capture_nav, pose.capture_nav);
+    pose.landed = true;
+    assert!(!pose.valid());
+    pose.landed = false;
+    for angles in [[f32::NAN, 0.], [0., f32::INFINITY], [0., 1.6]] {
+        pose.capture_nav = Some(angles);
+        assert!(!pose.valid());
+    }
 }

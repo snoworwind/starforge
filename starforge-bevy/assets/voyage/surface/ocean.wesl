@@ -51,10 +51,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             // before its spacing falls below the projected pixel size.
             let depth = in.uv_b.x;
             let coverage = in.uv_b.y;
-            let resolved = 1.0 - smoothstep(0.16, 1.15, fwidth(depth));
+            // Include the wave distortion in the projected phase. A flat
+            // sandbar can still have unresolved, tightly folded foam fronts.
+            let chop = n_a.x + n_b.y;
+            let phase = depth * 2.45 + 1.7 * chop;
+            let resolved = 1.0 - smoothstep(0.392, 2.8175, fwidth(phase));
             if coverage > 0.0 {
-                let chop = n_a.x + n_b.y;
-                let crest = cos(depth * 2.45 + hour * (600.0 * 6.2831853) + 1.7 * chop);
+                let crest = cos(phase + fract(hour * 600.0) * 6.2831853);
                 let lace = smoothstep(-0.24, 0.56, chop + crest * 0.45);
                 foam = clamp(coverage * (1.0 + resolved * (0.48 * lace - 0.22)), 0.0, 1.0);
                 pbr.material.base_color = vec4f(
@@ -63,13 +66,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         }
         let tbn = calculate_tbn_mikktspace(in.world_normal, in.world_tangent);
         let wave_strength = mix(1.0, 0.34, foam);
-        pbr.N = normalize(tbn * vec3f(slope * wave_strength, 1.0));
+        let effective_slope = slope * wave_strength;
+        pbr.N = normalize(tbn * vec3f(effective_slope, 1.0));
         // Keep open water crisp and mirror-like at grazing angles while foam stays diffuse.
         let view_dir = normalize(view.world_position - in.world_position.xyz);
-        let ndotv = max(dot(pbr.N, view_dir), 0.0);
+        let ndotv = saturate(dot(pbr.N, view_dir));
         let fresnel = pow(1.0 - ndotv, 4.0);
         let open_rough = mix(0.11, 0.055, fresnel);
-        pbr.material.perceptual_roughness = mix(open_rough, 0.72, foam);
+        // Widen the GGX lobe in slope space where tiny facets send
+        // neighbouring pixels in different directions. Keep calm reflections
+        // sharp and cap the variance at isolated silhouettes.
+        // Treat the filtered foam mask as constant within a pixel.
+        let sx = dpdx(slope) * wave_strength;
+        let sy = dpdy(slope) * wave_strength;
+        let variance = min(0.0025, 0.04 * (dot(sx,sx)+dot(sy,sy)));
+        let alpha = open_rough * open_rough;
+        let filtered = sqrt(sqrt(alpha * alpha + variance));
+        pbr.material.perceptual_roughness = mix(filtered, 0.72, foam);
     }
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr, apply_pbr_lighting(pbr));

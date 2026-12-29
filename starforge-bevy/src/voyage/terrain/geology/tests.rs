@@ -74,12 +74,7 @@ fn cache_navigation_and_walkers_agree_from_centimetres_to_kilometres() {
                     assert_eq!((tint, warp), (expected, offset));
                     assert!(warp.is_finite() && tint[..3].iter().all(|v| v.is_finite() && *v > 0.));
                     assert_eq!(height(body, n), clip);
-                    let ground = site.adjust(n, bed(body, signed));
-                    let expected = if body == 2 { ground.max(0.) } else { ground };
-                    assert_eq!(local_height(body, n, Some(site)), expected);
-                    if distance <= 46. {
-                        assert_eq!(ground, site.level);
-                    }
+                    assert_eq!(local_height(body, n, Some(site)), clip);
                     if body == 2
                         && let Some((post, w)) =
                             earth::relief::lookup(n * p.radius(), &world::region(n))

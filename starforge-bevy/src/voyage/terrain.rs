@@ -1,7 +1,14 @@
 //! Five measured global elevation fields, plus synthetic metre-scale relief.
 //! A nested, indexed lattice evaluates fixed directions on each sphere.
 //! The camera chooses resolution without translating the terrain samples.
+mod approach;
+mod apron;
+pub(super) use approach::{Guard, TRANSFER_CLEARANCE, go_around_blocked, transfer_blocked};
+#[cfg(test)]
+pub(super) use approach::{check_lift_vertex, check_vertex};
 mod coast;
+mod footpath;
+pub(super) use footpath::Footpath;
 mod geology;
 pub(super) use geology::install_surveys;
 mod grid;
@@ -84,7 +91,7 @@ fn survey(body: usize, n: DVec3) -> (f64, [f32; 4], Vec2) {
     let (color, warp) = if body == 2 {
         let (mut color, _) = pigment(body, n, land);
         // Keep a signed material weight in the otherwise unused channel
-        // until the edge morph and landing apron have been resolved.
+        // until the edge morph has been resolved.
         color[3] = sample.sand.clamp(0., 1.) - sample.ice.clamp(0., 1.);
         (color, sample.alluvium())
     } else {
@@ -113,8 +120,406 @@ pub(super) fn is_water(p: Position) -> bool {
     post.land <= 0. || post.alluvium().x > 1.26
 }
 
-/// A small, level regolith apron for the landing gear. Its centre is the
-/// parked vessel, never the walker or the moving render-patch origin.
+// Six shoe centres in the ship's local frame. Keep in step with landing_gear()
+// in tools/voyage_ships.py, including the outboard offset of each strut.
+const FEET: [Vec2; 6] = [
+    Vec2::new(-4.849, -21.975),
+    Vec2::new(4.849, -21.975),
+    Vec2::new(-7.138, -2.388),
+    Vec2::new(7.138, -2.388),
+    Vec2::new(-10.842, 20.988),
+    Vec2::new(10.842, 20.988),
+];
+
+const MAX_TILT: f32 = 0.32; // 17.7 degrees
+pub(super) const MAX_STROKE: f32 = 2.85;
+
+// Keep the last half metre vertical and fully deployed. This interval
+// has no lateral scrub: every support point goes straight to its seat.
+const SETTLE: f32 = ships::GROUND_CLEARANCE + 0.5;
+pub(super) fn tilt_weight(clearance: f32) -> f32 {
+    let t = ((26. - clearance) / (26. - SETTLE)).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+// Least squares plane through the six actual shoe locations. Each pair
+// is symmetric about the keel, so the two slope terms are independent.
+fn grade(levels: [f32; 6]) -> Vec2 {
+    let mean_z = FEET.iter().map(|q| q.y).sum::<f32>() / 6.;
+    let mut moment = Vec2::ZERO;
+    let mut inertia = Vec2::ZERO;
+    for (foot, level) in FEET.into_iter().zip(levels) {
+        let q = foot - Vec2::Y * mean_z;
+        moment += q * level;
+        inertia += q * q;
+    }
+    moment / inertia
+}
+
+#[derive(Clone, Copy)]
+struct Support {
+    lift: Option<f32>,
+    exit_safe: bool,
+    slope: Vec2,
+    tilt: Quat,
+    stroke: [f32; 6],
+    loads: [f32; 6],
+    submerged: bool,
+    seated: bool,
+}
+
+// Verify the actual returned shoe location. A sharp ledge can cause
+// oscillation even when all candidate strut lengths are in range.
+fn seat_shoe(up: f32, mut gap: impl FnMut(f32) -> f32) -> (f32, bool) {
+    let mut shift = 0.;
+    for _ in 0..8 {
+        let residual = gap(shift);
+        if residual.abs() <= 0.0005 {
+            return (shift, true);
+        }
+        shift += residual * up;
+    }
+    (shift, gap(shift).abs() <= 0.0005)
+}
+
+// Match landing_shoe() and box() in tools/voyage_ships.py. Each of
+// the five replaceable pads has an octagonal lower face. The upper
+// bevel does not reduce its footprint. Include vertices, edge midpoints
+// and the centre rib so either side of an interior ridge can carry load.
+fn tread_points() -> impl Iterator<Item = Vec3> {
+    (-2_i32..=2).flat_map(|i| {
+        let (width, cut) = if i.abs() == 2 {
+            (0.873, 0.92)
+        } else {
+            (1.073, 0.26)
+        };
+        let d = 0.2885;
+        let u = d * cut;
+        let z = i as f32 * 0.617;
+        let corners = [
+            (-width + u, -d),
+            (width - u, -d),
+            (width, -d + u),
+            (width, d - u),
+            (width - u, d),
+            (-width + u, d),
+            (-width, d - u),
+            (-width, -d + u),
+        ];
+        let rim = (0..8).flat_map(move |j| {
+            let (a, b) = corners[j];
+            let (c, e) = corners[(j + 1) % 8];
+            [
+                Vec3::new(a, 0., z + b),
+                Vec3::new((a + c) * 0.5, 0., z + (b + e) * 0.5),
+            ]
+        });
+        rim.chain([-0.5, 0., 0.5].map(move |k| Vec3::new(k * width, 0., z)))
+    })
+}
+
+// Narrow crater rims can pass between the fixed probes. After the
+// coarse solve, search each rubber face and refine its local maximum.
+// Clamp probes to the chamfer rather than sampling empty corners.
+#[cfg(test)]
+fn bearing_peak(mut probe: impl FnMut(Vec3) -> f32) -> (f32, Vec3) {
+    bearing_profile(|q, _| probe(q))
+}
+
+fn bearing_profile(mut probe: impl FnMut(Vec3, bool) -> f32) -> (f32, Vec3) {
+    let mut best = (f32::NEG_INFINITY, Vec3::ZERO);
+    for i in -2_i32..=2 {
+        let z0 = i as f32 * 0.617;
+        let (width, cut) = if i.abs() == 2 {
+            (0.873, 0.92)
+        } else {
+            (1.073, 0.26)
+        };
+        let span = |z: f32| width - (z.abs() - 0.2885 * (1. - cut)).max(0.);
+        let mut local = (f32::NEG_INFINITY, Vec3::ZERO);
+        let mut sample = |q: Vec3, peak: &mut (f32, Vec3), regular| {
+            let h = probe(q, regular);
+            if h > peak.0 {
+                *peak = (h, q);
+            }
+        };
+        for row in -4..=4 {
+            let z = row as f32 * 0.072125;
+            for col in -11..=11 {
+                sample(
+                    Vec3::new(col as f32 * span(z) / 11., 0., z0 + z),
+                    &mut local,
+                    true,
+                );
+            }
+        }
+        for step in [0.05, 0.025, 0.0125, 0.00625] {
+            let from = local.1;
+            for j in -1..=1 {
+                let z = (from.z - z0 + j as f32 * step).clamp(-0.2885, 0.2885);
+                let half = span(z);
+                for k in -1..=1 {
+                    if j == 0 && k == 0 {
+                        continue;
+                    }
+                    let x = (from.x + k as f32 * step).clamp(-half, half);
+                    sample(Vec3::new(x, 0., z0 + z), &mut local, false);
+                }
+            }
+        }
+        if local.0 > best.0 {
+            best = local;
+        }
+    }
+    best
+}
+
+// Equal-stiffness hydraulic jacks with gravity through the model origin.
+// Minimise squared jack loads subject to total vertical force and both
+// overturning moments. A negative reaction would require a hold-down
+// bolt, so that landing cannot be treated as a six-point support.
+fn reactions(points: [Vec2; 6]) -> Option<[f32; 6]> {
+    let mean = points.into_iter().sum::<Vec2>() / 6.;
+    let local = points.map(|q| q - mean);
+    let mut gram = Mat2::ZERO;
+    for q in local {
+        gram += Mat2::from_cols(q * q.x, q * q.y);
+    }
+    if gram.determinant() <= 1e-6 {
+        return None;
+    }
+    let correction = gram.inverse() * -mean;
+    let loads = local.map(|q| 1. / 6. + q.dot(correction));
+    loads
+        .iter()
+        .all(|&f| f.is_finite() && f > 0.)
+        .then_some(loads)
+}
+
+pub(super) fn support_loads(p: Position) -> [f32; 6] {
+    support_at(p).loads
+}
+
+fn survey_feet(p: Position) -> Support {
+    let radius = p.radius();
+    let floor = height(p.body, p.up);
+    let center = p.up * (radius + floor + f64::from(ships::GROUND_CLEARANCE));
+    let yaw = Quat::from_rotation_y(p.yaw);
+    let frame = p.frame();
+    let mut submerged = false;
+    let probe = |local: Vec3, wet: Option<&mut bool>| {
+        let at = center + frame * (yaw * local).as_dvec3();
+        let n = at.normalize();
+        let sample = geology::sample(p.body, n);
+        if let Some(wet) = wet
+            && p.body == 2
+            && (sample.land <= 0. || sample.alluvium().x > 1.26)
+        {
+            *wet = true;
+        }
+        (sample.land - (at.length() - radius)) as f32
+    };
+    let shoes = FEET.map(|q| Vec3::new(q.x, -ships::GROUND_CLEARANCE, q.y));
+    let slope = grade(shoes.map(|foot| probe(foot, None)));
+    let bounded = slope.clamp_length_max(MAX_TILT);
+    let normal = Vec3::new(-bounded.x, 1., -bounded.y).normalize();
+    let tilt = Quat::from_rotation_arc(Vec3::Y, normal);
+    // Tilting swings each shoe laterally. Re-sample at the new footprint
+    // and iterate along the local strut, not the planet's vertical axis.
+    let mut seated = true;
+    let mut supports = [Vec2::ZERO; 6];
+    let stroke = std::array::from_fn(|index| {
+        let foot = shoes[index];
+        let at = |shift: f32| tilt * (foot + Vec3::Y * shift);
+        // Iterations typically retain the same contact feature. Refine
+        // that feature first, then verify the whole sole and switch to
+        // a higher one if the tilted strut shifted laterally.
+        let mut shift = 0.;
+        let mut converged = false;
+        let mut refine = false;
+        for _ in 0..7 {
+            let center = at(shift);
+            let mut peak = f32::NEG_INFINITY;
+            let mut feature = Vec3::ZERO;
+            let mut wet = false;
+            for q in tread_points() {
+                let delta = tilt * q;
+                let error = probe(center + delta, Some(&mut wet));
+                if error > peak {
+                    peak = error;
+                    feature = delta;
+                }
+            }
+            let mut centroid = Vec3::ZERO;
+            let mut weight = 0.;
+            if refine || peak.abs() <= 0.0005 {
+                refine = true;
+                let (residual, q) = bearing_profile(|q, regular| {
+                    let delta = tilt * q;
+                    let error = probe(center + delta, Some(&mut wet));
+                    // Only the regular grid represents area. Exclude the
+                    // extra local searches that converge on each peak.
+                    if regular {
+                        let w = (1. + error / 0.003).clamp(0., 1.);
+                        centroid += delta * w;
+                        weight += w;
+                    }
+                    error
+                });
+                if residual > peak {
+                    peak = residual;
+                    feature = tilt * q;
+                }
+            }
+            if peak.abs() <= 0.0005 {
+                // A narrow ridge may touch only the refined peak.
+                let patch = if weight > 0. {
+                    centroid / weight
+                } else {
+                    feature
+                };
+                supports[index] = (center + patch).xz();
+                submerged |= wet;
+                converged = true;
+                break;
+            }
+            let (correction, ok) = seat_shoe(normal.y, |s| probe(at(shift + s) + feature, None));
+            shift += correction;
+            if !ok || shift.abs() > MAX_STROKE + 1. {
+                break;
+            }
+        }
+        seated &= converged;
+        shift
+    });
+    let loads = reactions(supports).unwrap_or([0.; 6]);
+    let lift = apron::fit(tilt, |at| probe(at, None));
+    let exit_safe =
+        lift.is_some_and(|d| apron::exit_safe(tilt, d, |at| probe(at, Some(&mut submerged))));
+    Support {
+        lift,
+        exit_safe,
+        loads,
+        slope,
+        tilt,
+        stroke,
+        submerged,
+        seated,
+    }
+}
+
+fn support_at(p: Position) -> Support {
+    if p.body >= 5 {
+        return Support {
+            lift: Some(0.),
+            exit_safe: true,
+            slope: Vec2::ZERO,
+            tilt: Quat::IDENTITY,
+            stroke: [0.; 6],
+            loads: [0.; 6],
+            submerged: false,
+            seated: true,
+        };
+    }
+    // Share the completed support fit with rendering, boarding and
+    // instrument systems. A worker must never hold the map lock while
+    // sampling the geology or another ship would stall behind it.
+    static RECENT: std::sync::Mutex<[Option<(Position, Support)>; 32]> =
+        std::sync::Mutex::new([None; 32]);
+    let lock = || RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let lookup = |slots: &mut [Option<(Position, Support)>]| {
+        for i in 0..slots.len() {
+            let Some((old, fit)) = slots[i] else { break };
+            if old.body == p.body && old.up == p.up && old.east == p.east && old.yaw == p.yaw {
+                slots[..=i].rotate_right(1);
+                return Some(fit);
+            }
+        }
+        None
+    };
+    if let Some(fit) = lookup(&mut lock()[..]) {
+        return fit;
+    }
+    let fit = survey_feet(p);
+    let mut recent = lock();
+    if let Some(shared) = lookup(&mut recent[..]) {
+        return shared;
+    }
+    recent.rotate_right(1);
+    recent[0] = Some((p, fit));
+    fit
+}
+
+pub(super) fn stance(p: Position) -> Quat {
+    support_at(p).tilt
+}
+
+pub(super) fn lift_shift(p: Position) -> f32 {
+    support_at(p).lift.unwrap_or_default()
+}
+
+pub(super) fn footing(p: Position) -> [f32; 6] {
+    support_at(p).stroke
+}
+
+#[cfg(test)]
+pub(super) fn approach_hazard(p: Position, variant: usize) -> Option<&'static str> {
+    landing_from(p, variant, 0.)
+}
+
+pub(super) fn landing_from(p: Position, variant: usize, bank: f32) -> Option<&'static str> {
+    landing_hazard(p).or_else(|| approach::obstruction(p, variant, bank))
+}
+
+pub(super) fn landing_hazard(p: Position) -> Option<&'static str> {
+    support_hazard(p).or_else(|| tree_hazard(p))
+}
+
+// A diversion may inspect hundreds of forested candidates. Reject
+// obvious trunks before fitting seven supports, while retaining the
+// pilot's more specific warnings on a directly requested approach.
+pub(super) fn diversion_clear(p: Position, variant: usize) -> bool {
+    !is_water(p)
+        && tree_hazard(p).is_none()
+        && support_hazard(p).is_none()
+        && approach::obstruction(p, variant, 0.).is_none()
+}
+
+fn support_hazard(p: Position) -> Option<&'static str> {
+    let fit = support_at(p);
+    if fit.submerged {
+        return Some("支脚或舷梯出口涉水，请向陆地移动");
+    }
+    if fit.slope.length() > MAX_TILT {
+        return Some("坡面过陡，请选择坡度小于 18° 的落点");
+    }
+    if !fit.seated {
+        return Some("支脚未能稳定接地，请避开陡坎");
+    }
+    if fit.stroke.iter().any(|d| d.abs() > MAX_STROKE) {
+        return Some("地面起伏超出支脚行程，请避开沟壑和突起");
+    }
+    if fit.lift.is_none() {
+        return Some("舷梯升降台超出行程，请避开台阶和沟壑");
+    }
+    if !fit.exit_safe {
+        return Some("舷梯出口落差过大，请转动船头或移动落点");
+    }
+    if fit.loads.contains(&0.) {
+        return Some("支脚载荷失衡，请选择更稳定的着陆面");
+    }
+    None
+}
+
+fn tree_hazard(p: Position) -> Option<&'static str> {
+    if p.body == 2 && vegetation::obstructed(p) {
+        return Some("着陆区有树木，请移向天然林间空地");
+    }
+    None
+}
+
+/// Stationary reference for streaming and visitor separation. A parked
+/// vessel never changes the local terrain or the collision surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Landing {
     center: DVec3,
@@ -132,13 +537,8 @@ impl Landing {
     pub(super) fn distance(self, n: DVec3) -> f64 {
         self.center.distance(n) * self.radius
     }
-    pub fn adjust(self, n: DVec3, raw: f64) -> f64 {
-        let t = ((self.distance(n) - 47.) / 97.).clamp(0., 1.);
-        self.level.lerp(raw, ease(t))
-    }
 }
-// Flatten the seabed *before* clipping heights to sea level. Clipping
-// earlier produces an invisible shelf between the apron and open water.
+// Preserve a minimum depth for the sea mesh over submerged ground.
 fn bed(body: usize, land: f64) -> f64 {
     if body == 2 && land < 0. {
         land.min(-0.2)
@@ -146,15 +546,8 @@ fn bed(body: usize, land: f64) -> f64 {
         land
     }
 }
-pub(super) fn local_height(body: usize, n: DVec3, site: Option<Landing>) -> f64 {
-    if body == 2
-        && let Some(site) = site
-    {
-        let (_, land) = surface(body, n);
-        return site.adjust(n, bed(body, land)).max(0.);
-    }
-    let raw = height(body, n);
-    site.map_or(raw, |s| s.adjust(n, raw))
+pub(super) fn local_height(body: usize, n: DVec3, _site: Option<Landing>) -> f64 {
+    height(body, n)
 }
 
 // Use the sample's own latitude, not the chart centre. The same patch
@@ -340,7 +733,6 @@ fn build_patch(plan: Plan, cache: &mut samples::Cache) -> TerrainMeshes {
         mut p,
         chart,
         band,
-        pads,
         close,
         ..
     } = plan;
@@ -369,7 +761,7 @@ fn build_patch(plan: Plan, cache: &mut samples::Cache) -> TerrainMeshes {
     cache.begin(plan);
     let mut blends = grid::build_step(&mut ground, chart, radius, min_step, |g, n, q, cell| {
         let sample = cache.get(cell, n);
-        let h = pads.adjust(n, sample.bed);
+        let h = sample.bed;
         levels.push(h);
         if p.body == 2 {
             grain.push(sample.uv);
@@ -387,9 +779,6 @@ fn build_patch(plan: Plan, cache: &mut samples::Cache) -> TerrainMeshes {
     grid::blend_edges(&mut ground, &mut levels, radius, &blends);
     if p.body == 2 && band != 0 {
         grid::shore::refine(&mut ground, &mut levels, &mut grain, &mut blends, plan);
-    }
-    for site in pads.all() {
-        grid::apron::support(&mut ground, &mut levels, &mut grain, p, site);
     }
     let sea = if p.body == 2 {
         water_mesh(&ground, p, &levels)
@@ -484,8 +873,9 @@ fn build_patch(plan: Plan, cache: &mut samples::Cache) -> TerrainMeshes {
             color[3] = strata::encode_height(h);
         }
     }
-    let stones = debris(p, &pads, &ground, band);
-    let (plants, foliage, understory) = vegetation::grow(p, &ground, plan);
+    let stones = debris(p, &ground, band);
+    let (plants, foliage, understory) =
+        vegetation::grow(p, &mut ground, &blends, plan, &mut cache.forest);
     let ecology = std::mem::take(&mut ground.ecology);
     TerrainMeshes {
         sea,
@@ -528,15 +918,15 @@ fn biome_weights(
 
 /// One draw for angular basalt, impact breccia and talus. Sample the same
 /// three-dimensional lattice from every patch, including at the antimeridian.
-fn debris(p: Position, site: &Pads, ground: &Batch, band: u8) -> Option<Mesh> {
+fn debris(p: Position, ground: &Batch, band: u8) -> Option<Mesh> {
     // Skip subpixel rubble before visiting its lattice. A landing site
     // always requests the complete patch, even while still in orbit.
     if band == 0 {
         return None;
     }
     let mut rocks = Batch::default();
-    rocks::populate(p, site, ground, &mut rocks, band);
-    rocks::coast(p, site, ground, &mut rocks);
+    rocks::populate(p, ground, &mut rocks, band);
+    rocks::coast(p, ground, &mut rocks);
     (!rocks.positions.is_empty()).then(|| rocks::finish(rocks))
 }
 
@@ -614,6 +1004,7 @@ impl Plan {
         // out with the walker. Snapping 43 m at the edge of the apron
         // used to change all nearby grass and shrub LODs in one update.
         if let Some(s) = site
+            && s.center != p.up
             && s.distance(p.up) < 43.
         {
             let t = if p.body == 2 {
@@ -759,7 +1150,93 @@ mod tests {
         }));
     }
     #[test]
-    fn shoreline_apron_and_walkable_terrain_use_the_same_seabed() {
+    fn landing_preflight_respects_tree_roots_and_suspension_travel() {
+        for body in 0..5 {
+            assert_eq!(landing_hazard(Position::anchor(body)), None, "body {body}");
+        }
+        assert_eq!(landing_hazard(sites::orbit(2, sites::CORSICA)), None);
+        let mut p = Passport::preview("coast", false).log.ship;
+        assert_eq!(landing_hazard(p), None);
+        p.up = nav::normal(42.2969, 8.64565);
+        p.east = nav::east(p.up);
+        assert!(vegetation::obstructed(p));
+        assert!(landing_hazard(p).is_some());
+        assert!(landing_hazard(sites::orbit(1, 1)).is_some()); // steep Venus ridge
+        assert!(landing_hazard(sites::orbit(4, 2)).is_some()); // rough trough
+    }
+
+    #[test]
+    fn crew_footprints_keep_their_own_geography_and_yaw() {
+        let ships = std::array::from_fn::<_, 18, _>(|i| {
+            let mut p = Position::anchor(i % 5);
+            p.yaw += (i / 5) as f32 * 0.5;
+            (p, survey_feet(p))
+        });
+        for (mut p, fit) in ships.into_iter().chain(ships.into_iter().rev()) {
+            p.altitude += 400.;
+            p.pitch += 0.15;
+            let active = support_at(p);
+            assert_eq!(active.stroke, fit.stroke);
+            assert_eq!(active.tilt, fit.tilt);
+            assert_eq!(active.seated, fit.seated);
+            assert_eq!(active.submerged, fit.submerged);
+        }
+    }
+
+    #[test]
+    fn shoes_require_contact_even_within_stroke_limits() {
+        let (shift, contact) = seat_shoe(0.96, |s| 1.75 - 0.92 * s);
+        assert!(contact && (1.75 - 0.92 * shift).abs() <= 0.0005);
+        let (shift, contact) = seat_shoe(1., |s| if s < 0.5 { 1. } else { -1. });
+        assert!(!contact && shift.abs() < MAX_STROKE);
+    }
+
+    #[test]
+    fn tilted_landing_places_each_shoe_on_the_original_surface() {
+        let plane = Vec2::new(0.21, -0.08);
+        let fit = grade(FEET.map(|q| plane.dot(q) + 193.));
+        assert!(fit.distance(plane) < 1e-5);
+        for body in 0..5 {
+            let mut p = Position::anchor(body);
+            let tilt = stance(p);
+            p.altitude = height(body, p.up) + f64::from(ships::GROUND_CLEARANCE);
+            assert_eq!(stance(p), tilt);
+            assert!(tilt.is_normalized() && (tilt * Vec3::Y).y < 0.99999);
+            for (q, shift) in FEET.into_iter().zip(footing(p)) {
+                let local = Vec3::new(q.x, shift - ships::GROUND_CLEARANCE, q.y);
+                let gap = tread_points()
+                    .map(|offset| {
+                        let at = p.world()
+                            + p.frame()
+                                * (Quat::from_rotation_y(p.yaw) * tilt * (local + offset))
+                                    .as_dvec3();
+                        at.length() - p.radius() - height(body, at.normalize())
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                assert!(gap >= -0.0006, "body {body} at {q:?}: {gap}");
+                let (peak, _) = bearing_peak(|offset| {
+                    let at = p.world()
+                        + p.frame()
+                            * (Quat::from_rotation_y(p.yaw) * tilt * (local + offset)).as_dvec3();
+                    (height(body, at.normalize()) - (at.length() - p.radius())) as f32
+                });
+                assert!((gap as f32).min(-peak).abs() < 0.0006);
+            }
+        }
+        assert_eq!(tilt_weight(ships::GROUND_CLEARANCE), 1.);
+        assert_eq!(tilt_weight(SETTLE), 1.);
+        assert_eq!(tilt_weight(26.), 0.);
+        let mut previous = 1.;
+        for step in 0..300 {
+            let current = tilt_weight(step as f32 * 0.1);
+            assert!((0.0..=previous).contains(&current));
+            assert!(previous - current < 0.01);
+            previous = current;
+        }
+    }
+
+    #[test]
+    fn parking_near_a_shoreline_does_not_raise_the_seabed() {
         let p = Position::anchor(2);
         let n = nav::normal(0., -140.);
         let center = arc(nav::basis(n, nav::east(n)), p.radius(), 98., 0.);
@@ -768,7 +1245,7 @@ mod tests {
             level: 15.,
             radius: p.radius(),
         };
-        assert!(site.adjust(n, 0.) > 5.);
+        assert_eq!(local_height(2, center, Some(site)), height(2, center));
         assert_eq!(local_height(2, n, Some(site)), 0.);
     }
     #[test]
@@ -1038,15 +1515,44 @@ mod handover {
         let mut log = Journal::new(2);
         log.ship = sites::orbit(2, 2);
         land(&mut log);
-        let TerrainMeshes {
-            ground,
-            plants: stems,
-            foliage: canopy,
-            ..
-        } = generate(log.ship, Vec2::ZERO, Some(Landing::at(log.ship)));
-        assert!(stems.unwrap().count_vertices() > 3000);
-        assert!(canopy.unwrap().count_vertices() > 3000);
-        let normals = ground
+        let after = generate(log.ship, Vec2::ZERO, Some(Landing::at(log.ship)));
+        let before = generate(log.ship, Vec2::ZERO, None);
+        fn positions(mesh: &Mesh) -> &[[f32; 3]] {
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .as_float3()
+                .unwrap()
+        }
+        for (landed, flying) in [
+            (
+                after.plants.as_ref().unwrap(),
+                before.plants.as_ref().unwrap(),
+            ),
+            (
+                after.foliage.as_ref().unwrap(),
+                before.foliage.as_ref().unwrap(),
+            ),
+            (
+                after.understory.as_ref().unwrap(),
+                before.understory.as_ref().unwrap(),
+            ),
+            (&after.ground, &before.ground),
+        ] {
+            assert!(landed.count_vertices() > 3000);
+            assert!(positions(landed) == positions(flying));
+        }
+        // A landing cannot silently repartition or suppress rocks.
+        // This site may also be a natural gap in the rock population.
+        assert_eq!(after.rocks.is_some(), before.rocks.is_some());
+        if let (Some(landed), Some(flying)) = (&after.rocks, &before.rocks) {
+            assert!(positions(landed) == positions(flying));
+            assert_eq!(landed.indices().is_some(), flying.indices().is_some());
+            if let (Some(a), Some(b)) = (landed.indices(), flying.indices()) {
+                assert!(a.iter().eq(b.iter()));
+            }
+        }
+        let normals = after
+            .ground
             .attribute(Mesh::ATTRIBUTE_NORMAL)
             .unwrap()
             .as_float3()

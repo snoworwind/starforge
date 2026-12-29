@@ -422,7 +422,9 @@ pub(super) fn touchdown_seconds(f: &Flight, log: &Journal) -> Option<u32> {
     let course @ Course::Descent { .. } = f.course? else {
         return None;
     };
-    let remaining = course.duration() * (1. - f.progress) / rooms::course_rate(log, f);
+    let remaining = (course.duration() * (1. - f.progress)
+        + f.diversion.map_or(0., |leg| leg.remaining()))
+        / rooms::course_rate(log, f);
     Some(remaining.ceil() as u32)
 }
 
@@ -449,15 +451,22 @@ fn readout(f: &Flight, log: &Journal, drive: &ships::Drive) -> instruments::Read
         p.altitude
     };
     let lift = super::wash::lift(f, log, altitude).filter(|_| f.course.is_some() || f.thrust == 0.);
+    // The rendered hull leans onto its struts during the final flare.
+    // Derive the horizon from that same pose, including while parked.
+    let (yaw, pitch, roll) = if p.body < 5 && terrain::tilt_weight(altitude as f32) > 0. {
+        super::scene::hull_rotation(p, log.mode, f).to_euler(EulerRot::YXZ)
+    } else {
+        (p.yaw, p.pitch, f.bank)
+    };
     let a = &f.avionics;
     instruments::Readout {
         vertical: lift.is_some(),
         speed,
         climb,
         altitude: altitude.max(0.),
-        heading: p.heading() as f32,
-        pitch: p.pitch.to_degrees(),
-        roll: f.bank.to_degrees(),
+        heading: Position { yaw, ..p }.heading() as f32,
+        pitch: pitch.to_degrees(),
+        roll: roll.to_degrees(),
         throttle: lift.unwrap_or_else(|| drive.thrust.clamp(0., 1.)),
         cruise: f.cruise,
         gear: drive.extension,
@@ -572,6 +581,25 @@ pub(super) fn refresh(
 mod deck_tests {
     use super::*;
     use crate::voyage::touch::Hit;
+
+    #[test]
+    fn parked_horizon_tracks_the_actual_slope() {
+        let mut log = Journal::new(2);
+        log.ship = Position::anchor(2);
+        log.ship.altitude = terrain::height(2, log.ship.up) + f64::from(ships::GROUND_CLEARANCE);
+        log.mode = crate::voyage::Mode::Landed;
+        let r = readout(&Flight::default(), &log, &ships::Drive::default());
+        let tilt = terrain::stance(log.ship);
+        assert!((tilt * Vec3::Y).y < 0.99999);
+        let pose = Quat::from_rotation_y(log.ship.yaw) * tilt;
+        let nose = log.ship.frame() * (pose * Vec3::NEG_Z).as_dvec3();
+        let east = crate::voyage::nav::east(log.ship.up);
+        let heading = nose.dot(east).atan2(nose.dot(log.ship.up.cross(east)));
+        assert!((heading - f64::from(r.heading).to_radians()).cos() > 1. - 1e-10);
+        assert!((r.pitch.to_radians().sin() - (pose * Vec3::NEG_Z).y).abs() < 1e-6);
+        let measured = r.pitch.to_radians().cos() * r.roll.to_radians().cos();
+        assert!((measured - (tilt * Vec3::Y).y).abs() < 1e-6);
+    }
 
     #[test]
     fn landing_timer_follows_the_course_and_clears_on_abort() {

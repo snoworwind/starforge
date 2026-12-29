@@ -6,6 +6,11 @@ the ORM channels and tangent normals are linear. Nothing here needs a GPU.
 import numpy as np
 from PIL import Image
 
+if __package__:
+    from .voyage_finish import mip_gloss_loss, normals, scuffs
+else:
+    from voyage_finish import mip_gloss_loss, normals, scuffs
+
 
 def textures(out, size=512):
     rng = np.random.default_rng(371)
@@ -22,37 +27,52 @@ def textures(out, size=512):
         right = data[v, (u+1)%cells]*(1-b) + data[(v+1)%cells, (u+1)%cells]*b
         return left*(1-a) + right*a
 
-    def finish(name, ink, height, rough, metal, ao):
-        def save(channel, *fields):
-            rgb = np.stack(np.broadcast_arrays(*fields), axis=-1)
-            Image.fromarray(np.uint8(np.rint(rgb.clip(0, 255)))).save(out/f"{name}_{channel}.png")
-        def slope(axis):
-            return (np.roll(height, 1, axis) - np.roll(height, -1, axis)) * .5
-        dx, dy = slope(1), slope(0)
-        scale = 127.5 / np.sqrt(1 + dx*dx + dy*dy)
-        save("normal", 127.5+scale*dx, 127.5+scale*dy, 127.5+scale)
-        save("base", ink, ink, ink)
-        save("orm", ao, rough, metal)
+    def finish(name, ink, height, rough, ao):
+        def channel(values):
+            return np.uint8(np.rint(values.clip(0, 255)))
+
+        # Image rows point down, whereas glTF tangent-space Y points up.
+        # Pack each unresolved slope variance with the corresponding ORM
+        # texel as on exterior fittings. No extra sample in the cabin shader.
+        normal = normals(height, 2.)
+        rough = channel(rough)
+        alpha = mip_gloss_loss(normal, rough)
+        # Polymer yarn, intact enamel and rubber are all dielectrics.
+        orm = np.stack((channel(ao), rough, np.zeros_like(rough), alpha), axis=2)
+        Image.fromarray(normal).save(out/f"{name}_normal.png")
+        Image.fromarray(channel(ink)).convert("RGB").save(out/f"{name}_base.png")
+        Image.fromarray(orm).save(out/f"{name}_orm.png")
 
     tau = np.pi*2
     grain, soft, mottle = noise(228), noise(31), noise(6)
-    # Alternating yarns roll over each other. Subtle irregular warp spacing
-    # breaks up specular moire on cushions seen almost edge-on.
-    u, v = x*88 + .10*soft, y*88 + .09*noise(28)
-    over = .5 + .5*np.sin(np.pi*u)*np.sin(np.pi*v)
-    weave = np.cos(tau*v)*over + np.cos(tau*u)*(1-over)
-    yarn = weave*.7 + .14*grain + .055*soft
-    finish("upholstery", 232 + 20*yarn + 6*mottle,
-           .56*yarn, 201 - 22*yarn + 7*grain, 0., 241+13*yarn)
+    # A 3.3 mm basket weave. Align the over/under choice with the yarn
+    # crowns; the gaps between both strands are darker and less reflective.
+    # Blend over several texels near each crossover to avoid a hard crease.
+    u, v = x*96 + .085*soft, y*96 + .085*noise(28)
+    over = .5 + .5*np.cos(np.pi*u)*np.cos(np.pi*v)
+    warp, weft = np.cos(tau*u), np.cos(tau*v)
+    gap = .25*(1.-warp)*(1.-weft)
+    weave = warp*over + weft*(1.-over)
+    # Colour yarns individually, carrying the dye along the strand rather
+    # than assigning independent noise to every pixel of the cloth.
+    dye = rng.standard_normal((2, 96))
+    shade = dye[0, np.rint(u).astype(int)%96]*over + dye[1, np.rint(v).astype(int)%96]*(1.-over)
+    yarn = weave*.68 + .11*grain + .06*soft
+    finish("upholstery", 233 + 17*yarn + 4*shade + 5*mottle - 18*gap,
+           .56*yarn - .09*gap, 197 - 19*yarn + 5*grain + 22*gap, 248+7*yarn-42*gap)
 
-    # Satin enamel over a rolled aluminium backing. Variations in polish
-    # change the highlight more than the diffuse pigment.
+    # Satin enamel over a rolled aluminium backing. Cleaning arcs polish
+    # the intact film. Light contact marks dull it without exposing metal.
     stipple = noise(155)
     streak = noise(15)
     buff = .6*soft + .4*streak
-    finish("enamel", 240 + 5*buff + 3*grain + 2*mottle,
-           .061*stipple + .045*grain + .08*soft, 108 + 18*buff + 11*grain,
-           10 + 5*stipple, 249 + 3*grain)
+    wipe = np.cos(tau*(y*13 + .68*np.sin(tau*x*3) + .14*streak))
+    wipe *= np.clip(.5 + .48*mottle, 0., 1.)
+    score, lip = scuffs(np.ones_like(grain, dtype="uint8"), 619)
+    finish("enamel", 240 + 5*buff + 3*grain + 2*mottle - 23*score + 9*lip,
+           .061*stipple + .045*grain + .08*soft - .21*score + .08*lip,
+           108 + 18*buff + 11*grain - 14*wipe + 55*score - 23*lip,
+           249 + 3*grain - 42*score)
 
     # Counter-sloped tread blocks with polished crowns and recessed valleys.
     u, v = x*8, y*16
@@ -60,10 +80,21 @@ def textures(out, size=512):
     l, w = abs((u % 1)-.5), abs(((v+side*.58*((u%1)-.5)) % 1)-.5)
     mask = np.clip(np.minimum(.44-l, .30-w)*11, 0., 1.)
     mask = mask*mask*(3-2*mask)
-    groove = (1-mask)
-    finish("tread", 235 - 31*groove + 6*soft + 8*grain,
-           .72*mask + .10*grain + .04*stipple, 138 + 42*groove + 12*soft,
-           15 + 6*grain, 254 - 36*groove)
+    groove = 1-mask
+    # Two moulded channels per 25 mm tread. Both terminate at the
+    # bevel, leaving a burnished shoulder on the dry contact surface.
+    sipe = mask*np.clip(1-abs(w-.115)/.059, 0., 1.)
+    buff = mask*np.clip(1-abs(w-.187)/.047, 0., 1.)
+    # A boot burnishes the ridges it touches. The protected walls of the
+    # siping keep their mould finish, including at wraparound boundaries.
+    contact = (mask > .92) & (sipe < .12)
+    drag, lip = scuffs(contact.astype("uint8"), 706)
+    polish = contact*np.clip(.55 + .36*mottle + .17*soft, 0., 1.)
+    finish("tread", 235 - 31*groove + 6*soft + 8*grain - 17*sipe + 6*buff + 10*drag,
+           .72*mask + (.10-.045*polish)*grain + .04*stipple - .31*sipe
+           + .07*buff - .15*drag + .055*lip,
+           144 + 36*groove + 12*soft + 32*sipe - 18*buff - 19*polish - 42*drag,
+           254 - 36*groove - 23*sipe - 7*drag)
 
 
 def begin(g):
@@ -85,6 +116,52 @@ def apply(g):
     """
     _shade(g, outside=False)
     _shade(g, outside=True)
+
+
+def service_wear(variant, xyz, normals, tint):
+    """Bake local deposits into the fixed hull, independent of panel UVs.
+
+    Use linear reflectance for coverage. A large area of clean paint must
+    retain the fleet colour, especially under indirect planetary light.
+    """
+    x, y, z = xyz.T
+    ax = np.abs(x)
+    nx, ny, nz = normals.T
+
+    def ramp(t):
+        a = np.clip(t, 0., 1.)
+        return a*a*(3.-2.*a)
+
+    def band(distance, half_width):
+        return ramp(1.-np.abs(distance)/half_width)
+
+    def deposit(coverage, colour):
+        tint[:, :3] += coverage[:, None]*(np.asarray(colour)-tint[:, :3])
+
+    # Chordwise streaks tied to body coordinates stay registered across
+    # material splits and follow a different track on each airframe.
+    grain = .76 + .15*np.sin(8.3*x + 3.61*y + .28*z + variant)
+    grain += .09*np.cos(19.7*x - 1.21*y + .13*z)
+    if variant == 0:
+        # Repeated entries scorch the leading chine and windward keel.
+        heat = ramp((-z-7.)/28.)*ramp(-.76*nz-.52*ny+.18)
+        deposit(.49*heat*grain, (24, 17, 16))
+    elif variant == 1:
+        # Longitudinal rub marks where the freight cradle's hard stops
+        # meet container corner rails. Spare the adjacent painted roofs.
+        rail = band(ax-17.72, .85)+band(ax-23., .96)
+        stops = band(z-10.85, 1.06)+band(z-16.91, 1.47)+band(z-23.13, 1.28)
+        rub = rail*stops*ramp(abs(nx)+.24)*ramp((5.42-abs(y))/.82)
+        deposit(.53*rub*grain, (113, 105, 89))
+    elif variant == 2:
+        # The third motor on the centreline heats the two inner cheeks.
+        bloom = ramp((z-28.6)/8.4)*band(y+.16, 5.)*band(ax-2.87, 3.15)
+        deposit(.43*bloom*grain, (13, 17, 28))
+    else:
+        # Drill fines travel aft along the undersides of the two booms
+        # and settle on upward-facing ledges nearest the coring heads.
+        dust = band(ax-8., 4.35)*ramp((-z-15.)/19.)*band(y+1.3, 5.2)
+        deposit(.46*dust*grain*(.57+.43*ramp(ny)), (106, 75, 47))
 
 
 def _shade(g, outside):
@@ -143,7 +220,10 @@ def _shade(g, outside):
             # Dark heat scales at the exhaust lip and a dusty trail across
             # the final metres of each nacelle. These are tied to local ship
             # coordinates, independent of the repeating panel projections.
-            x, y, z = (pos/scale + origin).T
+            xyz = pos/scale + origin
+            if b is not g.batches[g.PAINT]:
+                service_wear(g.variant, xyz, normals, tint)
+            x, y, z = xyz.T
             exhaust = np.clip((z-29.)/9., 0., 1.)**2
             exhaust *= np.clip((np.abs(x)-3.)/4., 0., 1.)
             exhaust *= .75 + .18*np.cos(x*3.2 + y*.38) + .07*np.cos(x*7.27)

@@ -92,28 +92,83 @@ impl Field {
         )
     }
 
-    // The suggested second station is 36 m outboard. At C intersect
-    // two circles instead of directing the walker to an arbitrary bearing.
+    // Prefer a 36 m baseline, but check that a player following the
+    // compass can walk there. The result is only a suggestion. Journal
+    // validation and the accepted interval remain independent of it.
     pub fn target(self, ship: Position, reverse: bool) -> Option<Position> {
-        let mut a = self.points[0]?;
+        let a = self.points[0]?;
         if self.count() == 3 {
             return None;
         }
+        // The dial calls this every frame. Only a change of station,
+        // reference ship or selected side requires another terrain survey.
+        type Key = (usize, DVec3, DVec3, f32, DVec3, DVec3, Option<DVec3>, bool);
+        thread_local! {
+            static LAST: std::cell::Cell<Option<(Key, Option<Position>)>> = const { std::cell::Cell::new(None) };
+        }
+        let key = (
+            a.body,
+            ship.world(),
+            ship.east,
+            ship.yaw,
+            a.world(),
+            a.east,
+            self.points[1].map(|b| b.world()),
+            reverse,
+        );
+        if let Some((old, p)) = LAST.get()
+            && key == old
+        {
+            return p;
+        }
         let side = if reverse { -1. } else { 1. };
-        let delta = if let Some(b) = self.points[1] {
+        let paths = terrain::Footpath::stations(self.points[1].unwrap_or(a));
+        let site = sites::near(a);
+        let mut best = None;
+        let mut accept = |delta: DVec3| {
+            let mut target = a;
+            target.advance(delta * (1. + a.altitude / a.radius()));
+
+            if self.ready(target) && sites::near(target) == site && paths.clear_leg(ship, target) {
+                best = Some(target);
+                true
+            } else {
+                false
+            }
+        };
+        if let Some(b) = self.points[1] {
             let ab = a.offset(b.world()).with_y(0.).normalize();
-            let half = distance(a, b) * 0.5;
-            ab * half + DVec3::Y.cross(ab) * side * (36. * 36. - half * half).sqrt()
+            let d = distance(a, b);
+            // Intersect unequal circles as well, keeping at least 2 m
+            // inside both limits so a runner can stop short of the mark.
+            'search: for r in [36., 33., 39., 31., 41., 30., 42., 35., 37.] {
+                for s in [36., 33., 39., 31., 41., 30., 42., 35., 37.] {
+                    let along = (d * d + r * r - s * s) / (2. * d);
+                    let offset = (r * r - along * along).max(0.).sqrt();
+                    if accept(ab * along + DVec3::Y.cross(ab) * side * offset) {
+                        break 'search;
+                    }
+                }
+            }
         } else {
-            -a.offset(ship.world())
+            let out = -a
+                .offset(ship.world())
                 .with_y(0.)
                 .try_normalize()
                 .unwrap_or(DVec3::X)
-                * 36.
-                * side
-        };
-        a.advance(delta * (1. + a.altitude / a.radius()));
-        Some(a)
+                * side;
+            for degrees in [
+                0_f64, 6., -6., 12., -12., 18., -18., 24., -24., 30., -30., 36., -36., 48., -48.,
+                60., -60., 72., -72.,
+            ] {
+                let (sin, cos) = degrees.to_radians().sin_cos();
+                if accept((out * cos + DVec3::Y.cross(out) * sin) * 36.) {
+                    break;
+                }
+            }
+        }
+        LAST.set(Some((key, best)));
+        best
     }
 }
 

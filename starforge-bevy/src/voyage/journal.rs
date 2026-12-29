@@ -124,6 +124,16 @@ impl Journal {
         let keel = f64::from(ships::GROUND_CLEARANCE);
         let target = if self.ground() {
             let level = terrain::height(ship.body, ship.up);
+            // A short adjustment can fall inside the general 35 mm save
+            // tolerance. Match the old stop before accepting that save.
+            if (ship.altitude - keel - level).abs() < 1e-5
+                && let Some(mut p) = self.walker
+                && boarding::restore_apron(ship, &mut p)
+                && !terrain::is_water(p)
+            {
+                self.walker = Some(p);
+                return;
+            }
             if (ship.altitude - keel - level).abs() < 1e-5
                 && self.valid()
                 && !self.walker.is_some_and(terrain::is_water)
@@ -157,10 +167,12 @@ impl Journal {
         if let Some(mut p) = self.walker {
             let local = boarding::deck::local(ship, p);
             if local.length_squared() < 43. * 43. {
-                if !boarding::stable(self) {
-                    return;
+                if !(self.ground() && boarding::restore_level(ship, moved, &mut p)) {
+                    if !boarding::stable(self) {
+                        return;
+                    }
+                    boarding::deck::place(moved, &mut p, local.xz(), local.y);
                 }
-                boarding::deck::place(moved, &mut p, local.xz(), local.y);
             } else {
                 if !self.ground() {
                     return;
@@ -335,7 +347,7 @@ impl Passport {
         if coast {
             log.ship = super::sites::orbit(2, super::sites::CORSICA);
             log.ship.altitude = super::terrain::height(2, log.ship.up) + 94.;
-            log.ship.yaw = 120_f32.to_radians();
+            log.ship.yaw = super::sites::COAST_YAW;
             log.ship.pitch = -13_f32.to_radians();
         }
         if name.eq_ignore_ascii_case("window") {
@@ -440,6 +452,65 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn old_fixed_inclined_lift_checkpoint_can_be_migrated_once() {
+        use super::super::{boarding::deck, land, ships, terrain};
+        for body in 0..5 {
+            let mut log = Journal::new(body);
+            land(&mut log);
+            log.mode = Mode::Walk;
+            let ship = log.ship;
+            let mut p = ship;
+            let axis = ship.frame()
+                * bevy::math::DMat3::from_rotation_y(ship.yaw as f64)
+                * bevy::math::DMat3::from_quat(terrain::stance(ship).as_dquat().normalize());
+            let q = bevy::math::DVec3::new(
+                f64::from(deck::OUTER.x),
+                f64::from(ships::PLATFORM_FLOOR),
+                -12.,
+            );
+            let old = ship.world() + axis * q;
+            p.up = old.normalize();
+            p.east = (p.east - p.up * p.up.dot(p.east)).normalize();
+            p.altitude = old.length() - ship.radius();
+            log.walker = Some(p);
+            let mut floating = log.clone();
+            floating.walker.as_mut().unwrap().altitude += 2.3;
+            floating.align_ground();
+            assert!(!floating.valid());
+            log.align_ground();
+            assert!(log.valid());
+            let expected = old + axis.y_axis * f64::from(terrain::lift_shift(ship));
+            assert!(log.eye().world().distance(expected) < 0.00001);
+            log.align_ground();
+            assert!(log.eye().world().distance(expected) < 0.00001);
+        }
+    }
+
+    #[test]
+    fn boots_on_an_old_level_apron_move_to_the_natural_slope() {
+        use super::super::{land, ships, terrain};
+        let mut log = Journal::new(4);
+        land(&mut log);
+        log.mode = Mode::Walk;
+        let mut p = log.ship;
+        let old = log.ship.world()
+            + log.ship.frame()
+                * bevy::math::DVec3::new(24., -f64::from(ships::GROUND_CLEARANCE), -12.);
+        p.up = old.normalize();
+        p.east = (p.east - p.up * p.up.dot(p.east)).normalize();
+        p.altitude = old.length() - log.ship.radius();
+        log.walker = Some(p);
+        let mut invalid = log.clone();
+        invalid.walker.as_mut().unwrap().altitude += 200.;
+        invalid.align_ground();
+        assert!(!invalid.valid());
+        log.align_ground();
+        assert!(log.valid());
+        assert_eq!(log.eye().up, p.up);
+        assert!((log.eye().altitude - terrain::height(4, p.up)).abs() < 0.035);
+    }
+
+    #[test]
     fn legacy_walkers_keep_deck_positions_or_meet_the_new_ground() {
         use super::super::{boarding::deck, ships, terrain};
         let root = std::env::temp_dir().join(format!("starforge-terrain-{}", std::process::id()));
@@ -448,9 +519,17 @@ mod tests {
         // Before this terrain revision, in metres above each body's datum.
         // Independent anchor values keep the migration from accidentally
         // using the live surface to generate its own test fixtures.
-        let previous = [628.63, 9934.17, 6255.03, -3126.00, 19753.95];
-        for (body, recorded) in previous.into_iter().enumerate() {
+        let previous = [
+            (30.5, 162.7, 628.63),
+            (65.2, 3.2, 9934.17),
+            (28.02, 86.93, 6255.03),
+            (9.62, -20.08, -3126.00),
+            (18.65, -133.8, 19753.95),
+        ];
+        for (body, (lat, lon, recorded)) in previous.into_iter().enumerate() {
             let mut old = Journal::new(body);
+            old.ship.up = super::super::nav::normal(lat, lon);
+            old.ship.east = super::super::nav::east(old.ship.up);
             let keel = f64::from(ships::GROUND_CLEARANCE);
             let ground = terrain::legacy::height(old.ship, None);
             assert!((ground - recorded).abs() < 0.01);

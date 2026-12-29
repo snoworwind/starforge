@@ -17,6 +17,7 @@ fn board(app: &mut App, landed: bool) {
         paint: [120, 170, 220],
         trim: [32, 64, 96],
         bank: 0.,
+        capture_nav: None,
         thrust: 0.,
     };
     app.world_mut().resource_scope(|world, mut f: Mut<Flight>| {

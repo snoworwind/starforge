@@ -9,9 +9,9 @@ use bevy::{
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
 pub(in crate::voyage) struct CabinLighting {
-    // RGB is the exposure-compensated strip light, w identifies the finish.
+    // White and red lamp circuits, independent LCD gain, finish selector.
     #[uniform(101)]
-    strip: Vec4,
+    levels: Vec4,
 }
 
 impl MaterialExtension for CabinLighting {
@@ -32,14 +32,12 @@ pub(in crate::voyage) fn install(app: &mut App) {
         );
 }
 
-fn strip_light(on: bool, night: bool) -> Vec3 {
-    if !on {
-        Vec3::ZERO
-    } else if night {
-        Vec3::new(0.59, 0.042, 0.012)
-    } else {
-        Vec3::new(0.94, 0.97, 1.)
-    }
+fn cabin_levels(on: bool, night: bool, gain: f32) -> Vec3 {
+    Vec3::new(
+        if on && !night { 1. } else { 0. },
+        if on && night { 1. } else { 0. },
+        gain,
+    )
 }
 
 fn switches(
@@ -48,14 +46,14 @@ fn switches(
     mut materials: ResMut<Assets<Cabin>>,
 ) {
     let panel = &flight.avionics;
-    let rgb = strip_light(panel.lights, panel.night);
+    let levels = cabin_levels(panel.lights, panel.night, panel.screen_gain());
     for handle in &surfaces {
         if let Some(m) = materials.get(&handle.0)
-            && m.extension.strip.truncate() != rgb
+            && m.extension.levels.truncate() != levels
         {
-            let next = rgb.extend(m.extension.strip.w);
+            let next = levels.extend(m.extension.levels.w);
             if let Some(mut m) = materials.get_mut(&handle.0) {
-                m.extension.strip = next;
+                m.extension.levels = next;
             }
         }
     }
@@ -92,7 +90,7 @@ pub(super) fn finish(part: usize, server: &AssetServer) -> Option<Cabin> {
             ..default()
         },
         extension: CabinLighting {
-            strip: strip_light(true, false).extend(kind),
+            levels: cabin_levels(true, false, 1.).extend(kind),
         },
     })
 }
@@ -101,12 +99,14 @@ pub(super) fn finish(part: usize, server: &AssetServer) -> Option<Cabin> {
 mod tests {
     use super::*;
     #[test]
-    fn strips_follow_power_and_red_watch() {
-        assert_eq!(strip_light(false, false), Vec3::ZERO);
-        assert_eq!(strip_light(false, true), Vec3::ZERO);
-        let white = strip_light(true, false);
-        let red = strip_light(true, true);
-        assert!(white.min_element() > 0.9 && white.max_element() <= 1.);
-        assert!(red.x > red.y * 10. && red.max_element() < white.min_element());
+    fn instrument_gain_is_independent_of_both_lamp_circuits() {
+        for gain in [0., 0.13, 0.25, 0.52, 1.] {
+            for night in [true, false] {
+                assert_eq!(cabin_levels(false, night, gain), Vec3::Z * gain);
+                let lit = cabin_levels(true, night, gain);
+                assert_eq!(lit.z, gain);
+                assert_eq!(lit.truncate(), if night { Vec2::Y } else { Vec2::X });
+            }
+        }
     }
 }

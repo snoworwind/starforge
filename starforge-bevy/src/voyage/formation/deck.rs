@@ -160,6 +160,12 @@ impl Aboard {
         Self { id, local }
     }
 
+    pub(super) fn on_lift(&self, ship: Frame, own: Position) -> Frame {
+        let mut view = self.local;
+        view.point = walkway::physical(own, view.point.as_vec3()).as_dvec3();
+        Self::new(self.id, view).on(ship)
+    }
+
     pub(super) fn on(&self, ship: Frame) -> Frame {
         Frame {
             point: ship.point + ship.rotation * self.local.point,
@@ -203,31 +209,34 @@ pub(in crate::voyage) fn shared_lifts<'a>(
     let others = occupants.map(|m| (Some(m.id), m.local.point.as_vec3()));
     for (id, feet) in local.into_iter().chain(others) {
         let mut on_inner = false;
-        for (i, centre, extent, low, high) in [
+        for (i, over_car, low, high) in [
             (
                 0,
-                OUTER,
-                Vec2::new(1.81, 1.39),
+                walkway::platform_edge(feet.xz()) < 0.31,
                 ships::PLATFORM_FLOOR,
                 ships::LOWER_DECK,
             ),
             (
                 1,
-                INNER,
-                Vec2::splat(1.13),
+                (feet.xz() - INNER).abs().max_element() <= 1.13,
                 ships::LOWER_DECK,
                 ships::UPPER_DECK,
             ),
         ] {
-            if !(feet.xz() - centre).abs().cmple(extent).all()
-                || !(low - 0.2..=high + 0.2).contains(&feet.y)
-            {
+            // A boot crossing the downhill edge can be below the
+            // nominal bottom stop while still holding the car down.
+            let bottom = low - if i == 0 { 0.85 } else { 0.2 };
+            if !over_car || !(bottom..=high + 0.2).contains(&feet.y) {
                 continue;
             }
             on_inner |= i == 1;
             supported[i] = true;
             let t = if id.is_none() {
                 [outer, inner][i]
+            } else if i == 0 && walkway::platform_edge(feet.xz()) > 0. && feet.y < low + 0.4 {
+                // A boot stepping uphill beyond the steel lip is not
+                // evidence of a moving car. Riders stay inside the rails.
+                0.
             } else {
                 ((feet.y - low) / (high - low)).clamp(0., 1.)
             };
@@ -372,6 +381,7 @@ mod tests {
             paint: [0; 3],
             trim: [0; 3],
             bank: 0.,
+            capture_nav: None,
             thrust: 0.,
         };
         let mut guest = coop::Office::default();
@@ -547,7 +557,13 @@ mod tests {
     fn tapered_lip_holds_the_car_until_the_last_boot_leaves() {
         let approaching = Vec3::new(3., ships::LOWER_DECK, OUTER.y);
         let half = (ships::PLATFORM_FLOOR - ships::GROUND_CLEARANCE) * 0.5;
-        for (offset, y, held) in [(1.655, half, true), (1.82, -ships::GROUND_CLEARANCE, false)] {
+        for (offset, y, held) in [
+            (1.655, half, true),
+            (1.82, -ships::GROUND_CLEARANCE, true),
+            (1.95, ships::PLATFORM_FLOOR - 0.60, true),
+            (1.95, ships::PLATFORM_FLOOR + 0.16, true),
+            (1.97, -ships::GROUND_CLEARANCE, false),
+        ] {
             let feet = Vec3::new(OUTER.x + offset, y, OUTER.y);
             let height = f32::from(!held);
             let expected = (height, 0., height, [held, false]);

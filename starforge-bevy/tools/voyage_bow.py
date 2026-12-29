@@ -1,12 +1,183 @@
 """Outer bridge, swept bow armour and the survey vessel's coring tools.
 
-The glass, pilot station and optical planes keep their original dimensions.
+The pilot station and pressure-window perimeter keep their original dimensions.
 All parts share the fleet's existing opaque, decal and lens batches.
 """
 from math import cos, sin, tau
 
 BRONZE = "bd8750"
 TITANIUM = "88949b"
+
+
+def window_rails(s):
+    """Shared hard points for the exterior and cabin sides of the frame."""
+    sill=[(0,4.515,-22.283),(s*3.341,4.515,-22.283),(s*4.53,4.561,-21.033),
+          (s*5.63,4.682,-18.861),(s*5.704,4.689,-16.902),(s*5.812,4.692,-14.833)]
+    roof=[(0,7.014,-20.133),(s*2.619,7.014,-20.133),(s*3.924,6.846,-19.23),
+          (s*5.074,6.723,-17.017),(s*5.41,6.691,-16.129),(s*5.756,6.693,-14.755)]
+    return sill, roof
+
+
+def bezel_drives(g, points, inward, heights):
+    """Mount each recessed drive on its actual triangle, even on twisted rails."""
+    a, b, c, d = points
+    low, high = g.mix(a, d, .5), g.mix(b, c, .5)
+    if g.dot(g.cross(g.sub(b, a), g.sub(c, a)), inward) < 0.:
+        # face() reverses the corner order before splitting this quad.
+        a, b, c, d = d, c, b, a
+    for t in heights:
+        corner = d if t < .5 else b
+        normal = g.unit(g.cross(g.sub(a, corner), g.sub(c, corner)))
+        if t > .5:
+            normal = g.flip(normal)
+        # Locate both sides at equal heights before projecting onto the
+        # respective triangles. The stanchions taper towards the roof.
+        target = g.mix(low, high, t)
+        seat = g.along(target, normal, g.dot(normal, g.sub(a, target)))
+        g.voyage_cabin_detail.socket(g, seat, normal, .013)
+
+
+def pressure_window(g, s, j, a, b, c, d, *, inside=False):
+    """A scarfed titanium retainer and recessed, laminated pressure pane.
+
+    The four corners of a cheek pane are not coplanar. Sample the bilinear
+    surface and its derivatives together, including the inner seal. Do not
+    run a post down the pilot's forward sight line.
+    """
+    def point(u, v, height):
+        du = g.mix(g.sub(b, a), g.sub(c, d), v)
+        dv = g.mix(g.sub(d, a), g.sub(c, b), u)
+        n = g.unit(g.mul(g.cross(dv, du), s))
+        p = g.mix(g.mix(a, b, u), g.mix(d, c, u), v)
+        return g.along(p, n, height), n
+
+    def length(p, q):
+        delta = g.sub(p, q)
+        return g.dot(delta, delta)**.5
+
+    # A common seal width in metres even on the narrow side panes.
+    w, h = .5*(length(a, b)+length(d, c)), .5*(length(a, d)+length(b, c))
+
+    def ring(inset, height):
+        u, v = inset/w, inset/h
+        left = u if j else 0.
+        return [point(x, y, height) for x, y in
+                ((left, v), (1-u, v), (1-u, 1-v), (left, 1-v))]
+
+    # Capture the glazing on both sides, sharing the exact aperture. The
+    # padded inner flange, brushed seat, copper heater return and flexible
+    # gasket live in cabin batches so they cost nothing in cruise.
+    if inside:
+        previous = ring(0., -.038)
+        for width, height, batch, tint in (
+            (.058, -.113, g.CARBON, "242e36"), (.101, -.113, g.METAL, TITANIUM),
+            (.111, -.109, g.METAL, BRONZE), (.129, -.083, g.CARBON, "333d44"),
+            (.158, .023, g.CARBON, g.BLACK),
+        ):
+            current = ring(width, height)
+            for k in range(4 if j else 3):
+                i = (k+1) % 4
+                edge = [previous[k], previous[i], current[i], current[k]]
+                points = [p for p, _ in edge]
+                inward = g.flip(edge[0][1])
+                g.face(batch, tint, points, inward)
+                if tint == TITANIUM and k == 1 and j < 3:
+                    # The lower side jambs turn into the stowage bins.
+                    heights = (.13,.28,.43,.58,.73,.88) if not j else (.34,.45,.66,.82)
+                    bezel_drives(g, points, inward, heights)
+            previous = current
+        return
+
+    previous = ring(0., 0.)
+    # Rolled rim, seating face, conductive heater bus and compliant seal.
+    for width, height, batch, tint in (
+        (.064, .094, g.METAL, g.GRAPHITE), (.091, .112, g.METAL, TITANIUM),
+        (.112, .108, g.METAL, g.NICKEL), (.128, .084, g.METAL, BRONZE),
+        (.158, .023, g.CARBON, g.BLACK),
+    ):
+        current = ring(width, height)
+        for k in range(4 if j else 3):
+            i = (k+1) % 4
+            edge = [previous[k], previous[i], current[i], current[k]]
+            g.face(batch, tint, [p for p, _ in edge], edge[0][1])
+        previous = current
+
+    # A stronger solar-control gradient at the roof, a clear eye line
+    # and a dark lower edge. Use one optical surface: stacked alpha panes
+    # sort poorly and darken the cabin when viewed through a side pane.
+    u = .158/w
+    left, right = u if j else 0., 1-u
+    rows = []
+    for v, tint in ((.158/h, (126, 177, 185, 244)), (.48, (220, 248, 255, 202)),
+                    (1-.158/h, (68, 110, 153, 255))):
+        # Interpolate the *offset* corners to keep pane midpoints on the
+        # straight edges of the seal, even on a twisted cheek panel.
+        rows.append([])
+        t = (v-.158/h)/(1-2*.158/h)
+        near = g.mix(previous[0][0], previous[3][0], t)
+        far = g.mix(previous[1][0], previous[2][0], t)
+        for x in (left, (left+right)*.5, right):
+            p = g.mix(near, far, (x-left)/(right-left))
+            rows[-1].append((p, point(x, v, .023)[1], tint))
+    for lower, upper in zip(rows, rows[1:]):
+        for k in range(2):
+            quad = (lower[k], lower[k+1], upper[k+1], upper[k])
+            positions, normals, colours = zip(*quad)
+            g.face(g.GLASS, list(colours), positions, normals[0], smooth=normals)
+
+
+def objective(g, p, r, tint, sides, length):
+    """A turned objective with an annular hood and a recessed optical pupil."""
+    rays = [(cos(tau*k/sides), sin(tau*k/sides), 0.) for k in range(sides)]
+
+    def ring(radius, depth):
+        centre = g.along(p, g.NEG_Z, length*depth)
+        return [g.along(centre, n, r*radius) for n in rays]
+
+    previous = ring(1., 0.)
+    for radius, depth, batch, colour in (
+        (1., .78, g.METAL, g.GRAPHITE), (.91, 1., g.METAL, TITANIUM),
+        (.78, 1., g.METAL, g.NICKEL), (.66, .55, g.CARBON, g.BLACK),
+        (.48, .55, g.METAL, BRONZE), (.29, .68, g.LAMP, tint),
+    ):
+        current = ring(radius, depth)
+        for i in range(sides):
+            k = (i+1) % sides
+            quad = [previous[i], previous[k], current[k], current[i]]
+            normal = g.unit(g.cross(g.sub(quad[1], quad[0]), g.sub(quad[3], quad[0])))
+            # The profile runs from the outer cylinder toward the centre.
+            # Its visible winding is clockwise when viewed along +Z.
+            g.face(batch, colour, quad, g.flip(normal))
+        previous = current
+    g.face(g.METAL, "203446", previous, g.NEG_Z)
+
+
+def eyebrow(g, s, roof):
+    """A closed, folded sun shield tied into the existing roof rails."""
+    # The freighter needs docking visibility; the survey craft's visor
+    # projects farther to protect the shoulder panes from thrown debris.
+    reach = (.61, .45, .72, .91)[g.variant]
+    rise = (.29, .4, .24, .5)[g.variant]
+    ribs = []
+    for base, (out, forward, width) in zip(roof[1:], (
+            (.44, -.9, .45), (.77, -.64, .91), (.96, -.28, 1.),
+            (.98, -.19, .77), (1., 0., .34))):
+        length = width*reach
+        section = ((-.14, .012), (length, -.078), (length+.042, .032),
+                   (.89*length, .122), (.34*length, rise), (-.14, .247))
+        ribs.append([g.add(base, (s*out*x, y, forward*x)) for x, y in section])
+    # Share each rib exactly across adjacent sections. The dark return
+    # below the rolled alloy edge prevents a bright strip above the eye.
+    finishes = ((g.CARBON, g.BLACK), (g.METAL, g.GRAPHITE), (g.METAL, TITANIUM),
+                (g.HULL, g.light), (g.HULL, g.skin), (g.METAL, g.DARK))
+    for a, b in zip(ribs, ribs[1:]):
+        centre = g.mean(a+b)
+        for i, (batch, tint) in enumerate(finishes):
+            j = (i+1) % len(a)
+            quad = [a[i], a[j], b[j], b[i]]
+            g.face(batch, tint, quad, g.sub(g.mean(quad), centre))
+    g.face(g.METAL, TITANIUM, ribs[0], g.NEG_Z)
+    g.face(g.METAL, g.GRAPHITE, ribs[-1], g.Z)
 
 
 def canopy(g, s, sill, roof):
@@ -24,10 +195,10 @@ def canopy(g, s, sill, roof):
     g.girder(g.METAL, g.GRAPHITE, a, b, .188, .165)
     g.girder(g.METAL, TITANIUM, g.mix(a, b, .189), g.mix(a, b, .789), .206, .083)
     # The cheek is a continuous, faceted frame along the two outer panes.
+    eyebrow(g, s, roof)
     for i in (1, 2, 3):
-        for points, up, colour in ((sill, -.066, g.skin), (roof, .107, g.shade)):
-            start, end = [g.add(p, (s*.092, up, -.051)) for p in points[i:i+2]]
-            g.girder(g.HULL, colour, start, end, .319, .293)
+        start, end = [g.add(p, (s*.092, -.066, -.051)) for p in sill[i:i+2]]
+        g.girder(g.HULL, g.skin, start, end, .319, .293)
     for i in (2, 3):
         p = g.add(sill[i], (s*.161, -.082, -.065))
         q = g.add(roof[i], (s*.158, .126, -.065))
@@ -79,10 +250,14 @@ def visor(g):
     for x, r, tint in ((-.739, .176, "72999f"), (-.454, .076, g.WARM),
                        (.27, .168, "546d7d"), (.708, .195, "507887")):
         p = (x, 7.412, -20.765)
-        g.tube(g.METAL, TITANIUM, p, g.along(p, g.NEG_Z, .106), r, count=10)
-        g.tube(g.CARBON, g.BLACK, g.along(p, g.NEG_Z, .101), g.along(p, g.NEG_Z, .129), .854*r, count=10)
-        g.tube(g.LAMP, tint, g.along(p, g.NEG_Z, .124), g.along(p, g.NEG_Z, .143), .618*r, count=10)
-        g.tube(g.METAL, g.DARK, g.along(p, g.NEG_Z, .139), g.along(p, g.NEG_Z, .147), .326*r, count=8)
+        objective(g, p, r, tint, 8 if r < .1 else 12, .184)
+
+
+def ranging_head(g, s, aperture):
+    """Recessed stereo ranging eyes on the nose, below the crash lip."""
+    for u, radius, tint in ((.19, .143, "477383"), (.31, .098, "785c42")):
+        p = (s*aperture*u, -1.366, -38.924)
+        objective(g, p, radius, tint, 8, .071)
 
 
 def foredeck(g, deck, n, f):

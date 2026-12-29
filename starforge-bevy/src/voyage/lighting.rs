@@ -310,7 +310,7 @@ pub(super) fn animate(
                 light.color = Color::srgb(1., 0.34 + 0.28 * reentry, 0.10 + 0.14 * reentry);
                 640_000. * reentry * reentry * flicker * cabin_gain
             } else if *lamp == Lamp::Window {
-                let hull = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, flight.bank);
+                let hull = super::scene::hull_rotation(p, pass.log.mode, &flight);
                 let rgb = reflections
                     .as_ref()
                     .map_or(Vec3::ZERO, |r| r.port_light(p.body, hull))

@@ -721,7 +721,7 @@ fn illuminate(
             let utc = pass.log.utc;
             Vec4::new(
                 0.,
-                1. + (utc / 57_900.).rem_euclid(1.) as f32,
+                1. + super::clouds::wind_phase(utc, 57_900),
                 0.,
                 utc.rem_euclid(1_680_000.) as f32,
             )

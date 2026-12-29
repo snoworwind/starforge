@@ -9,7 +9,9 @@ mod console;
 mod coop;
 mod crew;
 pub(crate) mod crew_check;
+mod diversion;
 mod entry;
+mod eva_kit;
 mod formation;
 mod gate;
 mod handling;
@@ -159,13 +161,14 @@ pub(crate) fn install(app: &mut App) {
                 fly,
                 squad::transmit,
                 scene::sync,
-                ships::refresh_hull,
+                (ships::refresh_hull, ships::fit_gear).chain(),
                 formation::sync,
                 ships::animate,
                 lighting::animate,
                 avionics::refresh,
                 console::animate,
                 suit::animate,
+                eva_kit::connect,
                 hud::draw,
             )
                 .chain()
@@ -274,8 +277,14 @@ struct Flight {
     hidden: bool,
     gate: Option<gate::Portal>,
     course: Option<Course>,
-    // Preserve the level patch below the hull when the crew stops the
-    // approach or lifts off. Removing it here can put a slope inside the ship.
+    survey: Option<diversion::Survey>,
+    guard: terrain::Guard,
+    alignment: Option<handling::Alignment>,
+    retracing: bool,
+    approach_bank: f32,
+    diversion: Option<diversion::Leg>,
+    // Retain the streaming reference during an abort or vertical departure.
+    // It never modifies the elevations or the plants under the ship.
     apron: Option<terrain::Landing>,
     terrain_alert: bool,
     bank: f32,
@@ -324,10 +333,16 @@ impl Flight {
         }
     }
     fn notify(&mut self, msg: impl Into<String>) {
+        self.survey = None;
         self.notice = msg.into();
         self.notice_time = 4.5;
     }
     fn reset(&mut self) {
+        self.alignment = None;
+        self.retracing = false;
+        self.approach_bank = 0.;
+        self.survey = None;
+        self.diversion = None;
         self.instruments = default();
         self.jump_wait = 0.;
         self.gate = None;
@@ -471,13 +486,15 @@ fn land(log: &mut Journal) {
     };
 }
 fn airlock(ship: Position) -> DVec3 {
-    ship.world() + ship.frame() * (Quat::from_rotation_y(ship.yaw) * ships::AIRLOCK).as_dvec3()
+    ship.world()
+        + ship.frame()
+            * (Quat::from_rotation_y(ship.yaw) * terrain::stance(ship) * ships::AIRLOCK).as_dvec3()
 }
 fn disembark(log: &mut Journal) -> bool {
     let landing = terrain::Landing::at(log.ship);
     for offset in [9., 6., 3., 0.] {
         let mut p = log.ship;
-        let exit = ships::AIRLOCK.with_y(0.) + Vec3::X * offset;
+        let exit = terrain::stance(p) * (ships::AIRLOCK + Vec3::X * offset);
         p.advance((Quat::from_rotation_y(p.yaw) * exit).as_dvec3());
         p.altitude = terrain::local_height(p.body, p.up, Some(landing));
         if terrain::is_water(p) || p.world().distance(airlock(log.ship)) > 14.75 {
@@ -491,8 +508,8 @@ fn disembark(log: &mut Journal) -> bool {
     }
     false
 }
-/// Static collision plane under the current hull. A projected point is
-/// only a reason to slow down, never a reason to teleport the ship upward.
+/// Cheap conservative reference for pilot aids. The controller may brake
+/// on these five samples, but only the swept envelope can stop a low pass.
 fn clearance_floor(p: Position, bank: f32, apron: Option<terrain::Landing>) -> f64 {
     let rot = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, bank);
     let keel = ships::GROUND_CLEARANCE;
@@ -533,10 +550,13 @@ fn trajectory(course: Course, log: &mut Journal, t: f64) {
         // L always lands. A separate, deliberate takeoff settles into a
         // low hover, where the pilot decides whether to climb or fly level.
         Course::Ascent { from } => {
-            log.ship = from;
-            // Meet both the locked struts and the hover with zero speed
-            // and acceleration. Peak vertical speed is 17.65 m/s.
-            log.ship.altitude += 80. * t.powi(3) * (10. + t * (6. * t - 15.));
+            let climb = t.powi(3) * (10. + t * (6. * t - 15.));
+            let floor = if from.pitch == 0. {
+                0.
+            } else {
+                terrain::height(from.body, from.up)
+            };
+            log.ship = handling::ascend_over(from, climb, floor);
         }
     }
 }
@@ -545,7 +565,14 @@ fn axis(keys: &ButtonInput<KeyCode>, a: KeyCode, b: KeyCode) -> f32 {
 }
 fn steer(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse: Vec2, dt: f32) {
     use KeyCode::*;
+    // A stopped survey owns the sampled orientation. The normal input
+    // veto runs before steer, so a deliberate control input still wins.
+    if f.survey.is_some() {
+        return;
+    }
     let thrust = rooms::thrust(log, f);
+    let initial = log.ship;
+    let initial_bank = f.bank;
     let p = &mut log.ship;
     if f.avionics.level && mouse.y != 0. {
         f.avionics.level = false;
@@ -650,6 +677,34 @@ fn steer(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse: 
     let before = *p;
     p.advance(delta);
     let floor = handling::floor(*p, f.bank, f.apron);
+    let clearance = p.altitude - floor;
+    if f.guard
+        .limit(initial, initial_bank, delta, p, &mut f.bank, clearance)
+    {
+        f.velocity = if delta.y > 0. && p.altitude >= initial.altitude + delta.y {
+            Vec3::Y * f.velocity.y.max(0.)
+        } else {
+            Vec3::ZERO
+        };
+        f.attitude = default();
+        f.avionics.hold = None;
+        f.cruise = 0.;
+        f.thrust = 0.;
+        if !f.terrain_alert || f.notice_time <= 0. {
+            f.notify("船体接近障碍物   ·   已制动   ·   空格垂直爬升");
+        }
+        f.terrain_alert = true;
+        log.kilometres += initial.world().distance(p.world()) / 1000.;
+        return;
+    }
+    // The approximate wing and keel probes extend beyond the physical
+    // hull. Snapping to one after a clear sweep can lift a ship through a
+    // canopy. Only the giant planets have a hard atmospheric lower limit.
+    let floor = if p.body >= 5 {
+        floor
+    } else {
+        f64::NEG_INFINITY
+    };
     let ceiling = radius * 12.;
     if p.altitude < floor || p.altitude > ceiling {
         f.velocity.y = 0.;
@@ -675,6 +730,7 @@ fn fly(
     mut windows: Query<(&Window, &mut CursorOptions)>,
     sfx: Res<crate::audio::Sfx>,
     reel: Option<Res<capture::Reel>>,
+    scene: Option<Res<scene::Scene>>,
 ) {
     if reel.is_none() {
         pass.log.utc = journal::utc_now();
@@ -792,7 +848,8 @@ fn fly(
     }
     let close_console = (was_active || f.hand.active) && press(Escape);
     let alt = keys.pressed(AltLeft);
-    let on_deck = boarding::inside(&pass.log) && !f.boarding.busy();
+    let on_deck =
+        boarding::inside(&pass.log) && !f.boarding.busy() && f.boarding.eva_position().is_none();
     let mut clicked = None;
     let mut latch = false;
     if !on_deck
@@ -1009,7 +1066,7 @@ fn fly(
         f.inspecting = false;
         f.lens = default();
         f.zoom = 0.;
-        if f.cockpit && pass.log.walker.is_none() {
+        if f.cockpit && pass.log.walker.is_none() && f.survey.is_none() {
             f.notify("按住左 Alt 或按 C 操作仪表   ·   右键环视");
         }
     }
@@ -1018,11 +1075,13 @@ fn fly(
         f.inspecting = !f.inspecting;
         f.cockpit = false;
         let inspecting = f.inspecting;
-        f.notify(if inspecting {
-            "环绕观察  ·  滚轮变焦  ·  右键拖动画面  ·  中键复位  ·  P 退出"
-        } else {
-            "已返回驾驶视角"
-        });
+        if f.survey.is_none() {
+            f.notify(if inspecting {
+                "环绕观察  ·  滚轮变焦  ·  右键拖动画面  ·  中键复位  ·  P 退出"
+            } else {
+                "已返回驾驶视角"
+            });
+        }
     }
     let right = !using_console && buttons.is_some_and(|b| b.pressed(MouseButton::Right));
     let orbit = !walking && !f.cockpit && (f.inspecting || right);
@@ -1154,7 +1213,14 @@ fn fly(
         &sfx,
         clicked,
     );
+    if f.boarding.eva_position().is_some() {
+        f.crew.clear_input();
+        f.scan = 0.;
+        f.instruments = default();
+        return;
+    }
     let brakes = keys.pressed(KeyX) || command == Some(Control::Brake) || f.avionics.braking;
+    let remote_press = f.crew.landing_press();
     f.crew.captain_brake(brakes);
     if !walking
         && keys.any_pressed([KeyW, KeyS, KeyA, KeyD, Space, ControlLeft])
@@ -1173,7 +1239,12 @@ fn fly(
     if occupied {
         f.liftoff = 0.;
     } else if walking {
+        let airborne = f.boarding.jump_height > 0.;
         boarding::walk(&mut pass.log, &mut f, &keys, mouse, dt);
+        if airborne != (f.boarding.jump_height > 0.) {
+            let (volume, pitch) = if airborne { (0.35, 0.74) } else { (0.18, 1.04) };
+            crate::audio::play(&mut commands, sfx.step.clone(), volume, Some(pitch));
+        }
     }
     // A cockpit brake, or an abort from an automatic approach, must
     // suppress the same held inputs as X in manual flight.
@@ -1195,17 +1266,76 @@ fn fly(
             f.notify("跃迁充能已取消");
             return;
         }
-        if ((!walking && !occupied) || !f.crew.manifest.is_empty())
+        let abort = ((!walking && !occupied) || !f.crew.manifest.is_empty())
             && matches!(course, Course::Descent { .. })
-            && (press(KeyX) || command == Some(Control::Brake))
-        {
+            && (press(KeyX) || command == Some(Control::Brake));
+        if f.align_for_descent(abort, &keys, dt) {
+            return;
+        }
+        if f.retracing {
+            // The predicted go-around crosses an obstruction. Follow
+            // the already checked poses backward up to safe manual
+            // clearance, or to the original capture pose on a low start.
+            let before = pass.log.ship;
+            f.progress = (f.progress - dt / course.duration()).max(0.);
+            trajectory(course, &mut pass.log, f.progress as f64);
+            boarding::carry(&mut pass.log, &mut f, before);
+            let ship = pass.log.ship;
+            f.auto_rates = avionics::rates(before, ship, dt);
+            let agl = ship.altitude - terrain::height(ship.body, ship.up);
+            if f.progress == 0. || agl >= 80. {
+                f.retracing = false;
+                f.apron = Some(terrain::Landing::at(ship));
+                if f.progress == 0. {
+                    let bank = f.approach_bank;
+                    f.alignment = handling::Alignment::reverse(ship, bank);
+                    if f.alignment.is_some() {
+                        f.operation = "撤销调平";
+                        return;
+                    }
+                    f.bank = bank;
+                }
+                f.course = None;
+                f.operation = "";
+                f.progress = 0.;
+                f.auto_rates = Vec2::ZERO;
+                f.notify("已沿进近路线退出   ·   手动飞行");
+            }
+            return;
+        }
+        if abort {
+            let from = pass.log.ship;
+            let agl = from.altitude - terrain::height(from.body, from.up);
+            if f.diversion.is_none()
+                && (agl < 26. || from.altitude < handling::floor(from, 0., None) + 1.)
+            {
+                // Unfitting the uphill gear here can put it through the
+                // ground. Keep the identical supported pose and climb
+                // vertically before releasing the lateral thrusters.
+                if terrain::go_around_blocked(from, pass.variant) {
+                    f.retracing = true;
+                    f.interlock.brake(&keys);
+                    f.operation = "沿原航线复飞";
+                    f.notify("垂直复飞受阻   ·   沿原进近路线退出");
+                    return;
+                }
+                f.set_course(Course::Ascent { from });
+                f.interlock.brake(&keys);
+                f.operation = "垂直复飞";
+                f.notify("已中止降落   ·   正在垂直复飞至安全高度");
+                return;
+            }
             f.interlock.brake(&keys);
             f.course = None;
             f.operation = "";
             f.progress = 0.;
             f.auto_rates = Vec2::ZERO;
+            f.diversion = None;
             f.apron = Some(terrain::Landing::at(pass.log.ship));
             f.notify("已中止降落   ·   手动飞行");
+            return;
+        }
+        if f.transfer(&mut pass.log, dt) {
             return;
         }
         let mut step = dt * rooms::course_rate(&pass.log, &f) / course.duration();
@@ -1261,19 +1391,65 @@ fn fly(
         return;
     }
     let p = pass.log.ship;
-    if ((!walking && !occupied && (press(KeyL) || command == Some(Control::Landing)))
-        || f.crew.remote.is_some_and(|c| c.landing) && f.gate.is_none())
-        && !brake
-        && pass.log.mode == Mode::Flight
-    {
+    let local_land = !walking && !occupied && (press(KeyL) || command == Some(Control::Landing));
+    let delegated = f
+        .crew
+        .remote
+        .filter(|c| remote_press && c.landing && f.gate.is_none())
+        .map(|c| (c.epoch, c.permit));
+    let intent = if orbit || looking || view_change {
+        Vec2::ZERO
+    } else {
+        mouse
+    };
+    let manual_override = !walking
+        && !occupied
+        && (keys.any_pressed([KeyW, KeyA, KeyS, KeyD, ControlLeft, Space])
+            || intent.length_squared() > 0.);
+    let pilot_override = f
+        .crew
+        .remote
+        .is_some_and(|c| c.controls != [0; 5] || c.lift || c.brake);
+    // Brake overrides both a ready worker result and a simultaneous
+    // confirmation key. A movement command discards any prior survey.
+    let veto = brake
+        || f.crew.remote.is_some_and(|c| c.brake)
+        || (f.survey.is_some() && (manual_override || pilot_override));
+    if (local_land || delegated.is_some()) && !veto && pass.log.mode == Mode::Flight {
         if p.body >= 5 {
             f.notify("无固体表面   ·   保持安全轨道");
         } else if terrain::is_water(p) {
             f.notify("着陆点位于水面，请移向陆地或在星图标记参考点");
         } else {
-            f.set_course(Course::Descent { from: p });
+            let pool = scene
+                .is_some()
+                .then(bevy::tasks::AsyncComputeTaskPool::try_get)
+                .flatten()
+                .map(|pool| &**pool);
+            f.request_landing(
+                p,
+                pass.variant,
+                if local_land { None } else { delegated },
+                pool,
+            );
         }
         return;
+    }
+    f.survey_step(
+        &pass.log,
+        pass.variant,
+        brake || manual_override || pilot_override,
+        scene.is_some(),
+    );
+    // An asynchronous preflight can engage descent during this update.
+    // Do not apply one last frame of manual lateral motion afterwards.
+    if f.course.is_some() {
+        return;
+    }
+    f.guard.variant = pass.variant;
+    if scene.is_some() && !pass.log.ground() {
+        let velocity = f.velocity;
+        f.guard.prepare(pass.log.ship, velocity);
     }
     if !pass.log.ground() && (walking || occupied) && (f.cruise > 0. || f.crew.remote.is_some()) {
         let before = pass.log.ship;
@@ -1338,11 +1514,6 @@ fn fly(
         }
     }
     if !walking {
-        let intent = if orbit || looking || view_change {
-            Vec2::ZERO
-        } else {
-            mouse
-        };
         if f.crew.remote.is_some() {
             let (combined, turn) = crew::combine(&f, &keys, intent, dt);
             steer(&mut pass.log, &mut f, &combined, turn, dt);
@@ -1388,6 +1559,7 @@ fn fly(
     let scanning =
         (keys.pressed(KeyR) && !f.release_scan) || matches!(f.helm.pressed, Some(4 | 22));
     if scanning
+        && f.boarding.jump_height == 0.
         && pass.log.mode != Mode::Landed
         && !boarding::inside(&pass.log)
         && (!f.crew.aboard() || !boarding::deck::on_platform(&pass.log))

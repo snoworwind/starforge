@@ -42,7 +42,7 @@ impl Shadow {
     // Point is in equatorial radii. Use the same small-angle circle
     // intersection as voyage/eclipse.wesl in the reflection probe.
     pub fn light(self, point: Vec3) -> f32 {
-        if self.occultor.w == 0. {
+        if self.occultor.w <= 0. {
             return 1.;
         }
         let moon = self.occultor.truncate() - point;
@@ -55,12 +55,16 @@ impl Shadow {
             return 1.;
         }
         if d <= (r - m).abs() {
-            return (1. - (m / r).powi(2)).max(0.);
+            return (1. - (m * m) / (r * r)).max(0.);
         }
-        let x = (r * r - m * m + d * d) / (2. * d);
-        let covered = r * r * (x / r).clamp(-1., 1.).acos()
-            + m * m * ((d - x) / m).clamp(-1., 1.).acos()
-            - d * (r * r - x * x).max(0.).sqrt();
+        // Four times the triangle area from factored Heron terms. Both arcs
+        // share this chord, avoiding cancellation in acos near contact.
+        let sum = r + m;
+        let diff = (r - m).abs();
+        let chord = ((sum - d) * (sum + d) * (d - diff) * (d + diff)).sqrt();
+        let delta = (r - m) * sum;
+        let covered =
+            r * r * chord.atan2(d * d + delta) + m * m * chord.atan2(d * d - delta) - 0.5 * chord;
         (1. - covered / (std::f32::consts::PI * r * r)).clamp(0., 1.)
     }
 }
@@ -68,6 +72,22 @@ impl Shadow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grazing_and_annular_contacts_are_continuous() {
+        for radius in [0.25_f32, 1., 3.65] {
+            let light = |d: f32| {
+                Shadow {
+                    occultor: Vec4::new(d, 0., (10000. - d * d).sqrt(), radius),
+                    solar_disc: Vec4::new(0., 0., 100., 0.),
+                }
+                .light(Vec3::ZERO)
+            };
+            let inner = (1. - radius).abs();
+            assert!((light(inner + 1e-5) - (1. - radius * radius).max(0.)).abs() < 2e-5);
+            assert!(light(1. + radius - 1e-5) > 0.99999);
+        }
+    }
 
     #[test]
     fn a_total_eclipse_above_egypt_leaves_distant_clouds_sunlit() {

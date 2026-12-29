@@ -11,9 +11,13 @@ fn disc_light(point: vec3f, occultor: vec4f, solar_disc: vec4f) -> f32 {
     let d = length(cross(moon,sun))*k;
     if d>=r+m { return 1.0; }
     if d<=abs(r-m) { return max(0.0,1.0-(m*m)/(r*r)); }
-    let x = (r*r-m*m+d*d)/(2.0*d);
-    let covered = r*r*acos(clamp(x/r,-1.0,1.0))
-                + m*m*acos(clamp((d-x)/m,-1.0,1.0))
-                - d*sqrt(max(0.0,r*r-x*x));
+    // Shared chord via factored Heron terms, as in shadow.rs.
+    let sum = r+m;
+    let diff = abs(r-m);
+    let chord = sqrt((sum-d)*(sum+d)*(d-diff)*(d+diff));
+    let delta = (r-m)*sum;
+    let covered = r*r*atan2(chord,d*d+delta)
+                + m*m*atan2(chord,d*d-delta)
+                - 0.5*chord;
     return clamp(1.0-covered/(3.14159265*r*r),0.0,1.0);
 }

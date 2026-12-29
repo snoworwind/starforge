@@ -315,6 +315,7 @@ mod runtime {
             paint: [1; 3],
             trim: [2; 3],
             bank: 0.,
+            capture_nav: None,
             thrust: 0.,
         };
         boarding_crew::join(&mut pass, &mut f, 2, &pose, 0);

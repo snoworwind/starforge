@@ -236,7 +236,7 @@ def _gantry(g, s):
         g.girder(g.METAL, g.GRAPHITE, at(x,6.338,11.47), at(x,6.338,22.66), .52,.107)
         g.girder(g.METAL, TITANIUM, at(x,6.421,11.53), at(x,6.421,22.56), .223,.123)
         for z in (11.7,16.89,22.48):
-            g.box(g.HULL, g.shade, at(x,5.873,z), (1.038, .907, .752), cut=.48, bevel=.078)
+            g.box(g.HULL, g.shade, at(x,5.873,z), (1.038, .907, .752), cut=.48, bevel=.078, covered=True)
             g.box(g.HULL, g.accent, at(x,6.361,z), (.986, .177, .684), cut=.48)
         # The aft legs seat on the motor flange, forward of the hot zone.
         fore = at(x,5.84,22.329)

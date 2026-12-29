@@ -36,7 +36,8 @@ pub(super) const BODIES: [Body; 9] = [
         day: -243.025,
         site: "麦克斯韦山脉",
         lat: 65.2,
-        lon: 3.2,
+        // 2.2 m west of the old fix, clear of the outboard jack boulder.
+        lon: 3.19995,
         note: "硫酸云遮住了岩石表面。雷达测高揭示了伊什塔尔高地的褶皱山带。",
     },
     Body {
@@ -125,7 +126,7 @@ pub(super) fn normal(lat: f64, lon: f64) -> DVec3 {
 }
 pub(super) fn lat_lon(n: DVec3) -> (f64, f64) {
     (
-        n.y.clamp(-1., 1.).asin().to_degrees(),
+        n.y.atan2(n.x.hypot(n.z)).to_degrees(),
         (-n.z).atan2(n.x).to_degrees(),
     )
 }

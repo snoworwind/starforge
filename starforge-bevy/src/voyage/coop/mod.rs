@@ -7,7 +7,7 @@ use super::{
 };
 use bevy::prelude::default;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 mod atlas;
 mod authority;
 mod bridge;
@@ -140,6 +140,7 @@ impl Report {
         let busy = f.course.is_some()
             || f.arrival.is_some()
             || f.boarding.busy()
+            || f.boarding.eva_position().is_some()
             || f.gate.is_some()
             || f.liftoff > 0.;
         let (pulse, spectrum, arrays) = missions::instruments_mask(log);
@@ -372,7 +373,13 @@ fn clean(s: &str, max: usize) -> bool {
     !s.is_empty() && s.trim() == s && s.chars().count() <= max && !s.chars().any(char::is_control)
 }
 
+#[cfg(test)]
 pub(super) fn update(s: &mut Squad, pass: &mut Passport, f: &mut Flight) {
+    update_at(s, pass, f, Instant::now());
+}
+
+// Pose, cabin and control leases share the clock that stamped incoming packets.
+pub(super) fn update_at(s: &mut Squad, pass: &mut Passport, f: &mut Flight, now: Instant) {
     if !f.bridge.desk || f.panel != super::Panel::Radio {
         s.office.desk.cancel();
     }
@@ -388,8 +395,8 @@ pub(super) fn update(s: &mut Squad, pass: &mut Passport, f: &mut Flight) {
         let r = Report::local(&pass.log, f);
         s.office.local_report(r, &s.name, guest);
         if !s.office.waiting() {
-            bridge::tick(s, pass, f);
-            super::crew::tick(s, pass, f);
+            bridge::tick(s, pass, f, now);
+            super::crew::tick(s, pass, f, now);
         }
     }
 }

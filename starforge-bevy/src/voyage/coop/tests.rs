@@ -148,6 +148,7 @@ fn every_screen_renders_offline_and_in_a_two_member_room() {
                 paint: [0; 3],
                 trim: [0; 3],
                 bank: 0.,
+                capture_nav: None,
                 thrust: 0.,
             };
             squad

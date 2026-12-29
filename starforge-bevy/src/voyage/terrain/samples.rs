@@ -31,6 +31,7 @@ impl Entry {
 
 #[derive(Default)]
 pub(super) struct Cache {
+    pub(super) forest: vegetation::ForestCache,
     body: usize,
     axes: Option<DMat3>,
     rings: Vec<Vec<Entry>>,
@@ -42,6 +43,9 @@ impl Cache {
     pub fn begin(&mut self, plan: Plan) {
         let axes = plan.chart.axes();
         if self.body != plan.p.body || self.axes != Some(axes) {
+            if self.body != plan.p.body {
+                self.forest = vegetation::ForestCache::default();
+            }
             self.rings.clear();
             self.body = plan.p.body;
             self.axes = Some(axes);

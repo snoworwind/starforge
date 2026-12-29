@@ -522,7 +522,7 @@ fn opposing_keys_cancel_cruise_and_height_hold_even_with_wheel_input() {
 }
 
 #[test]
-fn globe_surface_blend_and_landing_apron_are_continuous() {
+fn landing_preserves_the_natural_surface_under_every_foot() {
     for body in 0..5 {
         let mut log = Journal::new(body);
         land(&mut log);
@@ -533,7 +533,7 @@ fn globe_surface_blend_and_landing_apron_are_continuous() {
                 let mut gear = p;
                 gear.advance(DVec3::new(x, 0., z));
                 let y = terrain::local_height(body, gear.up, Some(site));
-                assert!((y + ships::GROUND_CLEARANCE as f64 - p.altitude).abs() < 0.001);
+                assert_eq!(y, terrain::height(body, gear.up));
             }
         }
         let mut distant = p;
@@ -1672,4 +1672,35 @@ fn same_frame_repress_unlocks_translation_but_a_new_brake_wins() {
             brake
         );
     }
+}
+
+#[test]
+fn blocked_go_around_retraces_the_cleared_descent_and_restores_bank() {
+    let mut app = simulation();
+    let mut from = Position::anchor(3);
+    from.pitch = 0.;
+    from.altitude = terrain::height(3, from.up) + 44.;
+    {
+        let mut f = app.world_mut().resource_mut::<Flight>();
+        f.set_course(Course::Descent { from });
+        f.retracing = true;
+        f.approach_bank = 0.12;
+        f.progress = 0.66;
+    }
+    app.world_mut().resource_mut::<Passport>().log.ship = handling::descend(from, 0.66);
+    let mut last = log(&app).ship.altitude;
+    for _ in 0..500 {
+        input(&mut app, None, 1);
+        let ship = log(&app).ship;
+        assert!(ship.altitude >= last - 1e-5);
+        assert_eq!(ship.up, from.up);
+        last = ship.altitude;
+        if app.world().resource::<Flight>().course.is_none() {
+            break;
+        }
+    }
+    let f = app.world().resource::<Flight>();
+    assert!(f.alignment.is_none() && f.course.is_none() && !f.retracing);
+    assert!((last - from.altitude).abs() < 1e-5);
+    assert_eq!(f.bank, 0.12);
 }

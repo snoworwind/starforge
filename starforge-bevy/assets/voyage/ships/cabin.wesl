@@ -7,29 +7,124 @@ import bevy_pbr::render::{
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
 };
 
-@group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> strip: vec4f;
+// White and red lamp circuits, independent LCD gain, finish selector.
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> cabin: vec4f;
 
-// Project a reflection into the ceiling. A rough finish widens the footprint
-// and reduces peak radiance; filter subpixel bars before they can shimmer.
-fn roof(pos: vec3f, r: vec3f, rough: f32) -> vec2f {
-    let span = max(6.605-pos.y,0.0)/max(r.y,0.08);
-    let hit = pos.xz + r.xz*span;
-    let x = abs(abs(hit.x)-2.873);
-    let z = (-hit.y-15.681)/0.842;
-    let spread = min(1.6,0.65*span*rough*rough);
-    let blur = 0.054+spread+min(fwidth(z)*0.45,0.4);
-    let dz = abs(z-clamp(round(z),0.0,3.0))*0.842;
-    let line = 1.0-smoothstep(0.0,blur*1.5,dz);
-    let bars = mix(line,0.58*(1.0-smoothstep(1.5,2.4,abs(z-1.5))),smoothstep(0.3,0.66,blur));
-    let reflection = bars*(0.054/blur)*(1.0-smoothstep(1.35,1.49+spread,x))*smoothstep(0.08,0.28,r.y);
-    // Short-range spill around the recessed lenses reaches the underside
-    // of the liner, which the upward-facing reflection cannot illuminate.
-    let u = (-pos.z-15.681)/0.842;
-    let offset = abs(u-clamp(round(u),0.0,3.0))*0.842;
-    let spill = (1.0-smoothstep(0.04,0.39,offset))*
-        (1.0-smoothstep(1.48,1.79,abs(abs(pos.x)-2.873)))*
-        smoothstep(6.27,6.62,pos.y);
-    return vec2f(reflection,spill);
+// Project the pixel and the rough reflection lobe onto the emitter plane.
+// Derivatives are taken before any branches so off-panel pixels can skip
+// the individual light tests. Grazing rays cover a larger area.
+fn footprint(span: f32, angle: f32, along: vec2f, rough: f32, pixel: vec2f) -> vec2f {
+    let blur = max(0.65*rough*rough, pixel.y);
+    // The projection of a circular lobe stretches along the ray, not
+    // across it. Use the two axis extents of the projected ellipse.
+    let slope = along/max(angle,0.2);
+    return max(vec2f(0.002),(span*blur+pixel.x)*sqrt(vec2f(1.0)+slope*slope));
+}
+
+// Exact overlap with four parallel intervals. Unlike nearest-lamp
+// selection this keeps the sum of reflected energy as the lobes merge.
+fn bands(d: vec4f, half_size: vec4f, radius: f32) -> vec4f {
+    return saturate(min(2.0*half_size,half_size+vec4f(radius)-abs(d))/(2.0*radius));
+}
+
+// Linear vertex colours of the LED lenses in all four models.
+const COOL = vec3f(105.,177.,244.)/255.;
+const WARM = vec3f(226.,166.,103.)/255.;
+
+// The emitting planes are the undersides of the lenses. Their centres
+// sit 13 mm higher on the bridge and 11 mm higher in the transfer hall.
+fn roof(pos: vec3f, r: vec3f, rough: f32, pixel: vec2f, bridge: f32, hall: f32) -> vec4f {
+    if bridge+hall<=0.0 { return vec4f(0.0); }
+    let height = select(-0.321,6.592,bridge>0.0)-pos.y;
+    let span = max(height,0.0)/max(r.y,0.08);
+    let hit = pos.xz+r.xz*span;
+    let radius = footprint(span,r.y,r.xz,rough,pixel);
+    let visible = smoothstep(0.0,0.025,height)*smoothstep(0.08,0.28,r.y);
+    if bridge>0.0 {
+        let centres = 15.681+vec4f(0.,1.,2.,3.)*0.842;
+        let rows = bands(vec4f(-hit.y)-centres,vec4f(0.044),radius.y);
+        let sides = stripe(hit.x-2.873,1.4335,radius.x)+stripe(hit.x+2.873,1.4335,radius.x);
+        let reflection = dot(rows,vec4f(1.0))*sides*visible;
+        let u = (-pos.z-15.681)/0.842;
+        let offset = abs(u-clamp(round(u),0.0,3.0))*0.842;
+        let spill = (1.0-smoothstep(0.04,0.39,offset))*
+            (1.0-smoothstep(1.48,1.79,abs(abs(pos.x)-2.873)))*
+            smoothstep(6.27,6.62,pos.y);
+        return bridge*vec4f(COOL*reflection,spill);
+    }
+    // Four cool lenses and two warm lenses towards the pressure door.
+    let x = hit.x-2.13;
+    let cool = bands(vec4f(x)-1.229*vec4f(0.,1.,2.,3.),vec4f(0.3665),radius.x);
+    let warm = stripe(x-4.0*1.229,0.3665,radius.x)+stripe(x-5.0*1.229,0.3665,radius.x);
+    let tint = dot(cool,vec4f(1.0))*COOL+warm*WARM;
+    return vec4f(hall*visible*stripe(hit.y+12.0,0.0905,radius.y)*tint,0.0);
+}
+
+// The transfer shaft has two long light strips. Its upper landing
+// has a separate warm lens. Fade at the jambs to avoid a reflection
+// through the bulkhead on the adjacent deck.
+fn landing(p: vec3f, r: vec3f, rough: f32, pixel: vec2f) -> vec3f {
+    let shaft = 1.0-smoothstep(1.38,1.56,abs(p.z+12.0));
+    let door = (1.0-smoothstep(0.81,1.7,abs(p.z+14.199)))*smoothstep(4.5,4.9,p.y);
+    let side = 1.0-smoothstep(1.30,1.60,abs(p.x));
+    if side*(shaft+door)<=0.0 || r.y<=0.08 { return vec3f(0.0); }
+    let height = max(vec2f(0.0),vec2f(6.661,6.6265)-vec2f(p.y));
+    let distance = height/r.y;
+    let a = p.xz+r.xz*distance.x;
+    let b = p.xz+r.xz*distance.y;
+    let ra = footprint(distance.x,r.y,r.xz,rough,pixel);
+    let rb = footprint(distance.y,r.y,r.xz,rough,pixel);
+    let strips = (stripe(a.x-0.765,0.083,ra.x)+stripe(a.x+0.765,0.083,ra.x))*
+        stripe(a.y+12.0,1.144,ra.y)*smoothstep(0.,0.025,height.x);
+    let exit = stripe(b.x,0.7565,rb.x)*stripe(b.y+14.199,0.1015,rb.y)*
+        smoothstep(0.,0.025,height.y);
+    return side*smoothstep(0.08,0.28,r.y)*(shaft*COOL*strips+door*WARM*exit);
+}
+
+// console.rs draws 13 LCDs, including a 3 mm bleed over each bezel.
+// Restrict reflections to the fittings in front of each station.
+fn displays(p: vec3f, r: vec3f, rough: f32, pixel: vec2f) -> f32 {
+    if cabin.z<=0.0 || abs(p.y-5.0)>1.0 { return 0.0; }
+    if abs(p.x)>=1.55 {
+        let front = p.z+18.8395;
+        let fade = smoothstep(1.55,1.84,abs(p.x))*(1.0-smoothstep(3.5,4.1,abs(p.x)))*
+            (1.0-smoothstep(0.46,0.93,abs(p.y-5.094)))*(1.0-smoothstep(0.8,1.65,front));
+        if fade<=0.0 || front<=0.0 || r.z>=-0.08 { return 0.0; }
+        let travel = front/(-r.z);
+        let radius = footprint(travel,-r.z,r.xy,rough,pixel);
+        let hit = p.xy+r.xy*travel;
+        let x = hit.x*sign(p.x);
+        let panes = bands(vec4f(x)-vec4f(2.112,2.684,3.256,0.0),
+            vec4f(0.258,0.258,0.258,0.0),radius.x);
+        return cabin.z*fade*dot(panes,vec4f(1.0))*stripe(hit.y-5.094,0.128,radius.y)*
+            smoothstep(0.0,0.006,front)*smoothstep(0.08,0.25,-r.z);
+    }
+    let fade = (1.0-smoothstep(1.1,1.55,abs(p.x)))*
+        (1.0-smoothstep(0.55,1.20,abs(p.z+19.65)))*
+        (1.0-smoothstep(0.4,0.9,abs(p.y-4.98)));
+    if fade<=0.0 { return 0.0; }
+    let toward = vec2f(0.341,0.94);
+    let delta = p.yz-(vec2f(4.918,-19.954)+toward*0.0575);
+    let front = dot(delta,toward);
+    let angle = -dot(r.yz,toward);
+    let flight = max(0.0,front)/max(0.08,angle);
+    let v = vec2f(-0.94,0.341);
+    let radius = footprint(flight,angle,vec2f(r.x,dot(r.yz,v)),rough,pixel);
+    let across = vec4f(p.x+r.x*flight)-vec4f(-0.801,-0.291,0.291,0.801);
+    let panes = bands(across,vec4f(0.1845,0.257,0.257,0.1845),radius.x);
+    let down = dot(delta+r.yz*flight,v);
+    let upright = dot(panes,vec4f(1.0))*stripe(down,0.129,radius.y)*
+        smoothstep(0.0,0.006,front)*smoothstep(0.08,0.25,angle);
+    let h = max(vec2f(0.0),vec2f(p.y)-vec2f(4.83,4.7975));
+    let t = h/max(0.08,-r.y);
+    let a = p.xz+r.xz*t.x;
+    let b = p.xz+r.xz*t.y;
+    let ra = footprint(t.x,-r.y,r.xz,rough,pixel);
+    let rb = footprint(t.y,-r.y,r.xz,rough,pixel);
+    let table = stripe(a.x,0.3815,ra.x)*stripe(a.y+19.58,0.2215,ra.y)*smoothstep(0.,0.006,h.x);
+    let side = (stripe(b.x-0.767,0.166,rb.x)+stripe(b.x+0.767,0.166,rb.x))*
+        stripe(b.y+19.647,0.0955,rb.y)*smoothstep(0.,0.006,h.y);
+    return cabin.z*fade*saturate(upright+(table+side)*smoothstep(0.08,0.25,-r.y));
 }
 
 // Penumbra under the three fixed seat pans and the forward console.
@@ -46,6 +141,14 @@ fn deck_contact(at: vec2f) -> f32 {
     return (0.19+0.81*smoothstep(0.052,0.68,d2))*(0.45+0.55*console*rear);
 }
 
+// Integrate the painted stripe across the projected pixel. Unlike a
+// softened threshold this also attenuates the centre of a subpixel line.
+fn stripe(distance_to_axis: f32, half_width: f32, radius: f32) -> f32 {
+    let lo = max(-half_width, distance_to_axis-radius);
+    let hi = min(half_width, distance_to_axis+radius);
+    return saturate((hi-lo)/(2.0*radius));
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_standard_material(in,front);
@@ -53,6 +156,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let p = (local*in.world_position).xyz;
     let n = (local*vec4f(pbr.N,0.0)).xyz;
     let r = (local*vec4f(reflect(-pbr.V,pbr.N),0.0)).xyz;
+    let strip = vec4f(vec3f(0.94,0.97,1.0)*cabin.x+vec3f(0.59,0.042,0.012)*cabin.y,cabin.w);
+    let pixel = 0.5*vec2f(length(fwidth(p)),min(1.0,length(fwidth(r))));
     let bridge = smoothstep(3.5,4.6,p.y)*smoothstep(14.6,16.4,-p.z);
     let port = smoothstep(3.0,6.8,-p.x)*(1.0-smoothstep(0.7,2.3,abs(p.z-3.42)))*(1.0-bridge);
     let sky = bridge*clamp(0.48-0.40*n.z+0.19*n.y+0.14*abs(n.x),0.0,1.0)
@@ -66,9 +171,46 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let window = bridge*smoothstep(-0.15,0.4,-r.z+abs(r.x)*0.35)+port*max(-r.x,0.0);
     pbr.diffuse_occlusion *= (0.033+0.36*sky)*vec3f(1.0,0.80,0.94);
     pbr.specular_occlusion *= 0.019+0.37*horizon*window;
+    // Metre-scale floor paint follows the starboard pressure corridor.
+    // Filter the chevrons in screen space and expose the original tread
+    // at worn edges. Limit polishing to the two boot tracks.
+    let lane = abs(p.z+12.0);
+    let hall = smoothstep(1.4,1.75,p.x)*(1.0-smoothstep(8.63,8.98,p.x))
+        *(1.0-smoothstep(1.05,1.32,lane))*(1.0-smoothstep(-0.32,-0.15,p.y));
+    // The six inserts are carbon at -2.6525 m. Keep paint and wear
+    // off the copper edges, raised steel cleats and surrounding deck.
+    let route = hall*(1.0-smoothstep(0.001,0.0025,abs(p.y+2.6525)))*
+        smoothstep(0.68,0.91,n.y)*step(3.5,strip.w)*(1.0-smoothstep(0.71,0.718,lane));
+    // One outboard chevron per 1.229 m tile, past the three transverse
+    // cleats and clear of the joint with the next removable panel.
+    let u = (p.x-2.13+lane*0.87-0.40)/1.229+0.5;
+    let aa = max(0.001,fwidth(u)*0.55);
+    let edge = max(0.001,fwidth(lane)*0.5);
+    let arrows = stripe(abs(fract(u)-0.5),0.030,aa)
+        *(1.0-smoothstep(0.18,0.23,lane))*(1.0-smoothstep(0.09,0.32,aa));
+    let rail = stripe(abs(lane-0.63),0.025,edge)
+        *(1.0-smoothstep(0.04,0.12,edge));
+    // Longitudinal boot scuffs run through the chevrons. Resolve the
+    // fine scratches only close up and retain their mean wear at range.
+    let tracks = 1.0-smoothstep(0.03,0.26,abs(lane-0.19));
+    let drag = dot(p.xz,vec2f(1.7,74.0));
+    let sweep = 0.753*drag+1.37*p.x;
+    let grain = 1.0-smoothstep(0.14,0.49,max(fwidth(drag),fwidth(sweep)));
+    var abrasion = 0.5;
+    if route*tracks*grain>0.0 {
+        abrasion += grain*0.25*(sin(6.2831853*drag)+sin(6.2831853*sweep));
+    }
+    let polish = route*tracks*(0.68+0.64*abrasion);
+    let paint = route*max(arrows,rail)*smoothstep(0.38,0.69,pbr.material.perceptual_roughness)
+        *(1.0-0.38*tracks*abrasion);
+    let pigment = pbr.material.base_color;
+    pbr.material.base_color = vec4f(mix(pigment.rgb,vec3f(0.89,0.39,0.043),paint*0.86),pigment.a);
+    pbr.material.perceptual_roughness -= polish*0.09 + paint*0.07;
+    pbr.material.metallic *= 1.0-paint;
     let rough = clamp(pbr.material.perceptual_roughness,0.21,0.98);
     pbr.material.perceptual_roughness = rough;
-    let light = roof(p,r,rough)*bridge;
+    let light = roof(p,r,rough,pixel,bridge,hall);
+    let lcd = displays(p,r,rough,pixel);
     let facing = saturate(dot(pbr.N,pbr.V));
     let f0 = mix(vec3f(0.16)*pbr.material.reflectance*pbr.material.reflectance,
                  pbr.material.base_color.rgb,pbr.material.metallic);
@@ -78,14 +220,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     // Baked vertex accessibility and the live AO buffer also temper local
     // highlights. Lighting here is in exposed units, like the real strips.
     let textile = 1.0-step(0.5,strip.w);
-    let bounce = 0.078+0.061*n.y+0.021*abs(n.x)+0.32*light.y;
-    let diffuse = pbr.material.base_color.rgb*ao;
+    let bounce = 0.078+0.061*n.y+0.021*abs(n.x)+0.32*light.w;
+    let diffuse = pbr.material.base_color.rgb*ao*(1.0-pbr.material.metallic);
     // A broad, low-intensity reflection of the opposing bulkhead
     // separates dark carbon panels even below the illuminated console.
-    let glint = light.x*2.1+light.y*0.22
-        +(0.16+0.21*step(3.5,strip.w)+0.15*max(0.0,r.y))*(1.0-rough*0.85);
-    let local_light = strip.rgb*(diffuse*(bounce+textile*rim*rim*0.38)
-                        + spec_ao*fresnel*glint);
+    let bulkhead = (0.16+0.21*step(3.5,strip.w)+0.15*max(0.0,r.y))*(1.0-rough*0.85);
+    // Match the HDR multipliers used by lighting::animate. Keep the
+    // light reflected by the diffuse liner on its own lower-intensity mix.
+    let lens = vec3f(2.58,2.71,2.93)*cabin.x+vec3f(2.82,0.084,0.026)*cabin.y;
+    let glint = lens*(light.rgb+landing(p,r,rough,pixel))+strip.rgb*(light.w*0.22+bulkhead)+
+        vec3f(0.14,0.37,0.51)*lcd;
+    let local_light = strip.rgb*diffuse*(bounce+textile*rim*rim*0.38)+spec_ao*fresnel*glint;
     var color = apply_pbr_lighting(pbr);
     let floor = bridge*(1.0-smoothstep(0.025,0.087,abs(p.y-4.70)));
     let contact = mix(1.0,deck_contact(p.xz),floor);

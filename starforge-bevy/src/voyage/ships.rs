@@ -1,12 +1,18 @@
 //! Full-scale orbital craft. Each GLB contains one indexed mesh, batched by
 //! finish and moving assembly. See tools/voyage_ships.py for the primitive order.
+mod actuator;
 pub(super) mod cabin;
+mod gear;
+mod model;
+use model::Model;
+mod wear;
 use super::{Flight, Passport};
 use bevy::{
     camera::Exposure,
     gltf::GltfAssetLabel,
     image::{ImageAddressMode, ImageLoaderSettings, ImageSampler},
     light::NotShadowCaster,
+    mesh::morph::MeshMorphWeights,
     prelude::*,
 };
 
@@ -17,7 +23,7 @@ pub(super) const LENGTH: f32 = 78.;
 /// Walkable ground just outboard of the starboard transfer lift.
 pub(super) const AIRLOCK: Vec3 = Vec3::new(13.2, -GROUND_CLEARANCE, -12.);
 
-const MODELS: [&str; 4] = [
+pub(super) const MODELS: [&str; 4] = [
     "voyage/ships/striker.glb",
     "voyage/ships/dispatcher.glb",
     "voyage/ships/insurgent.glb",
@@ -43,7 +49,7 @@ const CABIN_CARBON: usize = 20;
 const CABIN_INDICATORS: usize = 21;
 const PRIMITIVES: usize = CABIN_INDICATORS + 1;
 // Shared by the squad renderer and the full-size flight budget check.
-const SHELL: [usize; 9] = [0, PAINT, 2, 3, GLASS, LAMPS, 9, DOOR_FORE, DOOR_AFT];
+pub(super) const SHELL: [usize; 9] = [0, PAINT, 2, 3, GLASS, LAMPS, 9, DOOR_FORE, DOOR_AFT];
 
 fn distant(model: &str) -> String {
     model.replace("ships/", "ships/distant/")
@@ -139,33 +145,68 @@ fn image(
         .load(file)
 }
 
+// The compact mesh has vertex paint but no UVs. Use the mean linear
+// panel response under the four ships' marking triangles at mips 6–8.
+// Keep the same oxide primer and protective varnish through the handover.
+fn fleet_paint(tint: Color, compact: bool) -> StandardMaterial {
+    let tone = tint.to_linear();
+    let filter = if compact {
+        Vec3::new(0.55, 0.55, 0.515)
+    } else {
+        Vec3::ONE
+    };
+    StandardMaterial {
+        base_color: Color::linear_rgb(
+            (0.235 + 0.41 * tone.red) * filter.x,
+            (0.042 + 0.33 * tone.green) * filter.y,
+            (0.031 + 0.34 * tone.blue) * filter.z,
+        ),
+        metallic: if compact { 0.35 * 0.34 } else { 0.35 },
+        reflectance: 0.46,
+        perceptual_roughness: if compact { 0.51 } else { 1. },
+        clearcoat: 0.38,
+        clearcoat_perceptual_roughness: 0.23,
+        ..default()
+    }
+}
+
 fn livery(
     materials: &mut Assets<StandardMaterial>,
     server: &AssetServer,
     tint: Color,
 ) -> Handle<StandardMaterial> {
-    // Mix a small amount of the owner's colour into the oxide primer.
-    let tone = tint.to_linear();
     let orm = image(server, "voyage/ships/coating.png", false);
     materials.add(StandardMaterial {
-        base_color: Color::linear_rgb(
-            0.235 + 0.41 * tone.red,
-            0.042 + 0.33 * tone.green,
-            0.031 + 0.34 * tone.blue,
-        ),
         base_color_texture: Some(image(server, "voyage/ships/panels.png", true)),
         metallic_roughness_texture: Some(orm.clone()),
         occlusion_texture: Some(orm),
         normal_map_texture: Some(image(server, "voyage/ships/thermal.png", false)),
-        metallic: 0.35,
-        reflectance: 0.46,
-        perceptual_roughness: 1.,
-        // A smooth protective coat picks up the horizon at grazing angles.
-        // Leave the softer, normal-mapped oxide layer visible underneath.
-        clearcoat: 0.38,
-        clearcoat_perceptual_roughness: 0.23,
-        ..default()
+        ..fleet_paint(tint, false)
     })
+}
+
+/// The forward-facing shell already has the heater tint and solar gradient
+/// in its vertices. Use two reflection lobes on the same face to avoid
+/// sorting multiple transparent sheets or shading the pilot's view.
+fn pressure_glass(alpha_mode: AlphaMode) -> StandardMaterial {
+    StandardMaterial {
+        // A remote ship has no cabin behind its window. Keep its backing
+        // dark through the transition between the two squad meshes.
+        base_color: if alpha_mode == AlphaMode::Opaque {
+            Color::linear_rgb(0.009, 0.019, 0.028)
+        } else {
+            Color::linear_rgba(0.021, 0.078, 0.105, 0.87)
+        },
+        alpha_mode,
+        metallic: 0.,
+        // The laminate reflects about 3% head-on (0.16 * 0.43²), the
+        // smoother outer film contributes another 1.7% before attenuation.
+        reflectance: 0.43,
+        perceptual_roughness: 0.19,
+        clearcoat: 0.43,
+        clearcoat_perceptual_roughness: 0.105,
+        ..default()
+    }
 }
 
 fn emissions(
@@ -189,7 +230,21 @@ fn emissions(
 type Livery = (usize, [u8; 3]);
 struct Skin {
     variant: usize,
+    model: Model,
     parts: [(Mesh3d, MeshMaterial3d<StandardMaterial>); PRIMITIVES],
+}
+
+impl Skin {
+    fn bind(&mut self, server: &AssetServer) {
+        if let Some(parts) = self.model.resolve(server, true, 0..PRIMITIVES) {
+            for ((mesh, material), (source, finish)) in self.parts.iter_mut().zip(parts) {
+                *mesh = source;
+                if let Some(finish) = finish {
+                    *material = finish;
+                }
+            }
+        }
+    }
 }
 
 fn skin(
@@ -214,40 +269,48 @@ fn skin(
         ..default()
     });
     let parts = std::array::from_fn(|primitive| {
-        let label = GltfAssetLabel::Primitive { mesh: 0, primitive };
-        let mesh = server.load(label.from_asset(path));
-        // Bevy's PBR importer exposes the standard material alongside
-        // each GltfMaterial. Override only the livery and light sources.
+        // Reserve the entities immediately. A default mesh is not a loaded
+        // asset, so the arrival gate stays closed until bind() can publish
+        // all 22 parts together, including the landing gear.
         let material = match primitive {
             PAINT => paint.clone(),
+            GLASS => materials.add(pressure_glass(AlphaMode::Blend)),
             SCREENS => displays.clone(),
             PLUME => plasma.clone(),
             LAMPS | CABIN_INDICATORS => lamps.clone(),
             CABIN_LIGHTS => overhead.clone(),
-            _ => server.load(format!("{path}#Material{}/std", material_slot(primitive))),
+            _ => default(),
         };
-        (Mesh3d(mesh), MeshMaterial3d(material))
+        (Mesh3d::default(), MeshMaterial3d(material))
     });
-    Skin { variant, parts }
+    let mut skin = Skin {
+        variant,
+        model: Model::load(server, path),
+        parts,
+    };
+    skin.bind(server);
+    skin
 }
 
 // Align the pools of reflected light on the vanes with each engine bank.
 fn engine_lights(commands: &mut Commands, ship: Entity, variant: usize) -> Vec<Entity> {
     drives(variant)
         .iter()
-        .map(|&(x, y)| {
+        .map(|&(x, y, mount)| {
+            let scale = mount / 3.;
+            let (color, radius, _) = drive_spill(mount, 0.);
             commands
                 .spawn((
                     ChildOf(ship),
-                    Spill::Drive,
+                    Spill::Drive(mount),
                     PointLight {
-                        color: Color::srgb(0.39, 0.71, 1.0),
-                        range: 11.,
-                        radius: 1.4,
+                        color,
+                        range: 11. * scale,
+                        radius,
                         intensity: 0.,
                         ..default()
                     },
-                    Transform::from_xyz(x, y, NOZZLE_Z + 0.74),
+                    Transform::from_xyz(x, y, NOZZLE_Z + 0.74 * scale),
                 ))
                 .id()
         })
@@ -260,7 +323,7 @@ pub(super) struct Airframe {
     paint: [u8; 3],
     parts: [Entity; PRIMITIVES],
     engines: Vec<Entity>,
-    visiting: Option<Livery>,
+    visiting: Option<(Livery, Skin)>,
     pending: Option<(Livery, Skin)>,
 }
 
@@ -282,34 +345,53 @@ pub(super) fn refresh_hull(
             .crew
             .livery
             .filter(|&key| key != (frame.home.variant, frame.paint));
-        if frame.visiting == target {
-            if frame.pending.is_some() {
-                frame.pending = None;
-            }
+        let current = frame.visiting.as_ref().map(|(key, _)| *key);
+        let previous = current.map_or(frame.home.variant, |(variant, _)| variant);
+        let was_bound = frame
+            .visiting
+            .as_ref()
+            .map_or(frame.home.model.bound, |(_, skin)| skin.model.bound);
+        if current == target && frame.pending.is_none() && was_bound && frame.home.model.bound {
             continue;
         }
-        if let Some(key @ (variant, [r, g, b])) = target {
+        // An unfinished visit must not block initial loading or hot reload
+        // of the hull still on screen.
+        frame.home.bind(&server);
+        if let Some((_, skin)) = &mut frame.visiting {
+            skin.bind(&server);
+        }
+        let swap = if target == current {
+            frame.pending = None;
+            false
+        } else if let Some(key @ (variant, [r, g, b])) = target {
             if frame.pending.as_ref().is_none_or(|(id, _)| *id != key) {
                 frame.pending = Some((
                     key,
                     skin(&mut materials, &server, variant, Color::srgb_u8(r, g, b)),
                 ));
             }
-            if frame.pending.as_ref().is_some_and(|(_, skin)| {
-                skin.parts
-                    .iter()
-                    .any(|(mesh, _)| !server.is_loaded_with_dependencies(mesh.0.id()))
-            }) {
-                continue;
-            }
+            frame.pending.as_mut().is_some_and(|(_, skin)| {
+                skin.bind(&server);
+                skin.model.bound
+            })
+        } else {
+            frame.pending = None;
+            frame.home.model.bound
+        };
+        if swap {
+            frame.visiting = frame.pending.take();
+        } else if was_bound {
+            continue;
         }
-        let previous = frame
+        let new = frame
             .visiting
-            .map_or(frame.home.variant, |(variant, _)| variant);
-        let loaded = frame.pending.take().filter(|(id, _)| Some(*id) == target);
-        let new = loaded.as_ref().map_or(&frame.home, |(_, skin)| skin);
+            .as_ref()
+            .map_or(&frame.home, |(_, skin)| skin);
+        if !new.model.bound {
+            continue;
+        }
         let variant = new.variant;
-        if previous == variant {
+        if was_bound && previous == variant {
             commands
                 .entity(frame.parts[PAINT])
                 .insert(new.parts[PAINT].1.clone());
@@ -340,7 +422,6 @@ pub(super) fn refresh_hull(
                 }
             }
         }
-        frame.visiting = target;
     }
 }
 
@@ -506,13 +587,17 @@ pub(super) fn spawn(
                         child.insert(Moving::Interior);
                     }
                     GEAR => {
-                        child.insert((Moving::LandingGear, Visibility::Hidden));
+                        child.insert((
+                            Moving::LandingGear,
+                            Suspension::default(),
+                            Visibility::Hidden,
+                        ));
                     }
                     PLATFORM => {
                         child.insert(Moving::Lift);
                     }
                     PISTONS => {
-                        child.insert((Moving::Rails, Visibility::Hidden));
+                        child.insert((Moving::Rails, Suspension::default(), Visibility::Hidden));
                     }
                     CAB => {
                         child.insert(Moving::Transfer(0.));
@@ -557,30 +642,121 @@ fn plume(transform: &mut Transform, power: f32) -> bool {
     power > 0.012
 }
 
-fn landing_gear(transform: &mut Transform, extension: f32, compression: f32) -> bool {
-    // Retract around the trunnions in the ventral wells. Once the shoes
-    // touch down, absorb the impact at the top without lifting the soles.
-    let travel = extension * extension * (3. - 2. * extension);
-    let deployed = 0.08 + 0.92 * travel;
-    let scale = (deployed - compression).max(0.08);
-    transform.scale.y = scale;
-    transform.translation.y = -5.96 * (1. - deployed) - GROUND_CLEARANCE * (deployed - scale);
-    travel > 0.001
+// The landing struts and the elevator rams each use one private mesh,
+// preserving the shared GLB for other ships and future deployments.
+#[derive(Component, Default)]
+pub(super) struct Suspension {
+    fitted: Option<(Handle<Mesh>, AssetId<Mesh>, super::Position)>,
 }
 
+fn terrain_support(flight: &Flight, pass: &Passport) -> bool {
+    pass.log.ground() || super::scene::vertical_approach(flight)
+}
+
+pub(super) fn fit_gear(
+    mut commands: Commands,
+    flight: Res<Flight>,
+    pass: Res<Passport>,
+    mut assets: ResMut<Assets<Mesh>>,
+    mut gear: Query<(Entity, &Moving, &mut Mesh3d, &mut Suspension)>,
+) {
+    // A squad rendezvous can restart arrival on an already fitted ship.
+    // Restore server-owned handles while the cover checks readiness.
+    let loading = flight
+        .arrival
+        .as_ref()
+        .is_some_and(|a| a.submitted.is_none());
+    // A vertical course keeps a fixed geographic footprint, so the gear
+    // deploys already adjusted, without a visible swap at touchdown.
+    let deployed = terrain_support(&flight, &pass);
+    for (entity, moving, mut mesh, mut suspension) in &mut gear {
+        let rails = matches!(moving, Moving::Rails);
+        let target = pass.log.ship;
+        if let Some((original, fitted, pose)) = &suspension.fitted {
+            if *fitted == mesh.0.id() {
+                if !loading
+                    && (rails
+                        || (deployed
+                            && pose.body == target.body
+                            && pose.up == target.up
+                            && pose.east == target.east
+                            && pose.yaw == target.yaw))
+                {
+                    continue;
+                }
+                mesh.0 = original.clone();
+                commands
+                    .entity(entity)
+                    .remove::<bevy::camera::primitives::Aabb>();
+            }
+            commands.entity(entity).remove::<MeshMorphWeights>();
+            suspension.fitted = None;
+        }
+        if loading || !(rails || deployed) {
+            continue;
+        }
+        let feet = if rails {
+            [0.; 6]
+        } else {
+            super::terrain::footing(target)
+        };
+        // A level landing on a flat plain can share the original GLB.
+        if !rails && feet == [0.; 6] {
+            continue;
+        }
+        let Some(mut local) = assets.get(&mesh.0).cloned() else {
+            continue;
+        };
+        let fitted = if rails {
+            actuator::fit(&mut local)
+        } else {
+            gear::fit(&mut local, feet)
+        };
+        if !fitted {
+            continue;
+        }
+        let fitted = assets.add(local);
+        suspension.fitted = Some((mesh.0.clone(), fitted.id(), target));
+        mesh.0 = fitted;
+        commands
+            .entity(entity)
+            .insert(MeshMorphWeights::Value { weights: vec![0.] })
+            .remove::<bevy::camera::primitives::Aabb>();
+    }
+}
+
+fn landing_gear(transform: &mut Transform, extension: f32, compression: f32) -> bool {
+    gear::deploy(transform, extension, compression, None)
+}
+
+#[cfg(test)]
 fn lift(transform: &mut Transform, extension: f32, outer: f32, platform: bool) -> bool {
+    shifted_lift(transform, extension, outer, platform, 0.)
+}
+
+fn shifted_lift(
+    transform: &mut Transform,
+    extension: f32,
+    outer: f32,
+    platform: bool,
+    shift: f32,
+) -> bool {
     // Fold horizontally into the coaming only after reaching the
     // lock deck. The actuator anchor remains fixed at Y = -2.68.
     let fraction = ((extension - 0.31) / 0.69).clamp(0., 1.);
     let travel = fraction * fraction * (3. - 2. * fraction) * (1. - outer);
+    // At the upper stop both destinations share the lock deck. Apply
+    // terrain relief only in proportion to the remaining vertical stroke.
+    let offset = (1. - travel) * (LOWER_DECK - PLATFORM_FLOOR) + travel * shift;
     if platform {
-        transform.translation.y = (1. - travel) * (LOWER_DECK - PLATFORM_FLOOR);
-        transform.translation.x = -3.66 * (1. - extension / 0.31).max(0.);
+        transform.translation.y = offset;
+        // Brake before the vertical ram engages. The two axes never
+        // move together and both stop at the transfer point.
+        let slide = (extension / 0.31).clamp(0., 1.);
+        transform.translation.x = -3.66 * (1. - slide * slide * (3. - 2. * slide));
         extension > 0.001
     } else {
-        transform.scale.y = travel.max(0.001);
-        transform.translation.y = -2.68 * (1. - travel);
-        travel > 0.001
+        actuator::position(transform, offset)
     }
 }
 
@@ -598,7 +774,7 @@ impl Drive {
 
 #[derive(Component)]
 pub(super) enum Spill {
-    Drive,
+    Drive(f32),
     Lift,
     Cabin(f32, Color),
     Below(f32, Color),
@@ -606,18 +782,38 @@ pub(super) enum Spill {
     Console,
 }
 
-fn drives(variant: usize) -> &'static [(f32, f32)] {
+// (X, Y, mount radius) in metres. The outer pair on the Dispatcher
+// has a smaller aperture than the two inboard units.
+fn drives(variant: usize) -> &'static [(f32, f32, f32)] {
     match variant {
-        0 => &[(-10.18, -0.281), (10.18, -0.281)],
+        0 => &[(-10.18, -0.281, 3.026), (10.18, -0.281, 3.026)],
         1 => &[
-            (-10.024, -0.619),
-            (10.024, -0.619),
-            (-17.01, -0.346),
-            (17.01, -0.346),
+            (-10.024, -0.619, 2.62),
+            (10.024, -0.619, 2.62),
+            (-17.01, -0.346, 2.359),
+            (17.01, -0.346, 2.359),
         ],
-        2 => &[(-10.261, -0.358), (10.261, -0.358), (0., -0.161)],
-        _ => &[(-10.183, -0.437), (10.183, -0.437)],
+        2 => &[
+            (-10.261, -0.358, 2.688),
+            (10.261, -0.358, 2.688),
+            (0., -0.161, 3.166),
+        ],
+        _ => &[(-10.183, -0.437, 3.01), (10.183, -0.437, 3.01)],
     }
+}
+
+fn drive_spill(mount: f32, power: f32) -> (Color, f32, f32) {
+    // Integrating voyage_drive._injectors across the slit with the lamp
+    // multiplier gives (0.194, 0.546, 1) in linear RGB. At high flow the
+    // white-hot centre contributes an increasing share of the spill.
+    let core = 0.25 * power * power;
+    let tint = Color::linear_rgb(0.194 + 0.423 * core, 0.546 + 0.296 * core, 1.);
+    // Equal-area disk for the oval luminous fan at the lip, widening
+    // towards the first shock cell. Equal surface radiance requires flux
+    // proportional to aperture area. Keep the 3 m reference engine's flux.
+    let radius = mount * (0.919 * (0.103 + 0.05 * power)).sqrt();
+    let flux = (150_000. + 980_000. * power) * (mount / 3.).powi(2);
+    (tint, radius, flux)
 }
 
 fn return_lift(old: f32, target: f32, supported: bool, dt: f32) -> f32 {
@@ -675,7 +871,13 @@ pub(super) fn animate(
     mut ships: Query<(&Target, &mut Drive)>,
     mut lights: Query<(&ChildOf, &Spill, &mut PointLight)>,
     mut fixed: Query<(&Spill, &mut Visibility), Without<Moving>>,
-    mut parts: Query<(&ChildOf, &Moving, &mut Transform, &mut Visibility)>,
+    mut parts: Query<(
+        &ChildOf,
+        &Moving,
+        &mut Transform,
+        &mut Visibility,
+        Option<&mut MeshMorphWeights>,
+    )>,
 ) {
     let (mut outer, mut inner, door, supported) =
         super::formation::shared_lifts(&pass, &flight, crew.iter());
@@ -688,7 +890,7 @@ pub(super) fn animate(
     }
     *previous = Some([outer, inner]);
     let opening = if !pass.log.ground() {
-        0.
+        flight.boarding.eva_opening()
     } else if flight.crew.lift_slot.is_some() && !supported[0] {
         passage_opening(door, outer)
     } else {
@@ -723,11 +925,16 @@ pub(super) fn animate(
         // eightfold increase in exposure to two stops of apparent gain.
         let exterior = (target.irradiance * cabin_gain).sqrt();
         let intensity = match source {
-            Spill::Drive => {
-                let boost = (drive.thrust - 1.).clamp(0., 1.);
-                light.color = Color::srgb(0.39 + 0.34 * boost, 0.71 + 0.21 * boost, 1.0);
-                (150_000. + 980_000. * drive.thrust) * exterior
+            Spill::Drive(mount) => {
+                let (color, radius, flux) = drive_spill(*mount, drive.thrust);
+                if light.color != color || light.radius != radius {
+                    light.color = color;
+                    light.radius = radius;
+                }
+                flux * exterior
             }
+            // Keep the two warm work lamps on during EVA, even in shadow.
+            Spill::Lift if flight.boarding.eva_position().is_some() => 325_000. * cabin_gain,
             Spill::Lift => 1_620_000. * drive.extension.powi(2) * exterior,
             Spill::Console => 940. * cabin_gain * flight.avionics.screen_gain(),
             Spill::Below(..) | Spill::EngineRoom(_) if !inside => 0.,
@@ -766,20 +973,35 @@ pub(super) fn animate(
             light.intensity = intensity;
         }
     }
+    let shift = if terrain_support(&flight, &pass) {
+        super::terrain::lift_shift(pass.log.ship)
+    } else {
+        0.
+    };
     let compression = 0.048 * flight.feel.impact * (flight.feel.phase * 14.0).sin().abs();
-    for (parent, part, mut transform, mut visibility) in &mut parts {
+    for (parent, part, mut transform, mut visibility, mut morph) in &mut parts {
         let Ok((target, drive)) = ships.get(parent.parent()) else {
             continue;
         };
         let visible = match part {
             Moving::Interior => !target.cabin_hidden,
-            Moving::LandingGear => landing_gear(&mut transform, drive.extension, compression),
-            Moving::Lift | Moving::Rails => lift(
+            Moving::LandingGear => gear::deploy(
                 &mut transform,
                 drive.extension,
-                outer,
-                matches!(part, Moving::Lift),
+                compression,
+                morph.as_deref_mut(),
             ),
+            Moving::Lift => shifted_lift(&mut transform, drive.extension, outer, true, shift),
+            Moving::Rails => {
+                let visible = shifted_lift(&mut transform, drive.extension, outer, false, shift);
+                if let Some(MeshMorphWeights::Value { weights }) = morph.as_deref_mut() {
+                    let value = actuator::weight(transform.scale.y);
+                    if weights[0] != value {
+                        weights[0] = value;
+                    }
+                }
+                visible
+            }
             Moving::Transfer(origin) => {
                 transform.translation.y = origin + (UPPER_DECK - LOWER_DECK) * inner;
                 !target.cabin_hidden
@@ -811,7 +1033,7 @@ pub(super) fn filter_livery(
     server: Res<AssetServer>,
 ) {
     for event in events.read() {
-        let AssetEvent::Added { id } = *event else {
+        let (AssetEvent::Added { id } | AssetEvent::Modified { id }) = *event else {
             continue;
         };
         let Some(path) = server.get_path(id) else {
@@ -820,36 +1042,97 @@ pub(super) fn filter_livery(
         if !path.path().starts_with("voyage/ships") {
             continue;
         }
+        // A hot reload replaces the raw pixels. Check without mutating the
+        // asset first so our own Modified event cannot schedule another pass.
+        if !images.get(id).is_some_and(wear::needs_filter) {
+            continue;
+        }
         let Some(mut image) = images.get_mut(id) else {
             continue;
         };
-        let desc = &image.texture_descriptor;
-        if desc.mip_level_count != 1
-            || !image.data.as_deref().is_some_and(|data| {
-                data.len() == image.width() as usize * image.height() as usize * 4
-            })
-        {
-            continue;
-        }
-        let srgb = desc.format.is_srgb();
+        let name = path
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         let pixels = std::mem::take(&mut *image);
-        let mut mip = match path.path().file_name().and_then(|name| name.to_str()) {
-            Some(name) if !srgb && (name == "coating.png" || name.ends_with("_orm.png")) => {
-                super::planets::orm_mips(pixels)
-            }
-            _ => super::planets::mips(pixels, srgb, true),
-        };
-        let desc = mip.sampler.get_or_init_descriptor();
-        desc.address_mode_v = ImageAddressMode::Repeat;
-        desc.anisotropy_clamp = 4;
-        *image = mip;
+        *image = wear::filtered(pixels, name);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn glb(path: &str) -> (serde_json::Value, Vec<u8>, usize) {
+    #[test]
+    fn passengers_keep_the_same_support_as_the_captain_during_both_vertical_legs() {
+        use crate::voyage::{Mode, Position, crew, scene, squad, terrain};
+        let mut pass = Passport::preview("earth", false);
+        let mut flight = Flight::default();
+        let mut ship = Position::anchor(4);
+        ship.pitch = 0.;
+        ship.altitude = terrain::height(ship.body, ship.up) + f64::from(GROUND_CLEARANCE);
+        let pose = squad::Pose {
+            ship,
+            walker: None,
+            landed: false,
+            variant: 0,
+            paint: [120, 170, 220],
+            trim: [32, 64, 96],
+            bank: 0.,
+            capture_nav: None,
+            thrust: 0.,
+        };
+        crew::join(&mut pass, &mut flight, 7, &pose, 0);
+        assert!(flight.crew.aboard() && flight.course.is_none() && !pass.log.ground());
+        let parked = scene::hull_rotation(ship, Mode::Landed, &flight);
+        assert!((parked * Vec3::Y).y < 0.999);
+        for transit in [0, 1, 2, 3, 0] {
+            flight.crew.transit = transit;
+            let vertical = matches!(transit, 2 | 3);
+            assert_eq!(terrain_support(&flight, &pass), vertical);
+            assert_eq!(
+                scene::landing_site(&pass.log, Some(&flight)).is_some(),
+                vertical
+            );
+            let hull = scene::hull_rotation(ship, Mode::Flight, &flight);
+            assert_eq!(hull.angle_between(parked) < 0.001, vertical);
+        }
+        pass.log.mode = Mode::Walk;
+        assert!(terrain_support(&flight, &pass));
+    }
+
+    #[test]
+    fn nozzle_flux_tracks_aperture_area_and_boost() {
+        for variant in 0..MODELS.len() {
+            for &(_, _, mount) in drives(variant) {
+                let mut previous = (0., 0., 0.);
+                for step in 0..=20 {
+                    let power = step as f32 * 0.1;
+                    let (color, radius, flux) = drive_spill(mount, power);
+                    let red = color.to_linear().red;
+                    assert!(red > previous.0 && radius > previous.1 && flux > previous.2);
+                    let reference = drive_spill(3., power).2;
+                    assert!((flux / reference - mount.powi(2) / 9.).abs() < 1e-5);
+                    previous = (red, radius, flux);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pressure_windows_keep_a_clear_interior_and_a_dielectric_outer_film() {
+        for mode in [AlphaMode::Blend, AlphaMode::Opaque] {
+            let glass = pressure_glass(mode);
+            assert_eq!(glass.alpha_mode, mode);
+            assert!(glass.cull_mode.is_some() && !glass.double_sided);
+            assert_eq!(glass.metallic, 0.);
+            assert!(glass.clearcoat_perceptual_roughness < glass.perceptual_roughness);
+            let normal_incidence = 0.16 * glass.reflectance.powi(2) + 0.04 * glass.clearcoat;
+            assert!((0.04..0.055).contains(&normal_incidence));
+        }
+    }
+
+    pub(super) fn glb(path: &str) -> (serde_json::Value, Vec<u8>, usize) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets")
             .join(path);
@@ -964,6 +1247,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .init_asset::<Mesh>()
+            .init_asset::<bevy::gltf::Gltf>()
             .init_asset::<StandardMaterial>()
             .init_asset::<cabin::Cabin>()
             .init_asset::<Image>()
@@ -1031,14 +1315,24 @@ mod tests {
         app.update();
         // This headless scene has no glTF loader. The original meshes
         // must stay on screen while the new ones are still unavailable.
-        assert_eq!(app.world().get::<Airframe>(ship).unwrap().visiting, None);
+        assert!(
+            app.world()
+                .get::<Airframe>(ship)
+                .unwrap()
+                .visiting
+                .is_none()
+        );
         let template = app
             .world()
             .resource::<AssetServer>()
             .add(Mesh::from(Cuboid::default()));
         {
             let mut airframe = app.world_mut().get_mut::<Airframe>(ship).unwrap();
+            // Simulate completion of the two root imports without a glTF
+            // plugin. Both sets of handles remain resident across the visit.
+            airframe.home.model.bound = true;
             let (_, pending) = airframe.pending.as_mut().unwrap();
+            pending.model.bound = true;
             for (mesh, _) in &mut pending.parts {
                 mesh.0 = template.clone();
             }
@@ -1047,7 +1341,10 @@ mod tests {
             app.update();
         }
         let away = app.world().get::<Airframe>(ship).unwrap();
-        assert_eq!(away.visiting, Some(destination));
+        assert_eq!(
+            away.visiting.as_ref().map(|(key, _)| *key),
+            Some(destination)
+        );
         assert_eq!(away.parts, panels);
         assert_eq!(check_finishes(&app), finishes);
         assert_eq!(away.engines.len(), drives(1).len());
@@ -1148,6 +1445,74 @@ mod tests {
                     Vec3::from_array([*x, *y, *z].map(f32::from_le_bytes))
                 })
             };
+            for part in [PLATFORM, PISTONS] {
+                for vertex in vertices(part) {
+                    crate::voyage::terrain::check_lift_vertex(part == PLATFORM, vertex);
+                }
+            }
+            // Check the emitter rectangles and inlaid route against
+            // the actual planes reflected by cabin.wesl, in metres.
+            let rectangle = |part: usize, centre: Vec3, half: Vec2| {
+                let mut extent = Vec2::ZERO;
+                for vertex in vertices(part) {
+                    let delta = (vertex - centre).abs();
+                    if delta.y < 0.0001 && delta.x <= half.x + 0.0001 && delta.z <= half.y + 0.0001
+                    {
+                        extent = extent.max(delta.xz());
+                    }
+                }
+                assert!(
+                    extent.abs_diff_eq(half, 0.0001),
+                    "{model}: {part} at {centre}"
+                );
+            };
+            rectangle(
+                CABIN_LIGHTS,
+                Vec3::new(0., 6.6265, -14.199),
+                Vec2::new(0.7565, 0.1015),
+            );
+            for side in [-0.765, 0.765] {
+                rectangle(
+                    CABIN_LIGHTS,
+                    Vec3::new(side, 6.661, -12.),
+                    Vec2::new(0.083, 1.144),
+                );
+            }
+            for side in [-2.873, 2.873] {
+                for row in 0..4 {
+                    rectangle(
+                        CABIN_LIGHTS,
+                        Vec3::new(side, 6.592, -15.681 - 0.842 * row as f32),
+                        Vec2::new(1.4335, 0.044),
+                    );
+                }
+            }
+            for row in 0..6 {
+                let x = 2.13 + row as f32 * 1.229;
+                rectangle(
+                    CABIN_LIGHTS,
+                    Vec3::new(x, -0.321, -12.),
+                    Vec2::new(0.3665, 0.0905),
+                );
+                rectangle(
+                    CABIN_CARBON,
+                    Vec3::new(x, -2.6525, -12.),
+                    Vec2::new(0.5915, 0.721),
+                );
+            }
+            // Register both ends of each injector against the actual
+            // luminous slit, including the mirrored rake on the wings.
+            for &(x, y, radius) in drives(variant) {
+                for side in [-1., 1.] {
+                    let edge = x + side * radius * 0.917;
+                    assert!(
+                        vertices(LAMPS).any(|p| (p.z - INJECTOR_Z).abs() < 1e-4
+                            && (p.x - edge).abs() < 1e-4
+                            && (p.y - y).abs() < radius * 0.24),
+                        "{model}: missing injector at x={edge}"
+                    );
+                }
+            }
             // Raised tread and soft seats sit above the deck selector's
             // tolerance. They must not inherit the shell's carbon finish.
             for side in [-1., 1.] {
@@ -1176,19 +1541,24 @@ mod tests {
             // Each projected jet has to start at the ten-sided carbon insert,
             // including the two different port heights on the Insurgent.
             let inserts: Vec<_> = vertices(3)
-                .filter(|p| p.y < -4.9 && (p.x.abs() - 12.197).abs() < 0.7)
+                .filter(|p| p.y < -4.8 && (p.x.abs() - 12.197).abs() < 0.7)
                 .collect();
             for bank in super::super::wash::clusters(variant) {
                 for j in -1..=1 {
                     let origin = bank + Vec3::X * (0.508 * j as f32);
-                    let rim = inserts
-                        .iter()
-                        .filter(|p| {
-                            (p.y - origin.y).abs() < 1e-4
-                                && (p.distance(origin) - 0.141).abs() < 1e-4
-                        })
-                        .count();
-                    assert!(rim >= 10, "{model} missing VTOL port at {origin}");
+                    // The carbon liner turns back into the nacelle at the
+                    // lip. Check the recessed throat as well as the exit.
+                    for (depth, radius) in [(0., 0.141), (0.103, 0.080)] {
+                        let center = origin + Vec3::Y * depth;
+                        let ring = inserts
+                            .iter()
+                            .filter(|p| {
+                                (p.y - center.y).abs() < 1e-4
+                                    && (p.distance(center) - radius).abs() < 1e-4
+                            })
+                            .count();
+                        assert!(ring >= 10, "{model} missing VTOL ring at {center}");
+                    }
                 }
             }
             // Both glTF landing surfaces must agree with the walker's foot height.
@@ -1202,9 +1572,15 @@ mod tests {
                 assert!(part["attributes"]["TANGENT"].is_number(), "{model}");
                 let material = &doc["materials"][i];
                 let pbr = &material["pbrMetallicRoughness"];
-                assert_eq!(uri(&pbr["metallicRoughnessTexture"]), "coating.png");
-                assert_eq!(uri(&material["occlusionTexture"]), "coating.png");
-                assert_eq!(uri(&material["normalTexture"]), "thermal.png");
+                let (base, orm, normal) = if i == GEAR {
+                    ("jack_base.png", "jack_orm.png", "jack_normal.png")
+                } else {
+                    ("panels.png", "coating.png", "thermal.png")
+                };
+                assert_eq!(uri(&pbr["baseColorTexture"]), base);
+                assert_eq!(uri(&pbr["metallicRoughnessTexture"]), orm);
+                assert_eq!(uri(&material["occlusionTexture"]), orm);
+                assert_eq!(uri(&material["normalTexture"]), normal);
                 assert_eq!(pbr["roughnessFactor"], 1.0, "{model}");
                 if i != PAINT {
                     assert_eq!(pbr["metallicFactor"], 1.0, "{model}");
@@ -1219,7 +1595,7 @@ mod tests {
         for power in [0., 0.5, 1., 2.] {
             assert_eq!(plume(&mut transform, power), power > 0.);
             for variant in 0..MODELS.len() {
-                for &(x, y) in drives(variant) {
+                for &(x, y, _) in drives(variant) {
                     let injector = Vec3::new(x, y, INJECTOR_Z);
                     assert!(transform.transform_point(injector).distance(injector) < 1e-5);
                     let tip = Vec3::new(x, y, NOZZLE_Z + JET_LENGTH);

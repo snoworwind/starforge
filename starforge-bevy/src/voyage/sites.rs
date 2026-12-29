@@ -82,11 +82,13 @@ const EXTRA: [[Site; 2]; 5] = [
     ],
 ];
 pub(super) const CORSICA: usize = 3;
+// Keep the seaward gear off the granite in both the preview and capture.
+pub(super) const COAST_YAW: f32 = 135_f32.to_radians();
 const EARTH: [Site; 16] = [
     Site {
         label: "科西嘉西岸",
-        lat: 42.2969,
-        lon: 8.64565,
+        lat: 42.297,
+        lon: 8.64525, // Natural clearing west of the coastal treeline.
         field: "波尔托湾北岸。向西南俯瞰浅滩，沿岸向西飞过离岸礁，观察林线下的花岗岩岬角。",
     },
     Site {
@@ -220,10 +222,18 @@ pub(super) fn get(id: usize, index: usize) -> Site {
 pub(super) fn orbit(id: usize, index: usize) -> Position {
     let s = get(id, index);
     let up = nav::normal(s.lat, s.lon);
+    let arrival = Position::anchor(id);
     Position {
         up,
         east: nav::east(up),
-        ..Position::anchor(id)
+        // A small initial yaw puts the Tranquillitatis boulder between
+        // feet. Manual turns still use the normal rock contact tests.
+        yaw: if (id, index) == (3, 1) {
+            5_f32.to_radians()
+        } else {
+            arrival.yaw
+        },
+        ..arrival
     }
 }
 pub(super) fn near(p: Position) -> Option<usize> {

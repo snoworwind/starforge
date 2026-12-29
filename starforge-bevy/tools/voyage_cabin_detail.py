@@ -127,7 +127,6 @@ def chair(g, x, z, role, variant):
         box(metal,"68757f",(pin,4.751,z+.408),(.103,.064,.219),cut=.37,bevel=.008)
         tube(metal,g.NICKEL,(pin,4.765,z+.454),(pin,4.969,z+.371),.022,count=8)
         tube(carbon,SLATE,(pin,4.771,z+.451),(pin,4.872,z+.41),.039,count=8)
-        box(carbon,g.accent,(pin,4.898,z+.397),(.065,.046,.063),cut=.33)
         # Knurled head-rest trunnion with exposed lock collar.
         tube(metal,g.NICKEL,(sx,5.552,z+.459),(sx,5.552,z+.487),.052,.043)
         tube(carbon,LEATHER,(sx,5.552,z+.484),(sx,5.552,z+.492),.032,count=6)
@@ -159,10 +158,8 @@ def chair(g, x, z, role, variant):
                     box(metal,g.STEEL,(u,5.027,z-.342),(.011,.019,.127))
                     box(carbon,RUBBER,(cx+d*.031,5.15,z-.376),(.056,.037,.12),cut=.36)
                     for j in range(4):
-                        box(carbon,SLATE,(cx+d*.031,5.169,z-.413+.025*j),(.047,.007,.011))
+                        box(carbon,SLATE,(cx+d*.031,5.169,z-.413+.025*j),(.047,.007,.011), seated=True)
                     box(g.LAMP,g.AMBER,(cx+d*.031,5.17,z-.327),(.038,.006,.007))
-    box(carbon,"293641",(x,4.83,z+.343),(.272,.067,.146),rear,.23,.009)
-    box(carbon,RUBBER,(x,4.827,z+.383),(.214,.036,.078),rear,.4)
     seat={"FLIGHT":1,"NAV":2,"ENG":3}[role]
     label(g,f"S/R {seat:02}",(x,4.825,z+.402),X,Y,.041)
 
@@ -200,11 +197,11 @@ def console(g, variant):
         # instrument clear, even while sliding past the right armrest.
         for j in range(6):
             x=s*(.595+j*.065)
-            box(carbon,RUBBER,(x,4.842,-19.452),(.048,.038,.084),cut=.43,bevel=.007)
+            box(carbon,RUBBER,(x,4.842,-19.452),(.048,.038,.084),cut=.43,bevel=.007, covered=True)
             box(g.LAMP,g.AMBER if j==0 else g.TEAL,(x,4.864,-19.45),(.009,.004,.051))
         box(carbon,SLATE,(s*.767,4.811,-19.251),(.38,.04,.112),cut=.24)
         for j in range(5):
-            box(carbon,RUBBER,(s*(.625+j*.071),4.84,-19.251),(.059,.041,.076),cut=.16)
+            box(carbon,RUBBER,(s*(.625+j*.071),4.84,-19.251),(.059,.041,.076),cut=.16, seated=True)
         label(g,"AUX" if s>0 else "RCS",(s*.765,4.775,-19.123),X,Y,.049)
         # Recessed navigator workstations. Seam seals and bezel buttons
         # stand proud of each display, not over it.
@@ -242,7 +239,7 @@ def console(g, variant):
         x=s*.621
         box(carbon,RUBBER,(x,5.199,-20.263),(.797,.007,.224),cut=.26)
         for j in range(7):
-            box(carbon,SLATE,(x,5.204,-20.353+.03*j),(.749,.006,.012))
+            box(carbon,SLATE,(x,5.204,-20.353+.03*j),(.749,.006,.012), seated=True)
         for j in (1,2):
             x=s*(.141+.298*j)
             tube(metal,g.STEEL,(x,5.192,-20.086),(x,5.206,-20.086),.014,count=8)
@@ -266,6 +263,19 @@ def chevron(g, mat, color, p, direction, w):
         points = [g.along(g.along(p,direction,w*d),edge,x)
                   for d,x in ((.35,0),(.11,0),(-.48,1),(-.24,1))]
         g.face(mat,color,points,Y)
+
+
+def socket(g, p, normal, radius):
+    """Turned countersink with a dark hex drive, seated in the panel."""
+    head = g.along(p, normal, .15*radius)
+    g.tube(g.METAL, g.STEEL, g.along(p, normal, -.06*radius), head,
+           radius, .79*radius, count=6, seated=True)
+    tangent = g.unit(g.cross(normal, Z if abs(normal[1]) > .95 else Y))
+    bitangent = g.cross(normal, tangent)
+    centre = g.along(head, normal, .03*radius)
+    drive = [g.along(g.along(centre, tangent, radius*.36*cos(tau*i/6)),
+                     bitangent, radius*.36*sin(tau*i/6)) for i in range(6)]
+    g.face(g.CARBON, RUBBER, drive, normal)
 
 
 def captive(g, p, size=.009):
@@ -325,7 +335,7 @@ def pedestal(g):
             guard=s>0 and j in (1,3)
             h=.048 if guard else .023
             box(carbon,OCHRE if guard else graphite,(u,4.855+h*.5,-19.438),
-                (.009,h,.092),cut=.55,bevel=.002)
+                (.009,h,.092),cut=.55,bevel=.002, seated=True)
         for u in (.559,.964):
             for z in (-19.495,-19.384):
                 captive(g,(s*u,4.8565,z),.0055)
@@ -336,7 +346,7 @@ def pedestal(g):
             box(carbon,black,(s*.767,4.796,-19.647+d*.106),(.338,.011,.013))
             for z in (-19.742,-19.552):
                 captive(g,(s*.767+d*.197,4.793,z),.0075)
-        box(carbon,"26323c",(s*.767,4.796,-19.783),(.33,.009,.038),cut=.32)
+        box(carbon,"26323c",(s*.767,4.796,-19.783),(.33,.009,.038),cut=.32, seated=True)
         label(g,"02 / SYS" if s>0 else "01 / LOG",(s*.767,4.802,-19.783),X,FORE,.029)
         for d in (-1,1):
             box(metal,g.STEEL,(s*.767+d*.128,4.801,-19.783),(.05,.005,.004))
@@ -366,13 +376,13 @@ def pedestal(g):
         box(metal,"69747c",ref,(.173,.035,.18),axes,.38,.006)
         box(carbon,RUBBER,pedal(0,0,.018),(.152,.014,.151),axes,.35,.004)
         for j in range(5):
-            box(carbon,LEATHER,pedal(0,(j-2)*.027,.028),(.117,.012,.014),axes)
+            box(carbon,LEATHER,pedal(0,(j-2)*.027,.028),(.117,.012,.014),axes, seated=True)
         for d in (-1,1):
             u=x+d*.092
             tube(metal,g.STEEL,(u-.012,4.795,-19.168),(u+.012,4.795,-19.168),
                  .027,count=10)
             tube(carbon,RUBBER,(u,4.782,-19.294),pedal(d*.069,.051,-.022),.014)
-        box(carbon,SLATE,(s*.295,4.779,-19.168),(.034,.074,.069),cut=.26)
+        box(carbon,SLATE,(s*.295,4.779,-19.168),(.034,.074,.069),cut=.26, seated=True)
         box(carbon,g.accent,(s*.295,4.816,-19.168),(.024,.005,.035))
     box(carbon,"26323c",(0,4.792,-19.262),(.15,.051,.082),cut=.3,bevel=.006)
     label(g,"YAW",(0,4.819,-19.262),X,FORE,.032)
@@ -400,14 +410,17 @@ def shroud(g):
             box(g.CARBON,"444f57",(s*.621+dx,5.207,-20.263),(.009,.008,.213))
         for j in range(2):
             x=s*(.134+j*.904)
-            box(g.CARBON,RUBBER,(x,5.2,-20.089),(.081,.009,.059),cut=.44)
+            box(g.CARBON,RUBBER,(x,5.2,-20.089),(.081,.009,.059),cut=.44, seated=True)
             captive(g,(x,5.2045,-20.089),.013)
         for j in range(2):
             x=s*(.583+j*.439)
             # Recessed vertical LCD retainers, in the clear strips between
             # instruments. Nothing projects onto their active area.
-            box(g.CARBON,"29333b",(x,4.94,-19.896),(.026,.044,.277),
-                (X,(0,.341,.94),(0,.94,-.341)),.44,.004)
+            centre=(x,4.94,-19.896)
+            n,up=g.unit((0,.341,.94)),g.unit((0,.94,-.341))
+            box(g.CARBON,"29333b",centre,(.026,.044,.277),(X,n,up),.44,.004)
+            for h in (-.106,.106):
+                socket(g,g.along(g.along(centre,up,h),n,.022),n,.009)
 
 
 def bridge(g,variant):
@@ -416,15 +429,18 @@ def bridge(g,variant):
     # Roof services are behind the pilot and above the free standing volume.
     # The long oval hand grips are deliberately offset from the ceiling ducts.
     for s in (-1,1):
+        sill,roof=g.voyage_bow.window_rails(s)
+        for j in range(len(sill)-1):
+            g.voyage_bow.pressure_window(g,s,j,sill[j],sill[j+1],roof[j+1],roof[j],inside=True)
         for j in range(3):
             z=-15.742-1.21*j
             x=s*.554
             box(metal,g.STEEL,(x,6.635,z),(.476,.054,1.13),(X,DOWN,Z),.32,.012)
             box(carbon,RUBBER,(x,6.598,z),(.368,.029,.792),(X,DOWN,Z),.35)
             for k in range(8):
-                box(carbon,SLATE,(x,6.576,z+(k-3.5)*.082),(.325,.027,.029))
+                box(carbon,SLATE,(x,6.576,z+(k-3.5)*.082),(.325,.027,.029), covered=True)
             for d in (-1,1):
-                box(carbon,SLATE,(s*.876,6.612,z+d*.531),(.123,.094,.048))
+                box(carbon,SLATE,(s*.876,6.612,z+d*.531),(.123,.094,.048), covered=True)
         for j in range(4):
             z=-15.681-.842*j
             for u in (1.29,4.456):
@@ -488,7 +504,7 @@ def bridge(g,variant):
     for u,c,r in ((0,SLATE,.041),(-.143,g.COPPER,.027),(.143,g.NICKEL,.029)):
         tube(metal,c,(u,6.611,-18.789),(u,6.611,-15.036),r)
     for j in range(6):
-        box(carbon,SLATE,(0,6.614,-15.151-j*.696),(.455,.102,.055),cut=.24)
+        box(carbon,SLATE,(0,6.614,-15.151-j*.696),(.455,.102,.055),cut=.24, covered=True)
 
 
 def bottle(g, x, z, bottom, color, r=.079, height=.736):
@@ -533,7 +549,7 @@ def service_bay(g,variant,x,s,index):
             bottle(g,*p(u,0,1.116)[::2],-1.694,c)
         tube(metal,g.COPPER,p(-.36,-.83,1.073),p(.36,-.83,1.073),.021)
         for u in (-.255,0,.255):
-            tube(metal,g.STEEL,p(u,-.831,1.073),p(u,-.949,1.073),.015)
+            tube(metal,g.STEEL,p(u,-.831,1.073),p(u,-.949,1.073),.015, seated=True)
     elif index==2:
         title="POWER / A"
         for j in range(3):
@@ -600,7 +616,7 @@ def gallery(g,variant):
             # Ceiling fluid and air pipe clamps with paired split boots.
             for z,y,r in ((1.096,-.361,.096),(.946,-.327,.049)):
                 tube(carbon,RUBBER,(x-.039,y,-12+s*z),(x+.039,y,-12+s*z),r)
-            box(carbon,SLATE,(x,-.248,-12+s*1.043),(.076,.181,.271))
+            box(carbon,SLATE,(x,-.248,-12+s*1.043),(.076,.181,.271), covered=True)
             # Leave the live instrument pages and handles exposed. Dress the
             # remaining locker fronts with the ship's assigned task equipment.
             bay={(1,1):1,(2,-1):2,(3,1):3,(5,-1):0}.get((j,s))
@@ -652,18 +668,18 @@ def elevator(g, variant):
             x=9.012+side*.068
             box(part,g.accent,(x,-.464,z),(1.141,.034,.067),axes)
             if side<0:
-                box(part,g.STEEL,(x,-1.086,z),(.898,.071,.691),axes,.31,.018)
+                box(part,g.STEEL,(x,-1.086,z),(.898,.071,.691),axes,.31,.018, seated=True)
                 box(part,SLATE,(x-.046,-1.086,z),(.783,.052,.571),axes,.34)
-                box(part,"607a84",(x-.078,-1.086,z),(.713,.026,.491),axes,.32)
+                box(part,"607a84",(x-.078,-1.086,z),(.713,.026,.491),axes,.32, seated=True)
                 box(part,RUBBER,(x,-1.909,z),(.792,.078,.588),axes,.36)
                 for j in range(6):
-                    box(part,g.STEEL,(x-.051,-2.096+.078*j,z),(.622,.052,.027),axes)
+                    box(part,g.STEEL,(x-.051,-2.096+.078*j,z),(.622,.052,.027),axes, seated=True)
             for d in (-1,1):
                 tube(part,g.STEEL,(x,-2.406,z+d*.527),(x,-.346,z+d*.527),.023)
                 for y in (-2.39,-1.487,-.58):
                     box(part,SLATE,(x+side*.027,y,z+d*.527),(.104,.052,.178),axes,.23)
                     tube(part,g.NICKEL,(x+side*.044,y,z+d*.527),
-                         (x+side*.078,y,z+d*.527),.028,count=6)
+                         (x+side*.078,y,z+d*.527),.028,count=6, seated=True)
         # Moving access platform. Handrails, a toe-kick and ribbed floor
         # shoes give the open cage a visible load path down to the actuators.
         z=-12+s*1.381
@@ -693,7 +709,7 @@ def elevator(g, variant):
     box(g.LIFT,RUBBER,(12.054,-8.991,-13.286),(.284,.307,.036),cut=.17)
     for j,c in enumerate((RED,OCHRE,g.TEAL)):
         tube(g.LIFT,c,(12.055,-9.071+j*.086,-13.29),
-             (12.055,-9.071+j*.086,-13.247),.034,count=10)
+             (12.055,-9.071+j*.086,-13.247),.034,count=10, seated=True)
     bend(g,g.LIFT,RUBBER,.023,[(12.043,-9.239,-13.359),(12.011,-9.424,-13.359),
         (11.921,-9.487,-13.354),(11.787,-9.433,-13.355),(11.765,-9.261,-13.369)])
     # Cabin lift controls face into the cab and travel with it. The hanging
@@ -707,7 +723,7 @@ def elevator(g, variant):
     box(g.CAB,RUBBER,(-1.216,-1.548,-11.987),(.045,.394,.452))
     for j,c in enumerate((g.TEAL,g.STEEL,OCHRE)):
         z=-12+(j-1)*.131
-        tube(g.CAB,c,(-1.213,-1.563,z),(-1.171,-1.563,z),.047,count=10)
+        tube(g.CAB,c,(-1.213,-1.563,z),(-1.171,-1.563,z),.047,count=10, seated=True)
     for j in range(6):
         box(g.CAB,g.light,(-1.188,-1.426,-12+.057*(j-2.5)),(.021,.034,.038))
     # Port-side relief conduit and plain floor legend indicate the two stops

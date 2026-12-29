@@ -52,19 +52,7 @@ pub(super) fn draw(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) -
     let ship = log.ship;
     let target = jump::solve(log, f);
     let (cam, fov) = scene::camera_pose(ship, log.mode, f, f.apron);
-    let lens = view.height() * 0.5 / (0.5 * fov.to_radians()).tan();
-    let bounds = view.size() * vec2(0.33, 0.30);
-    let project = |ray: Vec3| {
-        let v = cam.rotation.inverse() * ray;
-        let delta = vec2(v.x, -v.y);
-        let offset = if delta.length_sq() < 1e-10 && v.z >= 0. {
-            vec2(lens * 10., 0.)
-        } else {
-            delta * (lens / (-v.z).max(0.001))
-        };
-        let scale = (offset.x.abs() / bounds.x).max(offset.y.abs() / bounds.y);
-        (centre + offset / scale.max(1.), scale > 1. || v.z >= 0.)
-    };
+    let project = |ray: Vec3| project_marker(view, fov, cam.rotation.inverse() * ray);
     let (aim, behind) = project(crate::space::ship_forward(ship.yaw, ship.pitch));
     let (at, edge) = project(target.direction);
     let locked = target.error <= jump::CONE;

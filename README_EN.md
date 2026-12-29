@@ -10,6 +10,8 @@
 
 Hold `E` to leave the pilot seat, then hold it again at each lift to reach the surface. Hold `R` to survey or collect samples. Back at the controls, hold Space to lift off into an 80 m hover. Climb above 1 km and press `I` to open a return wormhole. [Flight guide and data sources (Chinese)](starforge-bevy/docs/voyage/README.md)
 
+**Spacewalks** · At 100 km or higher, finish automated flight, close the wormhole and visitor access, and brake with `X`. Hold `E` to leave the seat, take the inner lift down, then hold `E` at the starboard airlock. Use WASD to thrust, Space and left Ctrl to rise and descend, Shift to boost, and X to brake. Hold Q for precision thrust near the hull. Hold E to reel back in. On foot, press Space to jump. Landing preserves terrain and vegetation. If trees or a steep slope block touchdown, brake to a stop and press `L` to survey nearby ground. Press `L` again to accept the proposed site or `X` to cancel.
+
 ![In-game view of the return wormhole from Earth orbit](starforge-bevy/docs/voyage/transit.webp)
 
 STARFORGE combines a voxel sandbox for solo and multiplayer expeditions with a separate solar system for solo or LAN flights. SOL focuses on exploration, research and trade. Both universes run in Rust and Bevy. The fleet below belongs to the voxel universe.

@@ -6,8 +6,10 @@ use crate::audio::{Sfx, play};
 use std::f32::consts::{PI, TAU};
 
 pub(super) mod deck;
+mod eva;
 mod posture;
 use deck::*;
+pub(super) use eva::{CABLE_SEGMENTS, ReelStatus, TETHER_ANCHOR, TETHER_LENGTH};
 pub(super) use posture::{Place, aim, aim_ray};
 
 const HOLD: f32 = 0.52;
@@ -21,6 +23,7 @@ fn smooth(x: f32) -> f32 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Maneuver {
+    Exit,
     Stand,
     Sit,
     OuterUp,
@@ -39,6 +42,9 @@ impl Maneuver {
             Deck::Bridge if controls(q) => Some(Self::Sit),
             Deck::Bridge if inner_pad(q) => Some(Self::InnerDown),
             Deck::Passage if inner_pad(q) => Some(Self::InnerUp),
+            Deck::Passage if !log.ground() && q.x > 7.25 && (q.y - OUTER.y).abs() < 0.85 => {
+                Some(Self::Exit)
+            }
             Deck::Passage if log.ground() && outer_pad(q) => Some(Self::OuterDown),
             Deck::Ground if log.ground() && outer_pad(q) && (p.y - APRON).abs() < 0.20 => {
                 Some(Self::OuterUp)
@@ -57,6 +63,7 @@ impl Maneuver {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Exit => "出舱",
             Self::Stand => "离开驾驶座",
             Self::Sit => "进入驾驶座",
             Self::OuterUp => "上升至气闸",
@@ -142,6 +149,7 @@ impl Transit {
     fn pose(self, ship: Position, p: &mut Position) {
         use Maneuver::*;
         match self.action {
+            Exit => unreachable!("EVA has its own airlock cycle"),
             Stand | Sit => {
                 // Stand, slide past the starboard armrest, turn aft and
                 // step behind the chair. Reverse the path when taking it.
@@ -182,6 +190,10 @@ impl Transit {
 #[derive(Default)]
 pub(super) struct Boarding {
     pub(super) velocity: Vec3,
+    eva: Option<eva::Eva>,
+    pub(super) jump_height: f32,
+    rocks: f32,
+    path: terrain::Footpath,
     held: f32,
     pending: Option<Maneuver>,
     release: bool,
@@ -194,6 +206,10 @@ pub(super) struct Boarding {
 }
 
 impl Boarding {
+    pub(super) fn elevation(&self) -> f32 {
+        self.rocks + self.jump_height
+    }
+
     // After a slow render the remote client may already be parked on
     // the destination floor. Retain only verified co-riders still on the
     // pad, never a bystander waiting for the car on that floor.
@@ -263,7 +279,7 @@ impl Boarding {
     }
 }
 
-// Each pilot flattens a different apron. Compare projected ground
+// Pilots may be on different slopes. Compare projected ground
 // points in millimetres, then let the owner's lift supply the actual height.
 pub(super) fn ground_point(ship: Position, world: DVec3) -> [i64; 3] {
     (world.normalize() * ship.radius() * 1000.)
@@ -303,6 +319,64 @@ pub(super) fn inside(log: &Journal) -> bool {
         .is_some_and(|p| Deck::at(local(log.ship, p)) != Deck::Ground)
 }
 
+// Blend the rigid lift platform’s short metal lip into the
+// actual terrain under the boot, without grading the surrounding hillside.
+fn ground_error(p: Position, q: Vec3) -> f64 {
+    let lip = smooth(platform_edge(q.xz()) / 0.31);
+    f64::from(q.y - APRON).lerp(p.altitude - terrain::height(p.body, p.up), f64::from(lip))
+}
+
+// Preserve the horizontal deck coordinates while finding the intersection
+// with the natural surface. Snapping along planetary up on each frame
+// would make a stationary walker slide down a tilted hull.
+fn support(ship: Position, p: &mut Position, q: Vec2, mut y: f32) {
+    for _ in 0..5 {
+        place(ship, p, q, y);
+        let error = ground_error(*p, Vec3::new(q.x, y, q.y));
+        if error.abs() < 0.0001 {
+            return;
+        }
+        y -= error as f32;
+    }
+}
+
+// Previous inclined ships had a fixed bottom stop. Only migrate a
+// stationary, supported boot. A suspended ride remains invalid.
+pub(super) fn restore_apron(ship: Position, p: &mut Position) -> bool {
+    let q = rigid(ship, *p);
+    if platform_edge(q.xz()) >= 0.31 || !Deck::Ground.clear(q.xz()) {
+        return false;
+    }
+    // Old support began its transition 15 cm inside the steel lip.
+    let old = ((q.xz() - OUTER).abs() - Vec2::new(1.50, 1.08)).max_element();
+    let terrain_gap = p.altitude - terrain::height(p.body, p.up);
+    let gap = f64::from(q.y - APRON).lerp(terrain_gap, f64::from(smooth(old / 0.31)));
+    if gap.abs() >= 0.0002 {
+        return false;
+    }
+    support(ship, p, q.xz(), APRON);
+    true
+}
+
+// Older journals placed a parked ship level. Validate that exact plane
+// before moving an occupied deck or lift into the new sloping frame.
+pub(super) fn restore_level(ship: Position, moved: Position, p: &mut Position) -> bool {
+    let q = (level_axes(ship).transpose() * (p.world() - ship.world())).as_vec3();
+    let deck = Deck::at(q);
+    if !deck.clear(q.xz()) || (q.y - deck.height(q.xz())).abs() >= 0.035 {
+        return false;
+    }
+    if deck != Deck::Ground || platform_edge(q.xz()) <= 0.31 {
+        place(moved, p, q.xz(), deck.height(q.xz()));
+        if deck == Deck::Ground {
+            support(moved, p, q.xz(), APRON);
+        }
+    } else {
+        p.altitude = terrain::height(p.body, p.up);
+    }
+    true
+}
+
 pub(super) fn stable(log: &Journal) -> bool {
     let Some(p) = log.walker else {
         return log.mode != Mode::Walk;
@@ -317,6 +391,9 @@ pub(super) fn stable(log: &Journal) -> bool {
     }
     if q.length_squared() < 43. * 43. {
         let deck = Deck::at(q);
+        if deck == Deck::Ground {
+            return deck.clear(q.xz()) && ground_error(p, q).abs() < 0.035;
+        }
         return deck.clear(q.xz()) && (q.y - deck.height(q.xz())).abs() < 0.035;
     }
     let floor = terrain::local_height(p.body, p.up, Some(terrain::Landing::at(ship)));
@@ -358,6 +435,9 @@ pub(super) fn target(log: &Journal) -> DVec3 {
 }
 
 pub(super) fn hints(log: &Journal, f: &Flight) -> (&'static str, &'static str) {
+    if let Some(spacewalk) = &f.boarding.eva {
+        return spacewalk.hints();
+    }
     if let Some(m) = f.boarding.motion {
         return (m.action.label(), "移动中   ·   请站稳");
     }
@@ -407,13 +487,22 @@ pub(super) fn hints(log: &Journal, f: &Flight) -> (&'static str, &'static str) {
         );
     }
     match Maneuver::available(log) {
-        Some(Maneuver::Stand) if !log.ground() => ("按住 E   离开驾驶座", "飞行中   ·   气闸锁定"),
+        Some(Maneuver::Exit) => match eva::denied(log, f) {
+            Some(reason) => ("气闸锁定", reason),
+            None => ("长按 E   出舱行走", "安全索 120 m   ·   舱外长按 E 回舱"),
+        },
+        Some(Maneuver::Stand) if !log.ground() => {
+            ("按住 E   离开驾驶座", "由内梯下至主甲板，右舷气闸出舱")
+        }
         Some(Maneuver::Stand) => ("按住 E   离开驾驶座", "按住空格起飞"),
         Some(Maneuver::Sit) if f.crew.aboard() => {
             ("主座由舰长保留", "左右两侧各有一张副座   ·   看向座面按 E")
         }
         Some(Maneuver::Sit) => ("按住 E   入座驾驶", "沿舰桥向后前往内梯"),
         Some(Maneuver::InnerDown) => ("按住 E   下降至主甲板", "内梯   /   舰桥层"),
+        Some(Maneuver::InnerUp) if !log.ground() => {
+            ("按住 E   上升至舰桥", "向右舷气闸移动可出舱行走")
+        }
         Some(Maneuver::InnerUp) => ("按住 E   上升至舰桥", "往船尾   ·   生活舱 / 货舱 / 动力舱"),
         Some(Maneuver::OuterDown) => ("按住 E   降至地面", "沿通道前往舰内升降梯"),
         Some(Maneuver::OuterUp) => ("按住 E   登舰", "右舷外梯   /   地面"),
@@ -423,7 +512,7 @@ pub(super) fn hints(log: &Journal, f: &Flight) -> (&'static str, &'static str) {
                 Deck::Bridge => ("前方驾驶席   ·   后方内梯", "WASD   舰桥步行"),
                 Deck::Passage => rooms::hints(log, f, q.xz()),
                 Deck::Ground => (
-                    "按住 R   采集样本",
+                    "空格 跳跃   ·   按住 R 采集样本",
                     "绕到右舷外侧   ·   从两根黄柱间走上平台",
                 ),
             }
@@ -449,7 +538,8 @@ pub(super) fn share_lift(log: &Journal, f: &mut Flight, id: u32, (car, phase): (
         }
         return;
     }
-    if phase > 48
+    if f.boarding.jump_height > 0.
+        || phase > 48
         || f.boarding.posture.is_some()
         || f.gate.is_some()
         || f.panel != Panel::None
@@ -481,6 +571,7 @@ pub(super) fn share_lift(log: &Journal, f: &mut Flight, id: u32, (car, phase): (
 
 fn finish(pass: &mut Passport, f: &mut Flight, action: Maneuver) {
     let msg = match action {
+        Maneuver::Exit => unreachable!("EVA has its own airlock cycle"),
         Maneuver::Stand => "已离座   ·   沿通道走上舰内升降梯",
         Maneuver::Sit => {
             pass.log.walker = None;
@@ -528,6 +619,13 @@ pub(super) fn interact(
         f.boarding.pending = None;
         f.boarding.held = 0.;
     }
+    if f.boarding.eva.is_some() {
+        eva::update(&mut pass.log, f, keys, mouse, dt);
+        return true;
+    }
+    if f.boarding.jump_height > 0. {
+        return false;
+    }
     if let Some(mut m) = f.boarding.motion {
         m.time += dt;
         let ship = pass.log.ship;
@@ -565,6 +663,13 @@ pub(super) fn interact(
             return false;
         }
         if let Some(action) = Maneuver::available(&pass.log) {
+            if action == Maneuver::Exit
+                && let Some(reason) = eva::denied(&pass.log, f)
+            {
+                f.boarding.interrupt_hold(true);
+                f.notify(reason);
+                return false;
+            }
             if action == Maneuver::OuterDown && f.crew.seal != 0 {
                 if trigger {
                     f.notify("起飞检查中   ·   舱门已锁");
@@ -603,6 +708,11 @@ pub(super) fn interact(
                 f.boarding.pending = None;
                 f.boarding.climb = 0.;
                 f.boarding.step = 0.;
+                if action == Maneuver::Exit {
+                    eva::start(&mut pass.log, f, pass.variant, commands);
+                    play(commands, sfx.dock.clone(), 0.31, Some(0.78));
+                    return true;
+                }
                 let log = &mut pass.log;
                 if action == Maneuver::Stand {
                     if log.ground() {
@@ -712,6 +822,93 @@ fn look(p: &mut Position, f: &mut Flight, mouse: Vec2, dt: f32) {
     p.pitch = (p.pitch - step.y).clamp(-1.51, 1.48);
 }
 
+// Exact horizontal motion over a timestep. With no thrust in midair
+// there is no friction, including the frame on which the suit takes off.
+fn stride_motion(v: Vec3, target: Vec3, airborne: bool, gravity: f32, dt: f32) -> (Vec3, Vec3) {
+    if airborne && target == Vec3::ZERO {
+        return (v, v * dt);
+    }
+    let rate = if airborne {
+        2.2
+    } else if target == Vec3::ZERO {
+        20. * gravity
+    } else {
+        14. * gravity
+    };
+    let change = (target - v) * -(-rate * dt).exp_m1();
+    (v + change, target * dt - change / rate)
+}
+
+fn coast_to_ground(v: Vec3, hit: f32, gravity: f32, dt: f32) -> (Vec3, Vec3) {
+    let coast = hit.clamp(0., dt);
+    let (speed, walk) = stride_motion(v, Vec3::ZERO, false, gravity, dt - coast);
+    (speed, v * coast + walk)
+}
+
+#[test]
+fn landing_distance_is_independent_of_frame_rate() {
+    for fps in [30, 144] {
+        let mut v = Vec3::X * 5.;
+        let mut x = 0.;
+        let dt = 1. / fps as f32;
+        for i in 0..fps {
+            let (next, d) = coast_to_ground(v, 0.417 - i as f32 * dt, 1., dt);
+            x += d.x;
+            v = next;
+        }
+        assert!((x - 5. * (0.417 + 0.05)).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn touchdown_at_the_lift_lip_uses_deck_support() {
+    let stop = |fps: usize| {
+        let mut log = Passport::preview("earth", true).log;
+        let ship = log.ship;
+        let mut p = ship;
+        support(ship, &mut p, OUTER + Vec2::X * 1.33, APRON);
+        log.walker = Some(p);
+        let mut f = Flight::default();
+        f.boarding.jump_height = 0.25;
+        f.boarding.velocity = (ship.frame().transpose() * level_axes(ship) * DVec3::X)
+            .as_vec3()
+            .with_y(0.)
+            .normalize()
+            * 3.
+            - Vec3::Y * 2.;
+        for _ in 0..fps {
+            walk(
+                &mut log,
+                &mut f,
+                &ButtonInput::default(),
+                Vec2::ZERO,
+                1. / fps as f32,
+            );
+        }
+        assert_eq!(f.boarding.jump_height, 0.);
+        let at = local(ship, log.walker.unwrap());
+        assert!(platform_edge(at.xz()) > 0.);
+        at
+    };
+    assert!(stop(30).distance(stop(144)) < 0.04);
+}
+
+#[test]
+fn unpowered_jump_preserves_horizontal_momentum() {
+    let launch = Vec3::new(3., 0., -4.);
+    for dt in [1. / 30., 1. / 144.] {
+        let (speed, travel) = stride_motion(launch, Vec3::ZERO, true, 0.45, dt);
+        assert_eq!(speed, launch);
+        assert_eq!(travel, launch * dt);
+        assert!(
+            stride_motion(launch, Vec3::ZERO, false, 0.45, dt)
+                .0
+                .length()
+                < 5.
+        );
+    }
+}
+
 pub(super) fn walk(
     log: &mut Journal,
     f: &mut Flight,
@@ -730,6 +927,15 @@ pub(super) fn walk(
     let start = *p;
     let point = local(ship, start);
     let deck = Deck::at(point);
+    let outdoor = deck == Deck::Ground && log.mode == Mode::Walk;
+    let lift = |q: Vec3| smooth(platform_edge(q.xz()) / 0.31);
+    f.boarding.rocks = if outdoor {
+        f.boarding.path.prepare(start);
+        f.boarding.path.rise(start) * lift(point)
+    } else {
+        0.
+    };
+    let old_rocks = f.boarding.rocks;
     let boost = keys.any_pressed([ShiftLeft, ShiftRight]);
     let speed = match deck {
         Deck::Ground => {
@@ -757,15 +963,57 @@ pub(super) fn walk(
     } else {
         1.
     };
-    let rate = (if input == Vec3::ZERO { 20. } else { 14. }) * grav_scale;
-    let v1 = v0.lerp(target, 1. - (-rate * dt).exp());
-    // Integrate the exponential analytically so the 30 Hz and 144 Hz
-    // trajectories cover the same distance on an unobstructed deck.
-    let delta = target * dt + (v0 - v1) / rate;
-    let mut v = v1;
+    let launch = deck == Deck::Ground
+        && log.mode == Mode::Walk
+        && f.boarding.jump_height == 0.
+        && keys.just_pressed(Space)
+        && !f.release_lift;
+    let (mut v, mut delta) = stride_motion(
+        v0,
+        target,
+        launch || f.boarding.jump_height > 0.,
+        grav_scale,
+        dt,
+    );
+    // Estimate touchdown against the support under the proposed stride.
+    // Split the coast and grounded portions before resolving collisions.
+    if f.boarding.jump_height > 0. && target == Vec3::ZERO && dt > 0. && v0 != Vec3::ZERO {
+        let mut end = start;
+        if point.length_squared() < 43. * 43. {
+            let basis = level_axes(ship).transpose() * start.frame();
+            let d = (basis * delta.as_dvec3()).as_vec3().xz();
+            support(ship, &mut end, slide(deck, point.xz(), d), point.y);
+        } else {
+            surface_stride(ship, &mut end, delta);
+        }
+        let ledge = f.boarding.path.rise(end) * lift(local(ship, end));
+        let rise = end.altitude - start.altitude + f64::from(ledge - old_rocks);
+        let vy = f.boarding.velocity.y - rise as f32 / dt;
+        let g = BODIES[p.body].gravity as f32;
+        let hit = (vy + (vy * vy + 2. * g * f.boarding.jump_height).sqrt()) / g;
+        (v, delta) = coast_to_ground(v0, hit, grav_scale, dt);
+    }
+    let air = launch || f.boarding.jump_height > 0.;
+    let gravity = BODIES[p.body].gravity as f32;
+    let vy = if launch { 3.9 } else { f.boarding.velocity.y };
+    let travel = (vy - gravity * dt * 0.5) * dt;
+    if outdoor && delta.length_squared() > 1e-14 {
+        let free = f.boarding.path.travel(
+            start,
+            f.boarding.elevation(),
+            delta,
+            air,
+            if air { travel } else { 0. },
+        );
+        if free != delta {
+            let normal = (delta - free).normalize_or_zero();
+            v -= normal * v.dot(normal).max(0.);
+            delta = free;
+        }
+    }
     if delta.length_squared() > 1e-14 {
         if point.length_squared() < 43. * 43. {
-            let basis = axes(ship).transpose() * p.frame();
+            let basis = level_axes(ship).transpose() * p.frame();
             let d = (basis * delta.as_dvec3()).as_vec3().xz();
             let mut q = slide(deck, point.xz(), d);
             if log.mode == Mode::Flight {
@@ -782,7 +1030,18 @@ pub(super) fn walk(
                 local_velocity.z = 0.;
             }
             v = (basis.transpose() * local_velocity).as_vec3();
-            place(ship, p, q, deck.height(q));
+            if deck != Deck::Ground {
+                place(ship, p, q, deck.height(q));
+            } else {
+                support(ship, p, q, point.y);
+                if terrain::is_water(*p)
+                    || ((p.altitude - start.altitude).abs() > 0.08 + 1.24 * f64::from(d.length())
+                        && platform_edge(q).min(platform_edge(point.xz())) > 0.31)
+                {
+                    *p = start;
+                    v = Vec3::ZERO;
+                }
+            }
         } else {
             surface_stride(ship, p, delta);
             let actual = start.offset(p.world()).as_vec3();
@@ -790,16 +1049,81 @@ pub(super) fn walk(
                 v = actual / dt;
             }
         }
+        if outdoor {
+            // Deck and terrain slides can deflect a tangent towards a
+            // different obstacle. Check the resolved endpoint as well.
+            let at = local(ship, *p);
+            let next = f.boarding.path.rise(*p) * lift(at);
+            let step = next - old_rocks;
+            let rise = (p.altitude - start.altitude) as f32 + step;
+            let above = if air {
+                next.max(f.boarding.elevation() + travel + (start.altitude - p.altitude) as f32)
+            } else {
+                next
+            };
+            if f.boarding.path.into_wood(start, *p, above)
+                || (step > 0.
+                    && rise
+                        > if air {
+                            f.boarding.jump_height + travel.max(0.) + 0.04
+                        } else {
+                            0.29 + delta.length() * 1.24
+                        })
+                || (next > 0.
+                    && at.x.abs() < 24.5
+                    && at.z.abs() < 39.
+                    && at.y + next + 1.95 > -6.91)
+            {
+                *p = start;
+                v = Vec3::ZERO;
+            } else {
+                f.boarding.rocks = next;
+            }
+        }
         log.kilometres += start.world().distance(p.world()) / 1000.;
     }
-    f.boarding.velocity = v.with_y(0.);
+    // Keep a valid support point in the journal, integrate height above it
+    // ballistically, including any change of elevation during the stride.
+    let mut vertical = 0.;
+    if deck == Deck::Ground && log.mode == Mode::Walk {
+        let height = &mut f.boarding.jump_height;
+        let drop = (start.altitude - p.altitude) as f32 + old_rocks - f.boarding.rocks;
+        if air || (old_rocks > 0. && drop > 0.28) {
+            *height += drop;
+            let allowed = if travel > 0. {
+                f.boarding
+                    .path
+                    .ascent(*p, f.boarding.rocks + *height, travel)
+            } else {
+                travel
+            };
+            *height += allowed;
+            vertical = if allowed < travel {
+                0.
+            } else {
+                vy - gravity * dt
+            };
+            let feet = rigid(ship, *p);
+            if feet.x.abs() < 24.5 && feet.z.abs() < 39. {
+                let headroom = (-6.91 - 1.95 - feet.y - f.boarding.rocks).max(0.);
+                if *height > headroom {
+                    *height = headroom;
+                    vertical = vertical.min(0.);
+                }
+            }
+            if *height <= 0. {
+                *height = 0.;
+                vertical = 0.;
+            }
+        }
+    }
+    f.boarding.velocity = v.with_y(vertical);
     let incline = ((p.altitude - start.altitude).abs() as f32 / delta.length().max(0.01)).min(1.);
     f.boarding.climb = f.boarding.climb.lerp(incline, 1. - (-15. * dt).exp());
 }
 
-/// Carry the cabin with a moving ship. Deck positions are measured in
-/// an untilted frame, so collision and lift logic are identical on the
-/// ground and in a dive. Only the camera applies hull pitch and bank.
+/// Carry a walker through touchdown and launch in deck coordinates.
+/// The old and new frames may have different terrain slopes.
 /// A transfer can replace the entire planetary tangent frame in one tick.
 pub(super) fn carry(log: &mut Journal, f: &mut Flight, before: Position) {
     let Some(p) = &mut log.walker else { return };
@@ -828,21 +1152,33 @@ fn boom(log: &Journal, f: &Flight) -> f32 {
     let lift = smooth((q.xz().distance(OUTER) - 1.6) / 2.8);
     let rot = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, 0.);
     let offset = rot * Vec3::new(0.59, 0.41, 3.92) - Vec3::Y * 0.31;
+    let field = f
+        .boarding
+        .path
+        .camera(p, 1.66 + f.boarding.elevation(), offset);
     let offset = (axes(ship).transpose() * p.frame() * offset.as_dvec3()).as_vec3();
-    lift.min(camera_length(q + Vec3::Y * 1.66, offset))
+    field.min(lift).min(camera_length(
+        q + Vec3::Y * (1.66 + f.boarding.elevation()),
+        offset,
+    ))
 }
 
 pub(super) fn first_person(log: &Journal, f: &Flight) -> bool {
-    boom(log, f) < 0.28
+    eva::camera(log, f).map_or_else(|| boom(log, f) < 0.28, |(_, _, third)| !third)
 }
 
 pub(super) fn camera(log: &Journal, f: &Flight, cam: Transform, fov: f32) -> (Transform, f32) {
+    if let Some((view, fov, _)) = eva::camera(log, f) {
+        return (view, fov);
+    }
     let Some(p) = log.walker else {
         return (cam, fov);
     };
     if let Some(posture) = f.boarding.posture {
-        return posture.camera(log, f.bank);
+        return posture.camera(log, f);
     }
+    let mut cam = cam;
+    cam.translation.y += f.boarding.elevation();
     let fraction = boom(log, f);
     if fraction >= 1. {
         return (cam, fov);
@@ -857,7 +1193,7 @@ pub(super) fn camera(log: &Journal, f: &Flight, cam: Transform, fov: f32) -> (Tr
     let speed = f.boarding.velocity.xz().length();
     let stride = f.boarding.stride();
     let sway = f.boarding.step / stride * TAU;
-    let moving = if f.boarding.busy() {
+    let moving = if f.boarding.busy() || f.boarding.jump_height > 0. {
         0.
     } else {
         (speed / 2.1).min(1.25)
@@ -866,18 +1202,36 @@ pub(super) fn camera(log: &Journal, f: &Flight, cam: Transform, fov: f32) -> (Tr
     let lateral = 0.007 * moving * (sway * 0.5).cos();
     let step_roll = 0.0045 * moving * (sway * 0.5).sin();
     let sprint_fov = ((speed - 2.6).max(0.) * 0.65).min(2.6);
-    if !log.ground() {
+    if !log.ground() || inside(log) || f.boarding.busy() {
         let ship = log.ship;
-        let hull = Quat::from_euler(EulerRot::YXZ, ship.yaw, ship.pitch, f.bank);
+        let origin = log.eye();
+        let spin = Quat::from_mat3(&(origin.frame().transpose() * ship.frame()).as_mat3());
+        let hull = spin * scene::hull_rotation(ship, log.mode, f);
         let head = Quat::from_euler(EulerRot::YXZ, p.yaw - ship.yaw, p.pitch, step_roll);
-        let origin = local(ship, p) + Vec3::new(lateral, eye + bob, 0.);
+        let offset = rigid(ship, p) + Vec3::new(lateral, eye + bob, 0.);
         return (
-            Transform::from_translation(hull * origin).with_rotation(hull * head),
+            Transform::from_translation(origin.offset(ship.world()).as_vec3() + hull * offset)
+                .with_rotation(hull * head),
             73. + sprint_fov,
         );
     }
-    let foot_rot = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, step_roll);
-    let foot_pos = Vec3::Y * (eye + bob) + Quat::from_rotation_y(p.yaw) * Vec3::X * lateral;
+    // Keep the camera level with the lift at both ends of a ride.
+    // Return to local gravity gradually when stepping off the platform.
+    let ship = log.ship;
+    let edge = platform_edge(local(ship, p).xz());
+    let weight = 1. - smooth(edge / 1.1);
+    let alignment = if weight > 0. {
+        let tilted = Quat::from_mat3(&(p.frame().transpose() * axes(ship)).as_mat3())
+            * Quat::from_rotation_y(-ship.yaw);
+        Quat::IDENTITY.slerp(tilted, weight)
+    } else {
+        Quat::IDENTITY
+    };
+    let foot_rot = alignment * Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, step_roll);
+    let foot_pos = Vec3::Y * f.boarding.elevation()
+        + alignment
+            * (Vec3::Y * (eye.lerp(EYE, weight) + bob)
+                + Quat::from_rotation_y(p.yaw) * Vec3::X * lateral);
     let t = Transform::from_translation(foot_pos.lerp(cam.translation, fraction))
         .with_rotation(foot_rot.slerp(cam.rotation, fraction));
     (t, (73. + sprint_fov).lerp(fov + sprint_fov * 0.5, fraction))

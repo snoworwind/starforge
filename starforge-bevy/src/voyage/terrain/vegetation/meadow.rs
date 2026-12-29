@@ -2,7 +2,9 @@
 //! physical width and taper. Detailed knees converge on the same endpoints
 //! as the shorter distant blades, without alpha-tested grass planes.
 mod floor;
+mod shade;
 use super::*;
+pub(super) use shade::Shade;
 use std::f32::consts::TAU;
 
 // Up to three 24-byte vertices and three u32 indices per triangle.
@@ -26,6 +28,11 @@ enum Herb {
     Fern,
     Rosette,
     Litter,
+    Thatch,
+    Windfall,
+    Deadwood,
+    Gravel,
+    Needles,
     Tussock,
     Flower,
     Fescue,
@@ -72,7 +79,15 @@ impl Herb {
             Self::Fescue => (0.78, 0.59, 1.65, Vec3::new(0.081, 0.143, 0.041)),
             Self::Sedge => (1.12, 1.01, 1.49, Vec3::new(0.077, 0.137, 0.029)),
             Self::Fern => (1.81, 1.27, 1.48, Vec3::new(0.077, 0.178, 0.037)),
-            Self::Trefoil | Self::Litter => unreachable!("ground cover has its own geometry"),
+            Self::Trefoil
+            | Self::Litter
+            | Self::Thatch
+            | Self::Windfall
+            | Self::Deadwood
+            | Self::Gravel
+            | Self::Needles => {
+                unreachable!("ground cover has its own geometry")
+            }
             Self::Rosette => (0.71, 2.67, 1.63, Vec3::new(0.065, 0.155, 0.033)),
             Self::Tussock => (0.69, 0.88, 1.45, Vec3::new(0.137, 0.14, 0.049)),
             Self::Flower => (1.50, 0.72, 0.99, Vec3::new(0.052, 0.163, 0.024)),
@@ -94,7 +109,7 @@ struct Tuft {
 
 // A single tuft can straddle several triangles. Match both ends of the
 // root to the soil and cover hollows between them.
-fn blade_base(ground: &Batch, center: Vec2, span: Vec2) -> Option<(Vec3, Vec3)> {
+pub(super) fn blade_base(ground: &Batch, center: Vec2, span: Vec2) -> Option<(Vec3, Vec3)> {
     let (height, rise) = grid::contact_slope(ground, center, span)?;
     let (y, tilt) = if let Some(rise) = rise {
         (height, rise)
@@ -115,7 +130,7 @@ impl Tuft {
     const REACH: [f32; 8] = [PROXY_RANGE, 27., 20., 16., 15., 14., 13., 12.];
 
     fn blades(self) -> usize {
-        if matches!(self.herb, Herb::Litter | Herb::Trefoil) {
+        if self.floor_size().is_some() {
             return 0;
         }
         let count = 1 + Self::REACH.partition_point(|&reach| self.lod < reach);
@@ -227,7 +242,8 @@ impl Tuft {
         } else {
             (0, 0)
         };
-        let leaves = blades + 2 * (joints + short + pinnae);
+        let sheaths = short.min(3);
+        let leaves = blades + 2 * (joints + short + pinnae + sheaths);
         let (head, extra) = self.head_size();
         (
             leaves + head + curl,
@@ -251,7 +267,7 @@ impl Tuft {
         if vigor < 0.035 {
             return;
         }
-        if matches!(herb, Herb::Litter | Herb::Trefoil) {
+        if self.floor_size().is_some() {
             self.ground_cover(mesh, ground, vigor);
             return;
         }
@@ -260,7 +276,12 @@ impl Tuft {
         // Dry seed heads emerge in drifts, while leaves at the base of the
         // same plant stay greener. Leaf tips catch the grazing light.
         let straw = smooth((dry - 0.36 * moisture + 0.28 * rnd() - 0.47) / 0.56);
-        let tint = fresh.lerp(Vec3::new(0.304, 0.186, 0.051), straw);
+        // Waxy shaded leaves pick up cool skylight. Open grass tussocks
+        // carry a stable yellow-green to blue-green variation per root.
+        let gene = (scramble(seed ^ 0xc0b3_5391) >> 8) as f32 / 16_777_216.;
+        let cool = (gene * 0.65 + moisture * 0.35).clamp(0., 1.);
+        let pigment = Vec3::new(1.27, 1.03, 0.79).lerp(Vec3::new(0.73, 0.96, 1.26), cool);
+        let tint = (fresh * pigment).lerp(Vec3::new(0.304, 0.186, 0.051), straw);
         let broad = matches!(herb, Herb::Fern | Herb::Rosette);
         let extent = (0.225 + 0.27 * rnd() + 0.075 * moisture) * vigor * stature;
         let drift = smooth((lod - 29.) / (PROXY_RANGE - 29.));
@@ -408,6 +429,29 @@ impl Tuft {
                 let shaded = base.lerp(tip, 0.64).lerp(colored * 0.79, strength);
                 let lit = (base * 1.3).lerp(tip, 0.64).lerp(colored * 1.03, strength);
                 let across = 0.375 * (0.36 + strength * 0.64);
+                // A dry sheath wraps the three intermediate culms. When
+                // retreating, flatten it onto the old segment and retain
+                // its interpolated wind displacement and pigment.
+                if !broad && (3..6).contains(&blade) {
+                    let stem = a.lerp(knee, 0.29);
+                    let rind = spread.lerp(blade_width, 0.29) * (1. + 0.21 * inner);
+                    let collar =
+                        Vec3::new(0.176, 0.121, 0.044).lerp(tint * 0.82, 0.83 - 0.52 * senescence);
+                    let weight = knee_flex * 0.29_f32.sqrt();
+                    let band = 0.375 + (across - 0.375) * 0.29;
+                    point(
+                        stem - rind,
+                        base.lerp(shaded, 0.29).lerp(collar * 0.70, inner),
+                        weight,
+                        0.5 - band,
+                    );
+                    point(
+                        stem + rind,
+                        (base * 1.3).lerp(lit, 0.29).lerp(collar * 1.08, inner),
+                        weight,
+                        0.5 + band,
+                    );
+                }
                 point(knee - blade_width, shaded, knee_flex, 0.5 - across);
                 point(knee + blade_width, lit, knee_flex, 0.5 + across);
                 if near > 0. {
@@ -532,45 +576,92 @@ impl Tuft {
     // A separate population collects in the bare gaps between shade plants.
     // Each curled leaf has its midrib pressed into the soil and raised
     // margins. Fallen leaves use no wind displacement.
+    fn litter_sides(self) -> usize {
+        if self.lod < DETAIL_RANGE {
+            2 * LITTER_SIDES
+        } else {
+            LITTER_SIDES
+        }
+    }
+
     fn litter(self, mesh: &mut Batch, ground: &Batch, vigor: f32) {
         let mut rnd = fate(self.seed);
+        let mut lobes = fate(self.seed ^ 0xba22_b897);
+        let detail = smooth((DETAIL_RANGE - self.lod) / 3.);
+        let mut damage = fate(self.seed ^ 0x2867_b9df);
+        let soaked = smooth((self.moisture - self.dry + 0.46) / 0.97);
         for _ in 0..LITTER_LEAVES {
             let axis = radial(rnd() * TAU).xz();
             let side = axis.perp();
             let q = self.root + Vec2::new(rnd() - 0.5, rnd() - 0.5) * 0.34;
             let len = (0.038 + 0.069 * rnd()) * vigor;
-            let width = (0.27 + 0.27 * rnd()) * len;
-            let curl = 0.09 + 0.16 * rnd();
-            let tint =
-                Vec3::new(0.084, 0.044, 0.014).lerp(Vec3::new(0.257, 0.148, 0.042), rnd().powi(2));
+            // Narrow blades roll along the midrib. Waterlogged leaves
+            // relax toward the ground and darken as they decompose.
+            let broad = rnd();
+            let width = (0.19 + 0.38 * broad) * len;
+            let curl = (0.14 + 0.17 * rnd() - 0.06 * broad) * (1. - 0.45 * soaked);
+            let age = rnd();
+            // A dry broadleaf browns in place. Only the open-pasture
+            // population forms straw. Aged leaves in damp hollows keep
+            // a dark leathery centre beneath their curled margins.
+            let bleached = (1. - soaked) * smooth((self.dry - 0.23) / 0.52);
+            let tint = Vec3::new(0.31, 0.173, 0.049)
+                .lerp(Vec3::new(0.41, 0.234, 0.096), bleached)
+                .lerp(
+                    Vec3::new(0.083, 0.037, 0.013),
+                    age.sqrt() * (1. - 0.27 * bleached),
+                )
+                .lerp(Vec3::new(0.040, 0.031, 0.012), soaked * age * 0.81);
+            let roll = (damage() - 0.5) * (1.13 - 0.52 * broad);
+            let tear = damage().powi(4);
+            let shoulder = 0.36 - broad * 0.26;
             let Some(y) = contact(ground, q) else {
                 continue;
             };
             let first = mesh.positions.len() as u32;
             mesh.vertex(
-                Vec3::new(q.x, y - 0.001, q.y),
-                (tint * 0.69).extend(1.).to_array(),
-                Vec2::ZERO,
+                Vec3::new(q.x, y, q.y),
+                (tint * 0.69).extend(0.5).to_array(),
+                Vec2::new(0., 0.22),
             );
             let points: [(f32, f32, f32, f32); LITTER_SIDES] = [
-                (1., 0., 0.51, 1.21),
-                (0.23, 0.81, 0.92, 0.79),
-                (-0.4, 1., 0.51, 0.93),
+                (1. - 0.37 * tear, 0., 0.51, 1.21),
+                (shoulder, 0.81 - 0.49 * tear, 0.92, 0.79),
+                (-0.40, 1., 0.51, 0.93),
                 (-0.77, 0., 0.26, 0.62),
                 (-0.35, -0.83, 1., 1.14),
-                (0.17, -0.91, 0.66, 0.91),
+                (shoulder - 0.06, -0.91, 0.66, 0.91),
             ];
-            for (i, (along, across, k, light)) in points.into_iter().enumerate() {
+            // The second UV component is available on rigid litter.
+            // Keep the same six landmarks and pigment at every LOD.
+            let corners = points.map(|(along, across, k, light)| {
                 let p = q + axis * (along * len) + side * (width * across);
-                let z = contact(ground, p).unwrap_or(y) + len * curl * k;
-                mesh.vertex(
+                let z = contact(ground, p).unwrap_or(y) + len * curl * k * (1. + roll * across);
+                (
                     Vec3::new(p.x, z, p.y),
-                    (tint * light).extend(1.).to_array(),
-                    Vec2::ZERO,
-                );
-                let next = (i + 1) % LITTER_SIDES;
+                    (tint * light).extend(0.5 + across * 0.4),
+                    0.22 + 0.18 * along,
+                )
+            });
+            let n = self.litter_sides();
+            for (i, (a, ca, va)) in corners.iter().copied().enumerate() {
+                mesh.vertex(a, ca.to_array(), Vec2::new(0., va));
+                if n > LITTER_SIDES {
+                    let (b, cb, vb) = corners[(i + 1) % LITTER_SIDES];
+                    let mid = (a + b) * 0.5;
+                    let p = q + (mid.xz() - q) * (1. + detail * (0.13 - 0.48 * lobes().powi(3)));
+                    let h = contact(ground, p).unwrap_or(y) + len * curl * (0.26 + 0.82 * lobes());
+                    let z = mid.y + (h - mid.y) * detail;
+                    mesh.vertex(
+                        Vec3::new(p.x, z, p.y),
+                        ((ca + cb) * 0.5).to_array(),
+                        Vec2::new(0., (va + vb) * 0.5),
+                    );
+                }
+            }
+            for i in 0..n as u32 {
                 mesh.idx
-                    .extend([first, first + i as u32 + 1, first + next as u32 + 1]);
+                    .extend([first, first + (i + 1) % n as u32 + 1, first + i + 1]);
             }
         }
     }
@@ -799,21 +890,40 @@ impl Head<'_> {
     }
 }
 
-pub(super) fn grow(p: Position, site: &Pads, ground: &Batch, climate: Climate, grove: &mut Grove) {
+// A walking refresh can move the patch five metres. Keep the inner
+// joints on both sides of that handoff and recover the ordinary
+// schedule over the next few metres, including in a crowded forest.
+fn blade_lod(d: f32, pressure: f32, gene: f32) -> f32 {
+    let shelter = (0.59 * d).min(3.4) * (1. - smooth((d - 4.) / 8.));
+    let effective = d - shelter;
+    (effective + (effective - 2.6).max(0.) * pressure * 1.20) * (0.72 + 0.54 * gene)
+}
+
+pub(super) fn grow(
+    p: Position,
+    ground: &Batch,
+    climate: Climate,
+    shade: &Shade,
+    grove: &mut Grove,
+) {
     let radius = p.radius();
     let mut tufts = Vec::with_capacity(21_000);
     // Where trees consume most of the triangle allowance, trade distant
     // stalk segments for a wider, less mobile footprint. Retain full
     // curvature at eye level and leave open grassland unchanged.
     let pressure = smooth((grove.triangles() as f32 - 90_000.) / 132_000.);
-    plots(p, 0.264, 61., 0, |n, q, d, seed| {
+    let range = |v: f32| {
+        let reach = 24. + 37. * v.powi(2);
+        reach + (61. - reach) * (0.34 * pressure)
+    };
+    let site_reach = |seed| range(fate(seed ^ 0x494f_2f85)());
+    scatter::<false>(p, 0.264, 61., 0, site_reach, |_, n, q, d, seed| {
         let mut rnd = fate(seed ^ 0x494f_2f85);
-        let reach = 24. + 37. * rnd().powi(2);
-        let reach = reach + (61. - reach) * (0.34 * pressure);
+        let reach = range(rnd());
         if d > reach {
             return true;
         }
-        let Some((y, footing)) = soil(ground, q, 0.31) else {
+        let Some(y) = plant_height(ground, q) else {
             return true;
         };
         let world = n * radius;
@@ -839,9 +949,20 @@ pub(super) fn grow(p: Position, site: &Pads, ground: &Batch, climate: Climate, g
         if chance >= light * exposure && !debris {
             return true;
         }
-        let cover = climate.canopy(world, y, dry);
-        let vigour = climate.grass(y, dry, cover);
+        // Only surviving sites need two more triangle lookups for
+        // their slope. Dry or shaded gaps need no footing probes.
+        let Some(footing) = footing(ground, q, y, 0.31) else {
+            return true;
+        };
         let root = q * (1. + (f64::from(y) / radius) as f32);
+        let habitat = shade.sample(root);
+        let moisture = habitat.moisture(moisture, dry);
+        let needles = habitat.needles;
+        let cover = habitat.cover(climate.canopy(world, y, dry));
+        // Bark and woody roots leave less space for live shoots. The
+        // fallen population below can still settle between buttresses.
+        let space = 1. - 0.88 * habitat.stem;
+        let vigour = climate.grass(y, dry, cover) * space;
         // Colonies of low trefoils spread through shaded clearings.
         // Elsewhere a layer of last year's straw fills some bare seams.
         // The cover has a separate random stream so its outer edge
@@ -851,26 +972,32 @@ pub(super) fn grow(p: Position, site: &Pads, ground: &Batch, climate: Climate, g
             let mut tiny = fate(small_seed);
             let range = tiny();
             let colony = smooth((moisture + 0.26) / 0.54) * (1. - smooth((dry - 0.40) / 0.23));
-            let clover = (0.13 + 0.24 * cover) * colony;
+            let clover = (0.13 + 0.24 * cover) * colony * space;
             let dry_mat = 0.56 * smooth((dry - 0.39) / 0.33) * (1. - 0.72 * stand);
+            // Exposed soil between the driest tussocks traps chips.
+            let gravel = (0.04 + 0.16 * smooth((dry - 0.21) / 0.49)) * (1. - stand) * (1. - cover);
             let roll = tiny();
             // Walking can replace five metres of ground at a time.
             // Keep simplified clover beyond that handoff distance.
             let (herb, reach) = if roll < clover {
                 (Herb::Trefoil, 14. + 3. * range)
+            } else if roll < clover + dry_mat {
+                (Herb::Thatch, 9.2 + 2.3 * range)
             } else {
-                (Herb::Litter, 4.2 + 3.8 * range)
+                (Herb::Gravel, 9.5 + 3.5 * range)
             };
-            if d < reach && roll < clover + dry_mat {
+            if d < reach && roll < clover + dry_mat + gravel {
                 let rank = d / reach;
                 tufts.push(Tuft {
                     rank,
                     root,
                     lod: d,
                     moisture,
-                    growth: light
-                        * footing
-                        * (0.62 + 0.38 * smooth((site.distance(n) as f32 - 12.) / 20.)),
+                    growth: if herb == Herb::Gravel {
+                        0.74 + 0.26 * light
+                    } else {
+                        light
+                    } * footing,
                     dry,
                     herb,
                     seed: small_seed,
@@ -879,7 +1006,13 @@ pub(super) fn grow(p: Position, site: &Pads, ground: &Batch, climate: Climate, g
         }
         if chance >= vigour * exposure * (1. - 0.16 * cover) {
             if debris && cover > 0.34 {
-                let rank = d / (9. + 9. * rnd());
+                let herb = floor::debris(cover, stand, seed, needles);
+                let reach = if herb == Herb::Deadwood {
+                    14. + 4. * rnd()
+                } else {
+                    9. + 9. * rnd()
+                };
+                let rank = d / reach;
                 if rank < 1. {
                     tufts.push(Tuft {
                         rank,
@@ -888,21 +1021,16 @@ pub(super) fn grow(p: Position, site: &Pads, ground: &Batch, climate: Climate, g
                         moisture,
                         growth: smooth((cover - 0.34) / 0.44),
                         dry,
-                        herb: Herb::Litter,
+                        herb,
                         seed,
                     });
                 }
             }
             return true;
         }
-        let land = site.distance(n) as f32;
-        let growth = vigour.sqrt()
-            * footing
-            * (0.36 + 0.64 * smooth((land - 18.) / 23.))
-            * smooth((y - 2.4) / 4.)
-            * (0.49 + 0.64 * stand);
+        let growth = vigour.sqrt() * footing * smooth((y - 2.4) / 4.) * (0.49 + 0.64 * stand);
         if growth > 0.04 {
-            let lod = (d + (d - 1.5).max(0.) * pressure * 1.20) * (0.72 + 0.54 * rnd());
+            let lod = blade_lod(d, pressure, rnd());
             let herb = Herb::at(y, dry, cover, moisture, rnd());
             // Wooded ground needs to retain the shape of broad leaves
             // beyond arm's reach. The far proxy pays for this tier.
@@ -932,7 +1060,7 @@ pub(super) fn grow(p: Position, site: &Pads, ground: &Batch, climate: Climate, g
         }
         true
     });
-    tufts.sort_unstable_by(|a, b| a.rank.total_cmp(&b.rank));
+    tufts.sort_unstable_by(|a, b| a.rank.total_cmp(&b.rank).then_with(|| a.seed.cmp(&b.seed)));
     let mut left = MAX_MEADOW_TRIANGLES.min(MAX_TRIANGLES - grove.triangles());
     let mut vertices = 0;
     let mut indices = 0;
@@ -1045,20 +1173,57 @@ mod tests {
             let mut mesh = Batch::default();
             t.emit(&mut mesh, &ground, 1.);
             assert_eq!(t.mesh_size(), (mesh.idx.len() / 3, mesh.positions.len()));
-            assert!(mesh.uv.iter().all(|uv| *uv == [0., 0.]));
+            assert!(
+                mesh.uv
+                    .iter()
+                    .all(|uv| uv[0] == 0. && (0.03..=0.41).contains(&uv[1]))
+            );
             mesh.positions
         };
         let full = bed(0.35);
         let fading = bed(0.91);
-        for leaf in (0..full.len()).step_by(1 + LITTER_SIDES) {
+        for leaf in (0..full.len()).step_by(1 + 2 * LITTER_SIDES) {
             assert_eq!(full[leaf], fading[leaf]);
             let root = Vec3::from_array(full[leaf]);
             assert!(root.y <= contact(&ground, root.xz()).unwrap());
-            for i in leaf + 1..=leaf + LITTER_SIDES {
+            for i in leaf + 1..=leaf + 2 * LITTER_SIDES {
                 let p = Vec3::from_array(full[i]);
                 assert!(p.y > contact(&ground, p.xz()).unwrap());
                 assert!(Vec3::from_array(fading[i]).distance(root) < p.distance(root) * 0.2);
             }
+        }
+    }
+
+    #[test]
+    fn dry_straw_clearance_fades_with_its_length_on_slopes() {
+        let mut ground = grid::plane();
+        for [x, y, z] in &mut ground.positions {
+            *y = 0.31 * *x - 0.42 * *z;
+        }
+        let sample = |growth| {
+            let mut mesh = Batch::default();
+            let tuft = Tuft {
+                root: Vec2::ZERO,
+                rank: 0.1,
+                lod: 2.,
+                moisture: 0.1,
+                growth,
+                dry: 0.8,
+                herb: Herb::Thatch,
+                seed: 443,
+            };
+            tuft.emit(&mut mesh, &ground, 1.);
+            assert_eq!(mesh.positions.len(), tuft.mesh_size().1);
+            mesh.positions
+                .into_iter()
+                .map(|p| {
+                    let p = Vec3::from_array(p);
+                    p.y - contact(&ground, p.xz()).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        for (full, fading) in sample(1.).into_iter().zip(sample(0.1)) {
+            assert!((fading - full * 0.1).abs() < 1e-6);
         }
     }
 
@@ -1106,7 +1271,11 @@ mod tests {
         for [x, y, z] in &mut ground.positions {
             *y = 228. + 0.32 * *x - 0.19 * *z;
         }
-        for (herb, dry) in [(Herb::Trefoil, 0.27), (Herb::Litter, 0.63)] {
+        for (herb, dry) in [
+            (Herb::Trefoil, 0.27),
+            (Herb::Thatch, 0.63),
+            (Herb::Needles, 0.19),
+        ] {
             for rank in [0.03, 0.75, 0.92] {
                 let tuft = Tuft {
                     root: Vec2::new(0.12, 0.07),
@@ -1165,6 +1334,21 @@ mod tests {
                 let p = Vec3::from_array(mesh.positions[i]);
                 assert!((p - root).cross(tip - root).length() < 1e-6);
                 assert!(p.y >= root.y && p.y <= tip.y);
+            }
+        }
+    }
+
+    #[test]
+    fn grass_keeps_inner_joints_during_a_whole_walking_refresh() {
+        for pressure in [0., 0.5, 1.] {
+            for gene in [0., 0.5, 1.] {
+                assert!(blade_lod(5.1, pressure, gene) < CURL_RANGE);
+                let mut previous = 0.;
+                for i in 0..600 {
+                    let lod = blade_lod(0.1 * i as f32, pressure, gene);
+                    assert!(lod >= previous && lod - previous < 0.57);
+                    previous = lod;
+                }
             }
         }
     }

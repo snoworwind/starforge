@@ -2,7 +2,7 @@
 """Original 78 m Sol expedition fleet. Generate with Python, NumPy and Pillow.
 
 Metres, +Y up, -Z forward. Mesh 0 is batched by mechanical assembly/finish.
-The four GLBs share three PBR texture sets, a signage atlas and a deck standard.
+The four GLBs share their PBR texture sets, a signage atlas and a deck standard.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 import voyage_armour
+import voyage_boarding
 import voyage_bow
 import voyage_drive
 import voyage_finish
@@ -30,6 +31,7 @@ import voyage_port
 import voyage_rooms
 import voyage_surface
 import voyage_stern
+import voyage_undercarriage as gear
 
 OUT = Path(__file__).resolve().parents[1] / "assets/voyage/ships"
 NAMES = ("striker", "dispatcher", "insurgent", "prospector")
@@ -61,7 +63,8 @@ TEXTURES = ("panels", "thermal", "instruments", "coating",
             "fibre_base", "fibre_orm", "fibre_normal",
             "upholstery_base", "upholstery_orm", "upholstery_normal",
             "enamel_base", "enamel_orm", "enamel_normal",
-            "tread_base", "tread_orm", "tread_normal")
+            "tread_base", "tread_orm", "tread_normal",
+            "jack_base", "jack_orm", "jack_normal")
 
 
 def instruments():
@@ -134,6 +137,7 @@ def instruments():
         label(x+21,y+85,code,65,"#d5d8cd")
         label(x+24,y+190,"02   +   MANUAL RELEASE",23,"#a4b2b3")
     voyage_finish.instruments(atlas,d,font)
+    voyage_finish.service_marks(d,font,REGISTRY)
     atlas.save(OUT/"instruments.png")
 
 
@@ -190,7 +194,13 @@ def face(mat,c,points,norm,uv=None,smooth=None):
         span = FINISH_SPAN.get(mat, 18.5 if mat in (HULL, PAINT) else 11.)
         drop=max(range(3),key=lambda j:abs(normal[j]))
         ax,ay=[j for j in range(3) if j!=drop]
-        uv=[(p[ax]/span,p[ay]/span) for p in points]
+        if ((mat in (DOOR_FORE, DOOR_AFT) and c != skin) or
+                (mat == LIFT and max(p[0] for p in points)-min(p[0] for p in points) < 3)):
+            uv = voyage_boarding.trim_uv(sys.modules[__name__], mat, c, points, ax, ay)
+        elif mat == GEAR:
+            uv = gear.panel_uv(sys.modules[__name__], c, points, ax, ay)
+        else:
+            uv=[(p[ax]/span,p[ay]/span) for p in points]
     cols=c if isinstance(c,list) else [c]*len(points)
     idx=[b.vertex(p,normal if smooth is None else smooth[i],uv[i],rgba(cols[i])) for i,p in enumerate(points)]
     if reverse: idx.reverse()
@@ -198,7 +208,7 @@ def face(mat,c,points,norm,uv=None,smooth=None):
         b.faces.extend((idx[0],idx[j],idx[j+1]))
 
 
-def plate(mat,c,points,normal,depth,bevel=0.):
+def plate(mat,c,points,normal,depth,bevel=0.,*,covered=False,uv=None):
     # A raised plate with a real chamfer. Wide facets catch a thin grazing
     # highlight in sunlight without a painted outline or geometry overlay.
     centre=mean(points)
@@ -212,12 +222,18 @@ def plate(mat,c,points,normal,depth,bevel=0.):
             batch=batches[mat]
             start=len(batch.faces)
             face(mat,c,[mid[i],mid[j],top[j],top[i]],add(unit(n),normal))
-            if mat in (HULL,GEAR,LIFT):
+            if mat in (HULL,GEAR,LIFT) and not (mat == GEAR and c == DARK):
                 batch.cut_edges.update(batch.faces[start:])
-    face(mat,c,top,normal)
+    if not covered:
+        face(mat,c,top,normal,uv)
 
 
-def box(mat,c,p,size,axes=(X,Y,Z),cut=.0,bevel=0.):
+def box(mat,c,p,size,axes=(X,Y,Z),cut=.0,bevel=0.,*,seated=False,covered=False):
+    """Omit a blind end only where another solid encloses the entire cap.
+
+    The seat is the negative end of local Y, the cover the positive end.
+    Keep both for free-standing parts or attachments that can move apart.
+    """
     w,h,d=[i/2 for i in size]
     a,b,f=axes
     if cut:
@@ -225,8 +241,9 @@ def box(mat,c,p,size,axes=(X,Y,Z),cut=.0,bevel=0.):
         corners=[(-w+u,-d),(w-u,-d),(w,-d+u),(w,d-u),(w-u,d),(-w+u,d),(-w,d-u),(-w,-d+u)]
     else: corners=[(-w,-d),(w,-d),(w,d),(-w,d)]
     low=[add(add(along(p,b,-h),mul(a,x)),mul(f,z)) for x,z in corners]
-    plate(mat,c,low,b,2*h,bevel)
-    face(mat,c,low,flip(b))
+    plate(mat,c,low,b,2*h,bevel,covered=covered)
+    if not seated:
+        face(mat,c,low,flip(b))
 
 
 def tube(mat,c,a,b,r,r2=None,count=8,cap=True,inside=False,*,seated=False):
@@ -246,22 +263,28 @@ def tube(mat,c,a,b,r,r2=None,count=8,cap=True,inside=False,*,seated=False):
     # unwrap only once around the circumference. Use arc length for the
     # mean radius and slant length for V, even on a shallow cone.
     span = FINISH_SPAN.get(mat)
-    if span:
+    disk = None
+    if mat == GEAR:
+        u0, v0, width = gear.leg_stock(sys.modules[__name__], c)
+        du, dv = width / count, width
+        disk = [(u0 + width*(.5 + .5*cos(i*tau/count)),
+                 v0 + width*(.5 + .5*sin(i*tau/count))) for i in range(count)]
+    elif span:
         du = pi * (r + r2) / (span * count)
         dv = sqrt(length * length + (r - r2)**2) / span
         u0, v0 = (a[0] + a[2]) / span, a[1] / span
     for i in range(count):
         j=(i+1)%count
         uv = None
-        if span:
+        if span or mat == GEAR:
             left, right = u0 + du * i, u0 + du * (i + 1)
             uv = [(left, v0), (right, v0), (right, v0+dv), (left, v0+dv)]
         face(mat,c,[base[i],base[j],top[j],top[i]],normals[i],uv,
              smooth=[normals[i],normals[j],normals[j],normals[i]])
     if cap:
         if not seated:
-            face(mat,c,base,flip(n))
-        face(mat,c,top,n)
+            face(mat,c,base,flip(n),disk)
+        face(mat,c,top,n,disk)
 
 
 def girder(mat,c,a,b,w,h=None):
@@ -340,15 +363,15 @@ def grill(p,n,right,w,h,count):
 
 def hatch(p,r,normal=Y):
     tube(CARBON,BLACK,p,along(p,normal,.108),r,count=24)
-    tube(METAL,STEEL,along(p,normal,.111),along(p,normal,.181),r*.912,count=24)
-    tube(HULL,skin,along(p,normal,.182),along(p,normal,.206),r*.795,count=24)
+    tube(METAL,STEEL,along(p,normal,.106),along(p,normal,.181),r*.912,count=24,seated=True)
+    tube(HULL,skin,along(p,normal,.179),along(p,normal,.206),r*.795,count=24,seated=True)
     side=unit(cross(normal,Z if normal!=Z else Y))
     up=unit(cross(side,normal))
     box(CARBON,DARK,along(p,normal,.234),(r*.519,.079,r*.19),(side,normal,up))
     for i in range(8):
         delta=add(mul(side,sin(i*pi/4)*r*.839),mul(up,cos(i*pi/4)*r*.839))
         a=add(p,delta)
-        tube(METAL,NICKEL,along(a,normal,.176),along(a,normal,.205),.049,count=6)
+        tube(METAL,NICKEL,along(a,normal,.176),along(a,normal,.205),.049,count=6,seated=True)
 
 
 def window_row(s,x,y,z,count,spacing=1.26):
@@ -386,13 +409,10 @@ def bridge():
         (-12.736,0,6.056,3.404,7.088),(-8.17,0,5.416,3.375,6.538),
         (-6.132,0,5.327,3.352,6.371),(-2.919,0,4.384,3.591,5.425)],.31,clad=True)
     for s in (-1,1):
-        sill=[(0,4.515,-22.283),(s*3.341,4.515,-22.283),(s*4.53,4.561,-21.033),
-              (s*5.63,4.682,-18.861),(s*5.704,4.689,-16.902),(s*5.812,4.692,-14.833)]
-        roof=[(0,7.014,-20.133),(s*2.619,7.014,-20.133),(s*3.924,6.846,-19.23),
-              (s*5.074,6.723,-17.017),(s*5.41,6.691,-16.129),(s*5.756,6.693,-14.755)]
+        sill,roof=voyage_bow.window_rails(s)
         for j in range(len(sill)-1):
             a,b,c,d=sill[j],sill[j+1],roof[j+1],roof[j]
-            face(GLASS,WHITE,[a,b,c,d],(s,0,-1))
+            voyage_bow.pressure_window(sys.modules[__name__], s, j, a, b, c, d)
             girder(METAL,STEEL,a,b,.172,.162)
             girder(METAL,DARK,d,c,.139,.166)
             girder(METAL,DARK,b,c,.108 if j<2 else .152)
@@ -451,9 +471,8 @@ def airlock():
     box(CARBON,DARK,(8.865,-1.372,-12.),(3.832,.276,3.487),side,.335,.05)
     box(METAL,NICKEL,(9.027,-1.411,-12.),(3.312,.162,3.133),side,.372,.04)
     box(CARBON,BLACK,(9.109,-1.464,-12.),(3.029,.131,2.914),side,.403,.027)
+    voyage_boarding.lock_frame(sys.modules[__name__])
     for s in (-1,1):
-        for j in range(4):
-            box(METAL,STEEL,(9.226,-2.402+.601*j,-12+1.417*s),(.142,.165,.215))
         tube(METAL,STEEL,(9.276,-2.619,-12+1.663*s),(9.289,-.415,-12+1.663*s),.064)
         lamp((9.157,-.073,-12+1.431*s),X,.069,AMBER)
     sticker((9.556,.381,-12.),NEG_Z,NEG_Y,.585,.249,8,X)
@@ -466,19 +485,16 @@ def airlock():
     # Telescopic lift. In flight the platform folds flush behind the door.
     box(LIFT,GRAPHITE,(10.905,-10.329,-12.),(3.29,.142,3.015),cut=.148,bevel=.024)
     box(LIFT,STEEL,(10.9,-10.25,-12.),(3.23,.018,2.83),cut=.127)
-    for i in range(17):
-        box(LIFT,DARK,(9.426+.18*i,-10.231,-12.),(.036,.017,2.522))
+    voyage_boarding.treads(sys.modules[__name__])
     for s in [-1,1]:
         z=-12+s*1.381
         rail(LIFT,(9.601,-10.25,z),(12.361,-10.25,z),1.017,.899)
-        for i in range(8):
-            box(LIFT,COPPER,(9.592+i*.37,-10.231,z),(.131,.017,.116))
         for y0,y1,r,c in [(-2.68,-5.923,.166,STEEL),(-5.933,-8.342,.126,NICKEL),(-8.344,-10.232,.084,STEEL)]:
             tube(SHAFT,c,(9.531,y0,z),(9.531,y1,z),r,count=10)
             tube(SHAFT,GRAPHITE,(9.531,y1+.092,z),(9.531,y1,z),r+.047,count=10)
         tube(SHAFT,DARK,(9.696,-2.68,z),(9.696,-10.232,z),.033)
         box(METAL,GRAPHITE,(9.18,-2.44,z),(.979,.425,.429),cut=.238)
-        box(LIFT,accent,(12.114,-9.731,z),(.392,.294,.097))
+        gear.lift_grips(sys.modules[__name__], z, s)
     box(LIFT,DARK,(9.541,-9.612,-10.683),(.235,1.305,.239),cut=.4)
     box(LIFT,NICKEL,(9.558,-8.929,-10.681),(.251,.254,.294),cut=.299)
 
@@ -493,12 +509,13 @@ def landing_shoe(sole):
             cut=.92 if abs(i) == 2 else .26, bevel=.032)
     box(GEAR, GRAPHITE, (x, -10.196, z), (2.054, .145, 3.073), cut=.49, bevel=.041)
     box(GEAR, STEEL, (x, -10.041, z), (1.862, .243, 2.782), cut=.587, bevel=.071)
+    gear.tow_eyes(sys.modules[__name__], sole)
     for side in (-1, 1):
         # Raised tie-downs with captive hex bolts and two amber wear markers.
         for i in (-1, 0, 1):
             lug = (x+side*.853, -9.979, z+i*.615)
             box(GEAR, GRAPHITE, lug, (.285, .312, .341), cut=.35, bevel=.034)
-            tube(GEAR, NICKEL, along(lug, Y, .144), along(lug, Y, .193), .078, count=6)
+            tube(GEAR, NICKEL, along(lug, Y, .144), along(lug, Y, .193), .078, count=6, seated=True)
             if i:
                 box(GEAR, "efab43", along(lug, X, side*.145), (.018, .085, .232))
         # Gussets straddle the rocker fore and aft. The flared ends bolt
@@ -511,7 +528,7 @@ def landing_shoe(sole):
             tube(GEAR, STEEL, b, along(b, Y, .112), .065, count=6)
 
 
-def accumulator(top, knee, sole, side):
+def accumulator(top, knee, socket, side):
     # A nitrogen reservoir sits aft of each knee, on the outboard brace.
     # The return line loops clear of the hinge before entering the lower
     # damper. All fittings stay in the same retractable mesh as the struts.
@@ -525,19 +542,23 @@ def accumulator(top, knee, sole, side):
         tube(GEAR, STEEL, mix(a, b, t+.02), mix(a, b, t+.08), .21, count=12)
     outlet = along(b, unit(sub(b, a)), .103)
     tube(GEAR, NICKEL, b, outlet, .163, .081, count=12)
-    route = (outlet, add(knee, (side*.76, .063, .596)),
-             add(knee, (side*.744, -.301, .609)),
-             add(sole, (side*.641, .738, .424)),
-             add(sole, (side*.615, .433, .332)))
-    for i, (p, q) in enumerate(zip(route, route[1:])):
-        if i in (0, 3):
-            tube(GEAR, COPPER, p, q, .081, count=6)
-        else:
-            tube(GEAR, BLACK, mix(p, q, -.024), mix(p, q, 1.024), .052)
-            tube(GEAR, STEEL, mix(p, q, .37), mix(p, q, .45), .066)
+    # Terminate inside the outboard ram instead of in free space beside it.
+    gear.bind(batches[GEAR], 0., top, knee, gear.KNEE)
+    travel = gear.KNEE * (outlet[1]-top[1]) / (knee[1]-top[1])
+    gear.return_line(sys.modules[__name__], (
+        outlet,
+        add(knee, (side*.76, .063, .596)),
+        add(knee, (side*.744, -.301, .609)),
+        add(socket, (side*.13, .046, .414)),
+        socket,
+    ))
+    gear.bind(batches[GEAR], travel, outlet, socket, gear.KNEE+(1-gear.KNEE)*gear.SOCKET)
 
 
 def landing_gear():
+    model = sys.modules[__name__]
+    legs = batches[GEAR]
+    legs.travel = []
     for s in [-1,1]:
         for j,(x,z) in enumerate(((3.723,-22.7),(6.012,-3.113),(9.716,20.263))):
             x*=s
@@ -550,22 +571,36 @@ def landing_gear():
                 box(HULL,skin,(x+1.327*k,-6.097,z),(.592,.448,4.561),cut=.44)
                 lamp((x+1.417*k,-6.33,z-.712),NEG_Y,.101)
             # Load-bearing trunnions, clamp bands, paired oleo struts.
-            for a,w in [(top,.357),(knee,.296),(sole,.24)]:
+            for a,w,travel in [(top,.357,0.),(knee,.296,gear.KNEE),(sole,.24,1.)]:
                 for r,length,c in [(w,1.624,GRAPHITE),(.793*w,1.749,STEEL),(.424*w,1.824,NICKEL)]:
                     tube(GEAR,c,along(a,X,-length/2),along(a,X,length/2),r,count=12)
+                gear.bind(legs, travel)
             for k in [-1,1]:
+                gear.kingpin(model, along(top, X, k*.912), k, .138)
+                gear.bind(legs, 0.)
                 a,b,c=[along(p,X,k*.433) for p in [top,knee,sole]]
                 tube(GEAR,STEEL,a,b,.277,.208,count=10)
+                gear.bind(legs, 0., a, b, gear.KNEE)
                 tube(GEAR,NICKEL,b,c,.146,count=10)
                 tube(GEAR,GRAPHITE,mix(b,c,.611),c,.203,count=10)
+                gear.bind(legs, gear.KNEE, b, c, 1.)
                 tube(GEAR,STEEL,along(a,Z,1.625),b,.122)
-                tube(GEAR,NICKEL,along(a,Z,-1.498),mix(b,c,.32),.087)
+                gear.bind(legs, 0., a, b, gear.KNEE)
+                guide = mix(b,c,.32)
+                tube(GEAR,NICKEL,along(a,Z,-1.498),guide,.087)
+                gear.bind(legs, 0., a, guide, gear.KNEE+(1-gear.KNEE)*.32)
                 elbow=along(mix(b,c,.444),Z,-.421)
+                gear.torque_link(model, elbow, k)
+                gear.bind(legs, gear.KNEE+(1-gear.KNEE)*.444)
                 for u in (b,c): girder(GEAR,STEEL,u,elbow,.10)
+                gear.bind(legs, gear.KNEE, b, c, 1.)
                 for i in [.125,.357,.683,.795]:
                     tube(GEAR,GRAPHITE if i<.68 else accent,mix(a,b,i),mix(a,b,i+.057),.281,count=10)
+                gear.bind(legs, 0., a, b, gear.KNEE)
             landing_shoe(sole)
-            accumulator(top, knee, sole, s)
+            gear.bind(legs, 1.)
+            _, pivot, foot = gear.outrigger(x, z, s, s)
+            accumulator(top, knee, mix(pivot, foot, gear.SOCKET), s)
             # The front landing trunnions carry an optical altimeter.
             if j==0:
                 tube(METAL,BLACK,(x,-5.801,z-2.219),(x,-5.8,z-2.586),.286,count=12)
@@ -578,9 +613,7 @@ def attitude_cluster(p,n,right):
     box(CARBON,BLACK,p,(1.786,.16,.794),(right,n,side),.512,.037)
     for i in [-1,0,1]:
         base=along(p,right,i*.508)
-        for r,r2,start,end,c in [(.153,.206,.077,.209,STEEL),(.169,.183,.21,.232,DARK)]:
-            tube(METAL,c,along(base,n,start),along(base,n,end),r,r2,count=10)
-        tube(CARBON,BLACK,along(base,n,.233),along(base,n,.239),.141,count=10)
+        gear.nozzle(sys.modules[__name__], base, n)
 
 
 def service_lane(s,x,y,z0,z1):
@@ -701,6 +734,7 @@ def spine():
         box(CARBON,BLACK,(s*(aperture*.46),-1.362,-38.911),(aperture-1.16,.037,.34),(X,Z,Y),.8)
         box(LAMP,ICE,(s*(aperture*.62),-1.267,-38.938),(aperture*.345,.028,.053))
         box(METAL,"bc8953",(s*(aperture-.904),-1.357,-38.911),(.137,.081,.612),(X,Z,Y),.417)
+        voyage_bow.ranging_head(sys.modules[__name__], s, aperture)
         chine(s)
         box(CARBON,BLACK,(s*8.194,1.677,-14.475),(.723,1.461,8.441),cut=.56)
         window_row(s,8.556,1.701,-17.791,6,1.184)
@@ -733,7 +767,7 @@ def spine():
     for s in (-1,1):
         box(CARBON,DARK,(s*3.442,6.677,.817),(1.121,.166,1.441),cut=.528)
         tube(METAL,STEEL,(s*3.442,6.712,.817),(s*3.442,7.279,.817),.177,.102,count=12)
-        tube(METAL,NICKEL,(s*3.442,7.272,.817),(s*3.442,7.95,.817),.063,.031)
+        tube(METAL,NICKEL,(s*3.442,7.272,.817),(s*3.442,7.95,.817),.063,.031, seated=True)
     bridge()
     airlock()
     landing_gear()
@@ -768,10 +802,13 @@ def hangar(s,z):
         for j in range(4):
             # Control consoles visible inside the bottom of the opening.
             wall(CARBON,GRAPHITE,15.599,-1.884,k*(.588+j*1.097),.965,1.094,.408,.121,.031)
-            wall(LAMP,WARM if j%2 else TEAL,15.807,-1.568,k*(.588+j*1.097),.456,.081,.023)
+            face(LAMP,WARM if j%2 else TEAL,[pos(15.807,-1.568+h,k*(.588+j*1.097)+u)
+                 for u,h in ((-.228,-.04),(.228,-.04),(.228,.04),(-.228,.04))],n)
     box(METAL,STEEL,pos(16.389,-2.58),(2.383,.208,9.966),cut=.418,bevel=.048)
     for j in range(15):
-        box(HULL,accent,pos(17.369,-2.469,-4.347+j*.621),(.211,.021,.257))
+        face(HULL,accent,[pos(x,-2.471,-4.347+j*.621+u)
+             for x,u in ((17.236,-.178),(17.472,-.08),(17.472,.178),(17.236,.08))],Y)
+    voyage_boarding.apron(sys.modules[__name__], z)
     box(HULL,shade,pos(15.057,3.408),(3.852,1.138,11.347),cut=.449,bevel=.156)
     service_lane(s,15.829,4.034,z-4.251,z+4.251)
     grill(pos(14.209,4.013,1.443),Y,X,1.261,4.582,18)
@@ -1164,30 +1201,45 @@ def shoulder(s):
 
 def underframe():
     # Each trunnion transfers load through a V brace and a telescopic shoe.
+    model = sys.modules[__name__]
+    legs = batches[GEAR]
     for s in (-1,1):
         for x,z in ((3.723,-22.7),(6.012,-3.113),(9.716,20.263)):
             x*=s
             for side in (-1,1):
-                top=(x+side*.86,-5.994,z+1.14)
-                knee=(x+side*.69+s*.579,-8.06,z+.43)
-                foot=(x+side*.56+s*1.097,-9.839,z+.714)
+                top, knee, foot = gear.outrigger(x, z, s, side)
                 girder(GEAR,GRAPHITE,top,knee,.269,.346)
                 tube(GEAR,STEEL,top,knee,.181,count=10)
-                tube(GEAR,STEEL,knee,foot,.147,count=10)
+                gear.bind(legs, 0., top, knee, gear.KNEE)
+                tube(GEAR,NICKEL,knee,foot,.147,count=10)
+                tube(GEAR,GRAPHITE,mix(knee,foot,gear.GLAND),foot,.196,count=10)
+                gear.bind(legs, gear.KNEE, knee, foot, 1.)
+                gear.gland(model, knee, foot)
+                gear.bind(legs, gear.KNEE+(1-gear.KNEE)*gear.GLAND)
                 p=add(knee,(side*.177,0,0))
                 tube(GEAR,DARK,knee,p,.36,count=12)
                 tube(GEAR,NICKEL,p,along(p,X,.051*side),.217,count=12)
+                gear.kingpin(model, along(p, X, .051*side), side, .157)
                 for i in range(8):
                     a=i*tau/8
                     q=add(p,(0,.294*cos(a),.294*sin(a)))
-                    tube(GEAR,STEEL,q,along(q,X,.025*side),.045,count=6)
+                    # The hex head is wholly inside the 360 mm disc at
+                    # the mounting plane; avoid coplanar caps beneath it.
+                    tube(GEAR,STEEL,q,along(q,X,.025*side),.045,count=6,seated=True)
+                gear.bind(legs, gear.KNEE)
             a=(x,-6.304,z-.877)
             b=(x+.82*s,-9.267,z+.223)
             for side in [-1,1]:
                 c=add(a,(side*.418,0,0));d=add(b,(side*.418,0,0))
                 girder(GEAR,shade,c,d,.524,.218)
+                if side == s:
+                    gear.brace(model, c, d, side)
                 tube(GEAR,COPPER,add(c,(0,0,-.206)),add(d,(0,0,-.206)),.06,count=7)
+            gear.bind(legs, 0., a, b, 1.)
             box(GEAR,GRAPHITE,(x+s*.959,-9.441,z+.591),(1.369,.723,1.294),cut=.497,bevel=.182)
+            # The lower shroud telescopes over the ankle. At full bump a
+            # rigid translation would push it straight through the knee.
+            gear.bind(legs, gear.KNEE, knee, foot, 1.)
     # Twin retracted guide beams secure the elevator frame against lateral load.
     for k in (-1,1):
         p=(9.531,-3.162,-12+k*1.381)
@@ -1387,12 +1439,12 @@ def vestibule():
         z=-12+s*.632
         side=(Z,X,Y)
         box(part,skin,(9.012,-1.431,z),(1.262,.108,2.541),side)
-        box(part,DARK,(9.073,-1.082,z),(.847,.052,.617),side,.353,.014)
-        box(part,"69848b",(9.106,-1.083,z),(.721,.019,.483),side,.325)
+        box(part,DARK,(9.073,-1.082,z),(.847,.052,.617),side,.353,.014, seated=True)
+        voyage_boarding.leaf(sys.modules[__name__], part, z, s)
         box(part,accent,(9.072,-2.29,z),(1.209,.028,.112),side)
         box(part,STEEL,(9.071,-1.426,-12+s*.045),(.066,.042,2.494),side)
         for j in range(4):
-            box(part,GRAPHITE,(9.072,-1.614-j*.119,z),(.583,.028,.062),side)
+            box(part,GRAPHITE,(9.072,-1.614-j*.119,z),(.583,.028,.062),side, seated=True)
     # Alternating sealed lockers, pressure readouts and service ducts. The
     # amber side is outboard. Cold light follows the route to the bridge.
     floor=-2.67
@@ -1428,7 +1480,10 @@ def vestibule():
             box(METAL,STEEL,(x-.596,-1.435,z),(.087,2.414,.201))
             box(LAMP,AMBER if i>=4 else TEAL,(x,-2.496,z-s*.084),(.817,.036,.048))
             for j in range(7):
-                box(CARBON,BLACK,(x-.48+.16*j,floor+.013,-12+s*.937),(.091,.011,.214))
+                # A bonded non-slip patch sits on the deck tile. Only
+                # the wear face is exposed; keep the threshold flat.
+                face(CARBON,BLACK,[(x-.48+.16*j+u,floor+.013,-12+s*(.937+v))
+                     for u,v in ((-.042,-.107),(.049,-.107),(.042,.107),(-.049,.107))],Y)
             box(CARBON,COPPER,(x,floor+.012,-12+s*.737),(1.184,.011,.037))
         for j in range(3):
             box(METAL,STEEL,(x-.093+.093*j,floor+.019,-12.),(.036,.004,.46))
@@ -1466,7 +1521,7 @@ def transfer_lift():
             else:
                 for j in range(5):
                     q=along(along(p,normal,.133),Y,(j-2)*.111)
-                    box(METAL,GRAPHITE,q,(1.306,.071,.068),axes)
+                    box(METAL,GRAPHITE,q,(1.306,.071,.068),axes, seated=True)
             for s in (-1,1):
                 box(LAMP,AMBER if i<2 else TEAL,along(along(p,normal,.056),right,s*1.099),
                     (.054,.047,.753),axes)
@@ -1485,15 +1540,15 @@ def transfer_lift():
     for s in (-1,1):
         for i in range(10):
             x=-1.126+.251*i
-            box(CAB,COPPER,(x,deck+.002,-12+s*1.382),(.165,.012,.112))
-            box(CAB,COPPER,(s*1.382,deck+.002,-12+x),(.112,.012,.165))
+            box(CAB,COPPER,(x,deck+.002,-12+s*1.382),(.165,.012,.112), seated=True)
+            box(CAB,COPPER,(s*1.382,deck+.002,-12+x),(.112,.012,.165), seated=True)
         box(CAB,DARK,(s*1.367,deck+.609,-10.686),(.13,1.214,.133),cut=.231)
     box(CAB,DARK,(-1.332,deck+.606,-13.328),(.118,1.212,.119),cut=.23)
     for y in (deck+.516,deck+1.145):
-        tube(CAB,NICKEL,(-1.326,y,-13.361),(-1.326,y,-10.677),.044)
+        tube(CAB,NICKEL,(-1.326,y,-13.361),(-1.326,y,-10.677),.044, seated=True)
         # Short inward returns protect the two corners without blocking +Z.
         for s in (-1,1):
-            tube(CAB,NICKEL,(s*1.374,y,-10.677),(s*1.265,y,-10.677),.044)
+            tube(CAB,NICKEL,(s*1.374,y,-10.677),(s*1.265,y,-10.677),.044, seated=True)
 
 
 def wheelhouse():
@@ -1530,15 +1585,17 @@ def wheelhouse():
                 box(FLOORING,"545c65",(x,4.706,z),(1.092,.011,1.171),cut=.169,bevel=.005)
                 for a in (-1,1):
                     for b in (-1,1):
-                        u,v=x+a*.504,z+b*.538
-                        tube(METAL,STEEL,(u,4.709,v),(u,4.713,v),.016,count=6,seated=True)
-                        box(CARBON,BLACK,(u,4.713,v),(.016,.002,.004))
+                        # Seat the chamfer inside the clipped tread corners.
+                        # The inboard aisle light strip needs another 35 mm.
+                        u=x+a*(.446 if not i and a==s else .481)
+                        v=z+b*.512
+                        voyage_cabin_detail.socket(sys.modules[__name__], (u,4.7115,v), Y, .016)
         box(METAL,STEEL,(s*1.116,4.703,-15.833),(.074,.025,4.177))
         for j in range(7):
             box(LAMP,TEAL,(s*1.116,4.717,-13.999-.598*j),(.041,.013,.381))
         for j in range(4):
             z=-15.681-.842*j
-            box(CARBON,BLACK,(s*2.873,6.641,z),(3.585,.051,.191),cut=.197)
+            box(CARBON,BLACK,(s*2.873,6.641,z),(3.585,.051,.191),cut=.197, covered=True)
             box(CABIN_LIGHTS,ICE,(s*2.873,6.605,z),(2.867,.026,.088),cut=.181)
         tube(METAL,STEEL,(s*.874,6.612,-15.243),(s*.874,6.612,-18.818),.037)
     box(CABIN_LIGHTS,WARM,(0,6.661,-14.199),(1.513,.069,.203),cut=.243)
@@ -1569,7 +1626,7 @@ def material(name,metal,rough,color=(1.,1.,1.,1.),texture=None,**extra):
     # metalness in R/G/B. Albedo and data maps must never share a URI.
     pbr={"baseColorFactor":color,"metallicFactor":metal,"roughnessFactor":rough}
     if texture is not None: pbr["baseColorTexture"]={"index":texture}
-    maps = {0: (3, 1), 4: (5, 6), 7: (8, 9), 10: (11, 12), 13: (14, 15), 16: (17, 18)}
+    maps = {0: (3, 1), 4: (5, 6), 7: (8, 9), 10: (11, 12), 13: (14, 15), 16: (17, 18), 19: (20, 21)}
     if texture in maps:
         orm, normal = maps[texture]
         pbr["metallicRoughnessTexture"]={"index":orm}
@@ -1644,6 +1701,15 @@ def verify_outer_shell(tri, armour):
 
 def verify_boarding_route():
     """The swept spaces must stay clear for a standing 1.85 m crew member."""
+    # These parts slide rigidly. The rail shoes, grips and release handles
+    # must stay inside the original motion envelopes throughout travel.
+    for part, a, b in (
+        (LIFT, (9.26,-10.4,-13.514), (12.55,-8.799,-10.486)),
+        (DOOR_FORE, (8.853,-2.7015,-13.263), (9.158,-.1605,-12.001)),
+        (DOOR_AFT, (8.853,-2.7015,-11.999), (9.158,-.1605,-10.737)),
+    ):
+        xyz=np.asarray([v[0] for v in batches[part].verts])
+        assert np.allclose([xyz.min(0),xyz.max(0)], [a,b], atol=1e-5, rtol=0), part
     parts=[]
     for i in (HULL, PAINT, METAL, CARBON, FABRIC, LINER, FLOORING, CABIN_LIGHTS, LAMP, DISPLAY, DECAL, GEAR, CAB):
         batch=batches[i]
@@ -1652,6 +1718,8 @@ def verify_boarding_route():
     lo,hi=tri.min(1),tri.max(1)
     for label,a,b in (
         ("outer lift",(9.56,-10.186,-13.03),(12.20,-.82,-10.97)),
+        # Keep the 61 mm radius of eva_kit's cable guide free of jamb hardware.
+        ("tether guide",(9.56,-1.451,-13.551),(12.20,-1.329,-13.429)),
         ("transfer gallery",(-.98,-2.63,-12.93),(12.04,-.82,-11.07)),
         ("inner lift",(-1.10,-2.63,-13.1),(1.10,6.55,-10.9)),
         # Includes the loaded suit's .38 m shoulder radius in boarding/deck.rs.
@@ -1681,6 +1749,24 @@ def verify_pilot_view():
     eye = np.array([0., 5.65, -19.02])
     def positions(batch):
         return np.asarray([v[0] for v in batch.verts])
+    # A missing pane passes every opaque clearance test. The complete
+    # windscreen must also cover the sight cone, with outward winding so
+    # single-sided glass stays transparent from the pilot's seat.
+    glass = batches[GLASS]
+    panes = positions(glass)[glass.faces].reshape(-1, 3, 3) - eye
+    panes = panes[panes[:, :, 2].max(axis=1) < -.1]
+    a, b, c = panes.transpose(1, 0, 2)
+    assert (np.sum(np.cross(b-a, c-a)*a, axis=1) > 0).all(), "Inverted windscreen"
+    screen = panes[:, :, :2] / -panes[:, :, 2:]
+    x, y = np.meshgrid(np.tan(np.radians(np.arange(-44, 45))),
+                       np.tan(np.radians(np.arange(-12, 37))))
+    covered = np.zeros_like(x, dtype=bool)
+    for tri in screen:
+        inside = np.ones_like(covered)
+        for (u, v), (du, dv) in zip(tri, np.roll(tri, -1, axis=0) - tri):
+            inside &= du*(y-v) - dv*(x-u) <= 1.e-7
+        covered |= inside
+    assert covered.all(), "Gap in pressure glazing"
     blocks = []
     for i in (HULL, PAINT, METAL, CARBON, FABRIC, LINER, FLOORING, CABIN_LIGHTS, LAMP, DECAL):
         batch = batches[i]
@@ -1836,10 +1922,10 @@ def fleet_materials(variant):
         material("Fleet mark",.35,1.,stripe,0,extensions=coat(.38,.23)),
         material("Machined nickel",1.,1.,texture=4),
         material("Woven carbon laminate",0.,1.,texture=7,extensions=coat(.21,.34)),
-        material("Bridge glazing",.04,.066,(.007,.031,.048,.796),alphaMode="BLEND"),
+        material("Bridge glazing",0.,.115,(.021,.078,.105,.87),alphaMode="BLEND"),
         material("Deck lights",0,1,extensions=unlit),
         material("Flight instruments",0,.27,texture=2,extensions=unlit),
-        material("Trunnions",1.,1.,texture=0),
+        material("Trunnions",1.,1.,texture=19),
         material("Plasma",0,1,alphaMode="BLEND",doubleSided=True,extensions=unlit),
         material("Stencils",.02,.574,texture=2),
         material("Lift",1.,1.,texture=0),
@@ -1911,7 +1997,18 @@ def save_glb(file, doc, data):
     header=json.dumps(doc,separators=(",",":")).encode()
     header+=b" "*(-len(header)%4)
     payload=pack("<I4s",len(header),b"JSON")+header+pack("<I4s",len(data),b"BIN\0")+data
-    file.write_bytes(pack("<4sII",b"glTF",2,len(payload)+12)+payload)
+    # The asset loader can open the GLB while rebuilding a fleet.
+    # Replace the directory entry only when the new container is complete.
+    from tempfile import NamedTemporaryFile
+    with NamedTemporaryFile(dir=file.parent, prefix="."+file.name+".",
+                            suffix=".tmp", delete=False) as pending:
+        temp = Path(pending.name)
+    try:
+        temp.write_bytes(pack("<4sII",b"glTF",2,len(payload)+12)+payload)
+        temp.chmod((file.stat().st_mode & 0o777) if file.exists() else 0o644)
+        temp.replace(file)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def write_glb(variant):
@@ -1941,6 +2038,9 @@ def write_glb(variant):
                "NORMAL":buf(n,"VEC3","<f4",5126),
                "TEXCOORD_0":buf(uv,"VEC2","<f4",5126),
                "COLOR_0":buf(patina(b,color),"VEC4","u1",5121,normalized=True)}
+        if i == GEAR:
+            assert len(b.travel) == len(p)
+            attrs["TEXCOORD_1"] = buf(b.travel, "VEC2", "<f4", 5126)
         if "normalTexture" in materials[i]:
             attrs["TANGENT"] = buf(_export_tangents(p, n, uv, b.faces), "VEC4", "<f4", 5126)
         fmt=("<u2",5123) if len(p)<65535 else ("<u4",5125)
@@ -1972,6 +2072,7 @@ if __name__=="__main__":
     if not args.geometry_only:
         voyage_finish.textures(sys.modules[__name__])
         voyage_surface.textures(OUT)
+        voyage_finish.jack_textures(OUT)
         instruments()
     for variant,name in enumerate(NAMES):
         if args.ship and name!=args.ship: continue

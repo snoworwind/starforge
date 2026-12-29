@@ -105,7 +105,7 @@ impl Attitude {
     }
 }
 
-/// Hard hull contact is a final fallback, separate from the pilot aids.
+/// Estimate ground clearance for throttle and attitude protection.
 pub(super) fn floor(p: Position, bank: f32, apron: Option<terrain::Landing>) -> f64 {
     if p.body >= 5 {
         return p.radius() * 0.09;
@@ -172,17 +172,22 @@ impl Envelope {
         } else {
             response(target.y == 0.)
         };
-        let a = 1. - (-horizontal * dt).exp();
+        // During initial acceleration the two terms in displacement
+        // nearly cancel, especially at orbital boost on short frames.
+        let dt = f64::from(dt);
+        let horizontal = f64::from(horizontal);
+        let vertical = f64::from(vertical);
+        let a = -(-horizontal * dt).exp_m1();
         let b = if horizontal == vertical {
             a
         } else {
-            1. - (-vertical * dt).exp()
+            -(-vertical * dt).exp_m1()
         };
-        // Exact integral of dv/dt = rate * (target - v) per axis.
-        let error = f.velocity - target;
-        let delta = target * dt + error * Vec3::new(a / horizontal, b / vertical, a / horizontal);
-        f.velocity -= error * Vec3::new(a, b, a);
-        delta.as_dvec3()
+        let initial = f.velocity.as_dvec3();
+        let error = initial - target.as_dvec3();
+        let coast = DVec3::new(a / horizontal, b / vertical, a / horizontal);
+        f.velocity = (initial - error * DVec3::new(a, b, a)).as_vec3();
+        target.as_dvec3() * dt + error * coast
     }
 
     const HOVER: f32 = 7.;
@@ -274,6 +279,27 @@ fn span(from: Position) -> f64 {
     (from.altitude - floor).max(0.)
 }
 
+pub(super) const HOVER_RISE: f64 = 80.;
+
+/// Shared by the rendered go-around and its interval sweep. Preserve
+/// visible pitch, without exposing any pitch hidden by stance blending.
+pub(super) fn ascend_over(from: Position, climb: f64, floor: f64) -> Position {
+    let mut p = from;
+    p.altitude += HOVER_RISE * climb;
+    if from.pitch != 0. {
+        let visible = |alt: f64| 1. - terrain::tilt_weight((alt - floor) as f32);
+        let before = visible(from.altitude);
+        let now = visible(p.altitude);
+        let fraction = if before == 0. {
+            0.
+        } else {
+            before / now.max(before)
+        };
+        p.pitch = from.pitch * ((1. - climb as f32) * fraction);
+    }
+    p
+}
+
 pub(super) fn descent_duration(from: Position) -> f32 {
     let seconds = countdown(span(from));
     let ramp = ramp_time(seconds);
@@ -313,8 +339,14 @@ pub(super) fn descent_acceleration(drop: f64, remaining: f64, t: f64) -> f32 {
 }
 
 pub(super) fn descend(from: Position, t: f64) -> Position {
+    descend_over(from, t, terrain::height(from.body, from.up))
+}
+
+// The collision sweep visits many instants above the same ground post.
+// Use the identical guidance law without resampling the elevation.
+pub(super) fn descend_over(from: Position, t: f64, level: f64) -> Position {
     let mut p = from;
-    let span = span(from);
+    let span = (from.altitude - (level + f64::from(ships::GROUND_CLEARANCE))).max(0.);
     let seconds = countdown(span);
     let ramp = ramp_time(seconds);
     let distance = descent_distance(t, ramp / (ramp + seconds.max(ramp)));
@@ -325,6 +357,106 @@ pub(super) fn descend(from: Position, t: f64) -> Position {
     let approach = (-0.22 * height / (height + 1100.)) as f32;
     p.pitch = from.pitch.lerp(approach, ease((t / 0.42).min(1.)) as f32);
     p
+}
+
+/// The flight computer captures a banked or low hovering ship without
+/// snapping its wings to the survey attitude. Rotation follows the exact
+/// shortest arc tested by the clearance sweep, at constant altitude.
+pub(super) struct Alignment {
+    start: Quat,
+    finish: Quat,
+    bank: f32,
+    elapsed: f32,
+    seconds: f32,
+    returning: bool,
+}
+
+impl Alignment {
+    pub(super) fn new(p: Position, bank: f32) -> Option<Self> {
+        let pitch = Quat::from_rotation_x(p.pitch);
+        let start = pitch * Quat::from_rotation_z(bank);
+        let mut finish = pitch;
+        if p.altitude < 40_000. {
+            let blend = terrain::tilt_weight((p.altitude - terrain::height(p.body, p.up)) as f32);
+            if blend > 0. {
+                finish = pitch.slerp(terrain::stance(p), blend);
+            }
+        }
+        let delta = start.inverse() * finish;
+        let angle = 2.
+            * Vec3::new(delta.x, delta.y, delta.z)
+                .length()
+                .atan2(delta.w.abs());
+        if angle < 1e-5 {
+            return None;
+        }
+        // Quintic easing peaks at 1.875 times mean speed. Respect the
+        // manual pitch actuator's 0.43 rad/s slew and 0.71 rad/s² torque.
+        let seconds = (1.875 * angle / 0.43)
+            .max((5.774 * angle / 0.71).sqrt())
+            .max(0.15);
+        Some(Self {
+            start,
+            finish,
+            bank,
+            elapsed: 0.,
+            seconds,
+            returning: false,
+        })
+    }
+    pub(super) fn reverse(p: Position, bank: f32) -> Option<Self> {
+        let mut a = Self::new(p, bank)?;
+        a.elapsed = a.seconds;
+        a.returning = true;
+        Some(a)
+    }
+
+    pub(super) fn attitude(&self) -> Quat {
+        let t = (self.elapsed / self.seconds) as f64;
+        let weight = t.powi(3) * (10. + t * (6. * t - 15.));
+        self.start.slerp(self.finish, weight as f32)
+    }
+}
+
+impl Flight {
+    pub(super) fn align_for_descent(
+        &mut self,
+        abort: bool,
+        keys: &ButtonInput<KeyCode>,
+        dt: f32,
+    ) -> bool {
+        let Some(a) = &mut self.alignment else {
+            return false;
+        };
+        if abort && !a.returning {
+            self.interlock.brake(keys);
+            self.operation = "撤销调平";
+            a.returning = true;
+        }
+        self.auto_rates = Vec2::ZERO;
+        if a.returning {
+            a.elapsed = (a.elapsed - dt).max(0.);
+            if a.elapsed == 0. {
+                self.bank = a.bank;
+                self.alignment = None;
+                self.diversion = None;
+                self.course = None;
+                self.operation = "";
+                self.notify("已撤销调平   ·   手动飞行");
+            }
+        } else {
+            a.elapsed = (a.elapsed + dt).min(a.seconds);
+            if a.elapsed >= a.seconds {
+                self.alignment = None;
+                self.operation = if self.diversion.is_some() {
+                    "转移至备降点"
+                } else {
+                    "自动降落"
+                };
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +495,17 @@ mod tests {
         assert!((21.0..26.).contains(&atmosphere));
         assert!((24.0..27.).contains(&approach));
         assert!((before.altitude - pad).abs() < 1e-6);
+    }
+
+    #[test]
+    fn short_boost_frame_advances_by_the_integrated_acceleration() {
+        let envelope = Envelope::at(Position::anchor(2), 0., None);
+        let mut flight = Flight::default();
+        let dt = 0.00001_f32;
+        let step = envelope.integrate(&mut flight, Vec3::X * 840_000., dt);
+        let leading = 0.5 * 840_000. * 2.45 * f64::from(dt).powi(2);
+        assert!((step.x / leading - 1.).abs() < 0.00001);
+        assert!(flight.velocity.x > 20.);
     }
 
     #[test]
@@ -539,6 +682,41 @@ mod tests {
         let baseline = heading(60);
         for fps in [30, 60, 144, 240] {
             assert!(heading(fps).distance(baseline) < 0.003, "frame rate {fps}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn bank_capture_can_retrace_the_swept_arc_at_any_frame_rate() {
+        for hz in [15, 30, 60, 120, 240] {
+            let dt = 1. / hz as f32;
+            let p = Position::anchor(3);
+            let bank = 0.19;
+            let alignment = Alignment::new(p, bank).unwrap();
+            let mut f = Flight {
+                course: Some(Course::Descent { from: p }),
+                alignment: Some(alignment),
+                ..default()
+            };
+            let mut samples = vec![];
+            let keys = ButtonInput::default();
+            for _ in 0..hz / 2 {
+                samples.push(scene::hull_rotation(p, Mode::Flight, &f));
+                assert!(f.align_for_descent(false, &keys, dt));
+                assert!(f.alignment.is_some());
+            }
+            for expected in samples.into_iter().rev() {
+                assert!(f.align_for_descent(true, &keys, dt));
+                let actual = scene::hull_rotation(p, Mode::Flight, &f);
+                assert!(actual.dot(expected).abs() > 0.999999);
+            }
+            f.align_for_descent(false, &keys, dt);
+            assert!(f.course.is_none() && f.alignment.is_none());
+            assert_eq!(f.bank, bank);
         }
     }
 }

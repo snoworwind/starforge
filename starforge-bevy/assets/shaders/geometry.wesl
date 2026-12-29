@@ -6,7 +6,7 @@ import bevy_pbr::prepass::io::{Vertex, VertexOutput, decompress_vertex};
 @else
 import bevy_pbr::render::forward_io::{Vertex, VertexOutput, decompress_vertex};
 @if(SOL_WIND)
-import package::voyage::surface::wind::wind_offset;
+import package::voyage::surface::wind::{surface_uv, wind_offset, wind_normal};
 
 enable wgpu_mesh_shader;
 
@@ -164,8 +164,10 @@ fn emit_vertex(id:u32,instance:u32,op:u32)->VertexOutput {
     let flat = (model * vec4f(v.position, 1.0)).xyz;
     @if(CURVED_LAND || CURVED_WATER)
     let world = curve_position(flat);
-    @elif(SOL_WIND && VERTEX_UVS_A)
-    let world = flat + wind_offset(flat, v.uv, 0u);
+    @elif(SOL_WIND && VERTEX_UVS_A) {
+        let sway = wind_offset(flat, v.uv, 0u);
+        let world = flat + sway;
+    }
     @else
     let world = flat;
     var out: VertexOutput;
@@ -193,6 +195,10 @@ fn emit_vertex(id:u32,instance:u32,op:u32)->VertexOutput {
             out.uv=(flat.xz-origin.xz)/16.;
         }
     }
+    @elif(SOL_WIND && VERTEX_UVS_A)
+    // Strip the bend code only for interpolation. Current and previous
+    // displacements still read the original packed vertex.
+    out.uv = surface_uv(v.uv);
     @elif(VERTEX_UVS_A)
     out.uv = v.uv;
     @if(VERTEX_UVS_B)
@@ -208,6 +214,8 @@ fn emit_vertex(id:u32,instance:u32,op:u32)->VertexOutput {
         let n = mesh_functions::mesh_normal_local_to_world(v.normal, instance);
         @if(CLOUD_SHELL)
         out.world_normal = normalize(world - draw.center_radius.xyz);
+        @elif(SOL_WIND && VERTEX_UVS_A)
+        out.world_normal = wind_normal(n, sway);
         @else
         out.world_normal = n;
         @if(CURVED_LAND || CURVED_WATER) {

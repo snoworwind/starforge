@@ -172,9 +172,23 @@ impl Layers {
     }
 }
 
-// Layer zero of every linear array holds the mineral field. Spell out the
-// view type even for other planets' single layer. A D2 fallback is invalid
-// for a texture_2d_array binding.
+fn append(array: &mut Image, tile: Image) {
+    assert_eq!(array.width(), tile.width());
+    assert_eq!(array.height(), tile.height());
+    assert_eq!(
+        array.texture_descriptor.format,
+        tile.texture_descriptor.format
+    );
+    assert_eq!(
+        array.texture_descriptor.mip_level_count,
+        tile.texture_descriptor.mip_level_count
+    );
+    array.data.as_mut().unwrap().extend(tile.data.unwrap());
+    array.texture_descriptor.size.depth_or_array_layers += 1;
+}
+
+// Every solid body shares layers 0 (regional weathering) and 1
+// (millimetre-scale relief). Earth appends the biome-specific scans.
 fn weathering() -> Result<Image, bevy::image::TextureError> {
     let bytes = include_bytes!("../../assets/voyage/surface/strata.png");
     let mut image = planets::decode(bytes, "png", false, true)?;
@@ -184,7 +198,9 @@ fn weathering() -> Result<Image, bevy::image::TextureError> {
     });
     let sampler = image.sampler.get_or_init_descriptor();
     sampler.address_mode_v = ImageAddressMode::Repeat;
-    sampler.anisotropy_clamp = 8;
+    sampler.anisotropy_clamp = 16;
+    let grit = include_bytes!("../../assets/voyage/surface/grit.png");
+    append(&mut image, planets::decode(grit, "png", false, true)?);
     Ok(image)
 }
 
@@ -205,27 +221,14 @@ fn scans(srgb: bool) -> Result<Image, bevy::image::TextureError> {
             planets::decode(bytes, "jpg", srgb, true)?
         }};
     }
-    fn append(array: &mut Image, tile: Image) {
-        assert_eq!(array.width(), tile.width());
-        assert_eq!(array.height(), tile.height());
-        assert_eq!(
-            array.texture_descriptor.format,
-            tile.texture_descriptor.format
-        );
-        assert_eq!(
-            array.texture_descriptor.mip_level_count,
-            tile.texture_descriptor.mip_level_count
-        );
-        array.data.as_mut().unwrap().extend(tile.data.unwrap());
-        array.texture_descriptor.size.depth_or_array_layers += 1;
-    }
     let mut stack = if srgb {
         scan!("grass_ground")
     } else {
         weathering()?
     };
+    let count = stack.texture_descriptor.size.depth_or_array_layers as usize;
     let data = stack.data.as_mut().unwrap();
-    data.reserve_exact(data.len() * if srgb { 4 } else { 7 });
+    data.reserve_exact(data.len() / count * if srgb { 4 } else { 7 });
     if !srgb {
         append(&mut stack, scan!("grass_ground"));
     }
@@ -320,26 +323,109 @@ mod tests {
     }
 
     #[test]
+    fn wet_bank_grain_stays_neutral_across_the_sand_mips() {
+        // The river bars reuse the green channel of the base sand scan.
+        // Check the response after sRGB sampling and clamping, including
+        // the actual mip levels visible as an oblique bank recedes.
+        let image = planets::decode(
+            include_bytes!("../../assets/voyage/surface/coast_sand_01_diff.jpg"),
+            "jpg",
+            true,
+            true,
+        )
+        .unwrap();
+        let levels = image.texture_descriptor.mip_level_count;
+        let width = image.width() as usize;
+        let pixels = image.data.unwrap();
+        let response: [f64; 256] = std::array::from_fn(|v| {
+            let c = v as f64 / 255.;
+            let linear = if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            };
+            ((linear - 0.174) * 4.6).clamp(-0.66, 1.04)
+        });
+        let mut start = 0;
+        let mut previous = f64::INFINITY;
+        for mip in 0..levels {
+            let count = (width >> mip).pow(2);
+            let end = start + 4 * count;
+            let mut sum = 0.;
+            let mut squares = 0.;
+            for pixel in pixels[start..end].chunks_exact(4) {
+                let grain = response[usize::from(pixel[1])];
+                sum += grain;
+                squares += grain * grain;
+            }
+            let bias = sum / count as f64;
+            let contrast = (squares / count as f64 - bias * bias).max(0.).sqrt();
+            assert!(bias.abs() < 0.012, "bank mip {mip} bias {bias}");
+            assert!(
+                contrast <= previous + 0.002,
+                "bank mip {mip} contrast {contrast}"
+            );
+            if mip == 0 {
+                assert!((0.16..0.29).contains(&contrast));
+            }
+            previous = contrast;
+            start = end;
+        }
+        assert_eq!(start, pixels.len());
+    }
+
+    #[test]
     fn earth_scans_share_the_same_mip_layout() {
-        let mineral = weathering().unwrap();
-        assert_eq!(mineral.texture_descriptor.size.depth_or_array_layers, 1);
+        let mut mineral = weathering().unwrap();
+        let sampler = mineral.sampler.get_or_init_descriptor();
+        assert_eq!(sampler.address_mode_u, ImageAddressMode::Repeat);
+        assert_eq!(sampler.address_mode_v, ImageAddressMode::Repeat);
+        assert_eq!(sampler.mipmap_filter, bevy::image::ImageFilterMode::Linear);
+        assert_eq!(sampler.anisotropy_clamp, 16);
+        assert_eq!(mineral.texture_descriptor.size.depth_or_array_layers, 2);
+        // The final grain mip must remain close to neutral in all four
+        // channels to avoid tilting or brightening unresolved dust.
+        let data = mineral.data.as_ref().unwrap();
+        assert!(data[data.len() - 4..].iter().all(|v| v.abs_diff(128) <= 5));
         assert_eq!(
             mineral.texture_view_descriptor.unwrap().dimension,
             Some(TextureViewDimension::D2Array)
         );
         for srgb in [true, false] {
             let image = scans(srgb).unwrap();
-            let layers = if srgb { 5 } else { 8 };
+            let layers = if srgb { 5 } else { 9 };
             assert_eq!(image.texture_descriptor.size.depth_or_array_layers, layers);
             assert_eq!(image.texture_descriptor.mip_level_count, 11);
             assert_eq!(image.texture_descriptor.format.is_srgb(), srgb);
             let pixels = image.data.unwrap();
             assert_eq!(pixels.len(), layers as usize * 4 * ((1 << 22) - 1) / 3);
+            // The shader retires each pair to the final filtered texel.
+            // Flag replacement scans and colour-space changes that would
+            // leave a visible brightness or normal step at that handoff.
+            let stride = pixels.len() / layers as usize;
+            let swatches = [
+                ([111, 98, 64], [129, 129]),
+                ([109, 93, 72], [128, 128]),
+                ([133, 107, 82], [132, 128]),
+                ([167, 167, 168], [148, 148]),
+                ([115, 99, 47], [128, 129]),
+            ];
+            for (i, (rgb, slope)) in swatches.iter().enumerate() {
+                let end = (i + if srgb { 1 } else { 3 }) * stride;
+                let mean = &pixels[end - 4..end];
+                let expected: &[u8] = if srgb { rgb } else { slope };
+                for (&value, &target) in mean.iter().zip(expected) {
+                    assert!(
+                        value.abs_diff(target) <= 1,
+                        "scan {i}, sRGB {srgb}: {mean:?}"
+                    );
+                }
+            }
             if !srgb {
                 assert!(pixels.starts_with(mineral.data.as_ref().unwrap()));
                 // The coarsest canopy texel has no preferred slope and
                 // averages to a dense crown with only sparse ice cracks.
-                let end = pixels.len() / layers as usize * 7;
+                let end = pixels.len() / layers as usize * 8;
                 let last = &pixels[end - 4..end];
                 let flow = &pixels[pixels.len() - 4..];
                 assert!(flow[..3].iter().all(|v| v.abs_diff(128) < 6));

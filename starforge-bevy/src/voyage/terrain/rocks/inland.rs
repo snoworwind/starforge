@@ -17,13 +17,14 @@ struct Slab {
     dip: f32,
     stone: Vec3,
     snow: f32,
+    damp: f32,
     jointed: bool,
 }
 
 impl Slab {
     // A clipped parallelogram, sheared with the local bedding. Keeping the
     // same corners through the broken lip gives long planar fracture faces.
-    fn emit(&self, ground: &Batch, out: &mut Batch, rng: &mut Seed) {
+    fn emit(&self, ground: Bed, out: &mut Batch, rng: &mut Seed) {
         let span = self.axis * self.length;
         let cross = -self.axis.perp() * self.width;
         let corners = [
@@ -61,14 +62,21 @@ impl Slab {
             let crest = (1. + pitch * z + self.dip * x + rng.range(-0.09, 0.09)) * self.rise;
             let frost = self.snow * rng.range(0.13, 0.61);
             let wash = rng.range(0.78, 1.07);
+            // The downhill face catches runoff. A recessed bed dries
+            // more slowly than the ledge just above it. Carry the same
+            // streak through the split UVs of adjacent fracture faces.
+            let downhill = ramp(0.43 - self.slope.dot(d) / self.length);
+            let stain = downhill * ramp((1.09 - wash) * 3.5) * (1. - self.snow);
+            let patina = Vec3::new(1.29, 0.82, 0.63).lerp(Vec3::new(0.43, 0.61, 0.50), self.damp);
             for &k in order {
                 let (h, scale, shade) = layers[k];
                 let p = d * scale + shear * h;
                 // Trace every exposed contour on the rendered slope.
                 // Interpolating the toe and cap alone lifts the broad
                 // shoulder above a steep downhill face.
-                let floor =
-                    contact(ground, self.foot.xz() + p).unwrap_or(self.foot.y + self.slope.dot(p));
+                let floor = ground
+                    .level(self.foot.xz() + p)
+                    .unwrap_or(self.foot.y + self.slope.dot(p));
                 let y = floor + crest * h - self.rise * (embedded - h * 0.33);
                 face[i][k] = Vec3::new(self.foot.x + p.x, y, self.foot.z + p.y);
                 let snow = if k == 5 {
@@ -78,7 +86,14 @@ impl Slab {
                 } else {
                     0.
                 };
-                paint[i][k] = (self.stone * (shade * wash)).lerp(Vec3::new(1.42, 1.80, 2.24), snow);
+                let exposure = [0.87, 0.68, 1., 0.15, 0.56, 0.07][k];
+                let stone = self.stone * Vec3::ONE.lerp(patina, exposure * stain);
+                // Moist ground darkens the foot independently of bedding
+                // height. Keep the highest sun-facing fractures dry.
+                let wick = 0.12 + 0.27 * downhill + 0.18 * stain;
+                let damp = self.damp * (1. - self.snow) * (1. - ramp((y - floor) / wick));
+                let stone = stone * Vec3::ONE.lerp(Vec3::new(0.56, 0.72, 0.63), damp);
+                paint[i][k] = (stone * (shade * wash)).lerp(Vec3::new(1.42, 1.80, 2.24), snow);
             }
         }
         let offset = Vec2::new(rng.unit(), rng.unit());
@@ -143,7 +158,7 @@ fn gradient(world: DVec3, east: DVec3, frame: DMat3, probe: f64) -> Vec2 {
         .xz()
 }
 
-pub(super) fn outcrops(p: Position, site: &Pads, ground: &Batch, out: &mut Batch) {
+pub(super) fn outcrops(p: Position, ground: Bed, out: &mut Batch) {
     let radius = p.radius();
     let frame = p.frame().transpose();
     let limit = (out.idx.len() / 3 + 46_000).min(MAX_TRIANGLES);
@@ -161,8 +176,24 @@ pub(super) fn outcrops(p: Position, site: &Pads, ground: &Batch, out: &mut Batch
         if (micro && agl >= 200.) || (layer == 12 && agl > 2000.) {
             continue;
         }
-        vegetation::plots(p, pitch, reach, layer, |n, q, d, seed| {
-            if out.idx.len() / 3 + 64 > limit {
+        if micro && ground.scan.is_some() {
+            continue;
+        }
+        let ground = if micro {
+            Bed::draw(ground.mesh)
+        } else {
+            ground
+        };
+        let range = ground.scan.map_or(reach, |(_, distance)| {
+            distance
+                + match layer {
+                    14 => 40.,
+                    13 => 20.,
+                    _ => 7.,
+                }
+        });
+        vegetation::plots(p, pitch, range, layer, |n, q, d, seed| {
+            if ground.scan.is_none() && out.idx.len() / 3 + 64 > limit {
                 return false;
             }
             let mut rng = Seed(seed);
@@ -170,7 +201,11 @@ pub(super) fn outcrops(p: Position, site: &Pads, ground: &Batch, out: &mut Batch
             if rank >= 1. {
                 return true;
             }
-            let fade = fringe(d, reach * (1. - 0.34 * rank)) * shelf(n.y);
+            let fade = if ground.scan.is_some() {
+                shelf(n.y)
+            } else {
+                fringe(d, reach * (1. - 0.34 * rank)) * shelf(n.y)
+            };
             if fade < 0.035 {
                 return true;
             }
@@ -183,11 +218,10 @@ pub(super) fn outcrops(p: Position, site: &Pads, ground: &Batch, out: &mut Batch
                 12 => 0.28 + 1.08 * spread,
                 _ => 0.075 + 0.18 * spread,
             };
-            let clearance = if micro { 10. } else { 49. + 4.3 * r };
-            if site.distance(n) < f64::from(clearance) {
+            if ground.outside(q, 4.3 * r + 1.) {
                 return true;
             }
-            let Some(y) = contact(ground, q) else {
+            let Some(y) = ground.level(q) else {
                 return true;
             };
             let h = y + q.length_squared() / (2. * radius as f32);
@@ -238,11 +272,21 @@ pub(super) fn outcrops(p: Position, site: &Pads, ground: &Batch, out: &mut Batch
                     } else {
                         q + axis * cut.range(-0.54, 0.54) + axis.perp() * cut.range(-0.18, 0.18)
                     };
-                    if let Some(y) = grid::plant_contact(ground, at)
+                    if let Some((y, soil)) = grid::loose_contact(ground.mesh, at)
                         && y > 0.15
                     {
-                        let size = r * fade * cut.range(0.21, 0.83);
+                        // Fine shingle grades into submerged silt. The
+                        // last chips taper away before reflective water.
+                        let bank = ramp((-soil - 0.57) / 0.61);
+                        let wet = bank.max(1. - ramp((y + 0.09) / 1.56));
+                        let scale = 1. - ramp((-soil - 0.77) / 0.33);
+                        if scale < 0.02 {
+                            continue;
+                        }
+                        let stone = stone * Vec3::ONE.lerp(Vec3::new(0.42, 0.49, 0.56), wet);
+                        let size = r * fade * scale * cut.range(0.21, 0.83);
                         regolith::flake(
+                            ground.mesh,
                             out,
                             Vec3::new(at.x, y, at.y),
                             axis,
@@ -296,7 +340,7 @@ pub(super) fn outcrops(p: Position, site: &Pads, ground: &Batch, out: &mut Batch
             };
             let count = if large { 4 + rng.0 % 3 } else { 2 + rng.0 % 3 };
             for i in 0..count {
-                if out.idx.len() / 3 + 64 > limit {
+                if ground.scan.is_none() && out.idx.len() / 3 + 64 > limit {
                     return false;
                 }
                 let mut cut = Seed(scramble(seed ^ i.wrapping_mul(0x135f_b8d7)));
@@ -315,13 +359,16 @@ pub(super) fn outcrops(p: Position, site: &Pads, ground: &Batch, out: &mut Batch
                         + down * cut.range(-0.26, 0.42 + i as f32 * 0.16))
                         * r
                 };
-                let Some(y) = contact(ground, at) else {
+                let len = r * scale * fade * strength;
+                if ground.scan.is_some() && (len < 0.10 || ground.outside(at, 2.1 * len)) {
+                    continue;
+                }
+                let Some(y) = ground.level(at) else {
                     continue;
                 };
                 if y < 1. {
                     continue;
                 }
-                let len = r * scale * fade * strength;
                 let (s, c) = cut.range(-0.28, 0.28).sin_cos();
                 Slab {
                     foot: Vec3::new(at.x, y, at.y),
@@ -333,6 +380,7 @@ pub(super) fn outcrops(p: Position, site: &Pads, ground: &Batch, out: &mut Batch
                     dip,
                     stone: stone * cut.range(0.70, 1.21),
                     snow: snow * (1. - 0.82 * bare),
+                    damp: ramp((0.70 - dry) * 2.1),
                     jointed: (large && i <= 2) || (layer == 13 && i == 0),
                 }
                 .emit(ground, out, &mut cut);
@@ -366,10 +414,11 @@ mod tests {
                     dip: rng.range(-0.34, 0.34),
                     stone: Vec3::ONE,
                     snow: rng.unit(),
+                    damp: 0.63,
                     jointed,
                 };
                 let mut out = Batch::default();
-                slab.emit(&ground, &mut out, &mut rng);
+                slab.emit(Bed::draw(&ground), &mut out, &mut rng);
                 let rows = if jointed { 6 } else { 3 };
                 assert_eq!(out.idx.len() / 3, if jointed { 64 } else { 28 });
                 assert!(out.uv.iter().flatten().all(|v| v.is_finite()));

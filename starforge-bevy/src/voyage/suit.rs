@@ -6,7 +6,7 @@ use std::f32::consts::{PI, TAU};
 const MODEL: &str = "voyage/suit/sol.glb";
 const JOINTS: usize = 15;
 const PELVIS: Vec3 = Vec3::new(0., 0.954, 0.);
-const CHEST: Vec3 = Vec3::new(0., 1.081, 0.);
+pub(super) const CHEST: Vec3 = Vec3::new(0., 1.081, 0.);
 const NECK: Vec3 = Vec3::new(0., 1.566, 0.);
 const BOOT_Y: f32 = 0.095;
 
@@ -31,6 +31,7 @@ fn bind() -> [Vec3; JOINTS] {
 #[derive(Component)]
 pub(super) struct Suit {
     pub(super) airborne: bool,
+    pub(super) floating: bool,
     /// Velocity in the animation frame. Crew use the moving deck's axes,
     /// surface walkers use the observer's tangent frame.
     pub(super) velocity: Vec3,
@@ -42,6 +43,9 @@ pub(super) struct Suit {
 }
 
 impl Suit {
+    pub(super) fn chest(&self) -> Entity {
+        self.joints[1]
+    }
     pub(super) fn gait_phase(&self) -> f32 {
         self.motion.phase
     }
@@ -57,7 +61,7 @@ impl Suit {
 
 pub(super) fn spawn(
     commands: &mut Commands,
-    _meshes: &mut Assets<Mesh>,
+    meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     server: &AssetServer,
     tint: Color,
@@ -71,9 +75,14 @@ pub(super) fn spawn(
         .id();
     let joints = bind().map(|p| {
         commands
-            .spawn((ChildOf(root), Transform::from_translation(p)))
+            .spawn((
+                ChildOf(root),
+                Transform::from_translation(p),
+                Visibility::Inherited,
+            ))
             .id()
     });
+    super::eva_kit::pack(commands, joints[1], meshes, materials);
     let skin = SkinnedMesh {
         inverse_bindposes: server.load(GltfAssetLabel::InverseBindMatrices(0).from_asset(MODEL)),
         joints: joints.to_vec(),
@@ -126,6 +135,7 @@ pub(super) fn spawn(
     }
     commands.entity(root).insert(Suit {
         airborne: false,
+        floating: false,
         velocity: Vec3::ZERO,
         boarding: 0.,
         joints,
@@ -145,8 +155,11 @@ struct Motion {
     bearing: f32,
     reverse: bool,
     airborne: f32,
+    floating: f32,
+    harness: bool,
     climb: f32,
     recoil: f32,
+    compression: f32,
     falling: bool,
     hip_drop: f32,
 }
@@ -157,6 +170,20 @@ fn smooth(x: f32) -> f32 {
 }
 
 impl Motion {
+    // Keep the floating transition on the same measured path even when
+    // the explorer reappears after first-person view. An old running
+    // stride, a ramp lean or a landing recoil must not spread the limbs
+    // beyond the EVA sweep during a camera switch.
+    fn eva(floating: f32, turn: f32) -> Self {
+        Self {
+            floating,
+            harness: true,
+            airborne: 1. - (1. - floating).powf(13. / 8.),
+            turn,
+            ..Default::default()
+        }
+    }
+
     fn advance(&mut self, delta: Vec3, yaw: f32, flying: bool, ramp: f32, dt: f32) {
         let flat = delta.with_y(0.);
         let distance = flat.length();
@@ -164,10 +191,13 @@ impl Motion {
         let ramp = ramp.clamp(0., 1.);
         let weight = 1. - (-dt * 13.).exp();
         if !flying && self.falling {
-            self.recoil = 0.103 * self.airborne;
+            // Critical damping. Knees flex over ~60 ms after contact.
+            self.compression = 0.103 * 16. * std::f32::consts::E * self.airborne;
         }
         self.falling = flying;
-        self.recoil *= (-dt * 8.).exp();
+        let settle = (-dt * 16.).exp();
+        self.recoil = (self.recoil + self.compression * dt) * settle;
+        self.compression *= settle;
         self.climb += (ramp - self.climb) * weight;
         self.turn += ((yaw / dt * 0.33).clamp(-1., 1.) - self.turn) * weight;
         self.airborne += (f32::from(flying) - self.airborne) * weight;
@@ -233,6 +263,8 @@ impl Motion {
             Vec3::new(0., 0.108, 0.17)
         };
         let pitch = (swing - 0.64) * lift * 0.65 - self.airborne * 0.23;
+        let relaxed = Vec3::new(bind.x * 0.65, 0.135, 0.05 + offset * 0.18);
+        let tuck = tuck.lerp(relaxed, self.floating);
         (target.lerp(bind + tuck, self.airborne), pitch)
     }
 
@@ -304,16 +336,40 @@ impl Motion {
                 + weight * 0.21
                 + weight * self.run * 0.76
                 + self.airborne * 0.39
+                + self.floating * 0.8
                 + sitting * 1.23
                 + grab * 0.73;
             let arm = upper
                 * Quat::from_rotation_x(
-                    swing * (0.39 + self.run * 0.16) + grab - elbow * 0.29 + 0.45 * sitting,
+                    swing * (0.39 + self.run * 0.16) + grab - elbow * 0.29
+                        + 0.45 * sitting
+                        + self.floating * 0.23,
                 )
                 * Quat::from_rotation_z(
-                    side * (0.039 + self.airborne * 0.39 + self.climb * 0.11 + 0.12 * sitting),
+                    side * (0.039
+                        + self.airborne * 0.39
+                        + self.floating * (-0.235 + 0.035 * (now * 1.3).sin())
+                        + self.climb * 0.11
+                        + 0.12 * sitting),
                 );
-            let lower = arm * Quat::from_rotation_x(elbow);
+            // Fold both gloves over the controls before the waist
+            // carriage starts moving, including during suit reveal.
+            let (arm, lower) = if self.harness {
+                let pulse = (now * 1.3).sin();
+                let arm = upper
+                    * Quat::from_rotation_x(-0.105 + self.floating * 0.018)
+                    * Quat::from_rotation_z(side * (0.105 + 0.014 * pulse));
+                let lower = arm
+                    * Quat::from_rotation_y(side * 0.53)
+                    * Quat::from_rotation_x(1.19 + self.floating * 0.085);
+                (arm, lower)
+            } else {
+                (
+                    arm,
+                    arm * Quat::from_rotation_y(side * self.floating * 0.4)
+                        * Quat::from_rotation_x(elbow),
+                )
+            };
             let elbow_at = shoulder + arm * (rest[base + 1] - rest[base]);
             let wrist = elbow_at + lower * (rest[base + 2] - rest[base + 1]);
             pose[base] = Transform::from_translation(shoulder).with_rotation(arm);
@@ -411,14 +467,32 @@ pub(super) fn animate(
         } else {
             pilot.motion = Motion::default();
         }
+        pilot.motion.floating = pilot
+            .motion
+            .floating
+            .lerp(f32::from(pilot.floating), 1. - (-8. * dt).exp());
         pilot.motion.hip_drop = hip_drop;
-        let pose = pilot.motion.pose(time.elapsed_secs());
+        let pose = if pilot.floating {
+            Motion::eva(pilot.motion.floating, pilot.motion.turn).pose(time.elapsed_secs())
+        } else {
+            pilot.motion.pose(time.elapsed_secs())
+        };
         for (&joint, tf) in pilot.joints.iter().zip(pose) {
             if let Ok(mut bone) = joints.get_mut(joint) {
                 *bone = tf;
             }
         }
     }
+}
+
+// Exercise the collision envelope against the actual animation and
+// inverse bind translations, without a renderer or an AssetServer.
+#[cfg(test)]
+pub(super) fn eva_skin(floating: f32, turn: f32, now: f32) -> [Mat4; JOINTS] {
+    let motion = Motion::eva(floating, turn);
+    let pose = motion.pose(now);
+    let rest = bind();
+    std::array::from_fn(|i| pose[i].to_matrix() * Mat4::from_translation(-rest[i]))
 }
 
 #[cfg(test)]
@@ -525,7 +599,10 @@ mod tests {
             }
             let airborne = motion.pose(0.);
             assert!(airborne[8].translation.y > BOOT_Y + 0.2);
-            motion.advance(Vec3::ZERO, 0., false, 0., dt);
+            for _ in 0..(fps + 8) / 16 {
+                motion.advance(Vec3::ZERO, 0., false, 0., dt);
+            }
+            assert!((motion.recoil - 0.103).abs() < 0.002);
             assert!(motion.pose(0.)[0].translation.y < PELVIS.y - 0.06);
         }
     }

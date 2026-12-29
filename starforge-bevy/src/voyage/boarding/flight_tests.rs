@@ -161,3 +161,72 @@ fn leave_the_helm_after_liftoff_and_rest_until_hover() {
     assert!(log(&app).valid() && boarding::inside(log(&app)));
     assert_eq!(rooms::nearby(feet(&app).xz()), Some(rooms::Station::Bunk));
 }
+
+#[test]
+fn eva_cycles_the_airlock_coasts_brakes_and_returns_to_a_safe_checkpoint() {
+    let mut app = simulation();
+    reach_lower_deck(&mut app);
+    input(&mut app, Some(KeyA), 60);
+    let anchor = feet(&app);
+    let ship = log(&app).ship;
+    input(&mut app, Some(KeyE), 18);
+    assert!(app.world().resource::<Flight>().boarding.eva_opening() > 0.99);
+    input(&mut app, None, 18);
+    let position = |app: &App| {
+        app.world()
+            .resource::<Flight>()
+            .boarding
+            .eva_position()
+            .unwrap()
+    };
+    let exterior = position(&app);
+    assert!(exterior.x > 15.);
+    input(&mut app, Some(Space), 10);
+    let rise = position(&app);
+    input(&mut app, None, 10);
+    assert!(rise.y > exterior.y && position(&app).y > rise.y);
+    input(&mut app, Some(KeyX), 12);
+    assert!(app.world().resource::<Flight>().boarding.velocity.length() < 0.01);
+    input(&mut app, Some(KeyW), 160);
+    let f = app.world().resource::<Flight>();
+    assert!((f.boarding.eva_distance().unwrap() - boarding::TETHER_LENGTH).abs() < 0.001);
+    assert!(!boarding::first_person(log(&app), f));
+    assert!(log(&app).valid() && log(&app).ship.world() == ship.world());
+    let saved: Journal = serde_json::from_slice(&serde_json::to_vec(log(&app)).unwrap()).unwrap();
+    assert!(saved.valid() && boarding::inside(&saved));
+    input(&mut app, Some(KeyE), 180);
+    assert!(
+        app.world()
+            .resource::<Flight>()
+            .boarding
+            .eva_position()
+            .is_none()
+    );
+    assert!(log(&app).valid() && feet(&app).distance(anchor) < 0.01);
+}
+
+#[test]
+fn surface_jump_is_ballistic_and_requires_a_fresh_space_press() {
+    let mut app = simulation();
+    app.world_mut()
+        .insert_resource(Passport::preview("moon", true));
+    {
+        let mut pass = app.world_mut().resource_mut::<Passport>();
+        let p = pass.log.walker.as_mut().unwrap();
+        p.advance(DVec3::X * 80.);
+        p.altitude = terrain::height(p.body, p.up);
+    }
+    let floor = log(&app).eye().altitude;
+    input(&mut app, Some(Space), 8);
+    let f = app.world().resource::<Flight>();
+    assert!(f.boarding.jump_height > 2. && f.boarding.velocity.y > 0.);
+    assert!(log(&app).valid());
+    input(&mut app, Some(Space), 50);
+    let f = app.world().resource::<Flight>();
+    assert_eq!(f.boarding.jump_height, 0.);
+    assert_eq!(log(&app).eye().altitude, floor);
+    assert!(log(&app).valid() && log(&app).mode == Mode::Walk);
+    input(&mut app, None, 1);
+    input(&mut app, Some(Space), 1);
+    assert!(app.world().resource::<Flight>().boarding.jump_height > 0.);
+}

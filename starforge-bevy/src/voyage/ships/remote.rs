@@ -12,8 +12,46 @@ use bevy::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(in crate::voyage) fn install(app: &mut App) {
+    app.add_systems(PreUpdate, reload);
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(ExtractSchedule, uploaded);
+    }
+}
+
+// A reload generally keeps the same IDs. Rebind once anyway so changed
+// mesh bounds and private suspension copies are invalidated too.
+fn reload(
+    mut events: MessageReader<AssetEvent<bevy::gltf::Gltf>>,
+    mut ships: Query<&mut Airframe>,
+    mut remotes: Query<&mut Remote>,
+) {
+    for event in events.read() {
+        let AssetEvent::Modified { id } = *event else {
+            continue;
+        };
+        let invalidate = |model: &mut Model| {
+            if model.file.id() == id {
+                model.bound = false;
+            }
+        };
+        for mut ship in &mut ships {
+            invalidate(&mut ship.home.model);
+            if let Some((_, skin)) = &mut ship.visiting {
+                invalidate(&mut skin.model);
+            }
+            if let Some((_, skin)) = &mut ship.pending {
+                invalidate(&mut skin.model);
+            }
+        }
+        for mut remote in &mut remotes {
+            let Some(parts) = &mut remote.parts else {
+                continue;
+            };
+            invalidate(&mut parts.compact.model);
+            if let Some(group) = &mut parts.full {
+                invalidate(&mut group.model);
+            }
+        }
     }
 }
 
@@ -25,7 +63,8 @@ fn uploaded(
     for remote in &ships {
         let Some(parts) = &remote.parts else { continue };
         for group in std::iter::once(&parts.compact).chain(&parts.full) {
-            if !group.confirmed.load(Ordering::Acquire)
+            if group.model.bound
+                && !group.confirmed.load(Ordering::Acquire)
                 && group
                     .pieces
                     .iter()
@@ -99,15 +138,15 @@ const COMPACT_GEAR: [(usize, usize, Band); 4] = [
 ];
 
 impl Band {
-    fn mask(self, level: u8, extension: f32) -> (u8, bool) {
+    fn mask(self, level: u8, extension: f32, shift: f32) -> (u8, bool) {
         let full = level.saturating_sub(32);
         let far = level.min(16).min(32u8.saturating_sub(level));
         match self {
             Self::Full => (full, false),
             Self::Middle => (level.min(16) - full - far, true),
             Self::Far => (far, false),
-            Self::Locked if extension < 1. => (0, false),
-            Self::Moving if extension <= 0. || extension >= 1. => (0, false),
+            Self::Locked if extension < 1. || shift != 0. => (0, false),
+            Self::Moving if extension <= 0. || (extension >= 1. && shift == 0.) => (0, false),
             Self::Both | Self::Locked | Self::Moving => (level.min(16) - full, level > 32),
         }
     }
@@ -115,6 +154,7 @@ impl Band {
 
 struct Piece {
     entity: Entity,
+    primitive: usize,
     mesh: AssetId<Mesh>,
     material: AssetId<StandardMaterial>,
     band: Band,
@@ -124,6 +164,7 @@ struct Piece {
 
 #[derive(Default)]
 struct Group {
+    model: Model,
     pieces: Vec<Piece>,
     confirmed: AtomicBool,
     submitted: Option<u64>,
@@ -131,6 +172,36 @@ struct Group {
 }
 
 impl Group {
+    fn bind(&mut self, server: &AssetServer, commands: &mut Commands, full: bool) -> bool {
+        let Some(parts) = self
+            .model
+            .resolve(server, full, self.pieces.iter().map(|p| p.primitive))
+        else {
+            return false;
+        };
+        for (piece, (mesh, finish)) in self.pieces.iter_mut().zip(parts) {
+            piece.mesh = mesh.id();
+            let mut child = commands.entity(piece.entity);
+            child
+                .insert(mesh)
+                .remove::<bevy::camera::primitives::Aabb>();
+            if let Some(material) = finish {
+                piece.material = material.id();
+                child.insert(material);
+            }
+        }
+        self.await_upload();
+        true
+    }
+
+    fn await_upload(&mut self) {
+        // Rebinding can reuse the exact same asset IDs after a hot
+        // reload. The old confirmation cannot vouch for the new buffers.
+        self.ready = false;
+        self.confirmed.store(false, Ordering::Release);
+        self.submitted = None;
+    }
+
     // Keep the substitute resident until the render world sees all the
     // buffers and material bindings. Zero coverage primes specialization.
     fn advance(&mut self, rendered: Option<(u64, u8)>) {
@@ -153,16 +224,17 @@ impl Group {
         level: u8,
         extension: f32,
         power: f32,
+        shift: f32,
         changed: bool,
     ) {
         for p in &mut self.pieces {
-            let (mut pixels, low) = p.band.mask(level, extension);
+            let (mut pixels, low) = p.band.mask(level, extension, shift);
             if pixels > 0 && matches!(p.kind, GEAR | PLATFORM | PISTONS) {
                 let mut tf = Transform::IDENTITY;
                 let visible = if p.kind == GEAR {
                     landing_gear(&mut tf, extension, 0.)
                 } else {
-                    lift(&mut tf, extension, 0., p.kind == PLATFORM)
+                    shifted_lift(&mut tf, extension, 0., p.kind == PLATFORM, shift)
                 };
                 if !visible {
                     pixels = 0;
@@ -212,6 +284,29 @@ impl Group {
     }
 }
 
+// Visible-area averages over the four full GLBs at the two handover
+// distances. RGB is the linear texture multiplier on the baked vertex
+// colours, roughness is RMS. Keep the polished lift rams separate from
+// painted struts without adding UVs or fetching the close-up textures.
+fn compact_finish(kind: usize) -> StandardMaterial {
+    let (base_color, metallic, perceptual_roughness) = match kind {
+        PISTONS => (Color::linear_rgb(0.903, 0.901, 0.898), 0.965, 0.23),
+        // The legs dominate the parked batch. During deployment
+        // the darker moving deck retains its own armour response.
+        GEAR => (Color::linear_rgb(0.689, 0.684, 0.669), 0.60, 0.545),
+        PLATFORM => (Color::linear_rgb(0.46, 0.498, 0.498), 0.467, 0.467),
+        _ => (Color::linear_rgb(0.585, 0.576, 0.544), 0.375, 0.512),
+    };
+    StandardMaterial {
+        base_color,
+        metallic,
+        perceptual_roughness,
+        clearcoat: if kind == PISTONS { 0.24 } else { 0. },
+        clearcoat_perceptual_roughness: 0.16,
+        ..default()
+    }
+}
+
 pub(in crate::voyage) struct RemoteParts {
     root: Entity,
     path: &'static str,
@@ -222,6 +317,7 @@ pub(in crate::voyage) struct RemoteParts {
     level: Option<f32>,
     thrust: f32,
     extension: f32,
+    shift: f32,
 }
 
 impl RemoteParts {
@@ -235,38 +331,25 @@ impl RemoteParts {
         let paint = if close {
             livery(materials, server, self.tint)
         } else {
-            let tone = self.tint.to_linear();
-            materials.add(StandardMaterial {
-                base_color: Color::linear_rgb(
-                    0.235 + 0.41 * tone.red,
-                    0.042 + 0.33 * tone.green,
-                    0.031 + 0.34 * tone.blue,
-                ),
-                metallic: 0.35,
-                perceptual_roughness: 0.55,
-                ..default()
-            })
+            materials.add(fleet_paint(self.tint, true))
         };
         let (lamps, plasma) = emissions(materials);
-        let glass = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.095, 0.15, 0.18),
-            metallic: 0.67,
-            perceptual_roughness: 0.19,
-            ..default()
-        });
+        let glass = materials.add(pressure_glass(AlphaMode::Opaque));
         let file = if close {
             self.path.to_owned()
         } else {
             distant(self.path)
         };
-        let mut group = Group::default();
+        let mut group = Group {
+            model: Model::load(server, file),
+            ..default()
+        };
         let mut spawn = |i, kind, band, material: Handle<StandardMaterial>| {
-            let mesh: Handle<Mesh> = server.load(format!("{file}#Mesh0/Primitive{i}"));
-            let (mid, mat) = (mesh.id(), material.id());
+            let mat = material.id();
             let entity = commands
                 .spawn((
                     ChildOf(self.root),
-                    Mesh3d(mesh),
+                    Mesh3d::default(),
                     MeshMaterial3d(material),
                     coverage_bundle(0, false),
                     NotShadowCaster,
@@ -274,7 +357,8 @@ impl RemoteParts {
                 .id();
             group.pieces.push(Piece {
                 entity,
-                mesh: mid,
+                primitive: i,
+                mesh: default(),
                 material: mat,
                 band,
                 kind,
@@ -288,17 +372,15 @@ impl RemoteParts {
                     GLASS => glass.clone(),
                     PLUME => plasma.clone(),
                     LAMPS => lamps.clone(),
-                    _ => server.load(format!("{file}#Material{i}/std")),
+                    _ => default(),
                 };
                 spawn(i, i, Band::Full, material);
             }
         } else {
-            let finish = materials.add(StandardMaterial {
-                base_color: Color::linear_rgb(0.89, 0.88, 0.87),
-                metallic: 0.49,
-                perceptual_roughness: 0.46,
-                ..default()
-            });
+            let finish = materials.add(compact_finish(0));
+            let legs = materials.add(compact_finish(GEAR));
+            let shafts = materials.add(compact_finish(PISTONS));
+            let plate = materials.add(compact_finish(PLATFORM));
             spawn(0, 0, Band::Middle, finish.clone());
             // Both compact lamp primitives reference the very same buffers.
             spawn(1, LAMPS, Band::Both, lamps);
@@ -307,7 +389,12 @@ impl RemoteParts {
             spawn(5, GLASS, Band::Both, glass);
             spawn(6, PLUME, Band::Both, plasma);
             for (index, kind, band) in COMPACT_GEAR {
-                spawn(index, kind, band, finish.clone());
+                let material = match kind {
+                    PISTONS => &shafts,
+                    PLATFORM => &plate,
+                    _ => &legs,
+                };
+                spawn(index, kind, band, material.clone());
             }
         }
         group
@@ -321,6 +408,7 @@ impl RemoteParts {
         view: View,
         power: f32,
         gear: f32,
+        shift: f32,
     ) {
         let travel = 1.25 * view.dt.min(0.16);
         let extension = if self.level.is_none() || gear == 1. {
@@ -328,25 +416,33 @@ impl RemoteParts {
         } else {
             self.extension + (gear - self.extension).clamp(-travel, travel)
         };
-        let mut changed = extension != self.extension
+        let mut changed = shift != self.shift
+            || extension != self.extension
             || (power - self.thrust).abs() > 0.008
             || (power > 0.012) != (self.thrust > 0.012);
+        changed |= self.compact.bind(server, commands, false);
         let missing = !self.compact.ready
-            && self
-                .compact
-                .pieces
-                .iter()
-                .any(|p| server.load_state(p.mesh).is_failed());
+            && !self.compact.model.bound
+            && (server.load_state(self.compact.model.file.id()).is_failed()
+                || server.is_loaded_with_dependencies(self.compact.model.file.id()));
         if self.full.is_none() && (view.spare() < 640. || missing) {
             self.full = Some(self.load(commands, materials, server, true));
             changed = true;
         }
+        if let Some(group) = &mut self.full {
+            changed |= group.bind(server, commands, true);
+        }
         if changed {
             self.thrust = power;
             self.extension = extension;
+            self.shift = shift;
         }
-        self.compact.advance(view.rendered);
-        if let Some(group) = &mut self.full {
+        if self.compact.model.bound {
+            self.compact.advance(view.rendered);
+        }
+        if let Some(group) = &mut self.full
+            && group.model.bound
+        {
             group.advance(view.rendered);
         }
         let full = self.full.as_ref().is_some_and(|g| g.ready);
@@ -360,14 +456,18 @@ impl RemoteParts {
         let level = self.level.get_or_insert(target);
         if full && !self.compact.ready {
             *level = 3.;
+        } else if !full && self.compact.ready {
+            // Do not crossfade from a full mesh that is being uploaded.
+            // Its mask is empty for now, so cover the entire silhouette.
+            *level = level.min(2.);
         }
         let step = view.dt.clamp(0., 0.06) * 7.;
         *level += (target - *level).clamp(-step, step);
         let steps = (*level * 16.).round() as u8;
         self.compact
-            .apply(commands, steps, extension, self.thrust, changed);
+            .apply(commands, steps, extension, self.thrust, shift, changed);
         if let Some(group) = &mut self.full {
-            group.apply(commands, steps, extension, self.thrust, changed);
+            group.apply(commands, steps, extension, self.thrust, shift, changed);
         }
         // Avoid reloads when a turn, a short boost or zoom crosses a boundary.
         if self.compact.ready && steps <= 32 && view.spare() > 1290. {
@@ -409,6 +509,7 @@ pub(in crate::voyage) fn remote(
         level: None,
         thrust: 0.,
         extension: 0.,
+        shift: 0.,
     };
     parts.compact = parts.load(commands, materials, server, false);
     (root, parts)
@@ -417,6 +518,31 @@ pub(in crate::voyage) fn remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_finishes_keep_the_primer_and_oiled_rams_distinct() {
+        for tint in [Color::WHITE, Color::BLACK, Color::srgb(0.25, 0.71, 0.87)] {
+            let full = fleet_paint(tint, false);
+            let far = fleet_paint(tint, true);
+            let a = full.base_color.to_linear();
+            let b = far.base_color.to_linear();
+            for ratio in [b.red / a.red, b.green / a.green, b.blue / a.blue] {
+                assert!((0.49..0.57).contains(&ratio));
+            }
+            assert_eq!(far.clearcoat, full.clearcoat);
+            assert!(far.metallic < full.metallic);
+            assert!(far.base_color_texture.is_none());
+        }
+        let hull = compact_finish(0);
+        let legs = compact_finish(GEAR);
+        let shaft = compact_finish(PISTONS);
+        assert!(shaft.metallic > legs.metallic && legs.metallic > hull.metallic);
+        assert!(shaft.perceptual_roughness < legs.perceptual_roughness);
+        assert!(shaft.clearcoat > 0.);
+        let deck = compact_finish(PLATFORM);
+        assert!(deck.base_color.to_linear().red < legs.base_color.to_linear().red);
+        assert!(deck.metallic < legs.metallic);
+    }
 
     #[test]
     fn a_long_lens_promotes_only_the_selected_ship() {
@@ -467,7 +593,7 @@ mod tests {
     fn the_three_levels_share_one_sixteen_pixel_budget() {
         for level in 0..=48 {
             let mask = |band: Band, pixel| {
-                let (n, low) = band.mask(level, 0.5);
+                let (n, low) = band.mask(level, 0.5, 0.);
                 if low { pixel < n } else { pixel >= 16 - n }
             };
             for pixel in 0..16 {
@@ -491,6 +617,7 @@ mod tests {
         for band in [Band::Full, Band::Middle, Band::Far, Band::Both] {
             group.pieces.push(Piece {
                 entity: world.spawn_empty().id(),
+                primitive: 0,
                 mesh: default(),
                 material: default(),
                 band,
@@ -498,7 +625,7 @@ mod tests {
                 last: None,
             });
         }
-        group.apply(&mut world.commands(), 27, 0., 0., false);
+        group.apply(&mut world.commands(), 27, 0., 0., 0., false);
         world.flush();
         for piece in &group.pieces {
             assert_eq!(
@@ -512,15 +639,29 @@ mod tests {
         }
         group.ready = true;
         for level in 0..=48 {
-            group.apply(&mut world.commands(), level, 0., 0., false);
+            group.apply(&mut world.commands(), level, 0., 0., 0., false);
             world.flush();
             for piece in &group.pieces {
-                let (pixels, low) = piece.band.mask(level, 0.);
+                let (pixels, low) = piece.band.mask(level, 0., 0.);
                 let expected = if low { 32 - pixels } else { pixels };
                 let tag = world.get::<MeshTag>(piece.entity).unwrap();
                 assert_eq!(tag.value, 0x5300_0000 | u32::from(expected));
                 assert!(world.get::<VisibilityRange>(piece.entity).is_some());
             }
+        }
+    }
+
+    #[test]
+    fn a_sloped_apron_releases_the_combined_proxy_at_all_ranges() {
+        // The locked mesh includes static legs. Draw the three independent
+        // streams whenever the platform needs a nonzero vertical adjustment.
+        for level in 0..=48 {
+            let regular = Band::Locked.mask(level, 1., 0.);
+            for shift in [-1.2, 1.6] {
+                assert_eq!(Band::Locked.mask(level, 1., shift).0, 0);
+                assert_eq!(Band::Moving.mask(level, 1., shift), regular);
+            }
+            assert_eq!(Band::Moving.mask(level, 1., 0.).0, 0);
         }
     }
 
@@ -534,6 +675,7 @@ mod tests {
         for (_, kind, band) in COMPACT_GEAR {
             group.pieces.push(Piece {
                 entity: world.spawn(Transform::IDENTITY).id(),
+                primitive: 0,
                 mesh: default(),
                 material: default(),
                 band,
@@ -544,26 +686,32 @@ mod tests {
         // Go in both directions and briefly switch to the full model.
         // At 31% the rigid platform is at deck height while the feet
         // are still unfolding and the telescoping rods are hidden.
-        for (level, extension, changed) in [
-            (32, 0., false),
-            (16, 0.31, true),
-            (38, 0.57, true),
-            (32, 1., true),
-            (48, 0.72, true),
-            (24, 0.72, false),
-            (16, 0., true),
+        for (level, extension, shift, changed) in [
+            (32, 0., 0., false),
+            (16, 0.31, 0., true),
+            (38, 0.57, 0., true),
+            (32, 1., 0., true),
+            (32, 1., -1.2, true),
+            (32, 1., 1.6, true),
+            (32, 1., 0., true),
+            (48, 0.72, 0., true),
+            (24, 0.72, 0., false),
+            (16, 0., 0., true),
         ] {
-            group.apply(&mut world.commands(), level, extension, 0., changed);
+            group.apply(&mut world.commands(), level, extension, 0., shift, changed);
             world.flush();
             for part in &group.pieces {
                 let mut expected = Transform::IDENTITY;
                 let active = match part.kind {
                     GEAR => landing_gear(&mut expected, extension, 0.),
+                    PLATFORM | PISTONS if shift != 0. => {
+                        shifted_lift(&mut expected, extension, 0., part.kind == PLATFORM, shift)
+                    }
                     PLATFORM | PISTONS => lift(&mut expected, extension, 0., part.kind == PLATFORM),
                     _ => true,
                 };
                 let locked = part.band == Band::Locked;
-                let shown = level < 48 && active && locked == (extension == 1.);
+                let shown = level < 48 && active && locked == (extension == 1. && shift == 0.);
                 let visibility = world.get::<Visibility>(part.entity).unwrap();
                 assert_eq!(*visibility == Visibility::Inherited, shown);
                 if shown {
@@ -586,6 +734,17 @@ mod tests {
         group.advance(Some((13, 1)));
         assert!(!group.ready);
         group.advance(Some((14, 2)));
+        assert!(group.ready);
+
+        group.await_upload();
+        assert!(!group.confirmed.load(Ordering::Acquire));
+        assert_eq!(group.submitted, None);
+        group.advance(Some((120, 22)));
+        assert!(!group.ready);
+        group.confirmed.store(true, Ordering::Release);
+        group.advance(Some((121, 22)));
+        assert!(!group.ready);
+        group.advance(Some((124, 22)));
         assert!(group.ready);
     }
 }

@@ -7,9 +7,13 @@ the dark throat and the articulated jaws need to read even with power off.
 
 from itertools import pairwise
 
+import numpy as np
+
 EXIT = 38.94
 INJECTOR = 37.245
 JET_LENGTH = 10.4
+THROAT = (37.51, .983, .297, .157)
+LIP = (38.75, 1.088, .352, .186)
 GUNMETAL = "404955"
 TITANIUM = "838e98"
 OXIDE = "765747"
@@ -63,13 +67,13 @@ def _chamber(g, p):
         (36.78, 1.126, .553, .257, g.HULL, OXIDE),
         (37.91, 1.181, .512, .248, g.HULL, GUNMETAL),
         (38.72, 1.210, .498, .236, g.HULL, g.DARK),
-        (38.81, 1.194, .479, .231, g.HULL, TITANIUM),
-        (38.84, 1.182, .463, .220, g.HULL, GUNMETAL),
+        (38.81, 1.194, .479, .231, g.METAL, TITANIUM),
+        (38.84, 1.182, .463, .220, g.METAL, GUNMETAL),
         (38.84, 1.107, .374, .193, g.HULL, g.DARK),
-        (38.79, 1.092, .358, .188, g.HULL, "856e5a"),
-        (38.75, 1.088, .352, .186, g.HULL, "242c39"),
-        (37.51,  .983, .297, .157, g.HULL, "0a101c"),
-        (37.29,  .966, .284, .145, g.HULL, "2d4057"),
+        (38.79, 1.092, .358, .188, g.METAL, "b08963"),
+        (*LIP, g.METAL, "37465b"),
+        (*THROAT, g.CARBON, "222f3e"),
+        (37.29,  .966, .284, .145, g.METAL, "3b546d"),
         (37.21,  .952, .264, .129, g.HULL, g.BLACK),
     )
     ring = _ring(p, *stations[0][:4])
@@ -79,6 +83,33 @@ def _chamber(g, p):
         _skin(g, ring, end, mat, tint, z < ring[0][2])
         ring = end
     g.face(g.HULL, "05090e", ring, g.Z)
+
+
+def _side_liners(g, p, s):
+    """Fold the two end seals into the tapered combustion chamber."""
+    # Take the seat directly from the two throat stations. Interpolating
+    # their angled sides keeps the seal inside the liner at either rake.
+    root = _ring(p, *THROAT)
+    rim = _ring(p, *LIP)
+    for d, lower, upper in ((-1, 7, 6), (1, 2, 3)):
+        def wall(t, v, relief):
+            a = g.mix(root[lower], rim[lower], t)
+            b = g.mix(root[upper], rim[upper], t)
+            return g.along(g.mix(a, b, v), g.X, -s*d*relief)
+
+        # A graphite base, machined inner shoulder and blue-hot contact
+        # edge. Return the wings behind the wall; no duplicate back face.
+        rings = []
+        for t, depth in ((.052, -.018), (.328, .117), (.663, .178),
+                         (.761, .163), (.937, -.018)):
+            rings.append([wall(t, v, h) for v, h in (
+                (.023, -.022), (.169, depth), (.82, depth), (.98, -.022))])
+        for i, (a, b) in enumerate(pairwise(rings)):
+            for k in range(3):
+                pts = [a[k], a[k+1], b[k+1], b[k]]
+                colour = (GUNMETAL, "3c5668", "3a6b8e", "867766")[i]
+                material = g.LAMP if i == 2 and k == 1 else g.METAL
+                g.face(material, colour if k == 1 else "524942", pts, g.mul(g.X, -s*d))
 
 
 def _injectors(g, p, s):
@@ -91,8 +122,10 @@ def _injectors(g, p, s):
         (.13, (33, 114, 178)), (.31, (6, 49, 103)), (.55, (1, 13, 39)),
         (1., (1, 4, 9)),
     )
-    ends = ((-.917, .27), (-.825, .74), (-.628, .95), (0., 1.),
-            (.628, .95), (.825, .74), (.917, .27))
+    # A lower flow rate at the cooled centre web splits the hot core
+    # into two lobes. Keep the inlet on the original animation pivot.
+    ends = ((-.917, .18), (-.825, .69), (-.628, .9), (-.284, 1.), (0., .63),
+            (.284, 1.), (.628, .9), (.825, .69), (.917, .18))
 
     def pixel(end, band):
         u, gain = end
@@ -127,11 +160,44 @@ def _injectors(g, p, s):
             z = 37.54+j*.397
             low = .207+j*.04
             w = .844+j*.044
-            folds = [[p(k*w*scale, side*(low+dh), z+dz) for k in (-1, 1)]
-                     for dz, dh, scale in ((0., .103, 1.), (.25, 0., .951),
-                                           (.292, .01, .96), (.346, .101, 1.))]
-            for (a, b), c in zip(pairwise(folds), ("182837", "526578", "293643")):
-                g.face(g.METAL, c, [*a, *reversed(b)], g.mul(g.Y, -side))
+            # Stagger the chevrons in successive banks. Fold the entire
+            # channel together to retain a continuous, light-tight liner.
+            offset = .063 if j == 1 else -.063
+            bays = ((-1., 0.), (-.58, .057), (offset, -.029),
+                    (.58, .057), (1., 0.))
+            folds = [[p(u*w*scale, side*(low+dh), z+dz+shift)
+                      for u, shift in bays] for dz, dh, scale in (
+                          (0., .103, 1.), (.25, 0., .951),
+                          (.292, .01, .96), (.346, .101, 1.))]
+            for k, (a, b) in enumerate(pairwise(folds)):
+                # The shadowed upstream wall is carbon. Each radiused
+                # metal lip transitions from cobalt temper to pale nickel.
+                mat = g.CARBON if k == 0 else g.METAL
+                colour = (("101b2e", "34516f"), ("567897", "b0bdc0"),
+                          ("546679", "272330"))[k]
+                for i in range(len(bays)-1):
+                    g.face(mat, [colour[0], colour[0], colour[1], colour[1]],
+                           [a[i], a[i+1], b[i+1], b[i]], g.mul(g.Y, -side))
+
+
+def _trunnion(g, centre, r):
+    """A sealed pivot with two shallow domed caps."""
+    # The original through-bolt was inside the bearing except for its
+    # two tips. Share each rim exactly with the exposed centre of the cap.
+    rays = [(0., g.cos(i*g.tau/10), g.sin(i*g.tau/10)) for i in range(10)]
+    body = []
+    for side in (-1, 1):
+        hub = g.along(centre, g.X, side*.114*r)
+        rim = [g.along(hub, n, .081*r) for n in rays]
+        body.append(rim)
+        cap = g.along(hub, g.X, side*.009*r)
+        for i in range(10):
+            g.face(g.METAL, [TITANIUM, TITANIUM, g.NICKEL],
+                   [rim[i-1], rim[i], cap], g.mul(g.X, side))
+    for i in range(10):
+        a, b = body
+        g.face(g.METAL, GUNMETAL, [a[i-1], a[i], b[i], b[i-1]], rays[i],
+               smooth=[rays[i-1], rays[i], rays[i], rays[i-1]])
 
 
 def _jaws(g, p, r, slope, s):
@@ -153,10 +219,21 @@ def _jaws(g, p, r, slope, s):
                 (38.869, .362, .085), (38.692, .349, .092),
             )
             rows = [[p(u+k*w, sign*h, z) for k in (-1, 1)] for z, h, w in folds]
-            for (a, b), colour in zip(pairwise(rows), (
-                    GUNMETAL, tone, "393c44", "827466", None, TITANIUM, "273043")):
-                if colour:
-                    g.face(g.METAL, colour, [*a, *reversed(b)], g.Z)
+            # Press a shallow stiffener into each long shoe. Leave the
+            # copper shoulder bare and carry a dark heat scale to the lip.
+            for j, (a, b) in enumerate(pairwise(rows)):
+                if j == 1:
+                    front = g.along(g.mix(g.mean(a), g.mean(b), .085), n, .029*r)
+                    rear = g.along(g.mix(g.mean(a), g.mean(b), .874), n, .017*r)
+                    g.face(g.METAL, TITANIUM, [*a, front], n)
+                    g.face(g.METAL, OXIDE, [*b, rear], n)
+                    for k in range(2):
+                        t = TITANIUM if k else GUNMETAL
+                        g.face(g.METAL, [t, "816149", "886958", tone],
+                               [a[k], b[k], rear, front], n)
+                elif j != 4:
+                    tint = (GUNMETAL, tone, "473947", "9c795c", None, TITANIUM, "273043")[j]
+                    g.face(g.METAL, tint, [*a, *reversed(b)], g.Z)
             # A rib transfers load into the common liner under each flap.
             for k in (0, 1):
                 out = g.mul(g.X, (2*k-1)*s)
@@ -188,11 +265,8 @@ def _jaws(g, p, r, slope, s):
             g.girder(g.CARBON, g.BLACK, g.along(a, n, -.19),
                      g.along(b, n, -.152), .219*r, .188)
             for point in (a, b):
-                g.tube(g.METAL, GUNMETAL, g.along(point, g.X, -.114*r),
-                       g.along(point, g.X, .114*r), .081*r, count=10)
-                g.tube(g.METAL, TITANIUM, g.along(point, g.X, -.119*r),
-                       g.along(point, g.X, .119*r), .043*r, count=8)
-            g.tube(g.METAL, GUNMETAL, a, g.mix(a, b, .641), .067*r, count=10)
+                _trunnion(g, point, r)
+            g.tube(g.METAL, GUNMETAL, a, g.mix(a, b, .641), .067*r, count=10, seated=True)
             g.tube(g.METAL, TITANIUM, g.mix(a, b, .612), b, .038*r, count=9, cap=False)
             for t in (.169, .578):
                 g.tube(g.METAL, BRASS, g.mix(a, b, t), g.mix(a, b, t+.067),
@@ -226,8 +300,15 @@ def _fairings(g, p, r):
         g.plate(g.CARBON, g.BLACK, dark, n, .071, .017)
         for j in range(10):
             z = 33.02 + j*.316
-            a, b = [g.along(deck(u,z), n, .142*r+.064) for u in (-.212, .212)]
-            g.girder(g.METAL, BRASS if j == 9 else "525e67", a, b, .153, .099)
+            # A raked louvre seated against the sloping carbon bed. Its
+            # hidden underside can be omitted; both end returns are exposed.
+            folds = [[g.along(deck(u, z+dz), n, .139*r+h) for u in (-.212, .212)]
+                     for dz, h in ((-.096, .059), (-.043, .172), (.029, .182), (.112, .057))]
+            lip = BRASS if j == 9 else TITANIUM
+            for (a, b), colour in zip(pairwise(folds), (GUNMETAL, lip, "3b393e")):
+                g.face(g.METAL, colour, [*a, *reversed(b)], n)
+            for k in range(2):
+                g.face(g.METAL, g.DARK, [edge[k] for edge in folds], g.mul(g.X, 2*k-1))
         # A stamped keep-clear strip sits on the short flat behind the
         # slats; orient the lettering from the aft maintenance platform.
         right = g.mul(g.X, sign)
@@ -356,7 +437,7 @@ def _radiators(g, s, p, r):
                      pad(1.186,v-.058,38.932), pad(1.251,v+.016,38.932), .011, .029*r)
         for v in (-.142, .22):
             a = pad(1.218,v,38.926)
-            g.tube(g.METAL, BRASS, a, g.along(a,g.Z,.012), .041*r, count=6)
+            g.tube(g.METAL, BRASS, a, g.along(a,g.Z,.012), .041*r, count=6, seated=True)
 
 
 def _plume(g, p):
@@ -411,7 +492,9 @@ def engine(g, s, x, y, r):
     def swept(u, v, z):
         return p(u, v + u*slope, z)
 
+    first = {m: len(g.batches[m].faces) for m in (g.HULL, g.METAL, g.CARBON, g.LAMP)}
     _chamber(g, swept)
+    _side_liners(g, swept, s)
     _injectors(g, swept, s)
     _jaws(g, swept, r, slope, s)
     _fairings(g, p, r)
@@ -420,6 +503,23 @@ def engine(g, s, x, y, r):
             _corner(g, swept, s, d, sign)
     _radiators(g, s, swept, r)
     _plume(g, swept)
+
+    # The new seals must not mask the recessed injector at idle. Test
+    # a conservative clear rectangle in the unswept mount frame against
+    # every opaque or luminous triangle aft of the injector. Ignore the
+    # exhaust itself: it intentionally passes through this aperture.
+    for mat, start in first.items():
+        batch = g.batches[mat]
+        faces = np.asarray(batch.faces[start:]).reshape(-1, 3)
+        unique, remap = np.unique(faces.ravel(), return_inverse=True)
+        vertices = np.array([batch.verts[i][0] for i in unique])
+        u = (s*vertices[:, 0]-x)/r
+        v = (vertices[:, 1]-y)/r-u*slope
+        tri = np.stack([u, v, vertices[:, 2]], 1)[remap].reshape(-1, 3, 3)
+        lo, hi = tri.min(1), tri.max(1)
+        blocked = (hi[:, 2] > INJECTOR) & (lo[:, 0] < .775) & (hi[:, 0] > -.775)
+        blocked &= (lo[:, 1] < .105) & (hi[:, 1] > -.105)
+        assert not blocked.any(), ("Nozzle obstruction", mat, tri[blocked][:2])
 
 
 def _dorsal_radiator(g, s, skin):
@@ -487,17 +587,24 @@ def _dorsal_radiator(g, s, skin):
             count = round((z1-z0) * (2.7 if g.variant == 3 else 2.))
             for d in (-1, 1):
                 for i in range(count):
-                    t = (i+.5)/count
-                    z = z0+(z1-z0)*t
-                    h = h0+(h1-h0)*t-.311
-                    bottom = side(d, 7.34, z)
-                    tip = side(d, h, z)
-                    rear = g.along(g.along(bottom, normal, d*.132), g.Z, .134)
-                    upper = g.along(g.along(tip, normal, d*.132), g.Z, .134)
-                    tint = "ae784b" if g.variant == 3 else GUNMETAL
-                    g.face(g.METAL, tint, [bottom, rear, upper, tip], g.mul(normal, d))
-                    g.face(g.METAL, TITANIUM, [rear, g.along(rear, g.Z, .071),
-                           g.along(upper, g.Z, .071), upper], g.mul(normal, d))
+                    # The hot supply and cooler return touch the two
+                    # headers. A recessed back fold avoids see-through fins
+                    # from aft. Leave space for the transverse divider.
+                    pitch = (z1-z0-.204)/count
+                    z = z0+.102+i*pitch
+                    height = .19 if g.variant == 3 else .167
+                    fold = []
+                    for phase, offset in ((0., 0.), (.37, height), (.56, height), (.86, 0.)):
+                        u = z + phase*pitch
+                        h = h0 + (h1-h0)*(u-z0)/(z1-z0) - .271
+                        fold.append([side(d, y, u, offset) for y in (7.311, h)])
+                    core = "b27c50" if g.variant == 3 else "566674"
+                    for (a, b), colours in zip(pairwise(fold), (
+                            ("4e3631", core), (BRASS if i%4 == 0 else TITANIUM, g.NICKEL),
+                            ("242432", "475364"))):
+                        low, high = colours
+                        g.face(g.METAL, [low, high, high, low], [*a, *reversed(b)],
+                               g.mul(normal, d))
                 for y0, y1, tint in ((7.282, 7.282, BRASS), (h0-.236, h1-.236, g.skin)):
                     g.girder(g.METAL, tint, side(d, y0, z0, .037),
                              side(d, y1, z1, .037), .137, .128)
@@ -526,7 +633,21 @@ def _dorsal_radiator(g, s, skin):
             for t in (.161, .815):
                 p = g.mix(a, b, t)
                 g.tube(g.METAL, g.STEEL, g.along(p, normal, .097*d),
-                       g.along(p, normal, .135*d), .067, count=6)
+                       g.along(p, normal, .135*d), .067, count=6, seated=True)
+    # The three spreaders wrap both flanks. Carry a raised, burnished
+    # wear land over the crown, leaving the valleys open to the sky.
+    for i in (2, 3, 4):
+        z, h = stations[i]
+        bands = [(-.482, -.238), (-.482, -.051), (-.316, .168),
+                 (.316, .168), (.482, -.051), (.482, -.238)]
+        front, rear = [[point(u, h+y, z+dz) for u, y in bands] for dz in (-.127, .127)]
+        for k, colour in enumerate((GUNMETAL, TITANIUM, BRASS if i == 3 else g.light,
+                                    TITANIUM, GUNMETAL)):
+            out = g.sub(g.mix(front[k], front[k+1], .5), point(0., h-.16, z))
+            g.face(g.METAL, colour, [front[k], front[k+1], rear[k+1], rear[k]], out)
+        g.face(g.METAL, g.DARK, [front[0], front[-1], rear[-1], rear[0]], g.flip(g.Y))
+        g.face(g.METAL, g.GRAPHITE, front, g.NEG_Z)
+        g.face(g.METAL, GUNMETAL, rear, g.Z)
     z0, h0 = stations[4]
     z1, h1 = stations[5]
     back = g.unit((0., z1-z0, h0-h1))
@@ -564,7 +685,7 @@ def _dorsal_radiator(g, s, skin):
     for x in (-.267, .267):
         p = (axis+x, 5.353, end+.231)
         g.tube(g.METAL, GUNMETAL, p, g.along(p, g.Z, .064), .164, .137, count=8)
-        g.tube(g.LAMP, g.ICE, g.along(p, g.Z, .061), g.along(p, g.Z, .072), .083)
+        g.tube(g.LAMP, g.ICE, g.along(p, g.Z, .061), g.along(p, g.Z, .072), .083, seated=True)
     # Wing feet sit on a nickel flange with exposed clamp blocks. These
     # transfer the bending load into the two longitudinal deck frames.
     for k in (1, 2, 4):
@@ -574,7 +695,7 @@ def _dorsal_radiator(g, s, skin):
             g.box(g.HULL, g.GRAPHITE, p, (.462, .488, .637), cut=.42, bevel=.048)
             g.box(g.METAL, TITANIUM, g.along(p, g.Y, .229), (.299, .096, .436), cut=.54)
             g.tube(g.METAL, g.DARK, g.along(p, g.Y, .262),
-                   g.along(p, g.Y, .334), .081, count=6)
+                   g.along(p, g.Y, .334), .081, count=6, seated=True)
 
 
 def _heat_shields(g, s, skin):
@@ -781,7 +902,7 @@ def motor_armour(g, s):
         (.114, .148, .389, g.HULL, g.skin, 12),
     ):
         g.tube(finish, tint, g.along(center,normal,lo), g.along(center,normal,hi),
-               radius, count=count)
+               radius, count=count, seated=lo > 0.)
     for i in range(6):
         angle = i*g.tau/6.
         axis1 = g.add(g.mul(axis, g.cos(angle)), g.mul(aft, g.sin(angle)))

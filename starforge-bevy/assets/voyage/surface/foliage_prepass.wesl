@@ -10,7 +10,7 @@ import bevy_pbr::{
     },
 };
 
-import package::voyage::surface::wind::wind_offset;
+import package::voyage::surface::wind::{surface_uv, wind_offset, wind_normal};
 
 @vertex
 fn vertex(vertex_in: Vertex) -> VertexOutput {
@@ -21,7 +21,7 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
     var uv = vec2f(0.0);
 @if(VERTEX_UVS_A) {
     uv = vertex.uv;
-    out.uv = vertex.uv;
+    out.uv = surface_uv(uv);
 }
 @if(VERTEX_UVS_B)
     out.uv_b = vertex.uv_b;
@@ -30,7 +30,8 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
         world_from_local,
         vec4<f32>(vertex.position, 1.0)
     );
-    world_pos = vec4<f32>(world_pos.xyz + wind_offset(world_pos.xyz, uv, 0u), world_pos.w);
+    let sway = wind_offset(world_pos.xyz, uv, 0u);
+    world_pos = vec4<f32>(world_pos.xyz + sway, world_pos.w);
     out.world_position = world_pos;
     out.position = position_world_to_clip(world_pos.xyz);
 @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) {
@@ -40,10 +41,10 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
 
 @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS) {
 @if(VERTEX_NORMALS)
-    out.world_normal = mesh_functions::mesh_normal_local_to_world(
+    out.world_normal = wind_normal(mesh_functions::mesh_normal_local_to_world(
         vertex.normal,
         vertex_in.instance_index
-    );
+    ), sway);
 @if(VERTEX_TANGENTS)
     out.world_tangent = mesh_functions::mesh_tangent_local_to_world(
         world_from_local,

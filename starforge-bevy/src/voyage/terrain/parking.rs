@@ -28,12 +28,8 @@ impl Pads {
             return next;
         }
         let mut used = 0;
-        // A walking eye may be tens of metres above the original rock.
-        // Keep the local support and its 144 m shoulder until the walker
-        // has left them, even if a peer joins, takes off or disconnects.
-        // Mode::Walk also covers the bridge, lifts and the ground under
-        // our own hull. Our flat 47 m centre always wins there. Leave
-        // seven metres of margin for the camera and walker movement.
+        // Retain nearby visitors during a walk so a roster change cannot
+        // materialise a new hull around the player or remove a live lift.
         let protect_walker = mode == Mode::Walk && home.is_none_or(|s| s.distance(eye.up) > 40.);
         if protect_walker {
             for stand in self.visitors() {
@@ -73,10 +69,7 @@ impl Pads {
             if lift < -0.1 || lift > if landed { 0.1 } else { 80. } {
                 continue;
             }
-            // A remote pad rising into a low pass must never put the
-            // cockpit or the keel under terrain absent from local physics.
-            // The 144 m skirt plus the longest hull overhang fit inside
-            // this guard. A centred local apron already protects the hull.
+            // Avoid introducing a new hull directly into a low pass.
             if mode == Mode::Flight
                 && home.is_none_or(|s| s.distance(eye.up) > 5.)
                 && range < if old.is_some() { 192. } else { 230. }
@@ -101,7 +94,7 @@ impl Pads {
         self.visitors.iter().map_while(|s| *s)
     }
 
-    // Keep one parked hull per usable support plane, including the
+    // Keep one parked hull per landing site, including the
     // small gap beyond the 78 m collision guard between ships in flight.
     pub fn admits(&self, n: DVec3, nearby: bool) -> bool {
         if nearby {
@@ -128,50 +121,12 @@ impl Pads {
             .fold(f64::INFINITY, f64::min)
     }
 
-    pub(super) fn adjust(&self, n: DVec3, raw: f64) -> f64 {
-        if self.visitors[0].is_none() {
-            return self.home.map_or(raw, |s| s.adjust(n, raw));
-        }
-        // A pair of overlapping *skirts* blends smoothly, irrespective of
-        // roster order. Inside either gear footprint its own plane wins.
-        let mut sum = raw;
-        let mut weight = 1.;
-        for s in self.all() {
-            let d = s.center.distance_squared(n) * s.radius * s.radius;
-            if d < 144. * 144. {
-                if d <= 47. * 47. {
-                    return s.level;
-                }
-                let w = ease((d.sqrt() - 47.) / 97.).recip() - 1.;
-                sum += w * s.level;
-                weight += w;
-            }
-        }
-        sum / weight
-    }
-
     pub fn height(&self, body: usize, n: DVec3) -> f64 {
-        if self.visitors[0].is_none() {
-            return local_height(body, n, self.home);
-        }
-        if body == 2 {
-            return self.adjust(n, bed(body, surface(body, n).1)).max(0.);
-        }
-        self.adjust(n, height(body, n))
+        height(body, n)
     }
 
-    // Derive the floating origin from the rendered stand for a visitor on
-    // foot. The physical walk and persistence remain in the owner's chart.
     pub fn eye(&self, log: &Journal) -> Position {
-        let mut eye = log.eye();
-        if log.ground()
-            && log.walker.is_some()
-            && self.home.is_none_or(|s| s.distance(eye.up) > 47.)
-            && self.visitors().any(|s| s.distance(eye.up) < 144.)
-        {
-            eye.altitude = self.height(eye.body, eye.up);
-        }
-        eye
+        log.eye()
     }
 }
 
@@ -250,7 +205,7 @@ mod tests {
             assert!(!occupied.admits(ship.up, false));
             assert!(!empty.admits(visitor.up, true));
             assert!(empty.admits(visitor.up, false));
-            assert_eq!(occupied.height(body, walker.up), home.level);
+            assert_eq!(occupied.height(body, walker.up), height(body, walker.up));
             assert_eq!(occupied.height(body, visitor.up), height(body, visitor.up));
             walker.advance(DVec3::X * 28.);
             assert_eq!(empty.near(walker, Some(home), Mode::Walk, roster()), empty);
@@ -320,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn a_visitor_stands_on_six_feet_on_the_aphrodite_highlands() {
+    fn visiting_ships_preserve_the_mesh_under_all_six_feet() {
         for (body, index, distance) in [
             (1, 0, 256.),
             (1, 1, 256.),
@@ -337,23 +292,22 @@ mod tests {
             let mesh = build(Plan::new(eye, pads, None)).ground;
             let origin = eye.up * eye.radius();
             let frame = eye.frame().transpose();
-            let mut worst = 0f32;
+            let original = build(Plan::new(eye, home, None)).ground;
             for s in [-1., 1.] {
                 for (x, z) in [(4.849, -21.975), (7.138, -2.388), (10.842, 20.988)] {
                     let foot = ship.world()
                         + ship.frame() * DVec3::new(x * s, -f64::from(ships::GROUND_CLEARANCE), z);
                     let q = (frame * (foot - origin)).as_vec3();
-                    worst = worst.max((support(&mesh, q) - q.y).abs());
+                    assert_eq!(support(&mesh, q), support(&original, q));
                 }
             }
-            assert!(worst < 0.005, "body {body}: {worst} m");
             let mut log = Journal::new(body);
             log.ship = eye;
             land(&mut log);
             let mut walker = ship;
             walker.advance(13. * DVec3::Z);
             log.walker = Some(walker);
-            assert_eq!(pads.eye(&log).altitude, height(body, ship.up));
+            assert_eq!(pads.eye(&log).altitude, walker.altitude);
             assert_eq!(log.walker.unwrap().altitude, walker.altitude);
         }
     }

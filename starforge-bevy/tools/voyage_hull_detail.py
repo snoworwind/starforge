@@ -285,7 +285,7 @@ def _capture_rail(g, i, s):
             g.box(g.HULL, g.skin, q, (1.222, .441, .878), axes, .42, .092)
             g.tube(g.METAL, g.DARK, q, g.along(q, n, .297), .283, count=10)
             g.tube(g.METAL, g.STEEL, g.along(q, n, .277), g.along(q, n, .338),
-                   .204, .139, 8)
+                   .204, .139, 8, seated=True)
             a = pad(17.696, y, z-j*.412)
             b = pad(17.591, y+k*.064, j*.846)
             g.girder(g.METAL, g.GRAPHITE, a, b, .259, .342)
@@ -299,7 +299,7 @@ def _capture_rail(g, i, s):
             for d in (-.258, .258):
                 p = pad(17.843, y, d)
                 g.tube(g.METAL, g.STEEL, p, g.along(p, n, .119), .228, .191, 12)
-                g.tube(g.CARBON, g.BLACK, p, g.along(p, n, .128), .156, count=12)
+                g.tube(g.CARBON, g.BLACK, p, g.along(p, n, .128), .156, count=12, seated=True)
                 g.tube(g.METAL, "508491", p, g.along(p, n, .144), .113, count=12)
         else:
             _code(g, pad(17.778, y, 0), right, g.Y, .297, 'B-0'+str(i+1))
@@ -435,7 +435,7 @@ def _mill(g, s):
         g.box(g.METAL, g.DARK, p, (.923, 1.077, 1.641), axes, .39, .096)
         g.tube(g.METAL, g.STEEL, p, g.along(p, outer, .674), .409, .388, 12)
         g.tube(g.METAL, g.GRAPHITE, g.along(p, outer, .641), g.along(p, outer, .771),
-               .269, count=10)
+               .269, count=10, seated=True)
         g.girder(g.HULL, g.shade, p, (s*21.618, 2.226, z-.844), .634, .49)
     for h in (4.691, 5.088):
         _line(g, (s*22.454, h, 13.842), (s*22.454, h, 24.557), .117,
@@ -455,7 +455,7 @@ def _bezel(g, lens, n, r):
         a = tau*(j+.5)/4
         ray = g.add(g.mul(u, cos(a)), g.mul(v, sin(a)))
         b = g.along(q(-.056), ray, r*1.204)
-        g.tube(g.METAL, g.GRAPHITE, b, g.along(b, n, .022), .078*r, count=6)
+        g.tube(g.METAL, g.GRAPHITE, b, g.along(b, n, .022), .078*r, count=6, seated=True)
 
 
 def _lamp_pods(g, i):

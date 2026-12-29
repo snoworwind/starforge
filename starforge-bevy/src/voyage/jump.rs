@@ -11,6 +11,13 @@ pub(super) struct Solution {
     pub bypass: bool,
 }
 
+// A dot product rounds to one for sub-milliradian trim corrections.
+// Retain the cross product and the double precision bearing until the HUD.
+fn bearing_error(direction: DVec3, forward: Vec3) -> f32 {
+    let nose = forward.as_dvec3();
+    direction.cross(nose).length().atan2(direction.dot(nose)) as f32
+}
+
 pub(super) fn solve(log: &Journal, f: &Flight) -> Solution {
     solve_to(log, f.target, f.site())
 }
@@ -38,8 +45,8 @@ pub(super) fn solve_to(log: &Journal, body: usize, site: usize) -> Solution {
         let horizontal = direction.with_y(0.).try_normalize().unwrap_or(DVec3::NEG_Z);
         direction = horizontal * floor.cos() + DVec3::Y * floor.sin();
     }
+    let error = bearing_error(direction, crate::space::ship_forward(p.yaw, p.pitch));
     let direction = direction.as_vec3();
-    let error = direction.angle_between(crate::space::ship_forward(p.yaw, p.pitch));
     Solution {
         direction,
         error,
@@ -152,6 +159,15 @@ pub(super) fn envelope(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bearing_preserves_fine_trim_and_antipodal_angles() {
+        for angle in [0.00001_f64, f64::from(CONE), std::f64::consts::PI - 0.00001] {
+            let ray = DVec3::new(angle.sin(), 0., -angle.cos());
+            let error = bearing_error(ray, Vec3::NEG_Z);
+            assert_eq!(error, angle as f32);
+        }
+    }
+
     #[test]
     fn passenger_preloads_only_a_valid_active_destination() {
         let mut watch = crew::Watch::default();

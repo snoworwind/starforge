@@ -56,7 +56,7 @@ def terminal(g, x, z, n, name, accent, keys):
     box(c,RUBBER,p(0,0,-.234),(.772,.382,.611),axes,.31,.015)
     box(metal,g.STEEL,p(0,0,-.042),(.739,.042,.583),axes,.24,.009)
     box(c,"28323b",p(0,0,-.018),(.714,.018,.558),axes,.22)
-    box(c,g.BLACK,p(0,0,-.006),(.533,.012,.241),axes,.068)
+    box(c,g.BLACK,p(0,0,-.006),(.533,.012,.241),axes,.068, seated=True)
     label(g,name,p(0,.192,-.006),right,Y,.061,True)
     for s in (-1,1):
         box(g.LAMP,accent,p(s*.298,0,-.006),(.011,.009,.202),axes)
@@ -64,7 +64,7 @@ def terminal(g, x, z, n, name, accent, keys):
             g.tube(metal,g.NICKEL,p(s*.291,h,-.012),p(s*.291,h,-.002),.014,count=6)
     for i,key in enumerate(keys):
         u=.104*(i-2)
-        box(c,g.BLACK,p(u,-.192,-.004),(.095,.019,.073),axes,.18)
+        box(c,g.BLACK,p(u,-.192,-.004),(.095,.019,.073),axes,.18, seated=True)
         tone = {"GO":"306956", "ABT":"7b302a"}.get(key,"85632e" if i==4 else "364c5d")
         box(c,tone,p(u,-.187,.007),(.085,.018,.061),axes,.28,.004)
         if key=="+":
@@ -104,7 +104,7 @@ def berths(g):
         b(c,SLATE,(-6.647,y+.907,-4.075),(.52,.027,2.066),cut=.26)
         b(g.CABIN_LIGHTS,g.WARM,(-7.022,y+.909,-4.413),(.087,.017,1.361))
         for k in range(8):
-            b(c,g.DARK,(-6.658,y+.886,-4.982+k*.036),(.376,.019,.016))
+            b(c,g.DARK,(-6.658,y+.886,-4.982+k*.036),(.376,.019,.016), covered=True)
         for z in (-4.414,-3.618):
             b(m,g.STEEL,(-6.645,y+.886,z),(.425,.018,.026))
         # The foot bulkhead is at eye level when lying down. Stow the
@@ -188,7 +188,7 @@ def recliner(g, z, seat):
     for s in (-1,1):
         b(m,SLATE,(x,-2.291,z+s*.231),(.632,.055,.071),cut=.48)
         b(c,RUBBER,(x,-2.251,z+s*.231),(.529,.042,.056),cut=.38)
-        b(m,g.NICKEL,(x+s*.132,-2.534,z),(.151,.019,.069),cut=.21)
+        b(m,g.NICKEL,(x+s*.132,-2.534,z),(.151,.019,.069),cut=.21, seated=True, covered=True)
     b(c,RUBBER,(x,-2.222,z),(.718,.084,.71),cut=.46,bevel=.021)
     # Split lumbar bolster. Align each welt on the curved bucket shell.
     back = Z,(-.991,.134,0),(.134,.991,0)
@@ -230,7 +230,7 @@ def mess(g):
     for z in (3.571,4.549):
         t(m,g.STEEL,(-4.272,-2.587,z),(-4.272,-1.907,z),.127,.081,count=12)
         t(m,SLATE,(-4.272,-2.586,z),(-4.272,-2.502,z),.26,.17,count=12)
-        t(m,g.NICKEL,(-4.272,-2.012,z),(-4.272,-1.953,z),.081,.177,count=12)
+        t(m,g.NICKEL,(-4.272,-2.012,z),(-4.272,-1.953,z),.081,.177,count=12, seated=True)
     b(m,g.NICKEL,(-4.28,-1.916,4.06),(1.28,.108,1.8),cut=.46,bevel=.023)
     b(c,"99674a",(-4.28,-1.859,4.06),(1.217,.022,1.736),cut=.453)
     for s in (-1,1):
@@ -308,7 +308,7 @@ def archive(g):
     b(g.LINER,g.skin,(6.611,-.374,-3.49),(1.163,.558,3.897),cut=.131,bevel=.03)
     for j in range(4):
         z=-4.934+j*.962
-        b(c,BLUE,(6.23,-2.148,z),(.94,.31,.891),front,.18,.024)
+        b(c,BLUE,(6.23,-2.148,z),(.94,.31,.891),front,.18,.024, seated=True)
         b(m,g.STEEL,(6.064,-2.013,z),(.764,.055,.436),front,.13,.021)
         b(c,g.DARK,(6.028,-1.936,z),(.519,.033,.088),front,.23)
         label(g,f"CRYO  /  0{j+1}",(6.031,-2.084,z),Z,Y,.062)
@@ -410,7 +410,7 @@ def freight(g):
                 for s in (-1,1):
                     b(m,g.STEEL,(x+s*.466,y,z),(.067,.797,1.179))
                 if j==0:
-                    b(c,g.GRAPHITE,(x,y,z-.591),(.697,.035,.383),(X,FORE,Y),.196)
+                    b(c,g.GRAPHITE,(x,y,z-.591),(.697,.035,.383),(X,FORE,Y),.196, seated=True)
                     label(g,f"SF / 0{i+1}{k+1}",(x,y+.037,z-.612),PORT,Y,.093)
                     b(m,g.NICKEL,(x,y-.094,z-.619),(.294,.046,.033))
                     for s in (-1,1):
@@ -510,7 +510,7 @@ def drives(g):
             (16.698,17.263,.826,.826,m,g.STEEL),(17.263,17.438,.766,.69,c,RUBBER)):
             t(mat,col,(x,y,z0),(x,y,z1),r,R,count=20)
         for z in (9.702,11.228,14.371,15.652,16.803):
-            b(c,SLATE,(x,-2.222,z),(2.064,.413,.258),cut=.36)
+            b(c,SLATE,(x,-2.222,z),(2.064,.413,.258),cut=.36, seated=True)
             t(m,g.NICKEL,(x,y,z),(x,y,z+.091),1.16,count=20)
             t(c,OCHRE,(x,y,z+.018),(x,y,z+.071),1.169,count=20,cap=False)
         # Tightly spaced inverter stages separated by thin copper buses.

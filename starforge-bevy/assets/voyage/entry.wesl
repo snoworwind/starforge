@@ -7,9 +7,24 @@ import bevy_pbr::render::{
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> plasma: vec4f;
 
-// Fade unresolved lanes before they strobe during camera motion.
-fn band(phase: f32) -> f32 {
-    return sin(phase) * (1.0 - smoothstep(0.85, 3.0, fwidth(phase)));
+// Carry the phase and its two screen gradients together. Warping one
+// filtered wave by another must not take derivatives of fwidth results.
+fn phase_at(value: f32) -> vec3f {
+    return vec3f(value, dpdx(value), dpdy(value));
+}
+
+fn band_weight(phase: vec3f) -> f32 {
+    return 1.0 - smoothstep(0.85, 3.0, abs(phase.y) + abs(phase.z));
+}
+
+// The filter width is constant over a pixel. Propagate the local sine
+// derivative analytically to the finer filaments.
+fn warp(phase: vec3f) -> vec3f {
+    return vec3f(sin(phase.x), cos(phase.x) * phase.yz) * band_weight(phase);
+}
+
+fn band(phase: vec3f) -> f32 {
+    return sin(phase.x) * band_weight(phase);
 }
 
 @fragment
@@ -27,11 +42,14 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let heat = plasma.y;
     // Integer turns close the seam across azimuth. Pin the stagnation
     // region and advect filaments downstream, not around the hull.
-    let curl = band(6.0*a - 4.0*along + 0.6*t);
-    let phase = a + 0.027 * curl + 0.015 * band(13.0*a + 11.0*along - 3.6*t);
+    let azimuth = phase_at(a);
+    let axis = phase_at(along);
+    let clock = vec3f(t, 0.0, 0.0);
+    let curl = warp(6.0*azimuth - 4.0*axis + 0.6*clock);
+    let phase = azimuth + 0.027 * curl + 0.015 * warp(13.0*azimuth + 11.0*axis - 3.6*clock);
     let lanes = band(17.0*phase + 1.4*curl);
-    let eddies = band(37.0*phase + 17.0*along - 6.7*t);
-    let fine = band(79.0*phase + 22.0*along - 10.4*t);
+    let eddies = band(37.0*phase + 17.0*axis - 6.7*clock);
+    let fine = band(79.0*phase + 22.0*axis - 10.4*clock);
     let plume = smoothstep(-0.36, 0.28, along);
     let strength = smoothstep(-0.87, -0.06, along);
     let variation = strength * (0.32 * lanes + 0.19 * eddies + 0.155 * fine);

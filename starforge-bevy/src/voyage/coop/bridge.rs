@@ -529,7 +529,7 @@ pub(super) fn wear(w: &World, id: Id) -> u8 {
     }
     if f.prepared.contains_key(&id) { 3 } else { 6 }
 }
-pub(super) fn tick(s: &Squad, pass: &mut Passport, f: &mut Flight) {
+pub(super) fn tick(s: &Squad, pass: &mut Passport, f: &mut Flight, now: Instant) {
     let (w, _, id) = s.office.view();
     let fleet = &w.fleet;
     let get = |target| {
@@ -538,7 +538,7 @@ pub(super) fn tick(s: &Squad, pass: &mut Passport, f: &mut Flight) {
             .iter()
             .find(|&(_, a)| *a == target)
             .and_then(|(conn, _)| s.peers.get(conn))
-            .filter(|p| p.received.elapsed() < Duration::from_secs(2))
+            .filter(|p| now.saturating_duration_since(p.received) < Duration::from_secs(2))
     };
     f.bridge.gain = if fleet.power.get(&id) == Some(&1) && w.pilots[&id].wear < 96 {
         if fleet.prepared.contains_key(&id) {

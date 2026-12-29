@@ -215,8 +215,8 @@ fn parameters(body: usize, altitude: f32, sun: Vec3, seconds: f64, tangent: Quat
         weather: Vec4::new(
             radius,
             altitude,
-            (seconds / 7100.).fract() as f32,
-            (seconds / 17900.).fract() as f32,
+            super::clouds::wind_phase(seconds, 7100),
+            super::clouds::wind_phase(seconds, 17900),
         ),
         layers,
         optical: extinction.extend(1.),
@@ -368,5 +368,42 @@ mod tests {
                 * (-nav::solar_position(i, t)).normalize().as_vec3();
             assert!(fixed.distance(expected) < 1.0e-5);
         }
+    }
+}
+
+#[test]
+fn orbital_shaders_validate_without_a_gpu() {
+    use wgpu::naga::{
+        front::wgsl,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+    // Supply only the imported Bevy stage interfaces. Keep eclipse and
+    // material functions intact so derivative and control-flow checks run.
+    let interface = "
+        struct View { world_position: vec3f, view_from_world: mat4x4f }
+        @group(0) @binding(0) var<uniform> view: View;
+        struct VertexOutput {
+            @builtin(position) position: vec4f,
+            @location(0) world_position: vec4f,
+            @location(1) world_normal: vec3f,
+            @location(2) uv: vec2f,
+        }
+        struct FragmentOutput { @location(0) color: vec4f }
+    ";
+    for shader in [
+        include_str!("../../assets/voyage/sky/celestial.wesl"),
+        include_str!("../../assets/voyage/planets/globe.wesl"),
+    ] {
+        let (_, body) = shader
+            .split_once("import package::voyage::eclipse::disc_light;")
+            .unwrap();
+        let source = interface.to_owned()
+            + include_str!("../../assets/voyage/eclipse.wesl")
+            + &body.replace("constants::MATERIAL_BIND_GROUP", "2");
+        let module = wgsl::parse_str(&source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
     }
 }

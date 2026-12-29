@@ -328,6 +328,8 @@ impl Glass {
             (GOLD, "先松开 B / Z，再移动到下一点")
         } else if boarding::deck::on_platform(log) {
             (GOLD, "从两根黄柱间走下外梯，再布设")
+        } else if !field.ready(p) && vectors[n].is_none() {
+            (GOLD, "直线受阻   ·   Z 换侧或绕行布设")
         } else if !field.ready(p) {
             (GOLD, "朝金标走   ·   离各测点 28 至 44 m")
         } else if f.boarding.velocity.length() >= 0.15 {

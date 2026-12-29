@@ -50,6 +50,73 @@ impl Seed {
     }
 }
 
+/// The draw pass samples the streamed ground. For a collision survey,
+/// project the same seeds onto the planet even before a mesh is resident.
+/// Positions in a terrain batch are relative to the mean sphere.
+#[derive(Clone, Copy)]
+struct Bed<'a> {
+    mesh: &'a Batch,
+    scan: Option<(Position, f32)>,
+    anchor: Option<Position>,
+    route: Vec2,
+}
+impl<'a> Bed<'a> {
+    fn draw(mesh: &'a Batch) -> Self {
+        Self {
+            mesh,
+            scan: None,
+            anchor: None,
+            route: Vec2::ZERO,
+        }
+    }
+    fn outside(self, q: Vec2, extent: f32) -> bool {
+        let Some((_, reach)) = self.scan else {
+            return false;
+        };
+        if self.route == Vec2::ZERO {
+            return q.length_squared() > (reach + extent).powi(2);
+        }
+        let fraction = (q.dot(self.route) / self.route.length_squared()).clamp(0., 1.);
+        // Keep both end caps and a lateral margin for the inflated hull.
+        q.distance_squared(self.route * fraction) > (53. + extent).powi(2)
+    }
+    fn level(self, q: Vec2) -> Option<f32> {
+        // Give nearby geometry the same anchor as the physical surface.
+        // Fade back to the coarse terrain grid on the outer rings.
+        let (p, blend) = if let Some((p, _)) = self.scan {
+            (p, None)
+        } else if let Some(p) = self.anchor
+            && q.length_squared() < 88. * 88.
+        {
+            let mix = fade_to_grid(q.length());
+            (
+                p,
+                if mix > 0. {
+                    Some((contact(self.mesh, q)?, mix))
+                } else {
+                    None
+                },
+            )
+        } else {
+            return contact(self.mesh, q);
+        };
+        let base = p.up * p.radius();
+        let dx = p.frame() * DVec3::new(q.x as f64, 0., q.y as f64);
+        let mut n = (base + dx).normalize();
+        let mut h = surface(2, n).1;
+        if h.abs() * dx.length() > 0.01 * p.radius() {
+            n = (p.up * (p.radius() + h) + dx).normalize();
+            h = surface(2, n).1;
+        }
+        let value = ((n * (p.radius() + h) - base).dot(p.up)) as f32;
+        Some(blend.map_or(value, |(outer, t)| value.lerp(outer, t)))
+    }
+}
+
+fn fade_to_grid(radius: f32) -> f32 {
+    ease(((radius as f64 - 64.) / 24.).clamp(0., 1.)) as f32
+}
+
 struct Block {
     foot: Vec3,
     radius: f32,
@@ -59,10 +126,31 @@ struct Block {
     dip: f32,
     colour: Vec3,
     sea: f32,
+    chipped: bool,
+}
+
+// Share capillary rise along each fracture. Contour taper is constant
+// from toe to roof, including duplicate vertices along the UV seams.
+fn tide_marks(h: f32, taper: f32) -> (f32, f32) {
+    let rise = (1. - taper) * 0.65;
+    let dry = ((h + 0.09) / (1.56 + rise)).clamp(0., 1.);
+    let salt = (1. - (h - 1.46 - rise).abs() / 0.55).max(0.);
+    let smooth = |t: f32| t * t * (3. - 2. * t);
+    (smooth(dry), smooth(salt))
+}
+
+#[test]
+fn tide_marks_darken_submerged_granite_and_follow_fractures() {
+    for taper in [0.72, 1., 1.18] {
+        assert_eq!(tide_marks(-0.1, taper), (0., 0.));
+        assert_eq!(tide_marks(3., taper), (1., 0.));
+        assert!(tide_marks(1.46 + (1. - taper) * 0.65, taper).1 > 0.999);
+    }
+    assert!(tide_marks(0.8, 0.72).0 < tide_marks(0.8, 1.18).0);
 }
 
 impl Block {
-    fn emit(&self, mesh: &mut Batch, rng: &mut Seed) {
+    fn emit(&self, ground: Bed, mesh: &mut Batch, rng: &mut Seed) {
         let rot = Quat::from_rotation_y(self.yaw);
         let r = self.radius;
         // Unequal facet widths, offsets and crest heights give each splinter
@@ -79,8 +167,8 @@ impl Block {
                 rng.range(0.72, 1.18),
             );
         }
-        let chipped = r < 1.45;
-        let jointed = !chipped && rng.unit() < 0.19;
+        // The unfaded radius fixes the ring topology and random stream.
+        let jointed = !self.chipped && rng.unit() < 0.19;
         let joint = rng.range(0.31, 0.61);
         let inset = rng.range(0.77, 0.92);
         let bevel = rng.range(0.35, 0.82);
@@ -97,7 +185,7 @@ impl Block {
             (rng.range(0.74, 0.87), bevel, 1.03),
             (1., roof, 1.13),
         ];
-        let order: &[usize] = if chipped {
+        let order: &[usize] = if self.chipped {
             &[0, 1, 6]
         } else if jointed {
             &[0, 1, 2, 3, 4, 5, 6]
@@ -115,19 +203,31 @@ impl Block {
                 let xz = dir * (scale * rng.range(0.94, 1.06)) + drift * z.max(0.);
                 let incline = self.dip * xz.x + roof_pitch * xz.y;
                 let y = (z * relief + incline + rng.range(-0.012, 0.012)) * self.height;
-                let pt = self.foot + rot * Vec3::new(xz.x * r, y, xz.y * self.width);
+                let mut pt = self.foot + rot * Vec3::new(xz.x * r, y, xz.y * self.width);
+                // A tidal shelf can drop away below the downhill rim.
+                // Extend the buried toe to meet the rendered surface.
+                if layer == 0
+                    && let Some(floor) = ground.level(pt.xz())
+                {
+                    pt.y = pt.y.min(floor - 0.06 * r);
+                }
                 let h = pt.y - self.sea;
-                let dry = ((h + 0.09) / 1.56).clamp(0., 1.);
+                let (dry, mineral) = tide_marks(h, taper);
                 let wet = Vec3::new(0.28, 0.32, 0.36).lerp(Vec3::ONE, dry);
-                let mineral = (1. - (h - 1.46).abs() / 0.55).max(0.);
+                // Algae collect in sheltered depressions immediately
+                // below the salt line and thin on exposed spines.
+                let algae =
+                    (1. - (h - 0.33).abs() / 0.61).max(0.) * ((1.15 - taper) * 2.25).clamp(0., 1.);
                 let pigment = self
                     .colour
+                    .lerp(Vec3::new(0.19, 0.31, 0.12), algae * 0.82)
                     .lerp(Vec3::new(1.48, 1.26, 0.93), mineral * 0.36);
                 rings[layer][i] = pt;
                 shades[layer][i] = pigment * wet * wear * rng.range(0.85, 1.11);
             }
         }
-        let repeat = 1. / (3.7 + 0.81 * r).min(52.);
+        // Keep individual mineral grains legible on the largest stacks.
+        let repeat = 1. / (2.3 + 0.62 * r).min(8.);
         let offset = Vec2::new(rng.unit(), rng.unit());
         // Keep broad mineral stains across a whole block, decorrelate the
         // strata between fragments and shear them over the broken facets.
@@ -144,7 +244,7 @@ impl Block {
         for k in 0..8 {
             let j = (k + 1) % 8;
             let s = (rings[1][j] - rings[1][k]).xz().normalize_or_zero();
-            let quartz = !chipped && rng.unit() < 0.18;
+            let quartz = !self.chipped && rng.unit() < 0.18;
             let value = rng.range(0.77, 1.09);
             for (row, &layer) in order.iter().enumerate() {
                 let first = mesh.positions.len() as u32;
@@ -183,37 +283,106 @@ impl Block {
     }
 }
 
+#[test]
+fn coastal_rims_remain_buried_and_keep_the_same_faces_during_fade() {
+    let mut ground = grid::plane();
+    for [x, y, z] in &mut ground.positions {
+        *y = 7. + 1.78 * *x - 0.53 * *z;
+    }
+    for seed in 0..48 {
+        let sample = |radius| {
+            let mut out = Batch::default();
+            Block {
+                foot: Vec3::Y * 7.,
+                radius,
+                width: radius * 0.75,
+                height: radius * 0.88,
+                yaw: 0.75,
+                dip: 0.18,
+                colour: Vec3::ONE,
+                sea: 0.,
+                chipped: false,
+            }
+            .emit(Bed::draw(&ground), &mut out, &mut Seed(seed));
+            let stride = (out.positions.len() - 9) / 8;
+            for i in (0..8).map(|i| i * stride) {
+                let p = Vec3::from_array(out.positions[i]);
+                assert!(p.y < contact(&ground, p.xz()).unwrap());
+            }
+            out.idx
+        };
+        assert_eq!(sample(3.), sample(0.84));
+    }
+}
+
 // Geodetic rows locked to the planet, with an integral count per parallel.
 // The same stack survives an origin change, including across longitude 180.
-pub(super) fn coast(p: Position, site: &Pads, ground: &Batch, out: &mut Batch) {
+pub(super) fn coast(p: Position, ground: &Batch, out: &mut Batch) {
     if p.body != 2 || p.altitude > 14_000. || p.up.y.abs() > 0.92 + 3000. / p.radius() {
         return;
     }
+    if out.idx.len() / 3 >= MAX_TRIANGLES {
+        return;
+    }
+    let ground = Bed {
+        anchor: Some(p),
+        ..Bed::draw(ground)
+    };
+    inland::outcrops(p, ground, out);
+    shelves(p, ground, out);
+}
+
+/// Detailed physical rocks exclude sub-decimetre litter. Evaluate
+/// unfaded shapes, independent of camera height, triangle budget and LOD.
+pub(super) fn obstacles(p: Position, reach: f32) -> Batch {
+    corridor(p, reach, Vec2::ZERO)
+}
+
+pub(super) fn corridor(mut p: Position, reach: f32, route: Vec2) -> Batch {
+    let mut out = Batch::default();
+    p.altitude = height(p.body, p.up);
+    regolith::obstacles(p, reach, &mut out);
+    if p.body != 2 || p.up.y.abs() > 0.92 + (reach as f64 + 3000.) / p.radius() {
+        return out;
+    }
+    let empty = Batch::default();
+    let bed = Bed {
+        mesh: &empty,
+        scan: Some((p, reach)),
+        route,
+        anchor: None,
+    };
+    inland::outcrops(p, bed, &mut out);
+    shelves(p, bed, &mut out);
+    out
+}
+
+// A low floodplain is not necessarily a coast. Anchor the ocean test to
+// each family of rocks, independently of the observing ship and LOD.
+fn tidal_neighbourhood(n: DVec3, radius: f64, wet: impl Fn(DVec3) -> bool) -> bool {
+    let east = nav::east(n);
+    let north = n.cross(east);
+    [240., 880., 2100.].into_iter().any(|distance| {
+        (0..8).any(|i| {
+            let (sin, cos) = (i as f64 * TAU / 8.).sin_cos();
+            wet((n + (east * cos + north * sin) * (distance / radius)).normalize())
+        })
+    })
+}
+
+#[test]
+fn tidal_rocks_need_a_nearby_sea_independent_of_patch_extent() {
+    let n = DVec3::X;
+    assert!(!tidal_neighbourhood(n, 6_371_000., |_| false));
+    assert!(tidal_neighbourhood(n, 6_371_000., |q| q.distance(n)
+        * 6_371_000.
+        > 800.));
+}
+
+fn shelves(p: Position, ground: Bed, out: &mut Batch) {
+    let mut tides = std::collections::HashMap::new();
     let radius = p.radius();
     let sea = |q: Vec2| -q.length_squared() / (2. * radius as f32);
-    let mut shore = false;
-    let mut dry = false;
-    for v in &ground.positions {
-        let q = Vec3::from_array(*v);
-        if q.xz().length_squared() > 2_900_f32.powi(2) {
-            continue;
-        }
-        if q.y < sea(q.xz()) {
-            shore = true;
-        } else {
-            dry = true;
-        }
-        if shore && dry {
-            break;
-        }
-    }
-    if !dry || out.idx.len() / 3 >= MAX_TRIANGLES {
-        return;
-    }
-    inland::outcrops(p, site, ground, out);
-    if !shore {
-        return;
-    }
     let frame = p.frame().transpose();
     let (latitude, longitude) = lat_lon(p.up);
     for (pitch, reach, frequency) in [
@@ -223,17 +392,28 @@ pub(super) fn coast(p: Position, site: &Pads, ground: &Batch, out: &mut Batch) {
         (4.6, 14, 0.16),
         (1.31, 16, 0.21),
     ] {
+        if ground.scan.is_some() && pitch < 4. {
+            continue;
+        }
+        let ground = if pitch < 4. {
+            Bed::draw(ground.mesh)
+        } else {
+            ground
+        };
         let step = pitch / radius;
+        let range = ground
+            .scan
+            .map_or(reach, |(_, r)| (r / pitch as f32).ceil() as i32 + 4);
         let row = (latitude.to_radians() / step).floor() as i32;
-        for y in row - reach..=row + reach {
+        for y in row - range..=row + range {
             let lat = (y as f64 + 0.5) * step;
             if lat.abs() >= TAU * 0.25 {
                 continue;
             }
             let count = (TAU * lat.cos() / step).round().max(1.) as i32;
             let col = (longitude.to_radians() * count as f64 / TAU).floor() as i32;
-            for x in (col - reach)..=(col + reach).min(col - reach + count - 1) {
-                if out.idx.len() / 3 + 104 > MAX_TRIANGLES {
+            for x in (col - range)..=(col + range).min(col - range + count - 1) {
+                if ground.scan.is_none() && out.idx.len() / 3 + 104 > MAX_TRIANGLES {
                     return;
                 }
                 let i = x.rem_euclid(count);
@@ -245,16 +425,31 @@ pub(super) fn coast(p: Position, site: &Pads, ground: &Batch, out: &mut Batch) {
                 let b = TAU * (i as f64 + seed.range(0.08, 0.92) as f64) / count as f64;
                 let n = DVec3::new(a.cos() * b.cos(), a.sin(), -a.cos() * b.sin());
                 let center = (frame * ((n - p.up) * radius)).as_vec3().xz();
-                let fade = fringe(center.length(), pitch as f32 * reach as f32) * shelf(n.y);
+                let fade = if ground.scan.is_some() {
+                    if ground.outside(center, 1.6 * pitch as f32) {
+                        continue;
+                    }
+                    shelf(n.y)
+                } else {
+                    fringe(center.length(), pitch as f32 * reach as f32) * shelf(n.y)
+                };
                 if fade < 0.04 {
                     continue;
                 }
-                let Some(top) = contact(ground, center) else {
+                let Some(top) = ground.level(center) else {
                     continue;
                 };
                 let h = top - sea(center);
                 let r = pitch as f32 * seed.range(0.06, 0.32);
                 if h < -r * 0.65 || h > 28. + 0.66 * r {
+                    continue;
+                }
+                let zone = (n * (radius / 192.)).round().as_ivec3();
+                if !*tides.entry(zone).or_insert_with(|| {
+                    tidal_neighbourhood(zone.as_dvec3().normalize(), radius, |v| {
+                        surface(2, v).1 < 0.
+                    })
+                }) {
                     continue;
                 }
                 let fault = noise(n * (radius / 161.)) as f32;
@@ -277,18 +472,18 @@ pub(super) fn coast(p: Position, site: &Pads, ground: &Batch, out: &mut Batch) {
                     1 + seed.0 % 3
                 };
                 for index in 0..pieces {
-                    if out.idx.len() / 3 + 104 > MAX_TRIANGLES {
+                    if ground.scan.is_none() && out.idx.len() / 3 + 104 > MAX_TRIANGLES {
                         return;
                     }
                     let mut cut = Seed(scramble(seed.0 ^ index.wrapping_mul(0x3733_78ab)));
-                    let block_radius = r
+                    let full_radius = r
                         * mass
-                        * fade
                         * match index {
                             0 => 1.,
                             1 | 2 => cut.range(0.53, 0.89),
                             _ => cut.range(0.08, 0.42),
                         };
+                    let block_radius = full_radius * fade;
                     let direction = if index == 0 {
                         Vec3::ZERO
                     } else {
@@ -297,10 +492,12 @@ pub(super) fn coast(p: Position, site: &Pads, ground: &Batch, out: &mut Batch) {
                             * Vec3::new(sign * cut.range(0.54, 1.46), 0., cut.range(-0.86, 0.86))
                     };
                     let at = center + direction.xz() * (r * mass);
-                    if site.distance(n) < 49. + 4.3 * (r * mass) as f64 {
+                    if ground.scan.is_some()
+                        && (block_radius < 0.10 || ground.outside(at, 2.1 * block_radius))
+                    {
                         continue;
                     }
-                    let Some(floor) = contact(ground, at) else {
+                    let Some(floor) = ground.level(at) else {
                         continue;
                     };
                     let sea = sea(at);
@@ -317,10 +514,28 @@ pub(super) fn coast(p: Position, site: &Pads, ground: &Batch, out: &mut Batch) {
                         dip,
                         colour: tint * cut.range(0.78, 1.13),
                         sea,
+                        chipped: full_radius < 1.45,
                     };
-                    block.emit(out, &mut cut);
+                    block.emit(ground, out, &mut cut);
                 }
             }
         }
     }
+}
+
+#[test]
+fn long_diversion_skips_only_seeds_outside_the_swept_capsule() {
+    let empty = Batch::default();
+    let bed = Bed {
+        scan: Some((Position::anchor(2), 268.)),
+        route: Vec2::new(0., 216.),
+        ..Bed::draw(&empty)
+    };
+    for z in [0., 50., 216.] {
+        assert!(!bed.outside(Vec2::new(52., z), 0.));
+        assert!(!bed.outside(Vec2::new(-82., z), 30.));
+        assert!(bed.outside(Vec2::new(84., z), 30.));
+    }
+    assert!(!bed.outside(Vec2::Y * 268., 0.));
+    assert!(bed.outside(-Vec2::Y * 86., 30.));
 }

@@ -25,7 +25,7 @@ pub(crate) fn install(app: &mut App, dir: PathBuf) -> std::io::Result<()> {
     }
     let mut pass = Passport::preview("earth", false);
     pass.log.ship = sites::orbit(2, sites::CORSICA);
-    pass.log.ship.yaw = 120_f32.to_radians();
+    pass.log.ship.yaw = super::sites::COAST_YAW;
     app.insert_resource(pass)
         .insert_resource(Reel {
             dir,

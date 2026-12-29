@@ -200,3 +200,83 @@ fn recovering_from_a_stall_walks_the_trunk_without_cutting_across_chairs() {
         point - Vec3::Z * 5.
     );
 }
+
+#[test]
+fn the_tilted_lift_meets_the_camera_and_stays_registered_after_reload() {
+    let mut log = parked(4);
+    let ship = log.ship;
+    let hull = Quat::from_rotation_y(ship.yaw) * terrain::stance(ship);
+    walker(&mut log, OUTER, Deck::Ground);
+    let p = log.walker.unwrap();
+    let boots = ship.offset(p.world()).as_vec3();
+    assert!(
+        boots.distance(hull * Vec3::new(OUTER.x, APRON + terrain::lift_shift(ship), OUTER.y))
+            < 0.001
+    );
+    let mut f = Flight::default();
+    let (at_rest, _) = camera(&log, &f, Transform::IDENTITY, 49.);
+    f.boarding.motion = Some(Transit {
+        action: Maneuver::OuterUp,
+        start: OUTER,
+        slot: None,
+        yaw: p.yaw,
+        pitch: p.pitch,
+        time: 0.,
+    });
+    let (on_lift, _) = camera(&log, &f, Transform::IDENTITY, 49.);
+    assert!(at_rest.translation.distance(on_lift.translation) < 0.001);
+    assert!(at_rest.forward().dot(*on_lift.forward()) > 0.99999);
+    let dict = serde_json::to_vec(&log).unwrap();
+    let loaded: Journal = serde_json::from_slice(&dict).unwrap();
+    assert!(loaded.valid());
+    assert!(matches!(
+        Maneuver::available(&loaded),
+        Some(Maneuver::OuterUp)
+    ));
+}
+
+#[test]
+fn outer_car_keeps_real_boot_heights_and_normalized_crew_coordinates() {
+    for body in 0..5 {
+        let mut log = Journal::new(body);
+        land(&mut log);
+        let ship = log.ship;
+        let mut walker = ship;
+        let delta = terrain::lift_shift(ship);
+        let frame = ship.frame()
+            * DMat3::from_rotation_y(ship.yaw as f64)
+            * DMat3::from_quat(terrain::stance(ship).as_dquat().normalize());
+        for slot in 0..8 {
+            let q = OUTER + lift_offset(true, Some(slot));
+            for i in 0..=40 {
+                let phase = i as f32 / 40.;
+                let passenger = APRON.lerp(TRANSFER, phase);
+                let plate = (APRON + delta).lerp(TRANSFER, phase);
+                place(ship, &mut walker, q, passenger);
+                let expected = ship.world() + frame * Vec3::new(q.x, plate, q.y).as_dvec3();
+                assert!(expected.distance(walker.world()) < 0.00001);
+                let decoded = local(ship, walker);
+                assert!(decoded.distance(Vec3::new(q.x, passenger, q.y)) < 0.00001);
+            }
+        }
+        let mut last = APRON;
+        for i in (0..=90).chain((0..90).rev()) {
+            let q = OUTER + Vec2::X * (1.3 + i as f32 * 0.01);
+            support(ship, &mut walker, q, last);
+            let coord = local(ship, walker);
+            assert!(ground_error(walker, coord).abs() < 0.001);
+            let boot = frame.transpose() * (walker.world() - ship.world());
+            if i <= 35 {
+                // Measured top surface of the actual steel mesh. This
+                // comparison deliberately bypasses both deck mappings.
+                assert!(boot.y >= -10.241 + f64::from(delta));
+                assert!((boot.y - f64::from(APRON + delta)).abs() < 0.0002);
+            }
+            if i >= 67 {
+                assert!((walker.altitude - terrain::height(body, walker.up)).abs() < 0.001);
+            }
+            assert!(coord.xz().distance(q) < 0.00001);
+            last = coord.y;
+        }
+    }
+}

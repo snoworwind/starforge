@@ -52,10 +52,12 @@ pub(super) struct Watch {
     pub lift_slot: Option<usize>,
     pub automatic: bool,
     pub transit: u8,
+    pub capture: Option<Quat>,
     pub progress: f32,
     pub eta: u16,
     pub destination: Option<usize>,
     pub remote: Option<Cabin>,
+    landing_held: Option<(u64, u64)>,
     pub braking: bool,
     pub require_release: bool,
     send: Command,
@@ -74,6 +76,19 @@ struct Command {
     lift: bool,
 }
 impl Watch {
+    // A cabin packet carries button levels. Only a release from the
+    // same current controller can rearm its landing key. A missing packet
+    // is neither consent to fly nor evidence that the button went up.
+    pub fn landing_press(&mut self) -> bool {
+        let Some(input) = self.remote else {
+            return false;
+        };
+        let token = (input.epoch, input.permit);
+        let pressed = input.landing && self.landing_held != Some(token);
+        self.landing_held = input.landing.then_some(token);
+        pressed && !input.brake
+    }
+
     pub fn captain_brake(&mut self, brake: bool) {
         if let Some(p) = self.remote {
             let neutral = p.controls == [0; 5] && !p.brake && !p.boost && !p.landing && !p.lift;
@@ -186,6 +201,10 @@ pub(super) fn advertise(f: &Flight, pass: &Passport) -> Cabin {
     Cabin {
         transit: match f.course {
             Some(Course::Passage { .. }) => 1,
+            // A v4 receiver without capture_nav already sees the full
+            // YXZ pose. It must not blend in the terrain slope a second time.
+            // A lateral diversion has no fixed ground footprint either.
+            Some(Course::Descent { .. }) if f.alignment.is_some() || f.diversion.is_some() => 0,
             Some(Course::Descent { .. }) => 2,
             Some(Course::Ascent { .. }) => 3,
             None => 0,
@@ -206,7 +225,7 @@ pub(super) fn advertise(f: &Flight, pass: &Passport) -> Cabin {
         ride: f.boarding.ride(),
         outside,
         seal: if outside { 0 } else { c.seal },
-        busy: f.course.is_some() || f.gate.is_some(),
+        busy: f.course.is_some() || f.gate.is_some() || f.boarding.eva_position().is_some(),
         controls: send.axes,
         brake: send.brake,
         landing: send.land,
@@ -251,8 +270,8 @@ pub(super) fn join(pass: &mut Passport, f: &mut Flight, cap: u32, pose: &squad::
     f.apron = None;
     f.target = pose.ship.body;
     f.instruments = default();
-    let mut p = pose.ship;
-    log.ship = pose.ship;
+    (log.ship, f.crew.capture) = pose.deck_frame();
+    let mut p = log.ship;
     p.pitch = 0.;
     if pose.landed {
         log.mode = Mode::Walk;
@@ -312,8 +331,12 @@ fn approach(log: &Journal, pose: &squad::Pose) -> bool {
         log.walker.is_none() && log.ship.world().distance(pose.ship.world()) <= 5000.
     }
 }
-fn follow(s: &mut Squad, pass: &mut Passport, f: &mut Flight, cap: u32, me: u32) {
-    let Some(lead) = s.peers.get(&cap).filter(|p| p.received.elapsed() < SIGNAL) else {
+fn follow(s: &mut Squad, pass: &mut Passport, f: &mut Flight, cap: u32, me: u32, now: Instant) {
+    let Some(lead) = s
+        .peers
+        .get(&cap)
+        .filter(|p| now.saturating_duration_since(p.received) < SIGNAL)
+    else {
         f.crew.missing = true;
         return;
     };
@@ -356,7 +379,7 @@ fn follow(s: &mut Squad, pass: &mut Passport, f: &mut Flight, cap: u32, me: u32)
         f.apron = None;
         f.crew.transit = 0;
     }
-    pass.log.ship = pose.ship;
+    (pass.log.ship, f.crew.capture) = pose.deck_frame();
     pass.log.mode = if pose.landed {
         Mode::Walk
     } else {
@@ -369,23 +392,34 @@ fn follow(s: &mut Squad, pass: &mut Passport, f: &mut Flight, cap: u32, me: u32)
         f.feel.impact = 1.;
         f.notify("已着陆   ·   走到右舷外梯，长按 E 下船");
     }
-    f.bank = pose.bank;
+    f.bank = if f.crew.capture.is_some() {
+        0.
+    } else {
+        pose.bank
+    };
     f.thrust = pose.thrust;
     let Some((frame, _)) = s
         .cabins
         .get(&cap)
-        .filter(|(p, t)| p.enabled && p.aboard == 0 && t.elapsed() < SIGNAL)
+        .filter(|(p, t)| p.enabled && p.aboard == 0 && now.saturating_duration_since(*t) < SIGNAL)
     else {
         f.crew.missing = true;
         return;
     };
     f.crew.missing = false;
     f.crew.ground_crew |= frame.outside && frame.local.is_none();
-    if frame.busy {
+    f.crew.automatic = frame.busy || f.crew.capture.is_some();
+    if f.crew.automatic {
         f.crew.require_release = true;
     }
-    f.crew.automatic = frame.busy;
-    if pose.landed || frame.transit != 0 {
+    // Control locks and approach terrain follow the automatic course.
+    // The matching attitude is carried by Pose even if Cabin arrives late.
+    let transit = if f.crew.capture.is_some() {
+        2
+    } else {
+        frame.transit
+    };
+    if pose.landed || transit != 0 {
         f.apron = None;
     } else {
         // The first manual pose may already have drifted sideways. Keep
@@ -395,8 +429,8 @@ fn follow(s: &mut Squad, pass: &mut Passport, f: &mut Flight, cap: u32, me: u32)
         }
         f.clear_distant_apron(pose.ship);
     }
-    f.crew.transit = frame.transit;
-    if frame.transit != 1 {
+    f.crew.transit = transit;
+    if transit != 1 {
         pass.log.visits |= 1 << pose.ship.body;
     }
     f.crew.destination = frame.destination;
@@ -445,7 +479,7 @@ fn winner(claims: &[(boarding::Place, u32)], place: boarding::Place) -> Option<u
         .filter_map(|&(p, id)| (p == place).then_some(id))
         .min()
 }
-pub(super) fn tick(s: &mut Squad, pass: &mut Passport, f: &mut Flight) {
+pub(super) fn tick(s: &mut Squad, pass: &mut Passport, f: &mut Flight, now: Instant) {
     if std::mem::take(&mut f.crew.board_key)
         && s.connected()
         && !s.office.pending()
@@ -457,7 +491,7 @@ pub(super) fn tick(s: &mut Squad, pass: &mut Passport, f: &mut Flight) {
             .filter_map(|(&id, peer)| {
                 let actor = s.office.open_ramp(id)?;
                 (peer.pose.landed
-                    && peer.received.elapsed() < SIGNAL
+                    && now.saturating_duration_since(peer.received) < SIGNAL
                     && approach(&pass.log, &peer.pose))
                 .then_some((actor, boarding::to_ramp(pass.log.eye(), peer.pose.ship)))
             })
@@ -511,7 +545,7 @@ pub(super) fn tick(s: &mut Squad, pass: &mut Passport, f: &mut Flight) {
     };
     c.receipts.retain(|id, _| party.passengers.contains(id));
     if let Some(cap) = party.captain {
-        follow(s, pass, f, cap, me);
+        follow(s, pass, f, cap, me, now);
         if f.crew.missing {
             f.crew.require_release = true;
         }
@@ -535,7 +569,7 @@ pub(super) fn tick(s: &mut Squad, pass: &mut Passport, f: &mut Flight) {
             p.enabled
                 && party.epochs.get(&id) == Some(&p.epoch)
                 && p.aboard == party.captain.unwrap_or(me)
-                && t.elapsed() < SIGNAL
+                && now.saturating_duration_since(*t) < SIGNAL
         }) else {
             f.crew.lock = true;
             f.crew.manifest.push(format!("{name} · 等待报到"));
@@ -563,10 +597,11 @@ pub(super) fn tick(s: &mut Squad, pass: &mut Passport, f: &mut Flight) {
             continue;
         }
         f.crew.ready &= p.seal == f.crew.seal;
-        f.crew.lock |=
-            p.outside || !p.local.is_some_and(boarding::pressurized) || t.elapsed() > INPUT;
+        f.crew.lock |= p.outside
+            || !p.local.is_some_and(boarding::pressurized)
+            || now.saturating_duration_since(*t) > INPUT;
         if let Some((seq, device, key)) = p.station
-            && t.elapsed() <= INPUT
+            && now.saturating_duration_since(*t) <= INPUT
             && f.crew
                 .receipts
                 .get(&id)
@@ -589,7 +624,7 @@ pub(super) fn tick(s: &mut Squad, pass: &mut Passport, f: &mut Flight) {
             if p.permit == party.permit
                 && party.permit > 0
                 && !p.outside
-                && t.elapsed() <= INPUT
+                && now.saturating_duration_since(*t) <= INPUT
                 && matches!(
                     p.rest,
                     Some(boarding::Place::Port | boarding::Place::Starboard)

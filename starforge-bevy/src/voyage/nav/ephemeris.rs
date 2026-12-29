@@ -240,7 +240,11 @@ pub(crate) fn eclipse(body: usize, local_eye: DVec3, utc: f64) -> f32 {
     }
     let sun_radius = (695_700_000. / eye.length()).asin();
     let shadow_radius = (radius / distance).min(1.).asin();
-    let d = to_companion.angle_between(-eye);
+    // acos of a normalized dot loses the small separation at conjunction.
+    let d = to_companion
+        .cross(-eye)
+        .length()
+        .atan2(to_companion.dot(-eye));
     disc_light(sun_radius, shadow_radius, d) as f32
 }
 
@@ -253,12 +257,14 @@ fn disc_light(sun: f64, shadow: f64, distance: f64) -> f64 {
     if distance <= (sun - shadow).abs() {
         return (1. - (shadow / sun).powi(2)).max(0.);
     }
-    let chord = (sun * sun - shadow * shadow + distance * distance) / (2. * distance);
-    let segment = |r: f64, q: f64| {
-        let a = (q / r).clamp(-1., 1.).acos();
-        r * r * (a - a.cos() * a.sin())
-    };
-    let covered = segment(sun, chord) + segment(shadow, distance - chord);
+    let sum = sun + shadow;
+    let diff = (sun - shadow).abs();
+    let chord =
+        ((sum - distance) * (sum + distance) * (distance - diff) * (distance + diff)).sqrt();
+    let delta = (sun - shadow) * sum;
+    let covered = sun * sun * chord.atan2(distance * distance + delta)
+        + shadow * shadow * chord.atan2(distance * distance - delta)
+        - 0.5 * chord;
     (1. - covered / (std::f64::consts::PI * sun * sun)).clamp(0., 1.)
 }
 
@@ -386,5 +392,15 @@ mod tests {
         assert_eq!(disc_light(1., 0.5, 0.), 0.75);
         assert_eq!(disc_light(1., 1., 0.), 0.);
         assert_eq!(disc_light(1., 1., 2.), 1.);
+        for shadow in [0.97_f64, 1.03] {
+            let tangent = (1. - shadow).abs();
+            let at = disc_light(1., shadow, tangent);
+            let just = disc_light(1., shadow, tangent + 1e-9);
+            assert!(just >= at && just - at < 1e-11);
+        }
+        // Equal apparent diameters expose a thin crescent at conjunction.
+        let r = 0.00465;
+        let d = 1e-10;
+        assert!((disc_light(r, r, d) - 2. * d / (std::f64::consts::PI * r)).abs() < 1e-13);
     }
 }

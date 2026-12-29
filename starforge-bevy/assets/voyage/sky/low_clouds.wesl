@@ -38,26 +38,32 @@ fn body_fixed(p: vec3f) -> vec3f {
 
 // Solve in factored form so grazing views near a deck don't subtract two
 // squared planetary radii. x > y is a miss.
-fn chord(b: f32, radius: f32, altitude: f32) -> vec2f {
+fn chord(b: f32, origin_height: f32, altitude: f32) -> vec2f {
     let r = w.shell.x + altitude;
-    let d = b*b + (r-radius)*(r+radius);
+    let gap = (altitude-origin_height)*(r+w.shell.x+origin_height);
+    let d = b*b + gap;
     if d < 0.0 { return vec2f(1e9, -1e9); }
     let root = sqrt(d);
-    return vec2f(-b-root, -b+root);
+    // Recover the near root from the product. Direct subtraction
+    // loses metres when looking down through a nearby cloud boundary.
+    let large = abs(b)+root;
+    if large == 0.0 { return vec2f(0.0); }
+    let small = gap/large;
+    return select(vec2f(-large,small),vec2f(-small,large),b<0.0);
 }
 
 // Stop at the first opaque surface. A grazing ray can emerge from the clear
 // band and intercept a second bank on the far side of the limb.
-fn segments(b: f32, radius: f32, limit: f32) -> vec4f {
-    let outer = chord(b, radius, w.shell.w);
+fn segments(b: f32, origin_height: f32, limit: f32) -> vec4f {
+    let outer = chord(b, origin_height, w.shell.w);
     let start = max(0.0, outer.x);
     var end = min(limit, outer.y);
     if b < 0.0 {
-        let ground = chord(b, radius, 0.0);
+        let ground = chord(b, origin_height, 0.0);
         end = min(end, max(0.0,ground.x));
     }
     if start >= end { return vec4f(0.0); }
-    let hole = chord(b, radius, w.shell.z);
+    let hole = chord(b, origin_height, w.shell.z);
     if hole.x >= hole.y || hole.y <= start || hole.x >= end {
         return vec4f(start,end,0.0,0.0);
     }
@@ -180,8 +186,8 @@ fn ground_shadow(hit: vec3f, sun: vec3f, depth: f32, lod: f32) -> f32 {
     let b = dot(hit,sun);
     if radius >= w.shell.x+w.shell.w || depth < 95.0 || b <= radius * 0.02 { return 0.0; }
     // On high ridges the receiver itself can sit above the cloud base.
-    let entry = max(0.0,chord(b,radius,w.shell.z).y);
-    let exit = chord(b,radius,w.shell.w).y;
+    let entry = max(0.0,chord(b,radius-w.shell.x,w.shell.z).y);
+    let exit = chord(b,radius-w.shell.x,w.shell.w).y;
     let middle = hit + sun*mix(entry,exit,0.285);
     let resolved = 1.0-smoothstep(0.8,4.0,lod);
     let core = density(middle,level(middle),moisture(middle,lod),1.0,resolved);
@@ -242,6 +248,10 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let local = offset + view.world_position;
     let eye = body_fixed(local);
     let radius = length(local);
+    // Preserve sub-metre height, including the horizon curvature across
+    // a lateral camera offset, without subtracting planetary radii.
+    let altitude = w.shell.y + view.world_position.y
+        + dot(local.xz,local.xz)/max(1.0,radius+local.y);
     // Reconstruct a common ray for the entire viewport independent of
     // the proxy triangles, using the same coordinates as depth clipping.
     let uv = (in.position.xy - view.viewport.xy) / view.viewport.zw;
@@ -266,7 +276,7 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let b = dot(local,ray);
     // Globes don't write to the prepass. Their analytic surface still
     // receives cloud shadows as the streamed terrain fades in below us.
-    var ground = select(1e9,chord(b,radius,0.0).x,b < 0.0);
+    var ground = select(1e9,chord(b,altitude,0.0).x,b < 0.0);
     @if(DEPTH_PREPASS) {
         let depth = textureLoad(depth_prepass_texture, vec2i(in.position.xy), 0);
         if depth > 0.0 {
@@ -288,12 +298,12 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
             * (1.0-smoothstep(850.0,3900.0,ground_pixel))
             * disc_light(hit*w.sun.w,w.occultor,w.solar_disc);
     }
-    let intervals = segments(b,radius,limit);
+    let intervals = segments(b,altitude,limit);
     let thickness = w.shell.w-w.shell.z;
     // Anchor the sample grid to the eye near the deck. A ray skimming
     // the base can see two disjoint banks. Removing the gap from its
     // length would rephase the entire far bank as the nearer one appears.
-    let altitude = w.shell.y+view.world_position.y;
+
     let vertical = max(0.0,max(w.shell.z-altitude,altitude-w.shell.w));
     let outer = smoothstep(0.0,0.28*thickness,altitude-w.shell.w);
     let anchor = mix(vertical,intervals.x,outer);

@@ -41,7 +41,7 @@ impl Shore<'_> {
         let radius = p.radius();
         let n = (chart.axes * DVec3::new(q.x, radius, q.y)).normalize();
         let (land, color, grain) = survey(2, n);
-        let actual = self.plan.pads.adjust(n, bed(2, land));
+        let actual = bed(2, land);
         // Fade to the parent edge at the distance and spacing cutoffs.
         let weight = ((ratio - 1.) * 3.)
             .min((d - 420.) / 120.)

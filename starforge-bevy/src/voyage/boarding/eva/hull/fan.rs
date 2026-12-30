@@ -13,7 +13,14 @@ pub(super) struct Fan {
 impl Fan {
     pub fn new(sheet: Face, sag: f32) -> Self {
         let [a, b, c] = sheet.map(|p| p.as_dvec3());
-        let n = (b - a).cross(c - a);
+        let mut n = (b - a).cross(c - a);
+        // Reeling straight in or out collapses the fan to a segment.
+        // Its zero cross product would disable *all four* slab tests,
+        // making a diagonal coast visit the whole vessel. Any plane
+        // through the line supplies the missing transverse directions.
+        if n == DVec3::ZERO && b != c {
+            n = (c - b).any_orthogonal_vector();
+        }
         let margin = super::sweep::WIRE_RADIUS + f64::from(sag) + 0.00002;
         let axes = [n, n.cross(b - a), n.cross(c - b), n.cross(a - c)].map(|d| {
             let (x, y, z) = (a.dot(d), b.dot(d), c.dot(d));

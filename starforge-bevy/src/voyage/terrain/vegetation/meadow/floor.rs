@@ -1,6 +1,7 @@
 //! Plants and fallen stems below the grass canopy. Their lifetimes are
 //! independent of the tuft directly above them, including at the last LOD.
 use super::*;
+mod moss;
 
 pub(super) const TREFOIL_DETAIL: f32 = 5.;
 const STRAWS: usize = 3;
@@ -8,13 +9,29 @@ const STRAWS: usize = 3;
 // Most sites collect only leaves. Occasional broken branches show through
 // where the overhead canopy is dense but the herb layer has gaps. Keep
 // this roll independent of the tuft range and of the local mesh budget.
-pub(super) fn debris(cover: f32, stand: f32, seed: u32, needles: bool) -> Herb {
+pub(super) fn debris(
+    cover: f32,
+    stand: f32,
+    seed: u32,
+    needles: bool,
+    moisture: f32,
+    dry: f32,
+) -> Herb {
     let chance = smooth((cover - 0.34) / 0.46) * (0.11 - 0.075 * stand);
     let roll = fate(seed ^ 0x4967_aee1)();
+    // Carpets take hold along wet drip lines, with less competition in
+    // gaps between the taller plants. Keep the woody population intact.
+    let moss = 0.26
+        * smooth((cover - 0.38) / 0.40)
+        * smooth((moisture - 0.05) / 0.54)
+        * (1. - smooth((dry - 0.20) / 0.41))
+        * (1. - 0.45 * stand);
     if roll < chance * 0.14 && cover > 0.63 {
         Herb::Deadwood
     } else if roll < chance {
         Herb::Windfall
+    } else if roll < chance + moss {
+        Herb::Moss
     } else if needles {
         Herb::Needles
     } else {
@@ -26,8 +43,9 @@ impl Tuft {
     pub(super) fn floor_size(self) -> Option<(usize, usize)> {
         match self.herb {
             // Each stem supports three folded, notched leaflets.
-            Herb::Trefoil if self.lod < TREFOIL_DETAIL => Some((26, 36)),
+            Herb::Trefoil if self.lod < TREFOIL_DETAIL => Some((28, 38)),
             Herb::Trefoil => Some((4, 9)),
+            Herb::Moss => Some(self.moss_size()),
             // Six spans with four faces, two fracture caps and two stubs.
             Herb::Deadwood => {
                 let shelves = self.brackets();
@@ -52,6 +70,7 @@ impl Tuft {
     pub(super) fn ground_cover(self, mesh: &mut Batch, ground: &Batch, vigor: f32) {
         match self.herb {
             Herb::Trefoil => self.trefoil(mesh, ground, vigor),
+            Herb::Moss => self.moss(mesh, ground, vigor),
             Herb::Deadwood => self.log(mesh, ground, vigor),
             Herb::Gravel => self.gravel(mesh, ground, vigor),
             Herb::Windfall => self.windfall(mesh, ground, vigor),
@@ -154,6 +173,9 @@ impl Tuft {
         let burial = 1.08 * (1. - vigor / self.growth);
         let crook = (rnd() - 0.5) * 0.29;
         let mut damage = fate(self.seed ^ 0xf65e_cc03);
+        let mut decay = fate(self.seed ^ 0x9ccf_1523);
+        let colony = decay() * 0.68 + 0.16;
+        let shaded = if decay() < 0.5 { -1. } else { 1. };
         let scar = 1 + (damage() * 4.) as u32;
         let split_side = if damage() < 0.5 { -1. } else { 1. };
         let wet = smooth((self.moisture - self.dry + 0.64) / 0.94);
@@ -176,7 +198,9 @@ impl Tuft {
             let center = self.root + length * dir * u + side * bend;
             let warp = (damage() - 0.5) * 0.08;
             let girth = (1. - 0.46 * t) * (0.81 + 0.19 * rnd());
-            let patina = wet * (0.31 + 0.65 * rnd());
+            // A connected moss colony spreads along the damp flank.
+            let patch = 1. - smooth(((t - colony).abs() - 0.11) / 0.39);
+            let patina = wet * (0.21 + 0.79 * patch) * (0.72 + 0.28 * rnd());
             // Bark at the broken ends projects beyond the pale heart.
             let split = if i == 0 {
                 -1.
@@ -196,7 +220,8 @@ impl Tuft {
                 // A pale torn patch interrupts the grain on one flank.
                 let peeled = (scar..=scar + 1).contains(&i) && x * split_side > 0.43 && y > 0.;
                 let rise = y * girth * (0.76 + 0.24 * rnd());
-                let surface = bark.lerp(moss, patina * rnd());
+                let reach = 0.92 + 0.21 * x * shaded - 0.32 * rnd();
+                let surface = bark.lerp(moss, (patina * reach).min(1.));
                 let colour = if peeled { wood } else { surface } * (value * (0.85 + 0.39 * rnd()));
                 mesh.vertex(
                     anchor(p, rise),
@@ -392,7 +417,11 @@ impl Tuft {
     fn trefoil(self, mesh: &mut Batch, ground: &Batch, vigor: f32) {
         let mut rnd = fate(self.seed);
         let angle = rnd() * TAU;
-        let tint = Vec3::new(0.071, 0.147, 0.023).lerp(Vec3::new(0.139, 0.202, 0.036), rnd());
+        // Wet trefoils spread flatter blades. On dry patches they cup
+        // their margins and close slightly along each leaflet's rib.
+        let turgor = smooth((self.moisture - self.dry + 0.53) / 0.98);
+        let tint = Vec3::new(0.113, 0.137, 0.026).lerp(Vec3::new(0.048, 0.133, 0.033), turgor)
+            * (0.81 + 0.66 * rnd());
         // Retire the second stem and fold the three notches into a
         // single triangle per leaflet. The first stem keeps its origin,
         // height, azimuth and gust phase on both sides of the handoff.
@@ -409,7 +438,7 @@ impl Tuft {
             let Some((base, across)) = blade_base(ground, q, span) else {
                 continue;
             };
-            let top = base + (Vec3::Y + 0.49 * dir) * len;
+            let top = base + (Vec3::Y + (0.29 + 0.26 * phase) * dir) * len;
             let j = mesh.positions.len() as u32;
             for sign in [-1., 1.] {
                 mesh.vertex(
@@ -422,19 +451,31 @@ impl Tuft {
             // wind coefficient is proportional to its above-ground length.
             let uv = Vec2::new((0.62 * len).sqrt(), phase);
             mesh.vertex(top, (tint * 0.93).extend(0.5).to_array(), uv);
-            mesh.idx.extend([j, j + 1, j + 2]);
+            let mut variation = fate(self.seed ^ [0xcb6b_5783, 0x021d_3b41][i]);
             for k in 0..3 {
-                let axis = radial(angle + i as f32 + k as f32 * (TAU / 3.));
+                let yaw = angle + i as f32 + k as f32 * (TAU / 3.);
+                let axis = radial(yaw + 0.19 * (variation() - 0.5));
                 let cross = axis.cross(Vec3::Y);
-                let axis = axis + Vec3::Y * (0.54 * axis.dot(dir) - 0.08);
+                let lift = (0.27 + 0.19 * phase) * axis.dot(dir) + 0.14 - 0.19 * turgor;
+                let axis = axis + Vec3::Y * lift;
+                let radius = radius * (0.81 + 0.35 * variation());
+                let breadth = 0.71 + 0.19 * turgor + 0.21 * variation();
+                let twist = 0.46 * (variation() - 0.5);
+                let fold = detail * (0.41 - 0.36 * turgor);
+                let stripe = Vec3::new(0.168, 0.239, 0.082) * (0.81 + 0.41 * phase);
                 let start = mesh.positions.len() as u32;
                 let left = Vec4::new(0.94, 0.46, 0.14, 1.14);
                 let right = Vec4::new(0.94, -0.46, 0.14, 1.26);
                 let mut edge = |p: Vec4| {
                     let [u, v, h, light] = p.to_array();
+                    let curl = h + v * twist + v.abs() * fold;
+                    let offset = axis * u + cross * (v * breadth) + Vec3::Y * curl;
+                    // A pale shoulder fades out along with its vertices.
+                    let band = detail * smooth((v.abs() - 0.32) / 0.16);
+                    let colour = (tint * light).lerp(stripe, 0.58 * band);
                     mesh.vertex(
-                        top + (axis * u + cross * v + Vec3::Y * h) * radius,
-                        (tint * light).extend(0.5 + v * 0.77).to_array(),
+                        top + offset * radius,
+                        colour.extend(0.5 + v * 0.77).to_array(),
                         uv,
                     );
                 };
@@ -459,6 +500,20 @@ impl Tuft {
                     mesh.idx.extend([j + 2, a, a + 1]);
                 }
             }
+            if self.lod < TREFOIL_DETAIL {
+                // A single flat stalk vanishes when seen edge-on. Fold
+                // its foot into a V, then ease the ridge back onto the
+                // original edge before the distant triangle takes over.
+                let ridge = mesh.positions.len() as u32;
+                mesh.vertex(
+                    base - dir * (0.0019 * vigor * detail),
+                    (tint * (0.42 + 0.23 * detail)).extend(0.5).to_array(),
+                    Vec2::new(0., phase),
+                );
+                mesh.idx.extend([j, ridge, j + 2, ridge, j + 1, j + 2]);
+            } else {
+                mesh.idx.extend([j, j + 1, j + 2]);
+            }
         }
     }
 
@@ -468,20 +523,43 @@ impl Tuft {
         let mut rnd = fate(self.seed);
         let angle = rnd() * TAU;
         let needles = self.herb == Herb::Needles;
-        for _ in 0..STRAWS {
-            let dir = radial(angle + 1.72 * (rnd() - 0.5)).xz();
-            let a = self.root + Vec2::new(rnd() - 0.5, rnd() - 0.5) * 0.32;
+        // Many pine needles fall as pairs, with their shallow sheath
+        // still attached. Elsewhere keep loose blades and snapped straw.
+        let mut bundle = fate(self.seed ^ 0x4cb6_f158);
+        let pair = needles && bundle() < 0.62;
+        let opening = 0.11 + 0.38 * bundle();
+        let sheath = self.root + Vec2::new(bundle() - 0.5, bundle() - 0.5) * 0.23;
+        let soaked = smooth((self.moisture - self.dry + 0.46) / 0.97);
+        for i in 0..STRAWS {
+            let bound = pair && i < 2;
+            let yaw = 1.72 * (rnd() - 0.5);
+            let loose = self.root + Vec2::new(rnd() - 0.5, rnd() - 0.5) * 0.32;
+            let (dir, a) = if bound {
+                (radial(angle + (i as f32 - 0.5) * opening).xz(), sheath)
+            } else {
+                (radial(angle + yaw).xz(), loose)
+            };
             let width =
                 dir.perp() * ((0.004 + 0.006 * rnd()) * vigor) * if needles { 0.37 } else { 1. };
             let len = (0.12 + 0.23 * rnd()) * vigor * if needles { 0.51 } else { 1. };
             let tip = a + dir * len;
-            let b = a.lerp(tip, 0.56) + width * (rnd() - 0.5) * 8.;
+            let bow = if bound {
+                (i as f32 - 0.5) * (0.46 + 2.2 * rnd())
+            } else {
+                (rnd() - 0.5) * 8.
+            };
+            let b = a.lerp(tip, 0.56) + width * bow;
             let tint = if needles {
                 Vec3::new(0.065, 0.049, 0.008).lerp(Vec3::new(0.23, 0.101, 0.027), rnd())
             } else {
                 Vec3::new(0.141, 0.076, 0.019).lerp(Vec3::new(0.36, 0.264, 0.093), rnd())
             };
-            let arch = len * (0.047 + 0.128 * rnd()) * if needles { 0.45 } else { 1. };
+            // Saturated thatch lies flatter and takes a darker stain.
+            let tint = tint * (1. - 0.39 * soaked);
+            let arch = len
+                * (0.047 + 0.128 * rnd())
+                * (1. - 0.59 * soaked)
+                * if needles { 0.45 } else { 1. };
             // Draw all random values before probing the surface so a
             // missing root on a tile edge never re-rolls adjacent stems.
             let Some(floor) = contact(ground, a) else {
@@ -493,7 +571,7 @@ impl Tuft {
                 (a + width, -0.001 * vigor, 0.58),
                 (b - width * 0.78, arch, 0.88),
                 (b + width * 0.78, arch * 0.79, 0.71),
-                (tip, 0.002 * vigor, 1.05),
+                (tip, 0.002 * vigor * (1. - 0.59 * soaked), 1.05),
             ] {
                 let y = contact(ground, p).unwrap_or(floor) + dy;
                 mesh.vertex(
@@ -513,10 +591,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folded_stalk_survives_an_edge_on_view_and_collapses_into_its_far_base() {
+        let ground = grid::plane();
+        for seed in 0..32 {
+            let emit = |lod| {
+                let mut mesh = Batch::default();
+                let tuft = Tuft {
+                    root: Vec2::ZERO,
+                    rank: 0.1,
+                    growth: 1.,
+                    dry: 0.23,
+                    moisture: 0.6,
+                    herb: Herb::Trefoil,
+                    lod,
+                    seed,
+                };
+                tuft.emit(&mut mesh, &ground, 1.);
+                assert_eq!(tuft.mesh_size(), (mesh.idx.len() / 3, mesh.positions.len()));
+                mesh
+            };
+            let near = emit(2.);
+            let retract = emit(TREFOIL_DETAIL - 0.001);
+            for j in [0, 19] {
+                let [left, right, top, ridge] =
+                    [j, j + 1, j + 2, j + 18].map(|k| Vec3::from_array(near.positions[k]));
+                let n = (ridge - left).cross(top - left);
+                let m = (right - ridge).cross(top - ridge);
+                for i in 0..32 {
+                    let view = radial(TAU * i as f32 / 32.);
+                    assert!(n.dot(view).abs() + m.dot(view).abs() > 0.00009);
+                }
+                assert_eq!(near.uv[j + 18], near.uv[j]);
+                let [l, r, c] = [j, j + 1, j + 18].map(|k| Vec3::from_array(retract.positions[k]));
+                assert!(c.distance(l.lerp(r, 0.5)) < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn wet_litter_settles_in_place_and_shed_needle_pairs_share_their_sheath() {
+        let ground = grid::plane();
+        let mut pairs = 0;
+        for seed in 0..128 {
+            for herb in [Herb::Thatch, Herb::Needles] {
+                let emit = |moisture| {
+                    let mut mesh = Batch::default();
+                    Tuft {
+                        root: Vec2::ZERO,
+                        rank: 0.12,
+                        growth: 1.,
+                        dry: 0.24,
+                        moisture,
+                        herb,
+                        lod: 1.,
+                        seed,
+                    }
+                    .emit(&mut mesh, &ground, 1.);
+                    mesh
+                };
+                let dry = emit(-1.);
+                let wet = emit(1.);
+                let pos = |i: usize| Vec3::from_array(dry.positions[i]);
+                let a = pos(0).lerp(pos(1), 0.5);
+                let b = pos(5).lerp(pos(6), 0.5);
+                if a.distance(b) < 1e-6 {
+                    assert_eq!(herb, Herb::Needles);
+                    assert!((pos(4) - a).cross(pos(9) - b).length() > 0.0003);
+                    pairs += 1;
+                }
+                for i in 0..STRAWS * 5 {
+                    let q = Vec3::from_array(wet.positions[i]);
+                    assert_eq!(pos(i).xz(), q.xz());
+                    assert!(wet.colors[i][0] < dry.colors[i][0]);
+                    if i % 5 >= 2 {
+                        assert!(q.y < pos(i).y);
+                        assert!(q.y > contact(&ground, q.xz()).unwrap());
+                    }
+                }
+            }
+        }
+        assert!((55..=103).contains(&pairs));
+    }
+
+    #[test]
     fn windfall_is_local_to_stands_and_more_visible_in_bare_gaps() {
         let count = |cover, stand| {
             (0..4096)
-                .filter(|&seed| debris(cover, stand, seed, false) == Herb::Windfall)
+                .filter(|&seed| debris(cover, stand, seed, false, 0., 0.31) == Herb::Windfall)
                 .count()
         };
         assert_eq!(count(0.3, 0.), 0);
@@ -524,12 +685,12 @@ mod tests {
         let open = count(0.9, 0.);
         assert!(crowded > 0 && open > crowded && open < 4096 / 6);
         let fallen = (0..4096)
-            .filter(|&seed| debris(0.91, 0., seed, false) == Herb::Deadwood)
+            .filter(|&seed| debris(0.91, 0., seed, false, 0., 0.31) == Herb::Deadwood)
             .count();
         assert!(fallen > 0 && fallen < open / 3);
         for seed in 0..128 {
-            let litter = debris(0.91, 0.28, seed, false);
-            let needles = debris(0.91, 0.28, seed, true);
+            let litter = debris(0.91, 0.28, seed, false, 0., 0.31);
+            let needles = debris(0.91, 0.28, seed, true, 0., 0.31);
             match litter {
                 Herb::Windfall | Herb::Deadwood => assert_eq!(needles, litter),
                 Herb::Litter => assert_eq!(needles, Herb::Needles),

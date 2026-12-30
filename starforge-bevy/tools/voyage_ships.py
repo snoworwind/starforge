@@ -64,7 +64,7 @@ TEXTURES = ("panels", "thermal", "instruments", "coating",
             "upholstery_base", "upholstery_orm", "upholstery_normal",
             "enamel_base", "enamel_orm", "enamel_normal",
             "tread_base", "tread_orm", "tread_normal",
-            "jack_base", "jack_orm", "jack_normal")
+            "jack_base", "jack_orm", "jack_normal", "laminate")
 
 
 def instruments():
@@ -167,6 +167,7 @@ class Batch:
         self.verts=[]
         self.faces=[]
         self.cut_edges=set()
+        self.keep_lit=set()
     def vertex(self,p,n,uv,c):
         key=(p,n,uv,c)
         j=self.lookup.get(key)
@@ -374,18 +375,58 @@ def hatch(p,r,normal=Y):
         tube(METAL,NICKEL,along(a,normal,.176),along(a,normal,.205),.049,count=6,seated=True)
 
 
-def window_row(s,x,y,z,count,spacing=1.26):
-    # A pressure-band recess is shared across each row of individual panes.
+def window_tone():
+    return rng.choice(("a39980","a6b3b1","879eab","aaa28e","7b8f99")) if rng.random()<.79 else None
+
+
+def window_row(s,x,y,z,count,spacing):
+    """Stepped seats and recessed light wells under a single optical skin."""
     reach=(count-1)*spacing
-    box(CARBON,BLACK,(s*x,y,z+reach/2),(.179,.789,reach+1.325),cut=.33)
+    # The lower belt used to hang some 0.68 m outboard of the tapered hull.
+    # Seat both ends inside the narrowest section; retain the airlock cut.
+    out = mul(X,s)
+    root = 7.54
+    front = x+.09
+    box(CARBON,GRAPHITE,(s*(root+front)/2,y,z+reach/2),
+        (reach+1.325,front-root,.789),(Z,out,Y),.47,seated=True)
     for i in range(count):
         u=z+i*spacing
-        box(METAL,STEEL,(s*(x+.107),y,u),(.118,.585,.957))
-        box(CARBON,"17252d",(s*(x+.18),y,u),(.055,.472,.841))
-        if rng.random()<.79:
-            tone=rng.choice(("a39980","a6b3b1","879eab","aaa28e","7b8f99"))
-            box(LAMP,tone,(s*(x+.218),y+.074,u),(.025,.237,.718))
-            box(METAL,DARK,(s*(x+.236),y+.073,u-.126),(.018,.285,.031))
+        def rim(depth,w,h,r):
+            return [(s*(x+depth),y+v,u+t) for t,v in (
+                (-w+r,-h),(w-r,-h),(w,-h+r),(w,h-r),
+                (w-r,h),(-w+r,h),(-w,h-r),(-w,-h+r))]
+
+        # A rolled stainless flange and a dark elastomer reveal. Keep the
+        # face of the light behind the glass even at grazing incidence.
+        foot = rim(.09,.521,.334,.130)
+        edge = rim(.216,.467,.279,.112)
+        pane = rim(.171,.404,.222,.094)
+        voyage_port.band(sys.modules[__name__],METAL,STEEL,foot,edge,out)
+        voyage_port.band(sys.modules[__name__],CARBON,BLACK,edge,pane,out)
+        uv=[(.5+(p[2]-u)/.808,.5-(p[1]-y)/.444) for p in pane]
+        face(GLASS,WHITE,pane,out,uv)
+        tone=window_tone()
+        if tone:
+            # A shielded wash across the head of the recess, fading at
+            # the sill. No exposed glowing blocks projecting into space.
+            well=rim(.103,.396,.214,.089)
+            base=rgba(tone)
+            face(LAMP,[tuple(round(c*(.13 if p[1]<y else .82)) for c in base[:3])+(255,)
+                       for p in well],well,out)
+            # A narrow warm/cool light guide on the upper rubber reveal.
+            # Its front follows the seal slope with 3 mm stand-off. The
+            # crest stays behind the alloy edge, but in front of the pane
+            # so a crew ship's opaque backing cannot eclipse the strip.
+            def guide(v,t):
+                depth=.171+.045*(v-.222)/.057+.003
+                return (s*(x+depth),y+v,u+t)
+            strip=[guide(.233,-.253),guide(.233,.253),
+                   guide(.253,.272),guide(.253,-.272)]
+            tint=tuple(round(c*.52) for c in base[:3])+(255,)
+            lamps=batches[LAMP]
+            start=len(lamps.faces)
+            face(LAMP,tint,strip,out)
+            lamps.keep_lit.update(lamps.faces[start:])
         if i%4==0:
             box(HULL,skin,(s*(x+.099),y,u-.627),(.15,.735,.083))
 
@@ -417,7 +458,11 @@ def bridge():
             girder(METAL,DARK,d,c,.139,.166)
             girder(METAL,DARK,b,c,.108 if j<2 else .152)
             girder(HULL,light,add(b,(s*.027,.0,-.031)),add(c,(s*.027,.0,-.031)),.077)
-        window_row(s,5.69,5.467,-11.38,3,1.23)
+        # The solid shoulder fairing behind the bridge buries all three
+        # former lights. Retire that bank without re-rolling the downstream
+        # armour details and circuit colours on existing ships.
+        for _ in range(3):
+            window_tone()
         voyage_bow.canopy(sys.modules[__name__], s, sill, roof)
     voyage_bow.visor(sys.modules[__name__])
     hatch((0,7.311,-15.599),.785)
@@ -737,8 +782,8 @@ def spine():
         voyage_bow.ranging_head(sys.modules[__name__], s, aperture)
         chine(s)
         box(CARBON,BLACK,(s*8.194,1.677,-14.475),(.723,1.461,8.441),cut=.56)
-        window_row(s,8.556,1.701,-17.791,6,1.184)
-        window_row(s,8.549,-.719,-19.294,4,1.214)
+        window_row(s,8.556,1.945,-17.691,6,1.184)
+        window_row(s,8.549,-.795,-19.294,4,1.214)
         box(HULL,skin,(s*8.47,.588,-17.332),(.539,.744,4.993),cut=.423,bevel=.064)
         # A narrow, subdued player ID band just below the windows.
         box(PAINT,WHITE,(s*8.757,.67,-17.301),(.043,.202,4.673))
@@ -1750,11 +1795,17 @@ def verify_pilot_view():
     def positions(batch):
         return np.asarray([v[0] for v in batch.verts])
     # A missing pane passes every opaque clearance test. The complete
-    # windscreen must also cover the sight cone, with outward winding so
-    # single-sided glass stays transparent from the pilot's seat.
+    # outer windscreen must cover the sight cone, with outward winding so
+    # the pilot only sees the low-reflection inner coating.
     glass = batches[GLASS]
-    panes = positions(glass)[glass.faces].reshape(-1, 3, 3) - eye
-    panes = panes[panes[:, :, 2].max(axis=1) < -.1]
+    alpha = np.asarray([v[3][3] for v in glass.verts])
+    faces = np.asarray(glass.faces).reshape(-1,3)
+    panes = positions(glass)[faces[alpha[faces].min(axis=1)>128]] - eye
+    # Side light wells also use this material. Check the pressure
+    # windshield only; all of its vertices are above the 4.5 m sill.
+    panes = panes[(panes[:, :, 2].max(axis=1) < -.1)
+                  & (panes[:, :, 1].min(axis=1) > 4.5-eye[1])
+                  & (np.abs(panes[:, :, 0]).max(axis=1) < 5.82)]
     a, b, c = panes.transpose(1, 0, 2)
     assert (np.sum(np.cross(b-a, c-a)*a, axis=1) > 0).all(), "Inverted windscreen"
     screen = panes[:, :, :2] / -panes[:, :, 2:]
@@ -1922,7 +1973,8 @@ def fleet_materials(variant):
         material("Fleet mark",.35,1.,stripe,0,extensions=coat(.38,.23)),
         material("Machined nickel",1.,1.,texture=4),
         material("Woven carbon laminate",0.,1.,texture=7,extensions=coat(.21,.34)),
-        material("Bridge glazing",0.,.115,(.021,.078,.105,.87),alphaMode="BLEND"),
+        material("Pressure laminate",0.,.16,(.082,.128,.161,.94),texture=22,
+                 alphaMode="BLEND",extensions=coat(.32,.092)),
         material("Deck lights",0,1,extensions=unlit),
         material("Flight instruments",0,.27,texture=2,extensions=unlit),
         material("Trunnions",1.,1.,texture=19),
@@ -2059,7 +2111,9 @@ def write_glb(variant):
              "bufferViews": [], "accessors": []}
     payload = bytearray()
     shell["meshes"][0]["primitives"] = voyage_formation.reduce(
-        doc, data, accessors(shell, payload))
+        doc, data, accessors(shell, payload),
+        port_back=voyage_port.ring(13.68,4.35,3.56,.55,-1.56),
+        keep_lit=batches[LAMP].keep_lit)
     save_glb(distant, shell, payload)
 
 
@@ -2073,6 +2127,7 @@ if __name__=="__main__":
         voyage_finish.textures(sys.modules[__name__])
         voyage_surface.textures(OUT)
         voyage_finish.jack_textures(OUT)
+        voyage_finish.laminate(OUT)
         instruments()
     for variant,name in enumerate(NAMES):
         if args.ship and name!=args.ship: continue

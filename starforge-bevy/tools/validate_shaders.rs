@@ -18,6 +18,8 @@ const SOL_GROUND: &str = "voyage/surface/strata";
 const SOL_LEAVES: &str = "voyage/surface/foliage";
 const SOL_DEPTH: &str = "voyage/surface/foliage_prepass";
 const SOL_ENTRY: &str = "voyage/entry";
+const SEA_VERTEX: &str = "voyage/surface/ocean_vertex";
+const SEA_DEPTH: &str = "voyage/surface/ocean_prepass";
 const SOL_SEA: &str = "voyage/surface/ocean";
 const SOL_LOD: &str = "VERTEX_UVS_B VISIBILITY_RANGE_DITHER CONTACT_SHADOWS";
 const PLANET: &str = "orbital_planet";
@@ -68,6 +70,19 @@ const VARIANTS: &[(&str, &str, &[&str])] = &[
         &["VERTEX_COLORS VERTEX_UVS VERTEX_UVS_A VISIBILITY_RANGE_DITHER"],
     ),
     (
+        SOL_LEAVES,
+        "forest_sun",
+        &[
+            NORMALS,
+            "VERTEX_COLORS VERTEX_UVS VERTEX_UVS_A ENVIRONMENT_MAP CONTACT_SHADOWS MAY_DISCARD",
+        ],
+    ),
+    (
+        SOL_LEAVES,
+        "forest_msaa",
+        &["VERTEX_COLORS VERTEX_UVS VERTEX_UVS_A MULTISAMPLED MAY_DISCARD"],
+    ),
+    (
         SOL_DEPTH,
         "motion",
         &[
@@ -79,8 +94,29 @@ const VARIANTS: &[(&str, &str, &[&str])] = &[
         "shadow",
         &["VERTEX_COLORS VERTEX_UVS VERTEX_UVS_A VISIBILITY_RANGE_DITHER"],
     ),
-    (SOL_CABIN, "day", &[ATLAS, NORMALS, "ENVIRONMENT_MAP CONTACT_SHADOWS"]),
-    (SOL_CABIN, "no_probe", &[ATLAS, "STANDARD_MATERIAL_NORMAL_MAP"]),
+    (
+        SOL_CABIN,
+        "pressure_glass_ssao",
+        &[
+            NORMALS,
+            "VERTEX_COLORS VERTEX_UVS VERTEX_UVS_A STANDARD_MATERIAL_CLEARCOAT LOAD_PREPASS_NORMALS ENVIRONMENT_MAP",
+        ],
+    ),
+    (
+        SOL_CABIN,
+        "pressure_glass",
+        &["VERTEX_COLORS VERTEX_UVS VERTEX_UVS_A STANDARD_MATERIAL_CLEARCOAT"],
+    ),
+    (
+        SOL_CABIN,
+        "day",
+        &[ATLAS, NORMALS, "ENVIRONMENT_MAP CONTACT_SHADOWS"],
+    ),
+    (
+        SOL_CABIN,
+        "no_probe",
+        &[ATLAS, "STANDARD_MATERIAL_NORMAL_MAP"],
+    ),
     (SOL_ENTRY, "plasma", &["VERTEX_COLORS"]),
     (SOL_CLOUDS, "depth", &[DEPTH]),
     (SOL_CLOUDS, "msaa", &[MSAA]),
@@ -100,8 +136,27 @@ const VARIANTS: &[(&str, &str, &[&str])] = &[
         "surface",
         &[ATLAS, "VERTEX_UVS_B STANDARD_MATERIAL_NORMAL_MAP"],
     ),
+    (SEA_VERTEX, "water", &[ATLAS, "VERTEX_UVS_B"]),
+    (SEA_VERTEX, "transition", &[ATLAS, SOL_LOD]),
+    (SEA_DEPTH, "depth", &[ATLAS, SOL_LOD]),
+    (
+        SEA_DEPTH,
+        "velocity",
+        &[
+            ATLAS,
+            SOL_LOD,
+            "MOTION_VECTOR_PREPASS NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+        ],
+    ),
     (SOL_SEA, "lod", &[ATLAS, NORMALS, SOL_LOD]),
     (SOL_SEA, "surface", &[ATLAS, "VERTEX_UVS_B"]),
+    (SOL_SEA, "open", &[ATLAS]),
+    (
+        SOL_SEA,
+        "sky_probe",
+        &[ATLAS, NORMALS, SOL_LOD, "ENVIRONMENT_MAP"],
+    ),
+    (SOL_SEA, "surf_msaa", &[ATLAS, "VERTEX_UVS_B", MSAA]),
     (PLANET, "orbit", &[]),
     (WATER, "normal_ssr", &[ATLAS, NORMALS, "CONTACT_SHADOWS"]),
     (WATER, "ssr", &[ATLAS, DEPTH]),
@@ -315,7 +370,7 @@ fn check(name: &str, features: &[&str]) -> Result<(), String> {
     if name == GEOMETRY {
         return check_geometry(&module, &src, has);
     }
-    if matches!(name, SOL_LEAVES | SOL_DEPTH)
+    if matches!(name, SOL_LEAVES | SOL_DEPTH | SEA_VERTEX | SEA_DEPTH)
         && !module
             .entry_points
             .iter()
@@ -323,7 +378,24 @@ fn check(name: &str, features: &[&str]) -> Result<(), String> {
     {
         return Err("missing vertex entry point".into());
     }
-    if name != SOL_DEPTH
+    if matches!(name, SEA_VERTEX | SEA_DEPTH) {
+        let heights = module
+            .entry_points
+            .iter()
+            .flat_map(|e| e.function.expressions.iter())
+            .filter(|(_, e)| {
+                matches!(e,naga::Expression::CallResult(h)
+                if module.functions[*h].name.as_deref().is_some_and(|n| n.ends_with("heave")))
+            })
+            .count();
+        let expected = 1 + usize::from(name == SEA_DEPTH && has("MOTION_VECTOR_PREPASS"));
+        if heights != expected {
+            return Err(format!(
+                "expected {expected} water displacements, found {heights}"
+            ));
+        }
+    }
+    if !matches!(name, SOL_DEPTH | SEA_VERTEX | SEA_DEPTH)
         && !module
             .entry_points
             .iter()
@@ -400,16 +472,30 @@ fn check(name: &str, features: &[&str]) -> Result<(), String> {
                 "jump",
                 "to_hull",
                 "sampling",
+                "optics",
                 "occultor",
                 "solar_disc",
             ],
         ),
-        SOL_GROUND => (&[101, 102, 103, 104, 105], 105, &["surface", "spin", "waves"]),
-        SOL_LEAVES => (&[101, 102, 103], 101, &[]),
+        SOL_GROUND => (
+            &[101, 102, 103, 104, 105],
+            105,
+            &[
+                "surface",
+                "spin",
+                "waves",
+                "shore",
+                "water",
+                "incoming",
+                "next_water",
+            ],
+        ),
+        SOL_LEAVES => (&[101, 102, 103, 104, 105], 101, &[]),
+        SEA_DEPTH | SEA_VERTEX => (&[106], 106, &[]),
         SOL_DEPTH => (&[101, 103], 101, &[]),
-        SOL_ENTRY => (&[0], 0, &[]),
+        SOL_ENTRY => (&[0], 0, &["state", "tint", "ions", "axis", "cross"]),
         SOL_CABIN => (&[101], 101, &[]),
-        SOL_SEA => (&[101, 102, 103], 103, &[]),
+        SOL_SEA => (&[101, 102, 103, 104, 105], 103, &[]),
         PLANET => (
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
             7,
@@ -448,8 +534,23 @@ fn check(name: &str, features: &[&str]) -> Result<(), String> {
                 || b.binding >= 101)
         {
             active.push(b.binding);
-            if name == SOL_GROUND && matches!(b.binding, 101 | 103 | 104) {
-                let array = b.binding != 104;
+            if name == SOL_SEA
+                && matches!(b.binding, 104 | 105)
+                && (var.space != naga::AddressSpace::Uniform
+                    || !matches!(
+                        module.types[var.ty].inner,
+                        naga::TypeInner::Vector {
+                            size: naga::VectorSize::Quad,
+                            scalar: naga::Scalar::F32,
+                        }
+                    ))
+            {
+                return Err(format!("expected sea lighting vec4 at {}", b.binding));
+            }
+            if (name == SOL_GROUND && matches!(b.binding, 101 | 103 | 104))
+                || (name == SOL_LEAVES && b.binding == 104)
+            {
+                let array = name == SOL_LEAVES || b.binding != 104;
                 if !matches!(
                     module.types[var.ty].inner,
                     naga::TypeInner::Image { dim: naga::ImageDimension::D2, arrayed, .. }
@@ -473,10 +574,12 @@ fn check(name: &str, features: &[&str]) -> Result<(), String> {
         ));
     }
     let single = match name {
-        SOL_CABIN | SOL_SEA | SOL_ENTRY | SOL_LEAVES | SOL_DEPTH => Some(naga::TypeInner::Vector {
-            size: naga::VectorSize::Quad,
-            scalar: naga::Scalar::F32,
-        }),
+        SOL_CABIN | SOL_SEA | SOL_LEAVES | SOL_DEPTH | SEA_VERTEX | SEA_DEPTH => {
+            Some(naga::TypeInner::Vector {
+                size: naga::VectorSize::Quad,
+                scalar: naga::Scalar::F32,
+            })
+        }
         _ => None,
     };
     if let Some(expected) = single {
@@ -499,30 +602,34 @@ fn check(name: &str, features: &[&str]) -> Result<(), String> {
         if member.name.as_deref() != Some(*field) || member.offset != offset {
             return Err(format!("expected {field} at uniform offset {offset}"));
         }
-        let (ty, count) = if name == SOL_SKY && *field == "planets" {
+        let water = name == SOL_GROUND && matches!(*field, "water" | "next_water");
+        let (ty, count) = if water || (name == SOL_SKY && *field == "planets") {
             let naga::TypeInner::Array {
                 base,
                 size: naga::ArraySize::Constant(length),
                 stride: 16,
             } = module.types[member.ty].inner
             else {
-                return Err("expected array of planets".into());
+                return Err(format!("expected array of {field}"));
             };
-            if length.get() != 9 {
-                return Err("expected 9 planets".into());
+            let expected = if water { 8 } else { 9 };
+            if length.get() != expected {
+                return Err(format!("expected {expected} entries for {field}"));
             }
             (base, length.get())
         } else {
             (member.ty, 1)
         };
-        if !matches!(
-            module.types[ty].inner,
-            naga::TypeInner::Vector {
-                size: naga::VectorSize::Quad,
-                scalar: naga::Scalar::F32
-            }
-        ) {
-            return Err(format!("expected vec4f at uniform offset {offset}"));
+        let expected = naga::TypeInner::Vector {
+            size: naga::VectorSize::Quad,
+            scalar: if water {
+                naga::Scalar::U32
+            } else {
+                naga::Scalar::F32
+            },
+        };
+        if module.types[ty].inner != expected {
+            return Err(format!("expected {expected:?} at uniform offset {offset}"));
         }
         offset += 16 * count;
     }

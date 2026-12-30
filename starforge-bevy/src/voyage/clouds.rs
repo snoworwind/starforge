@@ -40,6 +40,7 @@ struct Weather {
     jump: Vec4,        // extinction of the exterior, progress
     to_hull: Vec4,
     sampling: Vec4, // initial spacing, vertical attenuation, texels / m, load pressure
+    optics: Vec4,   // local dimming, inverse thickness, optical depth, solar depression
     occultor: Vec4,
     solar_disc: Vec4,
 }
@@ -84,10 +85,12 @@ fn repeat() -> ImageSampler {
     sampler
 }
 
+mod erosion;
+
 // Periodic three-dimensional turbulence. Four bands of smooth value noise
 // are combined once on an asset worker. The GPU needs only one linear tap.
 const SIDE: usize = 64;
-fn billows() -> Vec<u8> {
+pub(super) fn billows() -> Vec<u8> {
     let mut values = vec![0f32; SIDE.pow(3)];
     let mut seed = 0x4a83c9b5u32;
     for (period, gain) in [(4, 0.48), (8, 0.27), (16, 0.16), (32, 0.09)] {
@@ -137,8 +140,16 @@ fn billows() -> Vec<u8> {
 // into kilometres of horizontal displacement. Some drivers quantize
 // filtered UNORM samples to that precision. Store the same texels as
 // half floats to keep the hardware trilinear path continuous.
-fn weather_volume(noise: &[u8]) -> Image {
+fn weather_volume(noise: &[u8], cells: &[f32]) -> Image {
     let lut: [_; 256] = std::array::from_fn(|i| half::f16::from_f32(i as f32 / 255.).to_le_bytes());
+    // Preserve the original R field in both passes. The local Earth
+    // shader also reads subcell erosion from G without another lookup.
+
+    let mut pixels = Vec::with_capacity(4 * cells.len());
+    for (&v, &cell) in noise.iter().zip(cells) {
+        pixels.extend_from_slice(&lut[v as usize]);
+        pixels.extend_from_slice(&half::f16::from_f32(cell).to_le_bytes());
+    }
     let mut image = Image::new(
         Extent3d {
             width: SIDE as u32,
@@ -146,8 +157,8 @@ fn weather_volume(noise: &[u8]) -> Image {
             depth_or_array_layers: SIDE as u32,
         },
         TextureDimension::D3,
-        noise.iter().flat_map(|&v| lut[v as usize]).collect(),
-        TextureFormat::R16Float,
+        pixels,
+        TextureFormat::Rg16Float,
         RenderAssetUsages::RENDER_WORLD,
     );
     image.sampler = repeat();
@@ -186,16 +197,35 @@ fn pack_fronts(map: &mut Image, noise: &[u8]) {
     }
 }
 
-pub(super) fn banks(server: &AssetServer) -> (Handle<Image>, Handle<Image>) {
+pub(super) fn banks(
+    server: &AssetServer,
+) -> (
+    Handle<Image>,
+    Handle<Image>,
+    super::reflections::WeatherSource,
+) {
     // The two workers may start in either order. Share generation only
-    // for this load. The temporary 256 KiB copy dies with the last task.
+    // for this voyage. The CPU reflection probe reuses the same 256 KiB.
     let volume = Arc::new(OnceLock::new());
     let shared = volume.clone();
-    let map = server.add_async(async move { bank_map(&shared) });
-    let noise = server.add_async(async move {
-        Ok::<_, TextureError>(weather_volume(volume.get_or_init(billows)))
+    let source = super::reflections::WeatherSource::default();
+    let probe = source.clone();
+    // The same cellular field defines the visible and reflected bank.
+    // Neither asset worker holds the lock while waiting for its sibling.
+    let cells = Arc::new(OnceLock::new());
+    let shared_cells = cells.clone();
+    let map = server.add_async(async move {
+        let image = bank_map(&shared)?;
+        probe.publish(&image, shared, shared_cells.get_or_init(erosion::cells));
+        Ok::<_, TextureError>(image)
     });
-    (map, noise)
+    let noise = server.add_async(async move {
+        Ok::<_, TextureError>(weather_volume(
+            volume.get_or_init(billows),
+            cells.get_or_init(erosion::cells),
+        ))
+    });
+    (map, noise, source)
 }
 
 fn spawn(
@@ -318,11 +348,19 @@ fn sampled_weather(p: Position, seconds: f64, pressure: f32) -> Option<Weather> 
     // clouds boil. Only relax secondary lighting and erosion fetches.
     let first = distance * 1.12 * 0.128 / (1.128_f32.powf(count) - 1.);
     let sampling = Vec4::new(first, air, 1024. / shape.z, pressure);
+    // Evaluate the solar horizon at representative cloud height. In
+    // factored form the sine of its depression is accurate even near
+    // sea level, where 1 - (radius / observer_radius)^2 loses precision.
+    let thickness = top - base;
+    let height = base + 0.32 * thickness;
+    let radius = p.radius() as f32;
+    let depression = (height * (2. * radius + height)).sqrt() / (radius + height);
+    let optics = Vec4::new(0., thickness.recip(), shape.y * thickness, depression);
     let phase = |period| wind_phase(seconds, period);
     Some(Weather {
-        shell: Vec4::new(p.radius() as f32, altitude, base, top),
+        shell: Vec4::new(radius, altitude, base, top),
         shape,
-        sun: sun.extend(1. / p.radius() as f32),
+        sun: sun.extend(radius.recip()),
         direct: noon.extend(count.ceil()),
         dusk: dusk.extend(1. / scale),
         ambient: ambient.extend(distance),
@@ -341,6 +379,7 @@ fn sampled_weather(p: Position, seconds: f64, pressure: f32) -> Option<Weather> 
         jump: Vec4::ZERO,
         to_hull: Vec4::W,
         sampling,
+        optics,
         occultor: shadow.occultor,
         solar_disc: shadow.solar_disc,
     })
@@ -355,6 +394,7 @@ fn update(
     capture: Option<Res<crate::visual::FixedCapture>>,
     mut pacing: Local<crate::visual::FramePacing>,
     ground: Res<super::terrain::Ground>,
+    scene: Res<super::scene::Scene>,
     eye: Single<(&Transform, Has<DepthPrepass>), (With<Camera3d>, Without<MeshMaterial3d<Deck>>)>,
     mut decks: Query<(&MeshMaterial3d<Deck>, &mut Transform, &mut Visibility)>,
     mut materials: ResMut<Assets<Deck>>,
@@ -374,6 +414,11 @@ fn update(
             .inverse()
             .to_array()
             .into();
+    }
+    if let Some(params) = &mut conditions {
+        // Terrain in the depth prepass already receives this reduction
+        // through the directional light. Only cast the residual shadow.
+        params.optics.x = scene.cloud_shade;
     }
     for (handle, mut transform, mut visibility) in &mut decks {
         let Some(params) = conditions else {
@@ -413,6 +458,26 @@ mod tests {
                 wind_phase(0.125, period)
             );
         }
+    }
+
+    #[test]
+    fn probe_weather_shares_the_loaded_volume_and_is_released_after_exit() {
+        let volume = Arc::new(OnceLock::new());
+        let weak = Arc::downgrade(&volume);
+        let image = bank_map(&volume).unwrap();
+        let source = super::super::reflections::WeatherSource::default();
+        assert!(source.get().is_none());
+        let cells = erosion::cells();
+        // A failed asset must not poison the one-shot cache.
+        source.publish(&image, volume.clone(), &cells[1..]);
+        source.publish(&image, Arc::new(OnceLock::new()), &cells);
+        assert!(source.get().is_none());
+        source.publish(&image, volume, &cells);
+        assert!(source.get().is_some());
+        drop(image);
+        assert!(weak.upgrade().is_some());
+        drop(source);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
@@ -458,6 +523,13 @@ mod tests {
                 continue;
             };
             assert!(w.shell.z > 0. && w.shell.w > w.shell.z);
+            let thickness = w.shell.w - w.shell.z;
+            assert!((w.optics.y * thickness - 1.).abs() < 1e-6);
+            assert!((w.optics.y * w.optics.z - w.shape.y).abs() < 1e-9);
+            // A ray at this solar depression should graze the solid body.
+            let cloud = f64::from(w.shell.x + w.shell.z) + 0.32 * f64::from(thickness);
+            let closest = cloud * (1. - f64::from(w.optics.w).powi(2)).sqrt();
+            assert!((closest - f64::from(w.shell.x)).abs() < 0.01);
             assert!(w.sun.truncate().is_normalized());
             assert!(w.direct.w <= 44.);
             if body == 2 {
@@ -544,31 +616,49 @@ mod tests {
     #[test]
     fn volume_has_continuous_edges_and_interior_variation() {
         let v = billows();
-        let image = weather_volume(&v);
+        let image = weather_volume(&v, &erosion::cells());
         assert_eq!(image.texture_descriptor.dimension, TextureDimension::D3);
-        assert_eq!(image.texture_descriptor.format, TextureFormat::R16Float);
+        assert_eq!(image.texture_descriptor.format, TextureFormat::Rg16Float);
         let pixels = image.data.unwrap();
-        assert_eq!(pixels.len(), 2 * v.len());
-        for (&sample, &bytes) in v.iter().zip(pixels.as_chunks::<2>().0) {
-            let filtered = half::f16::from_le_bytes(bytes).to_f32();
+        assert_eq!(pixels.len(), 4 * v.len());
+        let mut erosion = Vec::with_capacity(v.len());
+        for (&sample, &[r, s, g, t]) in v.iter().zip(pixels.as_chunks::<4>().0) {
+            let filtered = half::f16::from_le_bytes([r, s]).to_f32();
             assert!((filtered - f32::from(sample) / 255.).abs() < 0.00025);
+            let cell = half::f16::from_le_bytes([g, t]).to_f32();
+            assert!((0.0..=1.0).contains(&cell));
+            erosion.push(cell);
         }
+        let mean = erosion.iter().sum::<f32>() / erosion.len() as f32;
+        let variance =
+            erosion.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / erosion.len() as f32;
+        assert!((0.49..0.51).contains(&mean));
+        assert!((0.165..0.19).contains(&variance.sqrt()));
         assert_eq!(v.len(), SIDE.pow(3));
         let mut energy = [0usize; 3];
         let mut seam = [0usize; 3];
+        let mut gradient = [0f32; 3];
+        let mut boundary = [0f32; 3];
         for i in 0..v.len() {
             for (a, d) in [1, SIDE, SIDE * SIDE].into_iter().enumerate() {
                 let wrap = (i / d + 1).is_multiple_of(SIDE);
                 let j = if wrap { i + d - SIDE * d } else { i + d };
                 let delta = v[i].abs_diff(v[j]) as usize;
                 energy[a] += delta;
+                let change = (erosion[i] - erosion[j]).powi(2);
+                gradient[a] += change;
                 if wrap {
+                    boundary[a] += change;
                     seam[a] += delta;
                 }
             }
         }
         for a in 0..3 {
             assert!(energy[a] > v.len() * 3 && seam[a] * SIDE < energy[a] * 2);
+            let rms = (gradient[a] / v.len() as f32).sqrt();
+            let ratio = boundary[a] * SIDE as f32 / gradient[a];
+            assert!((0.06..0.08).contains(&rms));
+            assert!((0.8..1.25).contains(&ratio));
         }
     }
 }

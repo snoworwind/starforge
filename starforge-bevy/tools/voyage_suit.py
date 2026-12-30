@@ -2,7 +2,7 @@
 
 Run with Python 3, NumPy and Pillow. Equipment stencils use DejaVu Sans
 Bold. Set VOYAGE_FONT to its location if not on the font path.
-Functional reference for the hard upper torso, waist bearing, pressure
+Functional reference for the hard upper torso, pressure
 envelope and life support pack (no NASA imagery or geometry is included):
 https://www.nasa.gov/centers-and-facilities/johnson/spacewalk-spacesuit-basics/
 The game loads the baked GLB and has no generator dependencies.
@@ -14,7 +14,6 @@ import math
 import os
 import struct
 import sys
-from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -77,8 +76,29 @@ def signpow(a, k):
     return np.sign(a) * np.abs(a) ** k
 
 
+def blend_weights(height, blend):
+    """Use the same transition on the garment and its sewn accessories."""
+    if blend is None:
+        return None
+    other, lo, hi = blend
+    t = np.clip((height - lo) / (hi - lo), 0.0, 1.0)
+    # Strong easing concentrates the bend in the middle of a short
+    # sleeve, folding the inner seam over itself. Keep most of the weight
+    # ramp linear, with 12% smoothstep to ease into the cuffs.
+    return other, t + 0.12 * t * (1 - t) * (2 * t - 1)
+
+
+def plain_weave(uv):
+    """Keep ordinary cloth clear of the stitched selvedge at integer U."""
+    u = uv[..., 0]
+    u -= (u.min() + u.max()) * 0.5
+    u *= min(1.0, 0.87 / max(np.ptp(u), 1e-9))
+    u += 0.5
+
+
 class Part:
-    def __init__(self):
+    def __init__(self, fabric=False):
+        self.fabric = fabric
         self.blocks = []
         self.indices = []
         self.n = 0
@@ -96,6 +116,8 @@ class Part:
             height = np.linalg.norm(np.diff(xyz, axis=0), axis=-1).mean(axis=1)
             uv = np.stack(np.meshgrid(np.r_[0.0, width.cumsum()], np.r_[0.0, height.cumsum()]), axis=-1) * 3.8
             uv += np.array([0.327, 0.119]) * len(self.blocks)
+            if self.fabric:
+                plain_weave(uv)
         color = np.broadcast_to(linear(rgb), xyz.shape) * np.asarray(shade)[..., None]
         joints = np.zeros((rows, cols, 4), dtype=np.uint8)
         weights = np.zeros_like(joints, dtype=float)
@@ -118,6 +140,8 @@ class Part:
                 cap[1][:] = norm
                 ax = np.argmax(np.abs(norm))
                 cap[3] = np.delete(cap[0], ax, axis=1) * 3.8 + 0.27 * len(self.blocks)
+                if self.fabric:
+                    plain_weave(cap[3])
                 # Close each ring around a centre sample. A boundary fan
                 # would produce zero-area triangles on coplanar support loops.
                 for k, a in enumerate(cap):
@@ -135,10 +159,10 @@ class Part:
         self.blocks.append(block)
 
 
-parts = [Part() for _ in range(7)]
+parts = [Part(i == CLOTH) for i in range(7)]
 
 
-def pipe(j, material, rgb, points, radius, n=16, closed=True, reference=None):
+def pipe(j, material, rgb, points, radius, n=16, closed=True, reference=None, secondary=None):
     """Parallel transport around the conduit centreline, including its bends."""
     points = V(points, float)
     axis = unit(np.gradient(points, axis=0))
@@ -154,7 +178,7 @@ def pipe(j, material, rgb, points, radius, n=16, closed=True, reference=None):
     a = np.linspace(-PI, PI, n + 1)[None, :, None]
     radial = side[:, None] * sin(a) - across[:, None] * cos(a)
     xyz = points[:, None] + radial * V(radius)[..., None, None]
-    parts[material].grid(xyz, rgb, j, caps=closed)
+    parts[material].grid(xyz, rgb, j, caps=closed, secondary=secondary)
 
 
 def barrel(j, mat, rgb, p, axis, r, length, bevel=None, n=20):
@@ -165,11 +189,15 @@ def barrel(j, mat, rgb, p, axis, r, length, bevel=None, n=20):
     pipe(j, mat, rgb, V(p) + steps[:, None] * unit(V(axis)), radii, n)
 
 
-def lead(j, mat, rgb, control, radius, segments=18, ribs=False, n=9):
+def bezier(control, segments):
     t = np.linspace(0, 1, segments + 1)[:, None]
     a, b, c, d = V(control)
-    path = (1 - t) ** 3 * a + 3 * t * (1 - t) ** 2 * b + 3 * t * t * (1 - t) * c + t**3 * d
-    r = radius * (0.955 + 0.085 * cos(segments * PI * t[:, 0])) if ribs else radius
+    return (1 - t) ** 3 * a + 3 * t * (1 - t) ** 2 * b + 3 * t * t * (1 - t) * c + t**3 * d
+
+
+def lead(j, mat, rgb, control, radius, segments=18, ribs=False, n=9):
+    path = bezier(control, segments)
+    r = radius * (0.955 + 0.085 * cos(PI * np.arange(segments + 1))) if ribs else radius
     pipe(j, mat, rgb, path, r, n, closed=False)
 
 
@@ -185,7 +213,22 @@ def dome(j, mat, rgb, p, size, n=18, m=10, rot=None, power=1.0):
 def case(j, mat, rgb, p, size, b=0.006, rot=None, corners=2):
     """Bevel a rounded rectangle around all twelve edges."""
     hx, hy, hz = V(size) * 0.5
+    # Small lamp lenses, paint inserts and stamped slots only need the
+    # six flat faces. Split vertices retain the hard edges under lighting.
+    if mat in (LED, TRIM) or min(size) <= 0.003:
+        axes = np.diag([hx, hy, hz])
+        if rot is not None:
+            axes = axes @ rot.T
+        for i, a in enumerate(axes):
+            u, v = axes[(i + 1) % 3], axes[(i + 2) % 3]
+            face = V([[-u - v, -u + v], [u - v, u + v]])
+            parts[mat].grid(p + a + face, rgb, j, loop=False)
+            parts[mat].grid(p - a + face[::-1], rgb, j, loop=False)
+        return
     b = min(b, hx * 0.86, hy * 0.86, hz * 0.86)
+    # One chamfer is enough for the smallest switches and fasteners.
+    if b <= 0.002:
+        corners = 1
     # Extrude along local +Z. Progress from +X to -Y around the face.
     shape = []
     for i, (x, y) in enumerate([(1, -1), (-1, -1), (-1, 1), (1, 1)]):
@@ -221,7 +264,8 @@ def cloth(j, profile, seed, folds, n=36, length=42, mat=CLOTH, color=CANVAS, exp
     delta += 0.0019 * sin(9 * u + 2.3 * cos(9 * t + seed)) * cos(12 * t + seed) + 0.0013 * sin(
         17 * u - 16 * t + seed
     )
-    seam = np.exp(-230 * cos(u + 0.12 * sin(t * 14)) ** 2)
+    bias_angle = u + 0.12 * sin(t * 14)
+    seam = np.exp(-145 * cos(bias_angle) ** 2)
     delta += 0.002 * seam
     # Fold pairs splay out at the fasteners. Keep each pucker local to
     # its patch so it cannot print through onto the back of the limb.
@@ -237,17 +281,14 @@ def cloth(j, profile, seed, folds, n=36, length=42, mat=CLOTH, color=CANVAS, exp
     xyz = np.stack(
         [cx + (rx + delta) * signpow(sin(u), exponent), t, cz - (rz + delta) * signpow(cos(u), exponent)], axis=-1
     )
-    uv = np.stack([u / PI + 0.5, t * 5.0], axis=-1)
+    # Two half-patterns meet on the sides. Integer U follows the raised
+    # bias seam, and 200 mm of V gives the same stitch pitch on every limb.
+    uv = np.stack([bias_angle / PI + 0.5, t * 5.0], axis=-1)
     # Darken recessed portions of folds rather than baking directional light.
     # Bias-cut dyed reinforcement on the outer seams and rear panels.
     patch = 0.18 * (cos(u - 0.27 * cos(t * 12.0 + seed)) < 0.09)
     shade = np.clip(0.91 + delta * 19 - 0.29 * seam - patch, 0.35, 1.12)
-    secondary = None
-    if blend:
-        other, lo, hi = blend
-        influence = np.clip((t - lo) / (hi - lo), 0.0, 1.0)
-        secondary = (other, influence**2 * (3 - 2 * influence))
-    parts[mat].grid(xyz, color, j, uv, caps=True, shade=shade, secondary=secondary)
+    parts[mat].grid(xyz, color, j, uv, caps=True, shade=shade, secondary=blend_weights(t, blend))
 
 
 def label(j, row, p, w, h, rot=None):
@@ -255,7 +296,9 @@ def label(j, row, p, w, h, rot=None):
     xyz = np.stack([x * w, y * h, x * 0], axis=-1)
     if rot is not None:
         xyz = xyz @ rot.T
-    uv = np.stack([0.50 - x * 0.988, (row + 0.5 - y * 0.95) / 8], axis=-1)
+    # The two slim service stencils share rows with the badges.
+    y0, height = {4: (512, 64), 6: (768, 72), 8: (576, 64), 9: (840, 56)}.get(row, (row * 128, 128))
+    uv = np.stack([0.50 - x * 0.988, (y0 + height * (0.5 - y * 0.94)) / 1024], axis=-1)
     parts[LABEL].grid(xyz + p, WHITE, j, uv, loop=False)
 
 
@@ -294,7 +337,7 @@ def plate(j, mat, color, p, outline, depth=0.014, rot=None, bevel=0.003, side=1)
     parts[mat].grid(xyz + p, color, j, caps=True, shade=V([1.08, 1.3, 0.8, 0.64])[:, None])
 
 
-def strap(j, path, w, color=GREY, axis=X):
+def strap(j, path, w, color=GREY, axis=X, blend=None):
     """Flat nylon webbing with a rib along both bound edges."""
     path = V(path, float)
     line = unit(np.gradient(path, axis=0))
@@ -303,15 +346,34 @@ def strap(j, path, w, color=GREY, axis=X):
     section = np.linspace(-w / 2, w / 2, 7)
     xyz = path[:, None] + across[:, None] * section[None, :, None]
     xyz += normal[:, None] * V([0.001, 0.002, -0.0006, 0.0004, -0.0003, 0.002, 0.001])[None, :, None]
-    parts[CLOTH].grid(xyz, color, j, loop=False)
-    parts[CLOTH].grid(xyz[:, ::-1] - normal[:, None] * 0.003, color, j, loop=False)
+    length = np.linalg.norm(np.diff(path, axis=0), axis=1).cumsum()
+    uv = np.stack(np.meshgrid(section * (0.066 / w), np.r_[0, length] * 5.0), axis=-1)
+    weights = blend_weights(path[:, 1, None], blend)
+    parts[CLOTH].grid(xyz, color, j, uv, loop=False, secondary=weights)
+    parts[CLOTH].grid(xyz[:, ::-1] - normal[:, None] * 0.003, color, j, uv, loop=False, secondary=weights)
     for edge in [0, -1]:
-        pipe(j, CLOTH, KHAKI, xyz[:, edge], 0.0018, 5)
+        pipe(j, CLOTH, KHAKI, xyz[:, edge], 0.0016, 5, secondary=weights)
 
 
 def bolt(j, pos, axis=Z, size=0.004):
     barrel(j, METAL, STEEL, pos, axis, size, 0.003, 0, 8)
     barrel(j, SHELL, RUBBER, pos, axis, size * 0.54, 0.0038, 0, 6)
+
+
+def hinge(s, j, x, radius):
+    """Two leaves meet at the joint axis, each rigid on its own limb."""
+    _, y, z = BONES[j + 1][1]
+    pivot = V([s * x, y, z])
+    for side, bone in [(1, j), (-1, j + 1)]:
+        rot = spin(Y, -s * PI / 2) @ spin(Z, side * s * 0.15)
+        anchor = pivot + side * radius * 1.39 * Y - 0.005 * s * X
+        case(bone, SHELL, GREY, anchor, (0.031, 0.058, 0.016), 0.006, rot)
+        outside = anchor + rot @ V([0, side * 0.004, -0.008])
+        case(bone, METAL, TITANIUM, outside, (0.017, 0.039, 0.004), 0.002, rot)
+        case(bone, SHELL, CARBON, outside + rot @ V([0, side * 0.006, -0.002]), (0.005, 0.013, 0.002), 0.001, rot)
+    barrel(j + 1, SHELL, CARBON, pivot, X, radius, 0.019, n=16)
+    barrel(j + 1, METAL, STEEL, pivot + 0.01 * s * X, X, radius * 0.82, 0.007, n=16)
+    bolt(j + 1, pivot + 0.014 * s * X, X, 0.011)
 
 
 def band(j, mat, color, p, radii, h, tilt=0.0, shape=0.89, n=24):
@@ -320,7 +382,13 @@ def band(j, mat, color, p, radii, h, tilt=0.0, shape=0.89, n=24):
         [signpow(sin(t), shape) * radii[0], np.zeros_like(t), -signpow(cos(t), shape) * radii[1]], axis=-1
     )
     xyz = V([outline * r + y * Y for r, y in [(0.965, -h / 2), (1.0, -h * 0.39), (1.0, h * 0.39), (0.965, h / 2)]])
-    parts[mat].grid(xyz @ spin(Z, tilt).T + p, color, j, caps=True)
+    uv = None
+    if mat == CLOTH:
+        extent = np.linalg.norm(np.diff(outline, axis=0), axis=1).sum()
+        # Match the ends of the two stitch rows across the wrap.
+        v = np.linspace(0, round(extent * 5 * 64) / 64, n + 1)
+        uv = np.stack(np.meshgrid([-0.035, -0.027, 0.027, 0.035], v, indexing="ij"), axis=-1)
+    parts[mat].grid(xyz @ spin(Z, tilt).T + p, color, j, uv, caps=True)
 
 
 def arc_panel(j, mat, rgb, s, profile, start, end, n=22, wrap=0.0):
@@ -354,12 +422,24 @@ def lens(mat, color, angle, top, bottom, grow, n=44, m=12):
         axis=-1,
     )
     uv = np.stack([0.5 - 0.5 * u, 1.0 - v], axis=-1)
-    parts[mat].grid(xyz + V([0.0, 1.704, -0.018]), color, HEAD, uv, loop=False)
+    xyz += V([0.0, 1.704, -0.018])
+    if mat == GLASS:
+        parts[mat].grid(xyz, color, HEAD, uv, loop=False)
+    else:
+        # Gaskets only follow the perimeter. Leave a two-cell return
+        # behind the next layer rather than stacking opaque lens centres.
+        for rows, cols in [
+            (slice(0, 3), slice(None)),
+            (slice(-3, None), slice(None)),
+            (slice(2, -2), slice(0, 5)),
+            (slice(2, -2), slice(-5, None)),
+        ]:
+            parts[mat].grid(xyz[rows, cols], color, HEAD, uv[rows, cols], loop=False)
 
 
 def helmet():
     j = HEAD
-    dome(j, SHELL, CARBON, (0, 1.706, 0.001), (0.116, 0.137, 0.139), 36, 23, power=0.88)
+    dome(j, SHELL, CARBON, (0, 1.706, 0.001), (0.116, 0.137, 0.139), 28, 18, power=0.88)
     # Flared pressure seal and narrow rotating neck bearing.
     for y, r, h, mat, c in [
         (1.535, 0.139, 0.029, CLOTH, CARBON),
@@ -532,6 +612,12 @@ def helmet():
     )
     case(j, SHELL, RUBBER, (0, 1.688, 0.149), (0.084, 0.044, 0.011))
     label(j, 4, (0, 1.689, 0.155), 0.079, 0.021, rear)
+    # Flanking vent slits leave the central service label unobstructed.
+    for side in (-1, 1):
+        for row in range(4):
+            pos = (side * (0.048 + row * 0.001), 1.673 + 0.006 * row, 0.147)
+            case(j, SHELL, RUBBER, pos, (0.011, 0.0035, 0.004), 0.001, corners=1)
+            case(j, METAL, STEEL, V(pos) + 0.002 * Z, (0.01, 0.0016, 0.002), 0.0004, spin(X, 0.51), 1)
     for x in [-0.029, -0.02]:
         case(j, LED, WHITE, (x, 1.673, 0.155), (0.006, 0.002, 0.002))
     case(j, METAL, STEEL, (0, 1.615, 0.128), (0.077, 0.033, 0.026))
@@ -585,9 +671,21 @@ def backpack():
     )
     plate(j, METAL, GREY, (0, 1.413, 0.295), [(-70, 22), (70, 22), (52, -26), (-52, -26)], 0.009, rear)
     label(j, 0, (0, 1.417, 0.2958), 0.116, 0.027, rear)
+    # Captive service door, its piano hinge, and a positive lock indicator
+    # above the radiator. Keep the outboard nozzle and tether seats free.
+    case(j, SHELL, TITANIUM, (0, 1.461, 0.289), (0.111, 0.036, 0.009), 0.004)
+    label(j, 8, (0, 1.46, 0.294), 0.096, 0.016, rear)
+    barrel(j, METAL, STEEL, (0, 1.478, 0.293), X, 0.004, 0.082, n=8)
+    for side in (-1, 1):
+        barrel(j, METAL, ALLOY, (0.025 * side, 1.478, 0.293), X, 0.0048, 0.021, n=8)
     case(j, SHELL, RUBBER, (0, 1.316, 0.281), (0.15, 0.093, 0.019))
     for i in range(9):
         case(j, METAL, STEEL, (0, 1.277 + i * 0.0095, 0.289), (0.136, 0.004, 0.016), 0.001, spin(X, 0.48), 1)
+    for x in (-0.047, 0.047):
+        # Stand-off rails protect the fins when the pack rests on a deck.
+        case(j, SHELL, GREY, (x, 1.316, 0.296), (0.007, 0.099, 0.008), 0.002)
+        for y in (1.274, 1.358):
+            case(j, METAL, ALLOY, (x, y, 0.298), (0.01, 0.006, 0.005), 0.001)
     plate(
         j,
         SHELL,
@@ -610,27 +708,37 @@ def backpack():
     label(j, 2, (0, 1.223, 0.298), 0.093, 0.024, rear)
     for s in [-1, 1]:
         x = 0.124 * s
-        # Pressure tanks and service shut-offs under a protective rib.
-        barrel(j, METAL, TITANIUM, (x, 1.325, 0.209), Y, 0.036, 0.283, n=20)
+        # Swing-down radiator latches: a steel tongue, recessed detent and
+        # a red witness mark which is only aligned on a closed latch.
+        latch = V([s * 0.064, 1.414, 0.295])
+        case(j, SHELL, CARBON, latch, (0.014, 0.039, 0.004), 0.001)
+        case(j, METAL, ALLOY, latch + 0.003 * Z, (0.009, 0.027, 0.005), 0.001)
+        barrel(j, METAL, STEEL, latch + 0.013 * Y + 0.004 * Z, X, 0.0035, 0.018, n=10)
+        case(j, SHELL, 0xC66534, latch - 0.006 * Y + 0.006 * Z, (0.008, 0.004, 0.002), 0.0005)
+        # Pressure tanks sit forward of the 22 mm nozzle lips. Leave a
+        # tolerance at the rounded shoulders, including across each facet.
+        depth = 0.206
+        barrel(j, METAL, TITANIUM, (x, 1.325, depth), Y, 0.036, 0.283, n=20)
         for y in [1.194, 1.457]:
-            dome(j, METAL, STEEL, (x, y, 0.209), (0.036, 0.034, 0.036), 16, 8)
+            dome(j, METAL, STEEL, (x, y, depth), (0.036, 0.034, 0.036), 14, 6)
         for y in (1.234, 1.329, 1.426):
-            barrel(j, CLOTH, CARBON, (x, y, 0.209), Y, 0.038, 0.028, n=22)
-            case(j, METAL, STEEL, (x, y, 0.249), (0.038, 0.021, 0.011), 0.002)
+            barrel(j, CLOTH, CARBON, (x, y, depth), Y, 0.038, 0.028, n=22)
+            case(j, METAL, STEEL, (x, y, depth + 0.04), (0.038, 0.021, 0.011), 0.002)
         for y, r, color in [(1.172, 0.024, STEEL), (1.16, 0.021, COPPER), (1.149, 0.015, STEEL)]:
-            barrel(j, METAL, color, (x, y, 0.209), Y, r, 0.014, n=14)
+            barrel(j, METAL, color, (x, y, depth), Y, r, 0.014, n=14)
         lead(
             j,
             SHELL,
             RUBBER,
-            [(x, 1.145, 0.209), (x, 1.073, 0.219), (0.068 * s, 1.084, 0.265), (0.059 * s, 1.174, 0.26)],
+            [(x, 1.145, depth), (x, 1.073, 0.219), (0.068 * s, 1.084, 0.265), (0.059 * s, 1.174, 0.26)],
             0.013,
             28,
             True,
         )
-        # Removable outboard shell and its visible spine.
+        # Recess the shoulder of the service cover inside the runtime
+        # pack's vertical and canted nozzle lips (eva_kit::propulsion_pack).
         rot = spin(Y, PI + s * 0.74)
-        c = V([s * 0.158, 1.342, 0.236])
+        c = V([s * 0.152, 1.342, 0.23])
         plate(j, SHELL, TITANIUM, c, [(-23, 104), (6, 124), (23, 92), (22, -76), (3, -113), (-23, -84)], 0.025, rot)
         case(j, SHELL, CARBON, c + rot @ V([0.0, 0.0, -0.002]), (0.013, 0.134, 0.009), 0.003, rot)
         case(j, TRIM, WHITE, c + rot @ V([0.0, 0.046, -0.008]), (0.009, 0.024, 0.003), 0.001, rot)
@@ -726,12 +834,18 @@ def torso():
             (0.838, 0.078, 0.07, 0, 0),
             (0.891, 0.15, 0.102, 0, 0.006),
             (0.947, 0.176, 0.117, 0, 0.009),
-            (0.99, 0.169, 0.11, 0, 0),
-            (1.062, 0.148, 0.098, 0, 0),
+            (0.984, 0.173, 0.122, 0, 0.002),
+            (1.013, 0.176, 0.128, 0, 0),
+            (1.039, 0.169, 0.118, 0, 0),
+            (1.073, 0.145, 0.098, 0, 0),
         ],
         2,
-        [(0.883, 0.014, 0.009, -0.022, 0.63), (0.949, 0.015, 0.007, 0.038, 0.27)],
-        length=27,
+        [
+            (0.883, 0.014, 0.009, -0.022, 0.63),
+            (0.941, 0.013, 0.007, 0.033, 0.27),
+            (1.056, 0.009, 0.004, -0.013, 2.41),
+        ],
+        length=31,
         color=CARBON,
         exponent=0.82,
     )
@@ -764,13 +878,43 @@ def torso():
         exponent=0.77,
         blend=(HIPS, 1.16, 1.012),
     )
-    # Waist bearing, cloth overbelt and lower load carrier.
-    for y, w, d, h, mat, col in [
-        (1.018, 0.171, 0.121, 0.067, CLOTH, CARBON),
-        (1.052, 0.162, 0.115, 0.017, METAL, STEEL),
-        (1.068, 0.157, 0.114, 0.016, SHELL, RUBBER),
-    ]:
-        band(HIPS, mat, col, (0, y, 0), (w, d), h, shape=0.74, n=36)
+    # The soft waist encloses the swivelling tape root (169 x 121 mm
+    # radii at 1.013 m). Four independent load paths allow torso twist.
+    for s in (-1, 1):
+        strap(
+            HIPS,
+            [
+                (s * 0.029, 1.014, -0.127),
+                (s * 0.068, 1.024, -0.124),
+                (s * 0.103, 1.036, -0.106),
+                (s * 0.134, 1.032, -0.088),
+                (s * 0.165, 1.013, -0.062),
+                (s * 0.173, 0.992, -0.034),
+                (s * 0.181, 0.973, 0.004),
+            ],
+            0.031,
+            GREY,
+            Y,
+        )
+        strap(
+            HIPS,
+            [
+                (s * 0.042, 1.008, 0.125),
+                (s * 0.086, 1.024, 0.118),
+                (s * 0.117, 1.034, 0.101),
+                (s * 0.145, 1.024, 0.087),
+                (s * 0.171, 1.003, 0.053),
+                (s * 0.179, 0.99, 0.026),
+                (s * 0.179, 0.972, 0.001),
+            ],
+            0.035,
+            CANVAS,
+            Y,
+        )
+        rot = spin(Y, PI + s * 0.59) @ spin(Z, -s * 0.18)
+        clasp = V([s * 0.104, 1.029, 0.111])
+        case(HIPS, METAL, STEEL, clasp, (0.019, 0.042, 0.008), 0.002, rot)
+        case(HIPS, CLOTH, CARBON, clasp + rot @ (-0.005 * Z), (0.012, 0.031, 0.004), 0.001, rot)
     plate(
         HIPS,
         METAL,
@@ -822,19 +966,6 @@ def torso():
         for i in range(3):
             pos = [s * (0.104 + i * 0.011), 1.485 - i * 0.008, -0.124]
             case(j, METAL, STEEL, pos, (0.01, 0.038, 0.034), 0.003, spin(Z, -s * 0.33))
-        strap(
-            HIPS,
-            [
-                (s * 0.057, 0.984, 0.114),
-                (s * 0.071, 0.913, 0.132),
-                (s * 0.107, 0.849, 0.122),
-                (s * 0.141, 0.793, 0.09),
-                (s * 0.172, 0.738, 0.054),
-            ],
-            0.026,
-            CARBON,
-        )
-        case(HIPS, METAL, STEEL, (s * 0.069, 0.929, 0.131), (0.035, 0.021, 0.006), 0.002)
     pouch(HIPS, (0, 1.009, 0.121), spin(Y, PI), 0.112, 0.084, 0.033)
     # Three overlapping articulated abdominal lames. The central raised
     # spine slides under the upper chest when the waist flexes.
@@ -920,7 +1051,7 @@ def torso():
             0.037,
             CARBON,
         )
-        c = V([s * 0.154, 1.435, -0.132])
+        c = c + rot @ V([s * 0.052, 0.066, -0.018])
         case(j, METAL, STEEL, c, (0.054, 0.055, 0.015), 0.004, rot)
         case(j, CLOTH, CARBON, c + rot @ (-0.01 * Z), (0.034, 0.032, 0.011), 0.002, rot)
         case(j, TRIM, WHITE, c + rot @ (-0.016 * Z), (0.031, 0.005, 0.003), 0.001, rot)
@@ -959,40 +1090,35 @@ def torso():
             (-0.048, 0.02, 0.014, METAL, STEEL),
         ]:
             barrel(j, mat, color, socket + z * Z, Z, r, h, n=22)
+        # Colour-keyed service ports. Two raised lugs let the operator
+        # release the collar with a glove. The hose leaves axially, then
+        # turns through a short moulded elbow, without an open pipe end.
+        key = 0xB66832 if s > 0 else 0x508694
+        for k in (-1, 1):
+            finger = socket + V([k * 0.03, 0, -0.037])
+            case(j, SHELL, key, finger, (0.009, 0.024, 0.017), 0.002)
+            case(j, METAL, ALLOY, finger - 0.009 * Z, (0.005, 0.01, 0.003), 0.001)
         radius = 0.014 if s < 0 else 0.011
-        lead(
-            j,
-            SHELL,
-            CARBON,
-            [socket - 0.055 * Z, [0.12 * s, 1.151, -0.227], [0.204 * s, 1.117, -0.127], [0.187 * s, 1.112, 0.019]],
-            radius,
-            48,
-            True,
-            10,
-        )
-        lead(
-            j,
-            SHELL,
-            CARBON,
-            [
-                [0.187 * s, 1.112, 0.019],
-                [0.183 * s, 1.106, 0.098],
-                [0.162 * s, 1.158, 0.124],
-                [0.144 * s, 1.184, 0.2],
-            ],
-            radius,
-            27,
-            True,
-            10,
-        )
+        root = socket - 0.048 * Z
+        drop = V([s * 0.116, 1.21, -0.196])
+        hip = V([s * 0.187, 1.112, 0.019])
+        tangent = V([-0.004 * s, -0.006, 0.079])
+        elbow = bezier([root, root - 0.025 * Z, drop + 0.023 * Y, drop], 8)
+        front = bezier([drop, drop - 0.076 * Y, hip - tangent, hip], 34)
+        back = bezier([hip, hip + tangent, [0.162 * s, 1.158, 0.124], [0.144 * s, 1.184, 0.2]], 22)
+        tube = np.vstack([elbow[:-1], front[:-1], back])
+        ribs = 0.962 + 0.076 * cos(PI * np.arange(len(tube)))
+        ribs[:8] = 1.08
+        pipe(j, SHELL, CARBON, tube, radius * ribs, 9, closed=False)
+        barrel(j, SHELL, key, drop, Y, radius + 0.002, 0.01, n=12)
         if s == 1:
             lead(
                 j,
                 METAL,
                 COPPER,
-                [[0.123, 1.245, -0.169], [0.143, 1.147, -0.214], [0.207, 1.146, -0.123], [0.191, 1.139, 0.061]],
+                [[0.123, 1.245, -0.169], [0.143, 1.103, -0.267], [0.234, 1.131, 0.031], [0.142, 1.209, 0.203]],
                 0.004,
-                20,
+                30,
             )
         for y in (1.099, 1.156, 1.204):
             rot = spin(Y, -s * 0.88)
@@ -1018,7 +1144,12 @@ def torso():
     )
     case(j, SHELL, RUBBER, (0, 1.365, -0.185), (0.115, 0.057, 0.012))
     label(j, 1, (0.005, 1.366, -0.1915), 0.091, 0.04)
-    label(j, 4, (0.009, 1.313, -0.185), 0.067, 0.013)
+    label(j, 9, (0, 1.326, -0.185), 0.065, 0.01)
+    # Physical controls remain operable if the readout is dark.
+    for x in (-0.021, 0.0, 0.021):
+        case(j, SHELL, CARBON, (x, 1.312, -0.185), (0.018, 0.014, 0.009), 0.002)
+        cap = AMBER if x < 0 else TITANIUM
+        case(j, SHELL, cap, (x, 1.312, -0.191), (0.012, 0.009, 0.005), 0.002, spin(X, 0.21))
     for y in [1.348, 1.36, 1.372, 1.384]:
         case(j, LED, WHITE, (-0.049, y, -0.192), (0.006, 0.003, 0.002), 0.0006)
     for x in [-0.049, 0.049]:
@@ -1028,6 +1159,7 @@ def torso():
 
 def legs(s, j):
     knee, foot = j + 1, j + 2
+    hip_blend = (HIPS, 0.814, 0.96)
     # Outer quadriceps and hamstring sizes vary independently along the cut.
     cloth(
         j,
@@ -1055,30 +1187,51 @@ def legs(s, j):
         ],
         length=52,
         n=36,
-        blend=(HIPS, 0.814, 0.96),
+        blend=hip_blend,
         color=0x52585E,
     )
-    for y, w, d in [(0.682, 0.087, 0.094), (0.802, 0.096, 0.111)]:
-        band(j, CLOTH, CARBON, (0.103 * s, y, -0.014), (w, d), 0.031, 0.049 * s, n=28)
-        case(j, METAL, STEEL, (s * 0.131, y, -d - 0.013), (0.043, 0.025, 0.01), 0.002, spin(Y, -s * 0.28))
-        case(j, SHELL, CARBON, (s * 0.131, y, -d - 0.018), (0.026, 0.014, 0.005), 0.001, spin(Y, -s * 0.28))
-    for h in [0.663, 0.786]:
-        case(j, CLOTH, CARBON, (s * 0.103, h, 0.079 if h < 0.7 else 0.094), (0.13, 0.029, 0.022), 0.004)
-        case(j, METAL, GREY, (s * 0.132, h, 0.093 if h < 0.7 else 0.107), (0.04, 0.024, 0.009), 0.002)
-    # A reinforced dart carries the weight from the belt to the thigh straps.
+    for y, x, z, w, d in [(0.682, 0.107, -0.02, 0.088, 0.098), (0.802, 0.098, -0.006, 0.097, 0.116)]:
+        band(j, CLOTH, CARBON, (x * s, y, z), (w, d), 0.031, 0.049 * s, n=28)
+        for face in (-1, 1):
+            rot = spin(Y, -s * 0.31 if face < 0 else PI + s * 0.31)
+            p = V([s * (x + 0.025), y, z + face * (d - 0.001)])
+            case(j, METAL, STEEL, p, (0.04, 0.026, 0.01), 0.002, rot)
+            case(j, CLOTH, CARBON, p + rot @ (-0.005 * Z), (0.028, 0.016, 0.005), 0.001, rot)
+    # Match the thigh's hip transition on both suspension tapes. A rigid
+    # pelvis attachment leaves the rear tape hanging in midair in a stride.
     strap(
         j,
         [
-            (s * 0.152, 0.659, -0.098),
-            (s * 0.164, 0.735, -0.089),
-            (s * 0.164, 0.814, -0.091),
-            (s * 0.137, 0.858, -0.111),
-            (s * 0.087, 0.928, -0.112),
-            (s * 0.07, 0.994, -0.11),
+            (s * 0.055, 0.994, 0.12),
+            (s * 0.067, 0.95, 0.128),
+            (s * 0.074, 0.914, 0.131),
+            (s * 0.082, 0.893, 0.127),
+            (s * 0.089, 0.878, 0.121),
+            (s * 0.107, 0.839, 0.114),
+            (s * 0.123, 0.803, 0.109),
+            (s * 0.129, 0.75, 0.094),
+            (s * 0.132, 0.721, 0.088),
+            (s * 0.134, 0.684, 0.077),
+        ],
+        0.026,
+        CARBON,
+        blend=hip_blend,
+    )
+    strap(
+        j,
+        [
+            (s * 0.132, 0.68, -0.116),
+            (s * 0.134, 0.735, -0.121),
+            (s * 0.123, 0.802, -0.122),
+            (s * 0.107, 0.858, -0.116),
+            (s * 0.087, 0.928, -0.11),
+            (s * 0.07, 0.964, -0.111),
+            (s * 0.064, 0.994, -0.122),
         ],
         0.032,
         GREY,
-        spin(Y, -s * 0.42) @ X,
+        spin(Y, -s * 0.23) @ X,
+        blend=hip_blend,
     )
     if s < 0:
         pouch(j, (-0.194, 0.75, -0.048), spin(Y, 1.18), 0.122, 0.172, 0.051)
@@ -1113,7 +1266,7 @@ def legs(s, j):
             (0.594, 0.057, 0.068, 0.107 * s, -0.031),
         ],
         s + 19,
-        [(0.461 + i * 0.019, 0.008, 0.009, 0.006, 0.5) for i in range(7)],
+        [(0.461 + i * 0.019, 0.008, 0.009, 0.006, PI) for i in range(7)],
         n=26,
         length=28,
         color=CARBON,
@@ -1121,8 +1274,7 @@ def legs(s, j):
     )
     for y in [0.478, 0.571]:
         band(knee, CLOTH, CARBON, (s * 0.106, y, -0.032), (0.075, 0.079), 0.024, n=22)
-    for x, r, col in [(0.175, 0.025, GREY), (0.183, 0.021, STEEL), (0.188, 0.013, CARBON)]:
-        barrel(knee, METAL, col, (x * s, 0.527, -0.034), X, r, 0.011, n=16)
+    hinge(s, j, 0.179, 0.026)
     c = V([0.106 * s, 0.525, -0.122])
     plate(
         knee,
@@ -1320,7 +1472,7 @@ def boot(s, j):
 def arms(s, j):
     e = j + 1
     hand = j + 2
-    dome(j, CLOTH, CARBON, (s * 0.205, 1.448, 0.005), (0.076, 0.086, 0.087), 20, 12)
+    dome(j, CLOTH, CARBON, (s * 0.205, 1.448, 0.005), (0.076, 0.086, 0.087), 18, 9)
     cloth(
         j,
         [
@@ -1397,7 +1549,7 @@ def arms(s, j):
             (1.19, 0.054, 0.055, 0.262 * s, 0.009),
         ],
         s + 15,
-        [(1.081 + i * 0.018, 0.008, 0.006, 0.007, 0.7) for i in range(6)],
+        [(1.081 + i * 0.018, 0.008, 0.007, 0.007, 0.0) for i in range(6)],
         length=22,
         n=26,
         color=CARBON,
@@ -1406,8 +1558,7 @@ def arms(s, j):
     rot = spin(Y, PI + 0.45 * s)
     c = V([s * 0.291, 1.136, 0.073])
     plate(e, SHELL, GREY, c, [(-46, 12), (-21, 54), (21, 54), (46, 12), (27, -61), (-29, -61)], 0.039, rot, 0.005)
-    barrel(e, METAL, STEEL, (s * 0.318, 1.134, 0.004), X, 0.024, 0.019, n=16)
-    bolt(e, (s * 0.329, 1.134, 0.004), X, 0.009)
+    hinge(s, j, 0.326, 0.024)
     cloth(
         e,
         [
@@ -1467,6 +1618,50 @@ def arms(s, j):
     glove(s, hand)
 
 
+def digit(j, path, radii, reference):
+    """Sweep a continuous rubber liner, with sewn pads on the dorsal side."""
+    # Smooth each phalanx into the next. Use symmetric tangents at the
+    # knuckles, where a polyline sweep can intersect the neighbouring pad.
+    path = V(path)
+    r = V(radii)
+    slope = np.gradient(path, axis=0)
+    distance = np.arange(len(path))
+    t = np.linspace(0, distance[-1], 4 * distance[-1] + 1)
+    i = np.minimum(t.astype(int), len(path) - 2)
+    f = (t - i)[:, None]
+    line = (
+        (2 * f**3 - 3 * f**2 + 1) * path[i] + (f**3 - 2 * f**2 + f) * slope[i]
+        + (3 * f**2 - 2 * f**3) * path[i + 1] + (f**3 - f**2) * slope[i + 1]
+    )
+    axis = unit(np.gradient(line, axis=0))
+    dorsal = unit(np.cross(axis, reference))
+    lateral = np.cross(dorsal, axis)
+    # A two-ring cap rounds off the grip tip. Keep these rings on the
+    # same tangent as the last articulated section.
+    line = np.vstack([line, line[-1] + r[-1] * V([[0.67], [0.97]]) * axis[-1]])
+    radius = np.r_[np.interp(t, distance, r), 0.74 * r[-1], 0.24 * r[-1]]
+    dorsal = np.vstack([dorsal, dorsal[-1], dorsal[-1]])
+    lateral = np.vstack([lateral, lateral[-1], lateral[-1]])
+    a = np.linspace(-PI, PI, 11)
+    cross_section = dorsal[:, None] * signpow(cos(a), 0.81)[None, :, None]
+    cross_section += lateral[:, None] * (0.94 * signpow(sin(a), 0.88))[None, :, None]
+    # Recessed flex channels continue across the inner grip.
+    flex = np.r_[np.sin(PI * t) ** 2, 0.0, 0.0]
+    radial = radius * (0.929 + 0.071 * flex)
+    skin = line[:, None] + cross_section * radial[:, None, None]
+    parts[SHELL].grid(skin, CARBON, j, caps=True, shade=(0.52 + 0.38 * flex[:, None]))
+    # Each pad returns into the liner around its perimeter. The gap between
+    # pads is black elastomer, keeping the flex channels clear of the weave.
+    for start in range(0, len(t) - 4, 4):
+        part = slice(start, start + 5)
+        shape = cross_section[part, 2:9]
+        pad = np.outer([0, 0.91, 1, 0.91, 0], [0, 0.75, 1, 1, 1, 0.75, 0])
+        panel = skin[part, 2:9] + shape * (0.0033 * pad - 0.0005)[..., None]
+        along = np.linalg.norm(np.diff(line[part], axis=0), axis=1).cumsum()
+        uv = np.stack(np.meshgrid(np.linspace(-0.041, 0.041, 7), 5 * np.r_[0.0, along]), axis=-1)
+        parts[CLOTH].grid(panel, 0x727679, j, uv, loop=False, shade=0.52 + 0.58 * pad)
+
+
 def glove(s, j):
     # The thumb is opposed at the carpal pad. The other four digits follow
     # independent arcs from the knuckles to the grippy tips of the glove.
@@ -1476,36 +1671,37 @@ def glove(s, j):
     plate(
         j, SHELL, GREY, c, [(-41, 21), (-26, 43), (35, 25), (42, -12), (26, -29), (-39, -28)], 0.019, rot, 0.003, s
     )
+    # Dorsal protection is split along the metacarpals. The index
+    # finger carries a short high-visibility inspection tab.
     for i, stretch in enumerate([1.0, 1.09, 1.0, 0.81]):
         root = V([0.302 * s, 0.797 + i * 0.002, -0.124 + i * 0.0242])
-        path = (
-            V(
-                [
-                    [0, 0, 0],
-                    [0.003 * s, -0.02, -0.002],
-                    [0.0, -0.042, -0.003],
-                    [-0.012 * s, -0.067, -0.002],
-                    [-0.029 * s, -0.085, 0.0],
-                    [-0.047 * s, -0.09, 0.003],
-                ]
-            )
-            * stretch
-        )
-        pipe(j, SHELL, RUBBER, root + path, [0.013, 0.012, 0.012, 0.0115, 0.011, 0.009], 9)
-        for a, b in pairwise(path[1:5]):
-            barrel(j, CLOTH, CANVAS, root + (a + b) / 2, b - a, 0.012, np.linalg.norm(b - a) * 0.72, n=9)
-        dome(j, SHELL, CARBON, root + path[-1], (0.011, 0.011, 0.01), 9, 6)
-        case(j, SHELL, TITANIUM, root + [0.019 * s, -0.005, 0], (0.009, 0.022, 0.017), 0.003, spin(Z, -0.28 * s), 1)
-    thumb = V(
-        [
-            [0.286 * s, 0.846, -0.112],
-            [0.271 * s, 0.821, -0.136],
-            [0.255 * s, 0.801, -0.142],
-            [0.236 * s, 0.78, -0.129],
-        ]
-    )
-    pipe(j, CLOTH, CANVAS, thumb, [0.022, 0.019, 0.015, 0.013], 12)
-    dome(j, SHELL, RUBBER, thumb[-1], (0.014, 0.014, 0.013), 11, 6)
+        path = V([
+            [0, 0, 0],
+            [0.003 * s, -0.02, -0.002],
+            [0.0, -0.042, -0.003],
+            [-0.012 * s, -0.067, -0.002],
+            [-0.029 * s, -0.085, 0.0],
+            [-0.047 * s, -0.09, 0.003],
+        ]) * stretch
+        digit(j, root + path, [0.013, 0.012, 0.0119, 0.0112, 0.0105, 0.0101], -s * Z)
+        cap = root + V([0.021 * s, 0.004, 0.002])
+        roll = spin(X, (1.5 - i) * 0.08) @ spin(Z, -s * 0.27)
+        case(j, SHELL, CARBON, cap, (0.016, 0.039, 0.022), 0.004, roll)
+        case(j, SHELL, TITANIUM, cap + roll @ (s * 0.006 * X), (0.008, 0.029, 0.017), 0.003, roll)
+        if i == 0:
+            case(j, TRIM, WHITE, cap + roll @ (s * 0.01 * X + 0.006 * Y), (0.002, 0.007, 0.013), 0.0006, roll)
+    case(j, CLOTH, CARBON, c + rot @ V([0, 0.022, -0.004]), (0.071, 0.022, 0.012), 0.004, rot)
+    case(j, SHELL, CANVAS, c + rot @ V([0, 0.022, -0.01]), (0.061, 0.012, 0.005), 0.002, rot)
+    # Two grippy sections leave the natural fold across the palm free.
+    for y, z, roll in [(0.811, -0.078, -0.28), (0.838, -0.095, 0.18)]:
+        dome(j, SHELL, RUBBER, (0.261 * s, y, z), (0.008, 0.016, 0.032), 10, 5, spin(X, roll), 0.72)
+    thumb = [
+        [0.286 * s, 0.846, -0.112],
+        [0.271 * s, 0.821, -0.136],
+        [0.255 * s, 0.801, -0.142],
+        [0.236 * s, 0.78, -0.129],
+    ]
+    digit(j, thumb, [0.022, 0.019, 0.015, 0.013], s * Y)
 
 
 def encoded(rgb):
@@ -1514,8 +1710,29 @@ def encoded(rgb):
 
 def normal_map(h, strength):
     du, dv = [np.roll(h, 1, axis=ax) - np.roll(h, -1, axis=ax) for ax in (1, 0)]
-    xyz = unit(np.stack([du * strength, -dv * strength, np.ones_like(du)], axis=-1))
+    # In this glTF both texture V and image rows increase down the image.
+    # The baked tangent sign already accounts for reversed charts.
+    xyz = unit(np.stack([du * strength, dv * strength, np.ones_like(du)], axis=-1))
     return encoded((xyz + 1.0) * 127.5)
+
+
+def stitching(u, v, nap):
+    """Folded seam, paired lockstitches and needle holes at a 3.125 mm pitch."""
+    # U=0 lies between the two rows. Reserve the tile centre for plain
+    # panels and use this same narrow strip for the sewn edges of straps.
+    x = (u + 256) % 512 - 256 + 0.26 * nap
+    edge = np.abs(x)
+    tape = np.clip((16.5 - edge) / 1.8, 0, 1)
+    binding = np.exp(-((edge - 15.5) / 1.5) ** 2)
+    valley = np.exp(-(edge / 2.5) ** 2) + 0.71 * np.exp(-((edge - 18) / 1.9) ** 2)
+    y = (v + np.where(x < 0, 1.5, 0.0) + 4) % 8 - 4
+    row = np.exp(-((edge - 10.5 - 0.09 * y) / 1.5) ** 2)
+    thread = row * np.exp(-(y / 3.0) ** 6)
+    hole = row * np.exp(-((4 - np.abs(y)) / 1.1) ** 2)
+    height = 0.8 * tape + binding - 2.3 * valley + 2.7 * thread - 1.3 * hole
+    dye = -25.0 * tape + 13.0 * binding - 69.0 * valley + 78.0 * thread - 76.0 * hole
+    rough = -18.0 * tape - 43.0 * thread + 22.0 * valley
+    return height, dye, rough
 
 
 def materials_maps():
@@ -1536,18 +1753,31 @@ def materials_maps():
 
     dust = grain(16)
     nap = grain(96)
-    weave = np.where(((u // 4 + v // 4) % 4) < 2, sin(PI * u * 0.5), sin(PI * v * 0.5))
-    rip = (np.minimum(u % 32, v % 32) < 2).astype(float)
-    h = 0.77 * weave + 0.55 * rip + 0.15 * nap + rng.normal(0.0, 0.16, u.shape)
-    cloth = encoded(223.0 + h * 8.0 + nap * 4.0 + dust * 7.0 + rng.normal(0.0, 4.0, u.shape))
-    normal = normal_map(h, 0.19)
+    # Two-over-two twill, with paired ripstop yarns. Both axes contain
+    # integral repeats. The warp crowns catch light while the recessed
+    # weft collects ochre dust, with the same pattern in the normal map.
+    warp = cos(PI * (u + 0.16 * nap) * 0.5)
+    weft = cos(PI * (v + 0.13 * nap) * 0.5)
+    over = np.where((((u + 2) // 4 - (v + 2) // 4) % 4) < 2, warp, weft)
+    rip = np.maximum(np.where((u % 64) < 7, warp, -1), np.where((v % 64) < 7, weft, -1))
+    rip = 0.5 + 0.5 * rip
+    h = 0.67 * over + 0.74 * rip + 0.14 * nap + rng.normal(0.0, 0.14, u.shape)
+    dye = 220.0 + h * 10.0 + nap * 3.0 + dust * 6.0 + rng.normal(0.0, 3.0, u.shape)
+    grit = np.clip((0.25 - h) * (0.58 - 0.42 * dust), 0.0, 1.0)
+    seam, stitch_dye, stitch_rough = stitching(u, v, nap)
+    cloth = encoded((dye + stitch_dye)[..., None] - grit[..., None] * V([1., 5., 13.]))
+    normal = normal_map(h + seam, 0.19)
     marks = Image.new("L", (size, size))
     draw = ImageDraw.Draw(marks)
     for i in range(950):
         x, y = rng.integers(0, size, 2)
         a = rng.uniform(-PI, PI)
         r = rng.uniform(1.0, 17.0) ** 1.29 if i < 175 else 1.8
-        draw.line((x, y, x + cos(a) * r, y + sin(a) * r), int(rng.uniform(44.0, 208.0)), width=1)
+        strength = int(rng.uniform(44.0, 208.0))
+        # Scratches continue across the atlas boundary on repeated UVs.
+        for xx in (x, x + size, x - size):
+            for yy in (y, y + size, y - size):
+                draw.line((xx, yy, xx + cos(a) * r, yy + sin(a) * r), strength, width=1)
     wear = np.asarray(marks, float) / 255.0
     # Low-contrast patina and sharper chips under the enamel. Keep the
     # roughness break coherent with the scratches in the height map.
@@ -1563,7 +1793,8 @@ def materials_maps():
             axis=-1,
         )
     )
-    cloth_orm = encoded(np.stack([u * 0 + 255, 225.0 + 7.0 * nap + 14.0 * h + 6.0 * dust, u * 0 + 255], axis=-1))
+    rough = 225.0 + 7.0 * nap + 14.0 * h + 6.0 * dust + stitch_rough
+    cloth_orm = encoded(np.stack([u * 0 + 255, rough, u * 0 + 255], axis=-1))
     return [cloth, normal, visor(), insignia(), hard, finish, armour_orm, cloth_orm]
 
 
@@ -1576,7 +1807,13 @@ def visor():
     base = V([35.0, 38.0, 42.0]) + edge * V([41.0, 42.0, 43.0])
     sky = glint * V([96.0, 104.0, 108.0])
     ground = glint * V([67.0, 49.0, 31.0]) * (0.97 + 0.09 * sin(v * 19.0))[..., None]
-    return encoded(base + np.where((horizon < 0.0)[..., None], sky, ground))
+    # The two laminated edges catch alternating cold and bronze returns.
+    # Preserve a quiet centre for the runtime reflection probe.
+    rim = np.abs(u)**4 + v**4
+    edge_light = np.exp(-((rim - 0.89) / 0.09)**2)[..., None]
+    coating = np.exp(-((rim - 0.74) / 0.06)**2)[..., None]
+    return encoded(base + np.where((horizon < 0.0)[..., None], sky, ground)
+                   + edge_light * V([20., 16., 8.]) + coating * V([3., 8., 13.]))
 
 
 def insignia():
@@ -1599,9 +1836,9 @@ def insignia():
     box(253, 17, 3, 96, grey)
     text(271, 42, "LSS   047", 32, white)
     text(271, 88, "SOL   /   OUTER", 24)
-    text(22, 168, "96", 65, cyan)
-    text(128, 157, "OXYGEN   /   KPA", 21)
-    text(128, 191, "29.7   +   01.24", 21, cyan)
+    text(22, 168, "O₂", 65, cyan)
+    text(137, 157, "REGULATOR", 21)
+    text(137, 191, "SET   29.7 kPa", 24, cyan)
     for i in range(27):
         box(24 + i * 17, 218, 12, 19, cyan if i < 19 else grey)
     for i in range(2):
@@ -1614,16 +1851,24 @@ def insignia():
     text(47, 445, "02", 52, "#1b2020")
     text(165, 424, "FIELD  KIT", 41, white)
     text(168, 477, "NON - PRESSURISED", 22)
-    text(15, 574, "V E N T", 69)
-    box(361, 551, 96, 44, grey)
+    text(15, 543, "V E N T", 47)
+    for i in range(6):
+        box(317 + i * 29, 527, 13, 34, grey)
+    box(13, 586, 105, 43, orange)
+    text(24, 607, "01", 36, "#171c1d")
+    text(138, 606, "FILTER   /   LOCK", 32, white)
+    box(452, 592, 39, 31, grey)
+    box(466, 592, 8, 31, white)
     for k in range(3):
         draw.polygon(
             [(315 + 54 * k, 757), (367 + 54 * k, 659), (392 + 54 * k, 659), (340 + 54 * k, 757)], fill=grey
         )
     text(17, 697, "S O L", 69, white)
     text(20, 745, "EXPEDITION", 20)
-    box(14, 797, 484, 4, grey)
-    text(22, 845, "C R E W    /    07", 43)
+    box(14, 776, 484, 4, grey)
+    text(22, 806, "C R E W    /    07", 43)
+    for x, title in [(15, "PURGE"), (211, "AUX"), (359, "MODE")]:
+        text(x, 868, title, 31, white)
     text(15, 932, "ALT", 43, cyan)
     text(309, 934, "0412", 48, white)
     for i in range(42):

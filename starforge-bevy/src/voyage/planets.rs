@@ -62,8 +62,9 @@ pub(super) fn install(app: &mut App) {
 }
 
 // Bundled compressed data, decoded on Bevy's asset workers. Only the
-// GPU keeps full resolution after upload. A 256 × 128 copy of one mip
-// feeds the reflection probe, without a second decode or disk access.
+// GPU keeps full resolution after upload. Reflection probes reuse one
+// 256 × 128 mip on most worlds. Earth keeps the RGBA and coastal RG
+// levels from 2048 × 1024 through 16 × 8, with no second decode.
 macro_rules! texture {
     ($file:literal) => {
         include_bytes!(concat!("../../assets/voyage/planets/", $file))
@@ -104,7 +105,7 @@ struct Parameters {
     inverse_spin: Vec4,
     sun: Vec4,
     air: Vec4,
-    // Body index, polar radius, elapsed seconds, pass.
+    // Body index, polar radius, elapsed seconds (wrapped phase on Earth), pass.
     shape: Vec4,
     // Terrain detail, distant weather, terrain coverage steps, reference/mesh radius.
     // Only the distant Earth repurposes W for the other two wind periods.
@@ -158,6 +159,7 @@ impl Material for PlanetMaterial {
 #[derive(Clone, Copy)]
 enum Channel {
     Linear,
+    Signed,
     Srgb,
     Roughness,
 }
@@ -175,6 +177,19 @@ pub(super) fn mips(image: Image, srgb: bool, repeat: bool) -> Image {
 pub(super) fn orm_mips(image: Image) -> Image {
     use Channel::{Linear, Roughness};
     filter_mips(image, true, [Linear, Roughness, Linear, Linear])
+}
+
+// Signed slopes and tint are centred on 128. Rounding every half step
+// upwards would introduce a directional bias as the tree recedes.
+pub(super) fn bark_mips(image: Image) -> Image {
+    use Channel::{Roughness, Signed};
+    filter_mips(image, true, [Signed, Signed, Signed, Roughness])
+}
+
+// A signed relief texture has no opacity channel. Treat the fourth
+// component as data, including the last 1x1 mean of the pyramid.
+pub(super) fn signed_mips(image: Image) -> Image {
+    filter_mips(image, true, [Channel::Signed; 4])
 }
 
 fn filter_mips(mut image: Image, repeat: bool, channels: [Channel; 4]) -> Image {
@@ -204,6 +219,10 @@ fn filter_mips(mut image: Image, repeat: bool, channels: [Channel; 4]) -> Image 
                     let c = u32::from(data[start + down + i]);
                     let d = u32::from(data[start + down + right + i]);
                     pixel[i] = match channel {
+                        Channel::Signed => {
+                            let sum = a + b + c + d;
+                            ((sum + 1 + ((sum >> 2) & 1)) / 4) as u8
+                        }
                         Channel::Linear => ((a + b + c + d + 2) / 4) as u8,
                         Channel::Srgb => {
                             let sum = a * a + b * b + c * c + d * d;
@@ -235,7 +254,7 @@ pub(super) fn decode(
     Ok(mips(unfiltered(bytes, extension, srgb)?, srgb, repeat))
 }
 
-fn unfiltered(bytes: &[u8], extension: &str, srgb: bool) -> Result<Image, TextureError> {
+pub(super) fn unfiltered(bytes: &[u8], extension: &str, srgb: bool) -> Result<Image, TextureError> {
     Image::from_buffer(
         bytes,
         ImageType::Extension(extension),
@@ -265,12 +284,29 @@ fn slopes(raw: &[u8], radius: f32) -> Image {
             .sin()
             .max(0.04);
         let (north, south) = (y.saturating_sub(1), (y + 1).min(H - 1));
-        let step = metres * cosine;
+        // A one-column baseline collapses at the poles. Increase the
+        // longitude stride there before evaluating both slope and
+        // shadow. Interpolate between whole strides to avoid belts.
+        let span = (0.47 / cosine).max(1.);
+        let stride = span as usize;
+        let frac = span.fract();
+        let step = metres * cosine * span;
         let inverse = 1. / step;
         for x in 0..W {
             let center = height(x, y);
-            let right = height((x + 1) % W, y);
-            let left = height((x + W - 1) % W, y);
+            let side = |direction: isize, cells: usize| {
+                let a = x + W;
+                let k = (stride * cells) as isize * direction;
+                let x0 = (a.wrapping_add_signed(k)) % W;
+                let v = height(x0, y);
+                if frac == 0. {
+                    return v;
+                }
+                let x1 = (a.wrapping_add_signed(k + (cells as isize) * direction)) % W;
+                v + frac * (height(x1, y) - v)
+            };
+            let right = side(1, 1);
+            let left = side(-1, 1);
             let east = (right - left) * (0.5 * inverse);
             let up = (height(x, north) - height(x, south)) / ((south - north) as f32 * metres);
             let rise = |h: f32, cells: f32| {
@@ -279,8 +315,8 @@ fn slopes(raw: &[u8], radius: f32) -> Image {
             let mut dawn = rise(right, 1.);
             let mut dusk = rise(left, 1.);
             for distance in [2, 4, 8] {
-                dawn = dawn.max(rise(height((x + distance) % W, y), distance as f32));
-                dusk = dusk.max(rise(height((x + W - distance) % W, y), distance as f32));
+                dawn = dawn.max(rise(side(1, distance), distance as f32));
+                dusk = dusk.max(rise(side(-1, distance), distance as f32));
             }
             let horizon = |slope: f32| (slope * 510.).round().clamp(0., 255.) as u8;
             pixels.extend_from_slice(&[encode(east), encode(up), horizon(dawn), horizon(dusk)]);
@@ -298,7 +334,161 @@ fn slopes(raw: &[u8], radius: f32) -> Image {
         RenderAssetUsages::RENDER_WORLD,
     );
     image.sampler = ImageSampler::linear();
-    mips(image, false, true)
+    // Round ties to even: a persistent positive drift in a slope mip
+    // lights the south and west edges of unresolved discs differently.
+    survey_mips(image)
+}
+
+// A second, independently loaded map uses the former detail alias on
+// the three rocky worlds. RG are the biased metre pair at mip zero;
+// the BA horizon angles keep filtering normally at all distances.
+// Crossing either pole continues on the opposite meridian.
+fn survey(raw: &[u8], radius: f32) -> Image {
+    const W: usize = 1440;
+    const H: usize = 720;
+    assert_eq!(raw.len(), W * H * 2);
+    let height = |x: usize, y: usize| {
+        let i = 2 * (y * W + x);
+        i16::from_le_bytes([raw[i], raw[i + 1]])
+    };
+    let metres = radius * std::f32::consts::TAU / W as f32;
+    let mut pixels = Vec::with_capacity(W * H * 4);
+    for y in 0..H {
+        // Mirror the half-texel centres, not the perimeter of the map.
+        let steps = [1, 2, 3, 4, 6, 8, 12, 17].map(|k| {
+            let south = y + k;
+            let north = if y < k { k - 1 - y } else { y - k };
+            let (south, flip) = if south >= H {
+                (2 * H - 1 - south, true)
+            } else {
+                (south, false)
+            };
+            let d = metres * k as f32;
+            (north, y < k, south, flip, 1. / d, d / (2. * radius))
+        });
+        for x in 0..W {
+            let h = height(x, y);
+            let [lo, hi] = (h as u16 ^ 0x8000).to_le_bytes();
+            let opposite = (x + W / 2) % W;
+            let mut dawn = 0_f32;
+            let mut dusk = 0_f32;
+            for &(n, over_n, s, over_s, inv, curve) in &steps {
+                let rise = |x, y| (f32::from(height(x, y)) - f32::from(h)) * inv - curve;
+                dawn = dawn.max(rise(if over_n { opposite } else { x }, n));
+                dusk = dusk.max(rise(if over_s { opposite } else { x }, s));
+            }
+            let encode = |slope: f32| (slope * 510.).round().clamp(0., 255.) as u8;
+            pixels.extend_from_slice(&[lo, hi, encode(dawn), encode(dusk)]);
+        }
+    }
+    let mut image = Image::new(
+        Extent3d {
+            width: W as u32,
+            height: H as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.sampler = ImageSampler::linear();
+    survey_mips(image)
+}
+
+// Near a pole the same physical footprint covers many longitudes.
+// Integrate a periodic box in approximately linear light. Keep the
+// first ring azimuth-independent, so no meridian is singled out by
+// the pole itself. Keep alpha intact, including at the date line.
+fn polar_rows(width: usize, pixels: &mut [u8]) {
+    let height = width / 2;
+    let mut sum = vec![[0_u32; 3]; width + 1];
+    for y in 0..height / 2 {
+        let parallel = ((y as f32 + 0.5) * std::f32::consts::TAU / width as f32).sin();
+        if parallel >= 0.31 {
+            break;
+        }
+        let half = (0.71 / parallel).min((width / 2) as f32) as usize;
+        let weight = (1. - parallel / 0.31).min(1.);
+        let weight = weight * weight * (3. - 2. * weight);
+        for line in [y, height - 1 - y] {
+            let row = &mut pixels[4 * line * width..4 * (line + 1) * width];
+            for (x, p) in row.chunks_exact(4).enumerate() {
+                sum[x + 1] = std::array::from_fn(|k| sum[x][k] + u32::from(p[k]).pow(2));
+            }
+            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                let lo = (x + width - half) % width;
+                let hi = (x + half + 1) % width;
+                for k in 0..3 {
+                    let original = f32::from(p[k]);
+                    let filtered = if y == 0 {
+                        sum[width][k] as f32 / width as f32
+                    } else {
+                        let end = sum[hi][k] + if hi < lo { sum[width][k] } else { 0 };
+                        (end - sum[lo][k]) as f32 / (2 * half + 1) as f32
+                    };
+                    let blend = if y == 0 { 1. } else { weight };
+                    p[k] = (filtered * blend + original * original * (1. - blend))
+                        .sqrt()
+                        .round() as u8;
+                }
+            }
+        }
+    }
+}
+
+// The 1440x720 survey reaches 90x45 after four exact 2:1 reductions.
+// A 2x2 box would discard the southernmost row at the next reduction,
+// then the last longitude at 45x22. Integrate each remaining footprint
+// directly from the entire 90x45 level. Integer overlap widths sum to
+// 90 and 45, independent of the size of the destination texel.
+fn survey_mips(image: Image) -> Image {
+    let mut image = signed_mips(image);
+    let data = image.data.as_mut().unwrap();
+    let start = 4 * (1440 * 720 + 720 * 360 + 360 * 180 + 180 * 90);
+    let (source, tail) = data[start..].split_at_mut(4 * 90 * 45);
+    survey_tail(source, tail);
+    image
+}
+
+fn survey_tail(source: &[u8], tail: &mut [u8]) {
+    const W: usize = 90;
+    const H: usize = 45;
+    const AREA: usize = W * H;
+    let mut output = tail.chunks_exact_mut(4);
+    let covers = |i: usize, n: usize, m: usize| {
+        let left = i * n;
+        let right = left + n;
+        (left / m..right.div_ceil(m)).map(move |k| {
+            let overlap = right.min((k + 1) * m) - left.max(k * m);
+            (k, overlap)
+        })
+    };
+    let (mut w, mut h) = (W, H);
+    while w > 1 || h > 1 {
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = [0usize; 4];
+                for (row, dy) in covers(y, H, h) {
+                    for (col, dx) in covers(x, W, w) {
+                        let start = (row * W + col) * 4;
+                        for k in 0..4 {
+                            sum[k] += dx * dy * usize::from(source[start + k]);
+                        }
+                    }
+                }
+                let pixel = sum.map(|s| {
+                    let q = s / AREA;
+                    // Round ties to even, as for the finer signed levels.
+                    ((s + (AREA / 2 - 1) + (q & 1)) / AREA) as u8
+                });
+                output.next().unwrap().copy_from_slice(&pixel);
+            }
+        }
+    }
+    debug_assert!(output.next().is_none());
 }
 
 // Largest 2:1 grid with a one-texel guard inside the existing land mask.
@@ -308,8 +498,107 @@ const ORBITAL_H: usize = 1022;
 const ORBITAL_W: usize = 2 * ORBITAL_H;
 const ORBITAL_DEM: &[u8; 2 * ORBITAL_W * ORBITAL_H] = include_bytes!("dem/orbital.bin");
 
+// The August photograph includes grounded snow and floating ice shelves.
+// Classify bright neutral texels in the photograph's own grid *before*
+// taking the mean coverage of each mip. Water and snow must not share a
+// specular lobe, even where the ice extends past Natural Earth's coast.
+fn earth_ice(width: usize, pixels: &mut [u8]) {
+    let height = pixels.len() / (4 * width);
+    let smooth = |a: f32| {
+        let x = a.clamp(0., 1.);
+        x * x * (3. - 2. * x)
+    };
+    let frost: [f32; 256] = std::array::from_fn(|i| smooth((i as f32 - 115.) / 92.));
+    for (y, row) in pixels.chunks_exact_mut(4 * width).enumerate() {
+        let lat = (90. - (y as f32 + 0.5) * 180. / height as f32).abs();
+        // Require stronger evidence at warm latitudes where salt flats,
+        // dry sand and high rock outcrops can have very high reflectance.
+        let cool = smooth((lat - 25.) / 31.);
+        for pixel in row.as_chunks_mut::<4>().0 {
+            let [r, g, b, _] = *pixel;
+            let minimum = r.min(g).min(b);
+            // Either smoothstep is exactly zero for most open water and soil.
+            if minimum <= 115 || r.saturating_sub(b) >= 32 {
+                pixel[3] = 0;
+                continue;
+            }
+            let value = frost[minimum as usize];
+            let blue = smooth((b as f32 - r as f32 + 32.) / 31.);
+            pixel[3] = (255. * value * blue * (cool + (1. - cool) * value * 0.28)).round() as u8;
+        }
+    }
+}
+
+// Falloff from the nearest coast for colour and wave shelter. Distances
+// use the real longitudinal scale of each parallel. Horizontal passes
+// wrap at the date line; vertical searches never cross the poles.
+fn earth_shelf(width: usize, pixels: &mut [u8]) {
+    const RANGE: f32 = 5.;
+    let height = pixels.len() / (width * 4);
+    let mut distance = vec![0.; width * height];
+    for (y, row) in pixels.chunks_exact(4 * width).enumerate() {
+        let step = (std::f32::consts::PI * (y as f32 + 0.5) / height as f32).sin();
+        let pad = ((RANGE / step).ceil() as usize).min(width);
+        let d = &mut distance[y * width..(y + 1) * width];
+        for (out, v) in d.iter_mut().zip(row.as_chunks::<4>().0) {
+            *out = if v[0] == 0 {
+                RANGE
+            } else {
+                1. - f32::from(v[0]) / 255.
+            };
+        }
+        let mut best = RANGE;
+        for &x in &d[width - pad..] {
+            best = (best + step).min(x);
+        }
+        for x in &mut *d {
+            best = (best + step).min(*x);
+            *x = best;
+        }
+        best = RANGE;
+        for &x in d[..pad].iter().rev() {
+            best = (best + step).min(x);
+        }
+        for x in d.iter_mut().rev() {
+            best = (best + step).min(*x);
+            *x = best;
+        }
+    }
+    // Evaluate one row at a time so each vertical pass reads two
+    // consecutive spans without a data-dependent stop per pixel.
+    let mut d2 = vec![0.; width];
+    for (y, row) in pixels.chunks_exact_mut(4 * width).enumerate() {
+        let cy = y * width;
+        for (out, dx) in d2.iter_mut().zip(&distance[cy..cy + width]) {
+            *out = dx * dx;
+        }
+        for dy in 1..RANGE as usize {
+            let v2 = (dy * dy) as f32;
+            let north = y.saturating_sub(dy) * width;
+            let south = (y + dy).min(height - 1) * width;
+            let n = &distance[north..north + width];
+            let s = &distance[south..south + width];
+            for i in 0..width {
+                let dx = n[i].min(s[i]);
+                d2[i] = d2[i].min(dx * dx + v2);
+            }
+        }
+        for (pixel, &d) in row.as_chunks_mut::<4>().0.iter_mut().zip(&d2) {
+            pixel[1] = (255. * (1. - d.sqrt() / RANGE)).round() as u8;
+        }
+    }
+}
+
+// Reduce before narrowing to preserve subsecond motion in saved games.
+// Waves, wind and aurora use integral multiples of this phase.
+fn earth_phase(seconds: f64) -> f32 {
+    (seconds.rem_euclid(2184.) * (std::f64::consts::TAU / 2184.)) as f32
+}
+
 fn earth_fields() -> Result<Image, TextureError> {
-    let mut image = decode(texture!("earth_fields.png"), "png", false, true)?;
+    let mut image = unfiltered(texture!("earth_fields.png"), "png", false)?;
+    earth_shelf(image.width() as usize, image.data.as_mut().unwrap());
+    let mut image = mips(image, false, true);
     let stride = 4 * image.width() as usize;
     assert_eq!(image.height() as usize, ORBITAL_H + 2);
     assert!(stride >= 4 * (ORBITAL_W + 2));
@@ -491,10 +780,14 @@ fn maps(
     index: usize,
     reflect: super::reflections::Globe,
 ) -> (Handle<Image>, Handle<Image>) {
-    let ring_probe = reflect.clone();
+    let field_probe = reflect.clone();
     let base = server.add_async(async move {
         let mut image = unfiltered(MAPS[index], "jpg", true)?;
-        if index >= 6 {
+        if matches!(index, 0 | 3 | 4) {
+            polar_rows(image.width() as usize, image.data.as_mut().unwrap());
+        } else if index == 2 {
+            earth_ice(image.width() as usize, image.data.as_mut().unwrap());
+        } else if index >= 6 {
             let width = image.width() as usize;
             zone_profile(index, image.data.as_mut().unwrap(), width);
         }
@@ -503,16 +796,25 @@ fn maps(
         Ok::<_, TextureError>(image)
     });
     let relief = |raw: &'static [u8], radius: f32| {
-        server.add_async(async move { Ok::<_, TextureError>(slopes(raw, radius)) })
+        let probe = field_probe.clone();
+        server.add_async(async move {
+            let image = slopes(raw, radius);
+            probe.publish_rock(&image);
+            Ok::<_, TextureError>(image)
+        })
     };
     let fields = match index {
         0 => relief(include_bytes!("dem/mercury.bin"), 2_439_700.),
-        2 => server.add_async(async { earth_fields() }),
+        2 => server.add_async(async move {
+            let image = earth_fields()?;
+            field_probe.publish_coast(&image);
+            Ok::<_, TextureError>(image)
+        }),
         3 => relief(include_bytes!("dem/moon.bin"), 1_737_400.),
         4 => relief(include_bytes!("dem/mars.bin"), 3_389_500.),
         6 => server.add_async(async move {
             let image = ring_fields(false)?;
-            ring_probe.publish_rings(&image);
+            field_probe.publish_rings(&image);
             Ok::<_, TextureError>(image)
         }),
         _ => base.clone(),
@@ -616,6 +918,19 @@ fn build(
         let reflect = super::reflections::Globe::new(index);
         let (base, fields) = maps(&server, index, reflect.clone());
         let detail = match index {
+            0 | 3 | 4 => {
+                let probe = reflect.clone();
+                server.add_async(async move {
+                    let raw = match index {
+                        0 => include_bytes!("dem/mercury.bin"),
+                        3 => include_bytes!("dem/moon.bin"),
+                        _ => include_bytes!("dem/mars.bin"),
+                    };
+                    let image = survey(raw, super::nav::BODIES[index].radius as f32);
+                    probe.publish_polar(&image);
+                    Ok::<_, TextureError>(image)
+                })
+            }
             2 => scene.weather.clone(),
             6 => server.add_async(async { ring_fields(true) }),
             _ => fields.clone(),
@@ -731,8 +1046,15 @@ fn illuminate(
         material.params.shape = Vec4::new(
             index as f32,
             POLAR[index],
-            pass.as_deref()
-                .map_or_else(|| time.elapsed_secs(), |p| p.log.elapsed as f32),
+            if index == 2 {
+                earth_phase(
+                    pass.as_deref()
+                        .map_or_else(|| time.elapsed_secs_f64(), |p| p.log.utc),
+                )
+            } else {
+                pass.as_deref()
+                    .map_or_else(|| time.elapsed_secs(), |p| p.log.elapsed as f32)
+            },
             material.layer as u8 as f32,
         );
         if !matches!(material.layer, Layer::Ring) {
@@ -782,6 +1104,98 @@ mod tests {
         assert_eq!(sphere_lod(1., 5), 0);
         assert_eq!(sphere_lod(1e6, 0), 5);
         assert!(sphere_lod(1200., 0) > sphere_lod(500., 0));
+    }
+
+    #[test]
+    fn rocky_skyline_early_out_encloses_every_survey_peak() {
+        // Keep these bounds in sync with globe.wesl::rocky_horizon.
+        // The four-corner interpolation is a convex combination.
+        for (survey, upper) in [
+            (include_bytes!("dem/mercury.bin"), 4200),
+            (include_bytes!("dem/moon.bin"), 10450),
+            (include_bytes!("dem/mars.bin"), 21150),
+        ] {
+            let peak = survey
+                .chunks_exact(2)
+                .map(|p| i16::from_le_bytes([p[0], p[1]]))
+                .max()
+                .unwrap();
+            assert!(
+                peak < upper,
+                "DEM peak {peak} reaches the {upper} m shadow bound"
+            );
+        }
+    }
+
+    #[test]
+    fn survey_mips_keep_both_edges_and_round_neutral_slopes_without_bias() {
+        let mut source = vec![128; 90 * 45 * 4];
+        for (i, p) in source.chunks_exact_mut(4).enumerate() {
+            p[0] = if i % 90 == 89 { 255 } else { 0 };
+            p[1] = if i / 90 == 44 { 255 } else { 0 };
+            p[2] = if i % 2 == 0 { 127 } else { 128 };
+        }
+        let mut tail = vec![0; 4 * (45 * 22 + 22 * 11 + 11 * 5 + 5 * 2 + 2 + 1)];
+        survey_tail(&source, &mut tail);
+        assert_eq!(&tail[tail.len() - 4..], &[3, 6, 128, 128]);
+        assert_eq!(&tail[4 * (45 * 22 - 1)..4 * 45 * 22], &[128, 125, 128, 128]);
+        assert!(tail.chunks_exact(4).all(|p| p[3] == 128));
+    }
+
+    #[test]
+    fn polar_integration_converges_without_moving_the_equator_or_coverage() {
+        const W: usize = 128;
+        let mut data = vec![0; W * W / 2 * 4];
+        for (i, p) in data.chunks_exact_mut(4).enumerate() {
+            let x = (i % W) as u8;
+            p.copy_from_slice(&[x, 255 - x, 97, x]);
+        }
+        let original = data.clone();
+        polar_rows(W, &mut data);
+        let lines = 4 * W;
+        for y in [0, W / 2 - 1] {
+            let row = &data[y * lines..(y + 1) * lines];
+            assert!(row.chunks_exact(4).all(|p| p[..3] == row[..3]));
+        }
+        assert!(
+            data.chunks_exact(4)
+                .enumerate()
+                .all(|(i, p)| p[2] == 97 && p[3] == (i % W) as u8)
+        );
+        assert_eq!(
+            &data[W / 4 * lines..(W / 4 + 1) * lines],
+            &original[W / 4 * lines..(W / 4 + 1) * lines]
+        );
+        assert!(data[lines] > 0);
+    }
+
+    #[test]
+    fn survey_height_keeps_signed_metres_and_horizons_look_over_both_poles() {
+        const W: usize = 1440;
+        let mut dem = vec![0; W * 720 * 2];
+        let peaks = [
+            (720, 0, 1800i16),
+            (720, 719, 1800),
+            (110, 230, -8613),
+            (191, 33, 21124),
+        ];
+        for (x, y, h) in peaks {
+            let i = (y * W + x) * 2;
+            dem[i..i + 2].copy_from_slice(&h.to_le_bytes());
+        }
+        let data = survey(&dem, 1_737_400.).data.unwrap();
+        for (x, y, h) in peaks {
+            let i = (y * W + x) * 4;
+            assert_eq!(
+                i32::from(u16::from_le_bytes([data[i], data[i + 1]])) - 32768,
+                i32::from(h)
+            );
+        }
+        let south = 719 * W * 4;
+        assert!(data[2] > 110);
+        assert_eq!(data[3], 0);
+        assert_eq!(data[2], data[south + 3]);
+        assert_eq!(data[south + 2], 0);
     }
 
     #[test]
@@ -878,7 +1292,7 @@ mod tests {
                 .0
                 .iter()
                 .zip(pixels.as_chunks::<4>().0.iter())
-                .all(|(a, b)| a[..2] == b[..2])
+                .all(|(a, b)| a[0] == b[0] && a[1] == 0 && b[1] >= b[0])
         );
         assert!(
             pixels[mask.len()..]
@@ -911,6 +1325,69 @@ mod tests {
         };
         assert!(metres(28.02, 86.93) > 5000); // Himalayas
         assert_eq!(metres(-15., -140.), -96); // Open Pacific
+    }
+
+    #[test]
+    fn temperate_ocean_and_desert_have_no_snow_in_the_optical_mask() {
+        let mut pixels = [
+            [247, 247, 247, 255],
+            [17, 71, 117, 255],
+            [244, 200, 144, 255],
+            [255, 249, 211, 255],
+        ]
+        .as_flattened()
+        .repeat(9);
+        let original = pixels.clone();
+        earth_ice(4, &mut pixels);
+        for (i, (before, after)) in original
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(pixels.as_chunks::<4>().0)
+            .enumerate()
+        {
+            assert_eq!(&before[..3], &after[..3]);
+            if i % 4 != 0 {
+                assert_eq!(after[3], 0);
+            }
+        }
+        assert_eq!(pixels[3], 255);
+        assert_eq!(pixels[3], pixels[8 * 16 + 3]);
+        assert!(pixels[4 * 16 + 3] < 110);
+    }
+
+    #[test]
+    fn shelf_width_uses_meridian_convergence_and_wraps_without_touching_land() {
+        const W: usize = 128;
+        let mut pixels = vec![0; W * W / 2 * 4];
+        for y in 0..W / 2 {
+            pixels[4 * y * W] = 255;
+        }
+        earth_shelf(W, &mut pixels);
+        let at = |x: usize, y: usize| pixels[4 * (y * W + x) + 1];
+        for y in 0..W / 2 {
+            assert_eq!(at(0, y), 255);
+            for x in 1..W / 2 {
+                assert!(at(x, y) <= at(x - 1, y));
+                assert_eq!(at(x, y), at(W - x, y));
+                assert_eq!(pixels[4 * (y * W + x)], 0);
+            }
+        }
+        assert!(at(6, 0) > 200);
+        assert_eq!(at(6, W / 4), 0);
+        assert!(at(2, W / 4).abs_diff(153) <= 1);
+    }
+
+    #[test]
+    fn ocean_and_aurora_keep_their_phase_across_epoch_and_reload() {
+        for seconds in [-0.25, 0., 0.03125, 1070.] {
+            assert_eq!(
+                earth_phase(seconds),
+                earth_phase(seconds + 2184. * 1000000.)
+            );
+        }
+        let d = earth_phase(-0.001) - earth_phase(0.001);
+        assert!((8. * d).sin().abs() < 0.00006);
     }
 
     #[test]

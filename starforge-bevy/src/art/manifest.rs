@@ -99,6 +99,7 @@ fn voyage_assets(out: &mut Vec<ArtAsset>) {
         "jack_base",
         "jack_orm",
         "jack_normal",
+        "laminate",
     ] {
         out.push(asset(
             ArtCategory::Texture,
@@ -125,10 +126,27 @@ fn voyage_assets(out: &mut Vec<ArtAsset>) {
         ),
         ("voyage/sky/celestial.wesl", "Sol celestial sphere"),
         ("voyage/sky/low_clouds.wesl", "Sol volumetric weather"),
+        (
+            "voyage/sky/scattering.wesl",
+            "Sol sky and sea optical paths",
+        ),
+        (
+            "voyage/sky/fronts.wesl",
+            "Sol shared atmospheric circulation",
+        ),
         ("voyage/surface/strata.wesl", "Sol multi-scale PBR terrain"),
         (
             "voyage/surface/ocean.wesl",
             "Sol multi-directional ocean waves",
+        ),
+        ("voyage/surface/swell.wesl", "Sol shared swell displacement"),
+        (
+            "voyage/surface/ocean_vertex.wesl",
+            "Sol sea surface geometry",
+        ),
+        (
+            "voyage/surface/ocean_prepass.wesl",
+            "Sol sea depth and velocity",
         ),
         ("voyage/surface/wind.wesl", "Sol shared planet-fixed wind"),
         (
@@ -163,6 +181,33 @@ fn voyage_assets(out: &mut Vec<ArtAsset>) {
     );
     grit.embedded = true;
     out.push(grit);
+    for name in ["loam", "gneiss"] {
+        let mut layer = asset(
+            ArtCategory::Texture,
+            &format!("voyage/surface/{name}.png"),
+            "tools/voyage_loam.py · Earth relief, pigment and local convexity",
+        );
+        layer.embedded = true;
+        out.push(layer);
+    }
+    let mut gravel = asset(
+        ArtCategory::Texture,
+        "voyage/surface/rock_boulder_dry_orm.png",
+        "tools/voyage_rock.py · rock occlusion and roughness derived from Rock Boulder Dry",
+    );
+    gravel.embedded = true;
+    gravel.source = "Poly Haven";
+    gravel.license = "CC0-1.0";
+    out.push(gravel);
+    for kind in ["ridges", "plates", "lenticels"] {
+        let mut bark = asset(
+            ArtCategory::Texture,
+            &format!("voyage/surface/bark_{kind}.png"),
+            "tools/voyage_bark.py · periodic bark gradients, pigment and roughness",
+        );
+        bark.embedded = true;
+        out.push(bark);
+    }
     let mut biomes = asset(
         ArtCategory::Texture,
         "voyage/surface/biomes.png",
@@ -601,6 +646,11 @@ mod tests {
                 }
                 "voyage/surface/strata.png"
                 | "voyage/surface/grit.png"
+                | "voyage/surface/loam.png"
+                | "voyage/surface/gneiss.png"
+                | "voyage/surface/bark_ridges.png"
+                | "voyage/surface/bark_plates.png"
+                | "voyage/surface/bark_lenticels.png"
                 | "voyage/surface/biomes.png"
                 | "voyage/surface/catchment.png"
                 | "voyage/sky/banks.png" => ("project", "MIT", true),

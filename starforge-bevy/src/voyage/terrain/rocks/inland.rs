@@ -7,6 +7,21 @@ fn ramp(v: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
+const CAP: [[usize; 3]; 4] = [[0, 1, 5], [1, 2, 5], [2, 4, 5], [2, 3, 4]];
+
+fn crown_uv(p: [Vec3; 6]) -> [Vec2; 6] {
+    let mut uv = [Vec2::ZERO; 6];
+    uv[1] = Vec2::X * p[1].distance(p[0]);
+    for [a, b, c] in [[0, 1, 5], [5, 1, 2], [5, 2, 4], [4, 2, 3]] {
+        uv[c] = unfold(p[a], p[b], p[c], uv[a], uv[b]);
+    }
+    uv
+}
+
+fn strip(out: &mut Batch, [a, b]: [u32; 2], [c, d]: [u32; 2]) {
+    out.idx.extend([a, b, c, c, b, d]);
+}
+
 struct Slab {
     foot: Vec3,
     axis: Vec2,
@@ -21,10 +36,31 @@ struct Slab {
     jointed: bool,
 }
 
+// Keep the six contours coincident across UV charts. A scan only needs
+// their positions. The paint pass also uses the true height over the local
+// ground and the same erosion field that opened the fracture.
+#[derive(Default, Clone, Copy)]
+struct Edge {
+    p: [Vec3; 6],
+    relief: [f32; 6],
+    wash: f32,
+    frost: f32,
+    runoff: f32,
+    wear: f32,
+}
+
 impl Slab {
+    fn rows(&self) -> &'static [usize] {
+        if self.jointed {
+            &[0, 1, 2, 3, 4, 5]
+        } else {
+            &[0, 4, 5]
+        }
+    }
+
     // A clipped parallelogram, sheared with the local bedding. Keeping the
     // same corners through the broken lip gives long planar fracture faces.
-    fn emit(&self, ground: Bed, out: &mut Batch, rng: &mut Seed) {
+    fn cut(&self, ground: Bed, rng: &mut Seed) -> [Edge; 6] {
         let span = self.axis * self.length;
         let cross = -self.axis.perp() * self.width;
         let corners = [
@@ -37,112 +73,214 @@ impl Slab {
         ];
         let lip = rng.range(0.27, 0.58);
         let shear = cross * rng.range(-0.27, 0.27) + span * rng.range(-0.18, 0.18);
-        let seam = rng.range(0.29, 0.57);
-        let mut face = [[Vec3::ZERO; 6]; 6];
-        let mut paint = [[Vec3::ZERO; 6]; 6];
-        let order: &[usize] = if self.jointed {
-            &[0, 1, 2, 3, 4, 5]
-        } else {
-            &[0, 4, 5]
-        };
-        let layers = [
-            (0., 1., 0.33),
-            (seam - 0.05, 0.96, 0.92),
-            (seam, 0.81, 0.42),
-            (seam + 0.09, 0.98, 1.20),
-            (0.78, 0.90, 0.87),
-            (1., lip, 1.09),
-        ];
+        let seam = rng.range(0.38, 0.60);
         let pitch = rng.range(-0.32, 0.32);
         // Broad shelves are half buried. Keep a sharper shoulder on
         // detached fragments to catch side light at walking height.
         let embedded = 0.49 + 0.20 * ramp((self.length - 1.5) / 3.0);
-        for (i, (x, z)) in corners.into_iter().enumerate() {
+        corners.map(|(x, z)| {
+            // Detached stones lose their corners first. Project onto an
+            // ellipse for loose blocks and a squarer superellipse for
+            // bedrock. Both remain convex under bedding shear.
+            let radius = if self.jointed {
+                (x.powi(4) + z.powi(4)).sqrt().sqrt()
+            } else {
+                (x * x + z * z).sqrt()
+            };
+            let (x, z) = (x / radius, z / radius);
             let d = span * x + cross * z;
             let crest = (1. + pitch * z + self.dip * x + rng.range(-0.09, 0.09)) * self.rise;
-            let frost = self.snow * rng.range(0.13, 0.61);
+            let chip = rng.unit();
+            let frost = self.snow * (0.13 + chip * 0.48);
             let wash = rng.range(0.78, 1.07);
-            // The downhill face catches runoff. A recessed bed dries
-            // more slowly than the ledge just above it. Carry the same
-            // streak through the split UVs of adjacent fracture faces.
-            let downhill = ramp(0.43 - self.slope.dot(d) / self.length);
-            let stain = downhill * ramp((1.09 - wash) * 3.5) * (1. - self.snow);
-            let patina = Vec3::new(1.29, 0.82, 0.63).lerp(Vec3::new(0.43, 0.61, 0.50), self.damp);
-            for &k in order {
-                let (h, scale, shade) = layers[k];
-                let p = d * scale + shear * h;
-                // Trace every exposed contour on the rendered slope.
-                // Interpolating the toe and cap alone lifts the broad
-                // shoulder above a steep downhill face.
+            let runoff = ramp(0.43 - self.slope.dot(d) / self.length);
+            let wear = ramp((1.09 - wash) * 3.5) * (0.54 + 0.46 * runoff);
+            let mut edge = Edge {
+                wash,
+                frost,
+                runoff,
+                wear,
+                ..Edge::default()
+            };
+
+            // The friable bed dips across the outcrop and weathers deeper
+            // down runoff channels. Its upper and lower lips stay strictly
+            // between the toe and shoulder, even at maximum wear and dip.
+            let bed = seam + 0.07 * (pitch * z - self.dip * x);
+            let roof = bed + 0.05 + wear * 0.04;
+            let shoulder = (0.60 + chip * 0.31).max(roof + 0.04);
+            let layers = [
+                (0., 1.),
+                (bed - 0.04 - wear * 0.03, 0.96 - 0.08 * chip),
+                (bed, 0.89 - 0.08 * chip - wear * 0.15),
+                (roof, 0.98 - 0.08 * chip),
+                (shoulder, 0.92 - 0.21 * chip),
+                (1., lip),
+            ];
+            for &k in self.rows() {
+                let (h, scale) = layers[k];
+                // A chipped corner makes a steeper break below the cap.
+                // Keep the cap itself affine so its four triangles retain
+                // their winding even on the narrowest exposed ridges.
+                let section = if k == 5 {
+                    span * (x * (lip + pitch * 0.36) - z * self.dip * 0.31)
+                        + cross * (z * (lip - pitch * 0.36) + x * self.dip * 0.31)
+                } else {
+                    d * scale
+                };
+                let p = section + shear * h;
                 let floor = ground
                     .level(self.foot.xz() + p)
                     .unwrap_or(self.foot.y + self.slope.dot(p));
-                let y = floor + crest * h - self.rise * (embedded - h * 0.33);
-                face[i][k] = Vec3::new(self.foot.x + p.x, y, self.foot.z + p.y);
-                let snow = if k == 5 {
-                    frost
-                } else if k == 4 {
-                    frost * 0.12
-                } else {
-                    0.
-                };
+                let relief = crest * h - self.rise * (embedded - h * 0.33);
+                edge.p[k] = Vec3::new(self.foot.x + p.x, floor + relief, self.foot.z + p.y);
+                edge.relief[k] = relief;
+            }
+            edge
+        })
+    }
+
+    fn paint(&self, edges: &[Edge; 6]) -> [[Vec3; 6]; 6] {
+        let mut paint = [[Vec3::ZERO; 6]; 6];
+        let patina = Vec3::new(1.29, 0.82, 0.63).lerp(Vec3::new(0.43, 0.61, 0.50), self.damp);
+        for (i, edge) in edges.iter().enumerate() {
+            let stain = edge.wear * (1. - self.snow);
+            let wick = 0.12 + 0.27 * edge.runoff + 0.18 * stain;
+            for &k in self.rows() {
                 let exposure = [0.87, 0.68, 1., 0.15, 0.56, 0.07][k];
                 let stone = self.stone * Vec3::ONE.lerp(patina, exposure * stain);
                 // Moist ground darkens the foot independently of bedding
-                // height. Keep the highest sun-facing fractures dry.
-                let wick = 0.12 + 0.27 * downhill + 0.18 * stain;
-                let damp = self.damp * (1. - self.snow) * (1. - ramp((y - floor) / wick));
-                let stone = stone * Vec3::ONE.lerp(Vec3::new(0.56, 0.72, 0.63), damp);
-                paint[i][k] = (stone * (shade * wash)).lerp(Vec3::new(1.42, 1.80, 2.24), snow);
+                // height. Oxide and moss persist in the sheltered notch
+                // while a fresh, lighter mineral band runs along its roof.
+                let damp = self.damp * (1. - self.snow) * (1. - ramp(edge.relief[k] / wick));
+                let mut stone = stone * Vec3::ONE.lerp(Vec3::new(0.56, 0.72, 0.63), damp);
+                let shade = [0.33, 0.92, 0.56 - 0.30 * edge.wear, 1.15, 0.87, 1.09][k];
+                if k == 3 {
+                    stone = stone.lerp(Vec3::new(0.74, 0.70, 0.59), 0.04 + 0.15 * edge.wear);
+                }
+                paint[i][k] = stone * (shade * edge.wash);
             }
         }
+        if self.snow > 0. {
+            // Snow collects on actual upward-facing facets, not on the
+            // underside of a projecting lip. Average at chart boundaries
+            // so a vertical UV seam never turns into a snow stripe.
+            let mut normals = [Vec3::ZERO; 6];
+            for tri in CAP {
+                let [a, b, c] = tri.map(|i| edges[i].p[5]);
+                let area = (b - a).cross(c - a);
+                for i in tri {
+                    normals[i] += area;
+                }
+            }
+            for i in 0..6 {
+                let edge = edges[i];
+                let mut settle = |k: usize, normal: Vec3, amount: f32| {
+                    let up = normal.normalize_or_zero().y;
+                    let snow = amount * edge.frost * ramp((up - 0.48) * 2.6);
+                    paint[i][k] = paint[i][k].lerp(Vec3::new(1.42, 1.80, 2.24), snow);
+                };
+                settle(5, normals[i], 1.);
+                let apron = |k: usize| {
+                    let across = edges[(i + 1) % 6].p[k] - edges[(i + 5) % 6].p[k];
+                    across.cross(edge.p[k + 1] - edge.p[k])
+                };
+                settle(4, apron(4), 0.30);
+                if self.jointed {
+                    settle(1, apron(1), 0.19);
+                }
+            }
+        }
+        paint
+    }
+
+    fn emit(&self, ground: Bed, out: &mut Batch, rng: &mut Seed) {
+        let order = self.rows();
+        let edges = self.cut(ground, rng);
+        let face = edges.map(|edge| edge.p);
         let offset = Vec2::new(rng.unit(), rng.unit());
         let period = (1.7 + self.length * 0.34).min(6.);
-        for i in 0..6 {
-            let j = (i + 1) % 6;
-            let along = (face[j][0] - face[i][0]).xz().normalize_or_zero();
-            let shade = rng.range(0.78, 1.11);
-            for (row, &k) in order.iter().enumerate() {
-                let a = out.positions.len() as u32;
-                for edge in [i, j] {
-                    let p = face[edge][k];
-                    let local = p - self.foot;
-                    let uv = Vec2::new(along.dot(local.xz()), -local.y) / period;
-                    out.vertex(
-                        p,
-                        (paint[edge][k] * shade).extend(1.).to_array(),
-                        uv + offset,
-                    );
-                }
-                if row > 0 {
-                    out.idx.extend([a - 2, a - 1, a, a, a - 1, a + 1]);
+        // Surveys share the exact draw triangulation, without duplicating
+        // every fracture edge for shading or computing any texture charts.
+        if ground.scan.is_some() {
+            let mut index = [[0; 6]; 6];
+            for i in 0..6 {
+                for &k in order {
+                    index[i][k] = out.positions.len() as u32;
+                    out.vertex(face[i][k], [1.; 4], Vec2::ZERO);
                 }
             }
+            for i in 0..6 {
+                rng.unit(); // Keep later seeds in lockstep with the draw pass.
+                let j = (i + 1) % 6;
+                let pair = |k: usize| [index[i][k], index[j][k]];
+                for &[lo, hi] in order.array_windows() {
+                    strip(out, pair(lo), pair(hi));
+                }
+            }
+            for tri in CAP {
+                out.idx.extend(tri.map(|i| index[i][5]));
+            }
+            return;
         }
-        // Split the broad cap from the walls. A separate UV projection
-        // avoids vertical stretching across the weathered top.
-        let a = out.positions.len() as u32;
+        let paint = self.paint(&edges);
         for i in 0..6 {
-            let p = face[i][5];
-            let d = p.xz() - self.foot.xz();
-            let uv = Vec2::new(self.axis.dot(d), self.axis.perp_dot(d)) / period;
-            out.vertex(p, paint[i][5].extend(1.).to_array(), offset + uv);
+            let j = (i + 1) % 6;
+            let shade = rng.range(0.78, 1.11);
+            let origin = offset + Vec2::new(i as f32 * 0.382, 0.);
+            let point = |k: usize| [face[i][k], face[j][k]];
+            let row = |out: &mut Batch, k: usize, uv: [Vec2; 2]| {
+                let base = out.positions.len() as u32;
+                for (edge, tex) in [(i, uv[0]), (j, uv[1])] {
+                    out.vertex(
+                        face[edge][k],
+                        (paint[edge][k] * shade).extend(1.).to_array(),
+                        origin + tex / period,
+                    );
+                }
+                [base, base + 1]
+            };
+            let mut uv = [Vec2::ZERO, Vec2::X * face[i][0].distance(face[j][0])];
+            let mut prev = row(out, 0, uv);
+            for &[lo, hi] in order.array_windows() {
+                // Hard fracture lines catch side light. Keep the same
+                // texture coordinates across the split, including the lip.
+                if self.jointed && matches!(lo, 1 | 3) {
+                    prev = row(out, lo, uv);
+                }
+                let [a, b] = point(lo);
+                let [c, d] = point(hi);
+                let u = unfold(a, b, c, uv[0], uv[1]);
+                let v = unfold(c, b, d, u, uv[1]);
+                uv = [u, v];
+                let next = row(out, hi, uv);
+                strip(out, prev, next);
+                prev = next;
+            }
         }
-        out.idx.extend([
-            a,
-            a + 1,
-            a + 5,
-            a + 1,
-            a + 2,
-            a + 5,
-            a + 2,
-            a + 4,
-            a + 5,
-            a + 2,
-            a + 3,
-            a + 4,
-        ]);
+        let base = out.positions.len() as u32;
+        let cap = face.map(|corner| corner[5]);
+        let uv = crown_uv(cap);
+        for i in 0..6 {
+            out.vertex(
+                cap[i],
+                paint[i][5].extend(1.).to_array(),
+                offset + uv[i] / period,
+            );
+        }
+        for tri in CAP {
+            out.idx.extend(tri.map(|i| base + i as u32));
+        }
     }
+}
+
+// The route survey reaches 53 m to either side. A detached block can
+// extend another 6 m from its plot centre. Keep the whole family at full
+// size over that corridor, then stagger the fade over at least 10 m.
+fn block_fade(distance: f32, reach: f32, rank: f32) -> f32 {
+    let end = reach * (1. - 0.24 * rank);
+    let start = (0.75 * end).max(59.);
+    ramp((end - distance) / (end - start))
 }
 
 // Survey the largest escarpments independently of the current grid level.
@@ -203,6 +341,8 @@ pub(super) fn outcrops(p: Position, ground: Bed, out: &mut Batch) {
             }
             let fade = if ground.scan.is_some() {
                 shelf(n.y)
+            } else if layer == 12 {
+                block_fade(d, reach, rank) * shelf(n.y)
             } else {
                 fringe(d, reach * (1. - 0.34 * rank)) * shelf(n.y)
             };
@@ -394,6 +534,120 @@ pub(super) fn outcrops(p: Position, ground: Bed, out: &mut Batch) {
 mod tests {
     use super::*;
 
+    fn sample(jointed: bool) -> Slab {
+        Slab {
+            foot: Vec3::new(5., 0., -2.),
+            axis: Vec2::X,
+            slope: Vec2::new(0.52, -0.68),
+            length: 3.7,
+            width: 1.24,
+            rise: 1.31,
+            dip: -0.31,
+            stone: Vec3::splat(0.46),
+            snow: 0.97,
+            damp: 0.23,
+            jointed,
+        }
+    }
+
+    #[test]
+    fn detached_blocks_stay_full_size_over_the_survey_corridor() {
+        for rank in [0., 0.33, 0.67, 1.] {
+            let mut last = 1.;
+            for i in 0..=364 {
+                let d = i as f32 * 0.25;
+                let fade = block_fade(d, 91., rank);
+                if d <= 59. {
+                    assert_eq!(fade, 1.);
+                }
+                assert!((0. ..=0.038).contains(&(last - fade)));
+                last = fade;
+            }
+            assert_eq!(last, 0.);
+        }
+    }
+
+    #[test]
+    fn survey_and_draw_use_the_same_triangles_and_seed_stream() {
+        let ground = Batch::default();
+        let up = nav::normal(46.53, 10.04);
+        let p = Position {
+            up,
+            east: nav::east(up),
+            ..Position::anchor(2)
+        };
+        let draw = Bed {
+            anchor: Some(p),
+            ..Bed::draw(&ground)
+        };
+        let scan = Bed {
+            scan: Some((p, 52.)),
+            ..Bed::draw(&ground)
+        };
+        let (mut mesh, mut survey) = (Batch::default(), Batch::default());
+        let (mut a, mut b) = (Seed(3764), Seed(3764));
+        for jointed in [true, false, true] {
+            let slab = sample(jointed);
+            slab.emit(draw, &mut mesh, &mut a);
+            slab.emit(scan, &mut survey, &mut b);
+            assert_eq!(a.0, b.0);
+        }
+        assert_eq!(mesh.idx.len(), (64 + 28 + 64) * 3);
+        assert_eq!(mesh.idx.len(), survey.idx.len());
+        assert_eq!(survey.positions.len(), 36 + 18 + 36);
+        for (&i, &j) in mesh.idx.iter().zip(&survey.idx) {
+            assert_eq!(mesh.positions[i as usize], survey.positions[j as usize]);
+        }
+    }
+
+    #[test]
+    fn hard_lips_share_uninterrupted_uv_and_colour() {
+        let ground = Batch::default();
+        let mut mesh = Batch::default();
+        sample(true).emit(Bed::draw(&ground), &mut mesh, &mut Seed(7731));
+        for side in 0..6 {
+            let triangles = &mesh.idx[side * 30..];
+            for k in [1, 3] {
+                let edge = k * 6;
+                for (lo, hi) in [(edge - 3, edge), (edge - 1, edge + 1)] {
+                    let i = triangles[lo] as usize;
+                    let j = triangles[hi] as usize;
+                    assert_ne!(i, j);
+                    assert_eq!(mesh.positions[i], mesh.positions[j]);
+                    assert_eq!(mesh.uv[i], mesh.uv[j]);
+                    assert_eq!(mesh.colors[i], mesh.colors[j]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snow_clings_to_flat_caps_but_sheds_from_steep_ones() {
+        let ground = Batch::default();
+        let mut slab = sample(true);
+        let mut edges = slab.cut(Bed::draw(&ground), &mut Seed(73291));
+        for grade in [0., 4.] {
+            for edge in &mut edges {
+                edge.p[5].y = edge.p[5].x * grade;
+            }
+            slab.snow = 1.;
+            let snowy = slab.paint(&edges);
+            for edge in &mut edges {
+                edge.frost = 0.;
+            }
+            let bare = slab.paint(&edges);
+            for i in 0..6 {
+                assert_eq!(snowy[i][3], bare[i][3]);
+                if grade == 0. {
+                    assert!(snowy[i][5].y > bare[i][5].y);
+                } else {
+                    assert_eq!(snowy[i][5], bare[i][5]);
+                }
+                edges[i].frost = 0.5;
+            }
+        }
+    }
+
     #[test]
     fn cut_faces_are_buried_and_caps_face_outward_at_both_detail_levels() {
         let mut rng = Seed(73291);
@@ -423,7 +677,8 @@ mod tests {
                 assert_eq!(out.idx.len() / 3, if jointed { 64 } else { 28 });
                 assert!(out.uv.iter().flatten().all(|v| v.is_finite()));
                 for side in 0..6 {
-                    let d = Vec3::from_array(out.positions[side * 2 * rows]) - foot;
+                    let toe = out.idx[side * 6 * (rows - 1)];
+                    let d = Vec3::from_array(out.positions[toe as usize]) - foot;
                     assert!(d.y < slope.dot(d.xz()));
                 }
                 for point in &out.positions {
@@ -434,6 +689,13 @@ mod tests {
                 let cap = out.positions.len() - 6;
                 for tri in out.idx.as_chunks::<3>().0 {
                     let [a, b, c] = tri.map(|i| Vec3::from_array(out.positions[i as usize]));
+                    let [u, v, w] = tri.map(|i| Vec2::from_array(out.uv[i as usize]));
+                    assert!((v - u).perp_dot(w - u) < 0.);
+                    let period = (1.7 + slab.length * 0.34).min(6.);
+                    for (edge, uv) in [(b - a, v - u), (c - a, w - u), (c - b, w - v)] {
+                        let stretch = period * uv.length() / edge.length();
+                        assert!((stretch - 1.).abs() < 0.002, "{stretch}");
+                    }
                     let n = (b - a).cross(c - a);
                     assert!(n.length_squared() > 0.);
                     if tri[0] as usize >= cap {

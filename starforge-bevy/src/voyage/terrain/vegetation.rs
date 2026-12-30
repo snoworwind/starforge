@@ -1,9 +1,11 @@
 //! Earth vegetation. A spherical scatter lattice keeps plants at their geographic
 //! coordinates as the origin moves. Three batches let meadow, understory and
 //! mature crowns hand over at different distances using two materials.
+mod bark;
 mod climate;
 mod leaf;
 mod meadow;
+mod shrub;
 mod trees;
 use super::*;
 use bevy::{
@@ -27,6 +29,7 @@ pub(in crate::voyage) struct Wind {
     pub(super) params: Vec4,
     pub(super) sun: Vec4,
     phases: [Vec4; 6],
+    pub(super) timber: Option<Handle<Image>>,
 }
 
 // The material derive omits mesh-stage visibility on uniforms.
@@ -40,6 +43,9 @@ pub(in crate::voyage) struct WindBindings {
     sun: Vec4,
     #[uniform(103)]
     phases: [Vec4; 6],
+    #[texture(104, dimension = "2d_array")]
+    #[sampler(105)]
+    timber: Option<Handle<Image>>,
 }
 
 impl AsBindGroup for Wind {
@@ -64,6 +70,7 @@ impl AsBindGroup for Wind {
             params: self.params,
             sun: self.sun,
             phases: self.phases,
+            timber: self.timber.clone(),
         }
         .build_bind_group(layout, device, param, force, output)
     }
@@ -82,6 +89,8 @@ impl AsBindGroup for Wind {
 impl Wind {
     pub(super) fn advance(&mut self, p: Position, seconds: f64) {
         let canopy = self.params.z > 0.5;
+        // In wind.wesl the shelter phase cancels 3.45 - 3 * 1.15.
+        // Keep that combination stationary when tuning the gust speed.
         let (k, freq, scale) = if canopy {
             (DVec3::new(0.31, 0.19, 0.27), [1.55, 3.45, 4.8], [1.9, 3.1])
         } else {
@@ -153,6 +162,7 @@ pub(super) fn canopy_material(server: &AssetServer) -> Foliage {
             params: Vec4::new(0., 1., 1., 0.),
             sun: Vec4::new(0., 1., 0., 0.),
             phases: default(),
+            timber: Some(server.add_async(async { bark::texture() })),
         },
     }
 }
@@ -169,6 +179,7 @@ pub(super) fn meadow_material() -> Foliage {
             params: Vec4::new(0., 1., 0., 0.),
             sun: Vec4::new(0., 1., 0., 0.),
             phases: default(),
+            timber: None,
         },
     }
 }
@@ -186,6 +197,20 @@ fn canopy_mips(source: Image) -> Image {
     let width = image.width() as usize;
     let pixels = image.data.as_mut().unwrap().as_chunks_mut::<4>().0;
     leaf::filter_edges(pixels, width);
+    // At mip 6 the wrap endpoints sample (3C0+C1)/4 and (3C1+C2)/4.
+    // Match them in linear light by changing only the outer bark gutter.
+    // C2 belongs to the adjacent leaf cutouts. Preserve their RGB and
+    // all coverage, even where their alpha is nearly zero.
+    let start: usize = (0..6).map(|level| (width >> level).pow(2)).sum();
+    let side = width >> 6;
+    debug_assert_eq!(side, 16);
+    for row in pixels[start..].chunks_exact_mut(side).take(13) {
+        for c in 0..3 {
+            let linear = |byte| Srgba::gamma_function(f32::from(byte) / 255.);
+            let value = (2. * linear(row[1][c]) + linear(row[2][c])) / 3.;
+            row[0][c] = (Srgba::gamma_function_inverse(value) * 255.).round() as u8;
+        }
+    }
     for region in [
         LEAVES,
         NEEDLES,
@@ -295,6 +320,7 @@ fn coverage_filter_keeps_wood_opaque_and_stops_leaf_silhouettes_expanding() {
     assert_eq!(old.len(), new.len());
     let mut changed = 0;
     let mut corrected = 0;
+    let last_start: usize = (0..6).map(|level| (1024usize >> level).pow(2)).sum();
     for (i, (a, b)) in old
         .as_chunks::<4>()
         .0
@@ -302,7 +328,11 @@ fn coverage_filter_keeps_wood_opaque_and_stops_leaf_silhouettes_expanding() {
         .zip(new.as_chunks::<4>().0)
         .enumerate()
     {
-        if i < 1024 * 1024 || matches!(a[3], 0 | 255) {
+        // Only the 13 outer bark gutter texels are colour-matched
+        // independently of alpha. Their filtered seam is checked below.
+        if (last_start..last_start + 13 * 16).contains(&i) && (i - last_start) % 16 == 0 {
+            assert_eq!(a[3], b[3]);
+        } else if i < 1024 * 1024 || matches!(a[3], 0 | 255) {
             assert_eq!(a[..3], b[..3]);
         }
         corrected += usize::from(a[..3] != b[..3]);
@@ -344,10 +374,23 @@ fn coverage_filter_keeps_wood_opaque_and_stops_leaf_silhouettes_expanding() {
         let bottom = leaf::socket_v(t, b);
         check(decode([l.lerp(r, 0.5), bottom]));
         check(decode([l, bottom]).lerp(decode([r, bottom]), 0.5));
+        if [l, t, r, b] == leaf::SPRIG {
+            let joint = t.lerp(b, 0.52);
+            check(decode([l, joint]).lerp(decode([r, joint]), 0.5));
+        }
     }
     for needle in [true, false] {
         let [l, t, r, b] = if needle { leaf::WHORL } else { leaf::BOUGH };
-        let [a, c] = leaf::shoulders(needle).map(|[s, y]| {
+        // The two base vertices straddle the supporting wood.
+        // Decode each endpoint before interpolation as in the shader.
+        let heel = if needle {
+            decode([l, t]).lerp(decode([l, b]), 0.5)
+        } else {
+            decode([l, b]).lerp(decode([r, b]), 0.5)
+        };
+        check(heel);
+        let [left, right] = leaf::shoulders(needle);
+        let [a, c, centre] = [left, right, leaf::neck(needle)].map(|[s, y]| {
             if needle {
                 decode([r.lerp(l, y), t.lerp(b, s)])
             } else {
@@ -356,7 +399,28 @@ fn coverage_filter_keeps_wood_opaque_and_stops_leaf_silhouettes_expanding() {
         });
         check(a);
         check(c);
+        check(centre);
         check(a.lerp(c, 0.5));
+    }
+    // Test the actual micro-patches used by the last, solid whorl
+    // of young leaves and the crozier. These must never be cut away.
+    let ground = grid::plane();
+    for habit in [0.12, 0.62, 0.91] {
+        let mut grove = Grove::default();
+        grove.shrub(
+            &ground,
+            Vec3::ZERO,
+            1.,
+            shrub::Lod::at(0., 0.),
+            0.19,
+            &mut || habit,
+        );
+        let buds = shrub::shrub_cost(0.) - shrub::shrub_cost(7.);
+        for triangle in grove.sprays.idx.rchunks_exact(3).take(buds) {
+            for &i in triangle {
+                check(decode(grove.sprays.uv[i as usize]));
+            }
+        }
     }
     // Terminal sprays still span dozens of pixels through mip 3.
     // Hold their projected area to one percentage point in that range.
@@ -551,7 +615,7 @@ fn wrap_bark(texels: &mut [[u8; 4]], width: usize) {
 }
 
 #[test]
-fn bark_seams_have_matching_bilinear_neighbours_through_five_levels() {
+fn bark_seams_match_after_filtering_through_the_last_visible_mip() {
     let image = canopy_mips(atlas().unwrap());
     let pixels = image.data.as_ref().unwrap().as_chunks::<4>().0;
     let mut start = 0;
@@ -567,48 +631,45 @@ fn bark_seams_have_matching_bilinear_neighbours_through_five_levels() {
         }
         start += side * side;
     }
-}
 
-// Arch a lateral shoot around the midpoint of its rolled diagonal.
-// Splitting both faces in half keeps their area weights equal at the
-// two shared corners as it straightens. The same positions, pigment,
-// wind displacement and normal then survive removal of the centre.
-fn quad(
-    batch: &mut Batch,
-    points: [Vec3; 4],
-    tint: Vec3,
-    [u, v, r, b]: [f32; 4],
-    bend: Option<f32>,
-    joint: f32,
-    flex: impl Fn(Vec3) -> f32,
-) {
-    let start = batch.positions.len() as u32;
-    let b = leaf::socket_v(v, b);
-    let texels = [
-        Vec2::new(u, b),
-        Vec2::new(r, b),
-        Vec2::new(r, v),
-        Vec2::new(u, v),
-    ];
-    let weights = [joint, joint, flex(points[2]), flex(points[3])];
-    for (i, (point, uv)) in points.into_iter().zip(texels).enumerate() {
-        let light = if i < 2 { 0.58 } else { 1.12 };
-        batch.vertex(point, (tint * light).extend(weights[i]).to_array(), uv);
+    // The 16-pixel wrap no longer occupies a whole texel after level 4.
+    // Check both sides of the cut, including their lowest root texels,
+    // after fixed-point fetch and filtering. A trunk cannot fade below
+    // the shared shadow and colour cutoff (0.31) at grazing distance.
+    for level in 5..=6 {
+        let side = 1024 >> level;
+        for u in [BARK[0], (BARK[0] + BARK[2]) * 0.5, BARK[2]] {
+            for v in [BARK[1], BARK[3]] {
+                let [x, y] = canopy_uv([u, v], 0.)
+                    .map(|w| (f32::from(w & !7) + 3.5) / 65535. * side as f32 - 0.5);
+                let alpha = |i: f32, j: f32| {
+                    f32::from(pixels[start + i.max(0.) as usize + side * j.max(0.) as usize][3])
+                };
+                let row = |j| alpha(x.floor(), j).lerp(alpha(x.floor() + 1., j), x - x.floor());
+                let sampled = row(y.floor()).lerp(row(y.floor() + 1.), y - y.floor());
+                assert!(
+                    sampled >= 144.,
+                    "level={level} uv={u},{v} coverage={sampled}"
+                );
+            }
+        }
+        if level == 6 {
+            for y in 0..=12 {
+                for c in 0..3 {
+                    let sample = |u| {
+                        let q = canopy_uv([u, 0.], 0.)[0] & !7;
+                        let x = (f32::from(q) + 3.5) / 65535. * side as f32 - 0.5;
+                        let p = start + side * y + x.floor() as usize;
+                        let read = |i: usize| Srgba::gamma_function(f32::from(pixels[i][c]) / 255.);
+                        read(p).lerp(read(p + 1), x.fract())
+                    };
+                    let delta = (sample(BARK[0]) - sample(BARK[2])).abs();
+                    assert!(delta < 0.002, "y={y} channel={c} seam={delta}");
+                }
+            }
+        }
+        start += side * side;
     }
-    let Some(bend) = bend else {
-        batch.idx.extend([0, 1, 2, 0, 2, 3].map(|i| start + i));
-        return;
-    };
-    let reach = points[0].distance(points[2]);
-    let p = (points[0] + points[2]) * 0.5 + Vec3::Y * (reach * 0.15 * bend);
-    let uv = (texels[0] + texels[2]) * 0.5;
-    let color = tint * 0.85f32.lerp(1.09, bend);
-    // Wind displacement is proportional to squared flex.
-    let mid = (0.5 * (weights[0].powi(2) + weights[2].powi(2))).sqrt();
-    batch.vertex(p, color.extend(mid.lerp(flex(p), bend)).to_array(), uv);
-    batch
-        .idx
-        .extend([0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4].map(|i| start + i));
 }
 
 // Folded shoots share the two vertices along the crease. Their normals,
@@ -644,294 +705,12 @@ struct Grove {
     solid: Batch,
     overstory: Batch,
     sprays: Batch,
-}
-
-fn shrub_sprays(distance: f32) -> usize {
-    2 + (2..7)
-        .take_while(|&k| distance < 104. - 5. * k as f32)
-        .count()
-}
-
-// Stagger the creases so a whole whorl never drops in one patch.
-fn bend_limit(k: usize) -> f32 {
-    33. - 2.5 * k as f32
-}
-
-fn shrub_cost(distance: f32) -> usize {
-    let bends = (0..7).take_while(|&k| distance < bend_limit(k)).count();
-    12 + 2 * shrub_sprays(distance) + 2 * bends
-}
-
-// The endpoints sit under the actual soil while the shared socket
-// stays buried even on a convex ridge or across a ring boundary.
-fn shrub_base(ground: &Batch, foot: Vec3, side: Vec3) -> [Vec3; 2] {
-    let span = side.with_y(0.);
-    // Grass and shrubs share the single-face fast path. Crossing a
-    // crease falls back to probing both ends and the socket itself.
-    let (base, rise) = meadow::blade_base(ground, foot.xz(), span.xz()).unwrap_or((foot, span));
-    let mid = foot.with_y(foot.y.min(base.y));
-    [mid - rise, mid + rise]
+    ribs: Vec<shrub::RibNormal>,
 }
 
 impl Grove {
     fn triangles(&self) -> usize {
         (self.solid.idx.len() + self.sprays.idx.len() + self.overstory.idx.len()) / 3
-    }
-
-    fn shrub(
-        &mut self,
-        ground: &Batch,
-        root: Vec3,
-        size: f32,
-        distance: f32,
-        dry: f32,
-        rnd: &mut impl FnMut() -> f32,
-    ) {
-        // Keep short shoots sheltered. Both ends of a buried stem
-        // are fixed even when the uphill corner sits above the root.
-        let limit = size.min(1.).sqrt();
-        let flex = |p: Vec3| limit * smooth((p.y - root.y) / size - 0.12);
-        let habit = rnd();
-        let fern = habit < 0.41 * (1. - dry);
-        // Moist openings support glossy evergreen thickets. In a dry
-        // stand low, silvery sprays spread close to the ground.
-        let laurel = habit > 0.77 + 0.44 * smooth((dry - 0.33) / 0.37);
-        let upright = habit > 0.69;
-        let silver = if upright {
-            smooth((dry - 0.50) / 0.28)
-        } else {
-            0.
-        };
-        let hue = Vec3::new(0.68, 0.89, 0.52)
-            .lerp(Vec3::new(1.47, 1.08, 0.72), (dry + 0.28 * rnd()).min(1.))
-            * (0.72 + 0.54 * rnd());
-        let hue = if laurel {
-            hue * Vec3::new(0.72, 0.91, 1.24)
-        } else {
-            hue * Vec3::ONE.lerp(Vec3::new(0.79, 1.06, 1.50), silver)
-        };
-        let phase = rnd() * std::f32::consts::TAU;
-        let scrub = silver * (0.51 + 0.49 * smooth((habit - 0.69) / 0.31));
-        let width = if upright { 0.57 + 0.36 * scrub } else { 1. };
-        let height = if upright { 1.68 - 0.82 * scrub } else { 1. };
-
-        let foot = root - Vec3::Y * size * 0.056;
-        let mut nodes = [foot; 3];
-        if laurel {
-            // Three outward-curving leaders replace the 12-triangle
-            // crown. Side sprays start at the fold in a real leader,
-            // even as they retract into it at the detail boundary.
-            for (k, node) in nodes.iter_mut().enumerate() {
-                let dir = radial(phase + k as f32 * 2.0944);
-                let across = dir.cross(Vec3::Y);
-                let grow = size * (0.79 + 0.38 * rnd());
-                let arch = 0.19 + 0.23 * rnd();
-                let turn = rnd() - 0.5;
-                let joint = foot + (dir * arch + Vec3::Y * 0.71) * grow;
-                *node = joint;
-                let tip = joint
-                    + (dir * (arch + 0.19)
-                        + across * (0.31 * turn)
-                        + Vec3::Y * (0.85 - 0.71 * arch))
-                        * grow;
-                let [left, right] = shrub_base(ground, foot, across * (grow * 0.26));
-                let shoulder = (across * 0.47 + dir * (turn * 0.39)) * grow;
-                let end = (across * 0.37 + Vec3::Y * (0.43 * turn)) * grow;
-                fold(
-                    &mut self.sprays,
-                    [
-                        (left, 0., 1., 0.38, 0.),
-                        (right, 1., 1., 0.38, 0.),
-                        (
-                            joint + shoulder,
-                            1.,
-                            0.424,
-                            0.91 + turn * 0.25,
-                            flex(joint + shoulder),
-                        ),
-                        (
-                            joint - shoulder,
-                            0.,
-                            0.424,
-                            0.91 - turn * 0.25,
-                            flex(joint - shoulder),
-                        ),
-                        (tip + end, 1., 0., 1.19 + turn * 0.31, flex(tip + end)),
-                        (tip - end, 0., 0., 1.24 - turn * 0.31, flex(tip - end)),
-                    ],
-                    hue,
-                    leaf::LAUREL,
-                );
-            }
-        } else if fern {
-            // Exchange the twelve triangles of the woody core for three
-            // arched fronds with a shared, buried socket. Each midrib
-            // climbs steeply from the foot then tips over under gravity.
-            for k in 0..3 {
-                let dir = radial(phase + k as f32 * 2.0944);
-                let scale = size * (0.86 + 0.25 * rnd());
-                let roll = rnd() - 0.5;
-                let across = dir.cross(Vec3::Y);
-                let side = across * scale * 0.28;
-                let [left, right] = shrub_base(ground, foot, side);
-                let crest = side + Vec3::Y * (scale * 0.16 * roll);
-                // Even a nearly level rachis twists and sags at its
-                // free end. Alternate the twist so the three fronds
-                // never all present their thin edge at eye height.
-                let twist = if k == 1 { -0.12 } else { 0.12 };
-                let rim = side * 0.72 - Vec3::Y * (scale * (twist + 0.17 * roll));
-                let knee = foot + (dir * 0.37 + Vec3::Y * 0.85) * scale;
-                let sag = 0.17 + 0.34 * roll.abs() - 0.12 * roll;
-                let tip = knee + (dir * 0.69 - Vec3::Y * sag + across * roll * 0.31) * scale;
-                fold(
-                    &mut self.sprays,
-                    [
-                        (left, 0., 1., 0.46, 0.),
-                        (right, 1., 1., 0.46, 0.),
-                        (
-                            knee + crest,
-                            1.,
-                            0.46,
-                            1.11 + roll * 0.29,
-                            flex(knee + crest),
-                        ),
-                        (
-                            knee - crest,
-                            0.,
-                            0.46,
-                            1.11 - roll * 0.29,
-                            flex(knee - crest),
-                        ),
-                        (tip + rim, 1., 0., 1.34 - roll * 0.37, flex(tip + rim)),
-                        (tip - rim, 0., 0., 1.34 + roll * 0.37, flex(tip - rim)),
-                    ],
-                    hue,
-                    leaf::FERN,
-                );
-            }
-        } else {
-            // Three distinct, rooted shoots instead of an enclosed
-            // treetop shell. Use a separate stream for their posture
-            // so the existing lateral buds keep their genes.
-            let mut posture = fate((rnd() * u32::MAX as f32) as u32);
-            for (k, node) in nodes.iter_mut().enumerate() {
-                let dir = radial(phase + k as f32 * 2.0944 + (posture() - 0.5) * 0.46);
-                let across = dir.cross(Vec3::Y);
-                let spread = size * width;
-                let tall = size * height * (0.79 + 0.40 * posture());
-                let turn = posture() - 0.5;
-                let [left, right] = shrub_base(ground, foot, across * (0.21 * spread));
-                let knee =
-                    foot + dir * (spread * (0.21 + 0.23 * posture())) + Vec3::Y * (0.49 * tall);
-                *node = knee;
-                let shoulder = (across * 0.64 + dir * (0.33 * turn)) * spread;
-                let tip = knee
-                    + dir * (spread * (0.37 + 0.29 * posture()))
-                    + across * (turn * 0.43 * spread)
-                    + Vec3::Y * ((0.49 - 0.20 * scrub) * tall);
-                let end = (across * 0.48 + Vec3::Y * (turn * 0.54)) * spread;
-                fold(
-                    &mut self.sprays,
-                    [
-                        (left, 0., 1., 0.34, 0.),
-                        (right, 1., 1., 0.34, 0.),
-                        (
-                            knee + shoulder,
-                            1.,
-                            0.52,
-                            0.96 + turn * 0.27,
-                            flex(knee + shoulder),
-                        ),
-                        (
-                            knee - shoulder,
-                            0.,
-                            0.52,
-                            0.96 - turn * 0.27,
-                            flex(knee - shoulder),
-                        ),
-                        (tip + end, 1., 0., 1.31 + turn * 0.32, flex(tip + end)),
-                        (tip - end, 0., 0., 1.31 - turn * 0.32, flex(tip - end)),
-                    ],
-                    hue,
-                    if k == 1 { leaf::MIRROR } else { leaf::SPRIG },
-                );
-            }
-        }
-        for k in 0..shrub_sprays(distance) {
-            // First two sprays follow the whole shrub's outer fade.
-            // Fold smaller shoots back into the same bush one at a time.
-            let detail = if k < 2 {
-                1.
-            } else {
-                smooth((104. - 5. * k as f32 - distance) / 27.)
-            };
-            let size = size * detail;
-            let dir = if laurel {
-                radial(
-                    phase
-                        + (k % 3) as f32 * 2.0944
-                        + if k == 6 {
-                            2.87
-                        } else if k < 3 {
-                            0.86
-                        } else {
-                            -0.72
-                        },
-                )
-            } else {
-                radial(phase + 0.71 + k as f32 * 2.39996)
-            };
-            let tilt = (rnd() - 0.5) * 0.49;
-            let side = (dir.cross(Vec3::Y) * 0.53 + Vec3::Y * tilt) * size * width;
-            let side = side * if fern { 0.53 } else { 1. - 0.29 * scrub };
-            let a = nodes[k % 3];
-            let rise = if laurel {
-                0.51 * rnd() - if k < 3 { 0.24 } else { 0.53 }
-            } else if fern {
-                0.23 + 0.41 * rnd()
-            } else {
-                (0.08 + 0.71 * rnd()) * height
-            };
-            let reach = if laurel {
-                0.39 + 0.48 * rnd()
-            } else if fern {
-                0.79 + 0.56 * rnd()
-            } else {
-                width * (0.45 + rnd() * 0.57)
-            };
-            // Twist the free end around the shoot axis. Keep the
-            // root on the ground or on its supporting leader.
-            let tip_side = (side * 0.77 + Vec3::Y * (tilt * size * 0.52)) * (1. - dry * 0.19);
-            // Both ends of a woody spray's joint share its leader's
-            // height and wind weight. Only the free end can roll.
-            let [left, right] = if fern {
-                shrub_base(ground, foot, side)
-            } else {
-                let span = side.with_y(0.);
-                [a - span, a + span]
-            };
-            let b = a + (dir * reach + Vec3::Y * rise) * size;
-            quad(
-                &mut self.sprays,
-                [left, right, b + tip_side, b - tip_side],
-                hue * (1.02 + 0.37 * rnd()),
-                if fern || laurel {
-                    let [u, v, r, b] = if fern { leaf::FERN } else { leaf::LAUREL };
-                    if k % 2 == 0 {
-                        [u, v, r, b]
-                    } else {
-                        [r, v, u, b]
-                    }
-                } else if k % 2 == 0 {
-                    leaf::SPRIG
-                } else {
-                    leaf::MIRROR
-                },
-                (distance < bend_limit(k)).then(|| smooth((bend_limit(k) - distance) / 11.)),
-                if fern { 0. } else { flex(a) },
-                flex,
-            );
-        }
     }
 }
 
@@ -943,16 +722,27 @@ fn soil(ground: &Batch, q: Vec2, probe: f32) -> Option<(f32, f32)> {
 }
 
 fn plant_height(ground: &Batch, q: Vec2) -> Option<f32> {
-    grid::plant_contact(ground, q).filter(|y| (2.4..3200.).contains(y))
+    grid::plant_contact(ground, q)
+        .map(|(y, _)| y)
+        .filter(|y| (2.4..3200.).contains(y))
 }
 
 fn footing(ground: &Batch, q: Vec2, y: f32, probe: f32) -> Option<f32> {
+    footing_grade(ground, q, y, probe).map(|(weight, _)| weight)
+}
+
+// Reuse the same two contact probes to distinguish a steep exposed
+// headland from a shallow backshore at exactly the same elevation.
+fn footing_grade(ground: &Batch, q: Vec2, y: f32, probe: f32) -> Option<(f32, f32)> {
     let dx = contact(ground, q + Vec2::X * probe)? - y;
     let dz = contact(ground, q + Vec2::Y * probe)? - y;
     let margin = (0.69 * probe).powi(2) - (dx * dx + dz * dz);
     // Shrink shoots on steep slopes before the cliff cutoff. The
     // triangle gradient changes slightly as the fine grid retreats.
-    (margin > 0.).then(|| smooth(margin / (0.13 * probe * probe)))
+    (margin > 0.).then(|| {
+        let grade2 = (dx * dx + dz * dz) / (probe * probe);
+        (smooth(margin / (0.13 * probe * probe)), grade2)
+    })
 }
 
 fn smooth(t: f32) -> f32 {
@@ -1085,22 +875,92 @@ fn seedling(n: DVec3, radius: f64, seed: u32) -> Option<(f64, Species, f32)> {
     Some((level, climate.species(level as f32, dry, rnd()), growth))
 }
 
-/// Physical dimensions in metres, before render LOD thinning. The level is
-/// absolute. Top and crown floor are relative to the root. The final
-/// radius encloses the bent stem and wood below the lowest live leaves.
+/// Fixed, full-grown plant in the site's east/up/south frame. The
+/// renderer may simplify it later, independent of any flight survey.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct MatureTree(Tree);
+
+impl MatureTree {
+    #[cfg(test)]
+    pub(super) fn examples() -> impl Iterator<Item = Self> {
+        use Species::*;
+        [
+            Spruce, Larch, Oak, Aspen, StonePine, Cypress, Acacia, Kapok, Fig,
+        ]
+        .into_iter()
+        .flat_map(|kind| {
+            (0..8).map(move |seed| {
+                Self(Tree::new(
+                    Vec3::ZERO,
+                    scramble(seed),
+                    kind,
+                    1.,
+                    0.,
+                    seed % 2 == 0,
+                ))
+            })
+        })
+    }
+
+    pub(super) fn bounds(self) -> (f32, f32, f32, f32) {
+        self.0.crown_bounds()
+    }
+
+    pub(super) fn stem(self) -> [(Vec3, Vec3, f32); 3] {
+        self.0.walking_trunk()
+    }
+
+    pub(super) fn roots(self, sample: impl Fn(Vec2) -> f32) -> Batch {
+        self.0.emit_roots(sample)
+    }
+
+    #[cfg(test)]
+    pub(super) fn rendered(self, ground: &Batch) -> Batch {
+        let mut mesh = Batch::default();
+        self.0.emit(&mut mesh, 1., false, ground);
+        Self::rigid_bark(mesh)
+    }
+
+    /// Only geometry above the foot is shared across different slopes.
+    pub(super) fn contact_mesh(self) -> Batch {
+        let triangles = self.0.triangles();
+        let vertices = triangles + triangles / 4;
+        let mut mesh = Batch {
+            positions: Vec::with_capacity(vertices),
+            colors: Vec::with_capacity(vertices),
+            uv: Vec::with_capacity(vertices),
+            idx: Vec::with_capacity(3 * triangles),
+            ..default()
+        };
+        self.0.emit_branches(&mut mesh);
+        Self::rigid_bark(mesh)
+    }
+
+    fn rigid_bark(mut mesh: Batch) -> Batch {
+        for (color, &uv) in mesh.colors.iter_mut().zip(&mesh.uv) {
+            // The alpha of a bark vertex encodes its seam, not wind.
+            if bark_uv(uv) {
+                color[3] = 0.;
+            }
+        }
+        mesh
+    }
+}
+
 pub(super) fn mature_tree(
     p: Position,
     n: DVec3,
     seed: u32,
     dominant: bool,
-) -> Option<(f64, f32, f32, f32, f32)> {
+) -> Option<(f64, MatureTree)> {
     if p.body != 2 || n.y.abs() > 0.95 {
         return None;
     }
     let (level, kind, growth) = seedling(n, p.radius(), seed)?;
-    let tree = Tree::new(Vec3::ZERO, seed, kind, growth, 0., dominant);
-    let (top, radius, base, stem_radius) = tree.crown_bounds();
-    Some((level, top, radius, base, stem_radius))
+    Some((
+        level,
+        MatureTree(Tree::new(Vec3::ZERO, seed, kind, growth, 0., dominant)),
+    ))
 }
 
 /// Geological elevation, offsets from the surface at this site in
@@ -1112,12 +972,7 @@ pub(super) fn walking_trunk(
     seed: u32,
     dominant: bool,
 ) -> Option<(f64, [(Vec3, Vec3, f32); 3])> {
-    if p.body != 2 || n.y.abs() > 0.95 {
-        return None;
-    }
-    let (level, kind, growth) = seedling(n, p.radius(), seed)?;
-    let tree = Tree::new(Vec3::ZERO, seed, kind, growth, 0., dominant);
-    Some((level, tree.walking_trunk()))
+    mature_tree(p, n, seed, dominant).map(|(level, tree)| (level, tree.stem()))
 }
 
 pub(super) fn obstructed(p: Position) -> bool {
@@ -1260,7 +1115,7 @@ fn canopy_uv([u, v]: [f32; 2], flex: f32) -> [u16; 2] {
 // The wind and depth passes share one vertex layout. Positions retain
 // full precision. Both materials use geometric normals without a tangent
 // map. Normalized integer attributes unpack directly in vertex fetch.
-fn foliage(batch: Batch, meadow: bool) -> Option<Mesh> {
+fn foliage(batch: Batch, meadow: bool, ribs: &[shrub::RibNormal]) -> Option<Mesh> {
     if batch.positions.is_empty() {
         return None;
     }
@@ -1271,6 +1126,9 @@ fn foliage(batch: Batch, meadow: bool) -> Option<Mesh> {
         for &i in tri {
             normals[i as usize] += area;
         }
+    }
+    for rib in ribs {
+        rib.reconcile(&mut normals);
     }
     let mut pigments = batch.colors;
     let uv = VertexAttributeValues::Unorm16x2(if meadow {
@@ -1373,7 +1231,7 @@ pub(super) fn grow(
     trees::forest(trees, &mut grove, 225_000, layer, ground);
     if !plan.understory {
         shade.stain(ground, blends);
-        return (None, foliage(grove.overstory, false), None);
+        return (None, foliage(grove.overstory, false, &[]), None);
     }
 
     // A ring-order hard stop left a moving square edge of full-sized
@@ -1399,7 +1257,7 @@ pub(super) fn grow(
         |_, n, q, d, seed| {
             let mut rnd = fate(seed);
             let world = n * radius;
-            let Some((y, _)) = soil(ground, q, 0.6) else {
+            let Some((y, footing)) = soil(ground, q, 0.6) else {
                 return true;
             };
             let dry = climate.aridity(world, y);
@@ -1407,7 +1265,7 @@ pub(super) fn grow(
                 (0.10 + 0.14 * climate.canopy(world, y, dry) + 0.18 * dry) * climate.scrub(y, dry);
             if rnd() < chance {
                 let reach = 85. + 50. * rnd();
-                let size = 0.31 + 1.17 * rnd().powi(2);
+                let size = (0.31 + 1.17 * rnd().powi(2)) * footing;
                 if d < reach {
                     shrubs.push(Shrub {
                         rank: d / reach,
@@ -1429,7 +1287,7 @@ pub(super) fn grow(
     let count = shrubs
         .iter()
         .take_while(|s| {
-            let cost = shrub_cost(s.distance);
+            let cost = shrub::base_cost(s.distance);
             if cost > available {
                 return false;
             }
@@ -1438,11 +1296,19 @@ pub(super) fn grow(
         })
         .count();
     let edge = shrubs.get(count).map_or(1., |s| s.rank.max(1e-6));
-    for mut s in shrubs.into_iter().take(count) {
-        let size = s.size * smooth((s.reach - s.distance / edge) / 48.);
-        if size > 0.045 {
-            grove.shrub(ground, s.root, size, s.distance, s.dry, &mut s.rnd);
+    shrubs.truncate(count);
+    shrubs.retain_mut(|s| {
+        s.size *= smooth((s.reach - s.distance / edge) / 48.);
+        if s.size <= 0.045 {
+            available += shrub::base_cost(s.distance);
+            return false;
         }
+        true
+    });
+    let shift = shrub::detail_shift(shrubs.iter().map(|s| s.distance), available);
+    for mut s in shrubs {
+        let distance = shrub::Lod::at(s.distance, shift);
+        grove.shrub(ground, s.root, s.size, distance, s.dry, &mut s.rnd);
     }
 
     if plan.close {
@@ -1451,9 +1317,9 @@ pub(super) fn grow(
     shade.stain(ground, blends);
     debug_assert!(grove.triangles() <= MAX_TRIANGLES);
     (
-        foliage(grove.solid, true),
-        foliage(grove.overstory, false),
-        foliage(grove.sprays, false),
+        foliage(grove.solid, true, &[]),
+        foliage(grove.overstory, false, &[]),
+        foliage(grove.sprays, false, &grove.ribs),
     )
 }
 
@@ -1487,16 +1353,47 @@ mod tests {
     }
 
     #[test]
+    fn sheltered_pockets_stay_fixed_when_the_clock_and_origin_change() {
+        // Canopy shelter cancels +3.45 rad/s with three -1.15 rad/s
+        // harmonics. Compare against a planet-fixed, time-free reference.
+        for lat in [-89.9999, 0., 42., 89.9999] {
+            let mut p = Position::anchor(2);
+            p.up = nav::normal(lat, 179.9999);
+            p.east = nav::east(p.up);
+            let fixed = p.world();
+            let expected = fixed
+                .dot(DVec3::new(0.31, 0.19, 0.27) * 1.9 + DVec3::new(0.075, 0.012, 0.048) * 3.)
+                .sin();
+            let mut wind = meadow_material().extension;
+            wind.params.z = 1.;
+            for now in [0., 2.1, 3599.9999, 3600.0001, 1_800_000_000.] {
+                p.advance(DVec3::new(44., 3., -18.));
+                wind.advance(p, now);
+                let q = p.offset(fixed).as_vec3();
+                let [flow, motion, cycle, ..] = wind.phases;
+                let front = flow.truncate().dot(q) + flow.w;
+                let pocket = (motion.truncate().dot(q) * 1.9 + cycle.y + 3. * front).sin();
+                assert!((pocket - expected as f32).abs() < 0.0001);
+            }
+        }
+    }
+
+    #[test]
     fn canopy_flex_round_trips_before_interpolation() {
         // Exercise every fetched component, including the top bin.
         for x in 0..=u16::MAX {
             let uv = [x, !x].map(|c| f32::from(c) / 65535.);
             let code = x & 63;
             let packed = canopy_uv(uv, f32::from(code) / 63.);
-            let [u, v] = packed.map(|w| ((f32::from(w) / 65535.) * 65535. + 0.5) as u16);
-            let decoded = ((u & 7) << 3) | (v & 7);
-            assert_eq!(decoded, code);
-            let restored = [u, v].map(|w| (f32::from(w & !7) + 3.5) / 65535.);
+            // Match the float-only UNORM unpack in wind.wesl. Retain
+            // the integer packing as an independent oracle for both lanes.
+            let bins = Vec2::from_array(
+                packed.map(|w| ((f32::from(w) / 65535.) * 65535.).round() * 0.125),
+            );
+            let decoded = bins.fract().dot(Vec2::new(64., 8.));
+            assert_eq!(decoded, f32::from(code));
+            assert_eq!(decoded as u16, ((packed[0] & 7) << 3) | (packed[1] & 7));
+            let restored = ((bins.floor() * 8. + Vec2::splat(3.5)) / 65535.).to_array();
             let still = canopy_uv(uv, 0.).map(|w| (f32::from(w) + 3.5) / 65535.);
             assert_eq!(restored, still);
             for (tex, exact) in restored.into_iter().zip(uv) {
@@ -1529,7 +1426,7 @@ mod tests {
             .map(|(i, c)| (i, i - (-c[3]) as usize))
             .collect::<Vec<_>>();
         assert!(seams.len() > 4);
-        let mesh = foliage(batch, false).unwrap();
+        let mesh = foliage(batch, false, &[]).unwrap();
         let Some(VertexAttributeValues::Unorm16x2(uv)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)
         else {
             panic!("missing canopy UVs");
@@ -1554,8 +1451,15 @@ mod tests {
         for p in &mut ground.positions {
             p[1] = root.y;
         }
-        grove.shrub(&ground, root, 0.25, 1., 0.5, &mut fate(7));
-        let mesh = foliage(grove.sprays, false).unwrap();
+        grove.shrub(
+            &ground,
+            root,
+            0.25,
+            shrub::Lod::at(1., 0.),
+            0.5,
+            &mut fate(7),
+        );
+        let mesh = foliage(grove.sprays, false, &grove.ribs).unwrap();
         let Some(VertexAttributeValues::Unorm16x2(uv)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)
         else {
             panic!("missing packed canopy UVs");
@@ -1583,166 +1487,13 @@ mod tests {
     }
 
     #[test]
-    fn understory_habits_retain_their_base_and_budget_while_thinning() {
-        let ground = grid::plane();
-        for seed in 0..128 {
-            let mut prev = shrub_cost(0.);
-            for distance in [0., 44., 68., 83., 96., 112., 135.] {
-                let mut grove = Grove::default();
-                grove.shrub(&ground, Vec3::ZERO, 1., distance, 0.21, &mut fate(seed));
-                let n = grove.triangles();
-                assert_eq!(n, shrub_cost(distance));
-                assert!((16..=prev).contains(&n));
-                prev = n;
-                let mesh = grove.sprays;
-                assert!(mesh.positions.iter().any(|p| p[1] <= 0.));
-                assert!(
-                    mesh.idx
-                        .iter()
-                        .all(|&i| (i as usize) < mesh.positions.len())
-                );
-                for (p, c) in mesh.positions.iter().zip(&mesh.colors) {
-                    if p[1] <= 0. {
-                        assert_eq!(c[3], 0.);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn shrub_sockets_follow_both_sides_of_a_steep_grid_seam() {
-        let mut ground = grid::plane();
-        for [x, y, z] in &mut ground.positions {
-            *y = 72. + 0.56 * (*x - 15.).abs() + 0.24 * *z;
-        }
-        for seed in 0..96 {
-            let fern = fate(seed)() < 0.41 * 0.84;
-            let q = Vec2::new(14.94, -0.27);
-            let root = Vec3::new(q.x, contact(&ground, q).unwrap(), q.y);
-            for distance in [1., 41., 105.] {
-                let mut grove = Grove::default();
-                grove.shrub(&ground, root, 1.32, distance, 0.16, &mut fate(seed));
-                let mesh = grove.sprays;
-                let socket = |i: usize| {
-                    let a = Vec3::from_array(mesh.positions[i]);
-                    let b = Vec3::from_array(mesh.positions[i + 1]);
-                    for p in [a, b, (a + b) * 0.5] {
-                        assert!(p.y < contact(&ground, p.xz()).unwrap());
-                    }
-                    assert!(q.distance((a + b).xz() * 0.5) < 1e-5);
-                    for j in [i, i + 1] {
-                        assert_eq!(mesh.colors[j][3], 0.);
-                    }
-                };
-                for i in [0, 6, 12] {
-                    socket(i);
-                }
-                if fern {
-                    let mut i = 18;
-                    for k in 0..shrub_sprays(distance) {
-                        socket(i);
-                        i += if distance < bend_limit(k) { 5 } else { 4 };
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn arch_flattens_to_the_same_rolled_diagonal_at_every_handoff() {
-        let ground = grid::plane();
-        for seed in 0..32 {
-            let emit = |distance| {
-                let mut grove = Grove::default();
-                grove.shrub(&ground, Vec3::ZERO, 1.17, distance, 0.23, &mut fate(seed));
-                assert_eq!(grove.triangles(), shrub_cost(distance));
-                grove.sprays
-            };
-            let near = emit(0.);
-            for k in 0..7 {
-                let i = 18 + k * 5;
-                let fine = emit(bend_limit(k) - 0.001);
-                let coarse = emit(bend_limit(k));
-                assert_eq!(fine.positions[i..i + 4], coarse.positions[i..i + 4]);
-                assert_eq!(fine.colors[i..i + 4], coarse.colors[i..i + 4]);
-                let vertex = |j: usize| Vec3::from_array(coarse.positions[i + j]);
-                let uv = |j: usize| Vec2::from_array(coarse.uv[i + j]);
-                let mid = (vertex(0) + vertex(2)) * 0.5;
-                assert!(mid.distance(Vec3::from_array(fine.positions[i + 4])) < 1e-6);
-                assert_eq!((uv(0) + uv(2)) * 0.5, Vec2::from_array(fine.uv[i + 4]));
-                assert!(near.positions[i + 4][1] > mid.y);
-                let power = |j: usize| coarse.colors[i + j][3].powi(2);
-                let target = 0.5 * (power(0) + power(2));
-                assert!((fine.colors[i + 4][3].powi(2) - target).abs() < 1e-5);
-                let normals = |mesh: &Batch| {
-                    let mut sums = [Vec3::ZERO; 5];
-                    for tri in mesh.idx.as_chunks::<3>().0 {
-                        if !tri.contains(&(i as u32)) && !tri.contains(&((i + 2) as u32)) {
-                            continue;
-                        }
-                        let [a, b, c] = tri.map(|j| Vec3::from_array(mesh.positions[j as usize]));
-                        for &j in tri {
-                            sums[j as usize - i] += (b - a).cross(c - a);
-                        }
-                    }
-                    sums.map(Vec3::normalize_or_zero)
-                };
-                let high = normals(&fine);
-                let low = normals(&coarse);
-                for j in 0..4 {
-                    assert!(high[j].distance(low[j]) < 1e-4);
-                }
-                assert!(high[4].distance(low[0]) < 1e-4);
-            }
-        }
-    }
-
-    #[test]
-    fn humid_thicket_joints_keep_their_positions_and_packed_wind_during_thinning() {
-        let shrub = |dry, distance| {
-            let mut grove = Grove::default();
-            grove.shrub(&grid::plane(), Vec3::ZERO, 1., distance, dry, &mut || 0.91);
-            grove.sprays
-        };
-        let [l, t, r, b] = leaf::LAUREL;
-        let laurel = |&[u, v]: &[f32; 2]| (l..=r).contains(&u) && (t..=b).contains(&v);
-        assert!(!shrub(0.93, 1.).uv.iter().any(laurel));
-        let near = shrub(0.14, 1.);
-        assert!(near.uv.iter().all(laurel));
-        for distance in [1., 76., 91., 113.] {
-            let mesh = shrub(0.14, distance);
-            // Only the outer sprays recede. The three leaders retain
-            // the same nodes even after the last side shoot has gone.
-            assert_eq!(near.positions[..18], mesh.positions[..18]);
-            let pos = |i: usize| Vec3::from_array(mesh.positions[i]);
-            let weight = |i: usize| {
-                let [u, v] = canopy_uv(mesh.uv[i], mesh.colors[i][3]);
-                ((u & 7) << 3) | (v & 7)
-            };
-            let mut i = 18;
-            for k in 0..shrub_sprays(distance) {
-                let j = (k % 3) * 6 + 2;
-                let leader = (pos(j) + pos(j + 1)) * 0.5;
-                let bud = (pos(i) + pos(i + 1)) * 0.5;
-                assert!(leader.distance(bud) < 1e-5);
-                for v in [j + 1, i, i + 1] {
-                    assert_eq!(weight(v), weight(j));
-                }
-                assert!(weight(j) > 0);
-                i += if distance < bend_limit(k) { 5 } else { 4 };
-            }
-        }
-    }
-
-    #[test]
     fn packed_meadow_keeps_the_wind_and_normal_channels() {
         let mut batch = Batch::default();
         for (p, flex) in [(Vec3::ZERO, 0.), (Vec3::X, 0.), (Vec3::Y, 1.)] {
             batch.vertex(p, [0.5, 0.25, 0., 1.], Vec2::new(flex, 0.5));
         }
         batch.idx.extend([0, 1, 2]);
-        let mesh = foliage(batch, true).unwrap();
+        let mesh = foliage(batch, true, &[]).unwrap();
         let layout = mesh.get_mesh_vertex_buffer_layout(&mut Default::default());
         assert_eq!(layout.0.layout().array_stride, 24);
         assert!(!layout.0.contains(Mesh::ATTRIBUTE_TANGENT));
@@ -1766,9 +1517,11 @@ mod tests {
         other.yaw += 1.7;
         let mut sampled = 0;
         plots(p, 7.25, 160., 2, |n, _, _, seed| {
-            let tree = mature_tree(p, n, seed, false);
-            assert_eq!(tree, mature_tree(other, n, seed, false));
-            if let Some((level, top, radius, base, stem_radius)) = tree {
+            let dims =
+                |p| mature_tree(p, n, seed, false).map(|(level, tree)| (level, tree.bounds()));
+            let tree = dims(p);
+            assert_eq!(tree, dims(other));
+            if let Some((level, (top, radius, base, stem_radius))) = tree {
                 let contact = walking_trunk(p, n, seed, false).unwrap();
                 assert_eq!(Some(contact), walking_trunk(other, n, seed, false));
                 assert_eq!(contact.0, level);

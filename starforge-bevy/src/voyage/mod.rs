@@ -1,5 +1,6 @@
 //! SOL • independent travel simulation. Crossing commits the outgoing slot
 //! first. A mode change tears down the old simulation before loading the other.
+mod aero;
 mod avionics;
 mod boarding;
 pub(crate) mod capture;
@@ -90,6 +91,14 @@ pub(crate) fn preview(app: &mut App, name: &str, walk: bool) {
         .add_systems(PostStartup, |mut next: ResMut<NextState<GameState>>| {
             next.set(GameState::Voyage);
         });
+    if name.eq_ignore_ascii_case("entry") && !walk {
+        app.add_systems(
+            OnEnter(GameState::Voyage),
+            aero::preview
+                .after(scene::enter)
+                .run_if(bevy::ecs::schedule::common_conditions::run_once),
+        );
+    }
     if let Ok(path) = std::env::var("STARFORGE_VOYAGE_SHOT")
         && !path.trim().is_empty()
     {
@@ -241,7 +250,69 @@ pub(super) struct CameraFeel {
     pub look_yaw: f32,
     pub shake: f32,
     pub phase: f32,
-    pub impact: f32,
+    shutter: f32,
+    landing: Option<LandingPulse>,
+}
+
+// Separate from the continuous engine oscillator. A touchdown starts at
+// zero displacement even at the phase wrap or during a passenger handoff.
+#[derive(Clone, Copy)]
+struct LandingPulse {
+    age: f32,
+    gravity: f32,
+}
+
+impl CameraFeel {
+    // All angular frequencies use tenths of a radian per second.
+    // Advance their common clock by whole cycles at the wrap.
+    fn advance_phase(&mut self, dt: f32) {
+        self.shutter = dt.max(0.);
+        self.phase = (self.phase + self.shutter).rem_euclid(std::f32::consts::TAU * 10.);
+    }
+
+    // Average a mechanical vibration over the frame. Taper frequencies
+    // approaching Nyquist to keep long frames from showing a slow beat.
+    fn vibration(&self, omega: f32, phase: f32) -> f32 {
+        let half = self.shutter * (0.5 * omega);
+        if half >= std::f32::consts::FRAC_PI_2 {
+            return 0.;
+        }
+        let sinc = if half < 0.001 { 1. } else { half.sin() / half };
+        let t = ((half - 1.) / (std::f32::consts::FRAC_PI_2 - 1.)).clamp(0., 1.);
+        (self.phase * omega + phase - half).sin() * sinc * (1. - t * t * (3. - 2. * t))
+    }
+
+    fn sway(&self, omega: f32) -> f32 {
+        self.vibration(omega, 0.)
+    }
+    fn heave(&self, omega: f32) -> f32 {
+        self.vibration(omega, std::f32::consts::FRAC_PI_2)
+    }
+
+    fn touchdown(&mut self, body: usize) {
+        let gravity = (BODIES[body].gravity as f32 / 9.81).sqrt().clamp(0.43, 1.1);
+        self.landing = Some(LandingPulse { age: 0., gravity });
+    }
+
+    fn settle(&mut self, dt: f32) {
+        if let Some(pulse) = &mut self.landing {
+            pulse.age += dt.max(0.);
+            if pulse.age >= 1.6 {
+                self.landing = None;
+            }
+        }
+    }
+
+    fn compression(self) -> f32 {
+        let Some(LandingPulse { age, gravity }) = self.landing else {
+            return 0.;
+        };
+        // A damped stroke and a smaller signed rebound. Match the camera
+        // to the same response instead of rectifying the pilot's motion.
+        let amplitude = 0.47 + 0.53 * gravity;
+        let omega = 11. + 4. * gravity;
+        (amplitude * (omega * age).sin() * (-5.6 * age).exp()).clamp(-1., 1.)
+    }
 }
 
 #[derive(Resource, Default)]
@@ -648,10 +719,12 @@ fn steer(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse: 
     f.terrain_alert = alert;
     let prev_v = f.velocity;
     let delta = envelope.integrate(f, target, dt);
-    let entry_buffet = entry::heat(*p, f.velocity.length());
-    let turb = if entry_buffet > 0.05 {
-        let t = f.feel.phase;
-        ((t * 9.3).sin() * 0.6 + (t * 17.1).cos() * 0.4) * 0.032 * entry_buffet
+    let speed = f.velocity.length();
+    let entry_buffet = entry::heat(*p, speed);
+    let turb = if entry_buffet > 0. {
+        let pressure = entry::dynamic_kpa(*p, speed);
+        let response = aero::buffet(entry_buffet, pressure);
+        (f.feel.sway(9.3) * 0.6 + f.feel.heave(17.1) * 0.4) * 0.032 * response
     } else {
         0.
     };
@@ -1157,17 +1230,14 @@ fn fly(
     pass.log.elapsed += dt as f64;
     rooms::tick(&mut pass.log, &mut f, dt);
     // Advance camera feel phase, decay touchdown impact, and blend reentry/thrust buffet.
-    f.feel.phase = (f.feel.phase + dt).rem_euclid(1000.);
-    f.feel.impact *= (-4.5 * dt).exp();
-    if f.feel.impact < 0.001 {
-        f.feel.impact = 0.;
-    }
-    let thermal = entry::thermal_load(&pass.log, &f);
+    f.feel.advance_phase(dt);
+    f.feel.settle(dt);
+    let buffet = aero::Reading::sample(&pass.log, &f).map_or(0., aero::Reading::buffet);
     let target_shake = match f.course {
         Some(Course::Passage { .. }) => 0.14 + 0.55 * jump::envelope(f.progress),
         Some(Course::Ascent { .. }) => 0.28 * (1. - f.progress * 0.65),
-        Some(Course::Descent { .. }) => thermal * 0.85 + 0.08 * (1. - f.progress),
-        None if pass.log.mode == Mode::Flight => thermal * 0.90 + (f.thrust - 1.15).max(0.) * 0.18,
+        Some(Course::Descent { .. }) => buffet * 0.85 + 0.08 * (1. - f.progress),
+        None if pass.log.mode == Mode::Flight => buffet * 0.90 + (f.thrust - 1.15).max(0.) * 0.18,
         None => 0.,
     };
     f.feel.shake = f.feel.shake.lerp(target_shake, 1. - (-7. * dt).exp());
@@ -1182,7 +1252,17 @@ fn fly(
 
     // Advance the crew and the autopilot on the same clock. A lift ride,
     // sitting down and using a station never suspend the vessel's motion.
-    let mouse = if using_console {
+    let pan = f
+        .boarding
+        .pan(pass.log.walker, right && reel.is_none(), pointer.delta, dt);
+    if pan {
+        // Do not feed a previous walk turn into this frame's free look.
+        f.mouse = Vec2::ZERO;
+    }
+    // Mouse motion is accumulated for the whole frame. The last drag
+    // packet can arrive on the same frame as button-up.
+    let released_pan = walking && buttons.is_some_and(|b| b.just_released(MouseButton::Right));
+    let mouse = if using_console || pan || released_pan {
         Vec2::ZERO
     } else {
         pointer.delta
@@ -1239,12 +1319,7 @@ fn fly(
     if occupied {
         f.liftoff = 0.;
     } else if walking {
-        let airborne = f.boarding.jump_height > 0.;
-        boarding::walk(&mut pass.log, &mut f, &keys, mouse, dt);
-        if airborne != (f.boarding.jump_height > 0.) {
-            let (volume, pitch) = if airborne { (0.35, 0.74) } else { (0.18, 1.04) };
-            crate::audio::play(&mut commands, sfx.step.clone(), volume, Some(pitch));
-        }
+        boarding::on_foot(&mut pass.log, &mut f, &keys, mouse, dt, &mut commands, &sfx);
     }
     // A cockpit brake, or an abort from an automatic approach, must
     // suppress the same held inputs as X in manual flight.
@@ -1362,7 +1437,7 @@ fn fly(
                 // A climb input from final approach is not consent to
                 // take off. Require a fresh press after weight-on-wheels.
                 f.interlock.brake(&keys);
-                f.feel.impact = 1.;
+                f.feel.touchdown(pass.log.ship.body);
                 crate::audio::play(&mut commands, sfx.land_ship.clone(), 0.45, None);
                 f.notify(if pass.log.walker.is_some() {
                     "已着陆   ·   右舷气闸解锁"

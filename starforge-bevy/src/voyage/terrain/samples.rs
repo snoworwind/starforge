@@ -83,7 +83,7 @@ impl Cache {
         }
         let (land, color, uv) = survey(self.body, n);
         let sample = Sample {
-            bed: bed(self.body, land),
+            bed: render_bed(self.body, land, cell.level),
             color,
             uv,
         };

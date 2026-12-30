@@ -1,5 +1,5 @@
-//! The lower atlas gutter holds a deciduous spray. Build a twig and
-//! opposing pairs of leaflets once, before the shared mip chain is made.
+//! Bake crowns, woody sprays and terminal leaves into the shared atlas.
+//! The colour pass and shadow caster use the same filtered silhouettes.
 use super::*;
 
 // A single branch viewed along its length. Leave gutters between the
@@ -23,8 +23,13 @@ pub(super) fn socket_v(top: f32, bottom: f32) -> f32 {
     top.lerp(bottom, 0.966)
 }
 
-// Where the three terminal fans meet the supporting spray, both
-// shoulders and their midpoint must fall on covered texels.
+// The central fan joins the curved leader just behind the shoulders.
+// Both windows use [across, tip-to-heel] even though WHORL is rotated.
+pub(super) fn neck(needle: bool) -> [f32; 2] {
+    [if needle { 0.518 } else { 0.478 }, 0.455]
+}
+
+// The terminal fans on either side must land on covered texels too.
 pub(super) fn shoulders(needle: bool) -> [[f32; 2]; 2] {
     if needle {
         [[0.28, 0.375], [0.76, 0.30]]
@@ -34,6 +39,9 @@ pub(super) fn shoulders(needle: bool) -> [[f32; 2]; 2] {
 }
 
 const EDGE: [u8; 4] = [76, 96, 52, 0];
+// For a stem exactly between two rows the coverage on either row
+// equals its radius. Keep that just above the 80/255 alpha cutoff.
+const HAIRLINE: f32 = 0.32;
 
 // Calibrate the pigment of partly covered texels before the coverage
 // threshold is adjusted. Otherwise empty atlas pixels can discolour a
@@ -55,20 +63,28 @@ pub(super) fn filter_edges(mut pixels: &mut [[u8; 4]], mut width: usize) {
                 }
                 let i = x * 2;
                 let children = [top[i], top[i + 1], bottom[i], bottom[i + 1]];
-                let weights = children.map(|p| u32::from(p[3]));
-                let sum = weights.iter().sum::<u32>() as f32;
-                for (c, out) in parent[..3].iter_mut().enumerate() {
-                    let mut light = 0u32;
-                    for j in 0..4 {
-                        light += weights[j] * u32::from(children[j][c]).pow(2);
-                    }
-                    *out = (light as f32 / sum).sqrt().round() as u8;
-                }
+                blend_pigment(parent, children);
             }
         }
         pixels = rest;
         width = half;
     }
+}
+
+fn blend_pigment(pixel: &mut [u8; 4], neighbours: [[u8; 4]; 4]) -> bool {
+    let weights = neighbours.map(|p| u32::from(p[3]));
+    let sum = weights.iter().sum::<u32>() as f32;
+    if sum == 0. {
+        return false;
+    }
+    for (c, out) in pixel[..3].iter_mut().enumerate() {
+        let mut light = 0u32;
+        for j in 0..4 {
+            light += weights[j] * u32::from(neighbours[j][c]).pow(2);
+        }
+        *out = (light as f32 / sum).sqrt().round() as u8;
+    }
+    true
 }
 
 // The scanned sheet contains unrelated, opaque branches immediately
@@ -90,26 +106,124 @@ pub(super) fn gutter(texels: &mut [[u8; 4]], stride: usize, rect: [f32; 4]) {
     }
 }
 
-// Larger evergreen leaves resolve an asymmetric shoulder, a bowed midrib
-// and paired secondary veins. These are baked once; the shader can read
-// the ridges and waxy margins from the filtered pigment.
-fn lamina(t: f32, d: f32, width: f32, light: f32, fleck: f32) -> (f32, Vec3) {
-    let belly = 4. * t * (1. - t);
-    let bend = (light - 0.96) * 0.52 * belly;
-    let across = d / width - bend;
-    let half = belly.sqrt() * (1.08 - t * 0.32) * (1. + 0.046 * across.signum());
-    let side = across.abs() / half.max(0.08);
-    let centre = 1. - smooth((across.abs() * width - 0.19) / 0.94);
-    let rib = (6.1 * t - side * (1.10 - 0.32 * side) + 0.14 * across.signum()).rem_euclid(1.);
-    let vein = (1. - (rib - 0.5).abs() * 5.2).max(0.) * (1. - smooth(side));
-    let edge = smooth((side - 0.76) / 0.24);
-    let fold = 1. + 0.21 * across.signum() - 0.22 * side + 0.15 * t;
-    let bronze = smooth((light - 1.05) * 5.1);
-    let base = Vec3::new(68., 102., 60.).lerp(Vec3::new(125., 122., 61.), bronze);
-    let rib_light = 0.38 * centre * (1. - t * 0.66) + 0.26 * vein + 0.19 * edge;
-    let pigment = base * light * (fold + 0.11 * fleck) + Vec3::new(117., 124., 61.) * rib_light;
-    let span = width * half + d.abs() - width * across.abs();
-    (span, pigment)
+// Broad leaves are only 10–26 texels across. Use the same phase for
+// the relief, veins and outline, so a lateral rib ends in its own lobe.
+// Keep the shape parameters fixed for the whole leaf, independently
+// of the shoot RNG that places the next twig.
+#[derive(Clone, Copy)]
+enum Margin {
+    Lobed,
+    Entire,
+    Toothed,
+}
+
+struct Lamina {
+    margin: Margin,
+    base: Vec3,
+    bow: f32,
+    twist: f32,
+    pairs: f32,
+    stagger: f32,
+    spacing: f32,
+    age: f32,
+}
+
+impl Lamina {
+    fn new(rect: [f32; 4], a: Vec2, length: f32, light: f32) -> Self {
+        let seed = hash(IVec3::new(a.x as i32, a.y as i32, length as i32));
+        let unit = |i: u32| ((seed >> i) & 255) as f32 / 255.;
+        let age = unit(0);
+        let fresh = smooth((light - 0.79) * 1.8 + 0.34 - 0.78 * age);
+        let (margin, count, old, young) = if rect == OAK {
+            (
+                Margin::Lobed,
+                3.9,
+                Vec3::new(84., 99., 50.),
+                Vec3::new(100., 123., 60.),
+            )
+        } else if rect == LAUREL {
+            (
+                Margin::Entire,
+                5.9,
+                Vec3::new(54., 94., 60.),
+                Vec3::new(77., 118., 62.),
+            )
+        } else {
+            (
+                Margin::Toothed,
+                4.3,
+                Vec3::new(72., 97., 60.),
+                Vec3::new(99., 121., 55.),
+            )
+        };
+        let pairs = count + unit(8) - 0.5;
+        let mut base = old.lerp(young, fresh);
+        if matches!(margin, Margin::Entire) {
+            // The newest flush on the evergreen has a bronze cuticle.
+            base = base.lerp(Vec3::new(123., 125., 63.), smooth((light - 1.03) * 4.6));
+        }
+        Self {
+            margin,
+            base,
+            bow: 0.36 * (unit(16) - 0.5),
+            twist: unit(24) * 2. - 1.,
+            pairs,
+            stagger: 0.10 + 0.11 * unit(16),
+            spacing: length / pairs,
+            age,
+        }
+    }
+
+    fn sample(&self, t: f32, d: f32, width: f32, light: f32, cell: IVec3) -> (f32, Vec3) {
+        let belly = 4. * t * (1. - t);
+        let across = d - width * belly * (self.bow + self.twist * (t - 0.5) * 0.21);
+        let sign = across.signum();
+        let skew = 1. + 0.09 * sign * self.twist;
+        let phase = self.pairs * (t + belly * self.twist * 0.029) + sign * self.stagger;
+        let lobe = 1. - 4. * (phase - phase.round()).powi(2);
+        // Rounded oak lobes, a swept acuminate tip on the evergreen,
+        // and two unequal teeth per secondary vein on the small sprig.
+        let (profile, outline, sweep) = match self.margin {
+            Margin::Lobed => (belly.sqrt() * (0.78 + 0.43 * t), 0.46 + 0.54 * lobe, 0.39),
+            Margin::Entire => (
+                belly.sqrt() * (1.06 - 0.12 * t - 0.43 * t.powi(4)),
+                1.,
+                0.86,
+            ),
+            Margin::Toothed => {
+                let tooth = (phase * 2.).rem_euclid(1.);
+                (belly, 0.84 + 0.19 * tooth + 0.05 * lobe, 0.59)
+            }
+        };
+        let radius = width * profile * skew;
+        let distance = radius * outline - across.abs();
+        if distance <= -0.5 {
+            return (distance, Vec3::ZERO);
+        }
+
+        // Sweep the ribs forward from the midrib. Measure the width
+        // in texels so foreshortened blades do not turn into stripes.
+        let side = (across.abs() / radius.max(0.5)).min(1.);
+        let rib = phase + sweep * (1. - side).powi(2);
+        let offset = (rib - rib.round()).abs() * self.spacing;
+        let lateral = (1. - smooth(offset / 1.28)) * (1. - 0.68 * side);
+        // A broad blade carries a thicker central vein towards the
+        // petiole. A one-texel floor keeps thin tips from breaking up.
+        let thickness = (0.81 + 0.076 * width - 0.54 * t).max(1.);
+        let midrib = 1. - smooth(across.abs() / thickness);
+        let relief = (midrib * (1. - 0.49 * t)).max(lateral * 0.67);
+        let edge = 1. - smooth(distance / 1.36);
+        let grain = (hash(cell) >> 24) as f32 / 255. - 0.5;
+        let fold = across.clamp(-1., 1.) * (0.20 + 0.095 * self.twist);
+        let shade = 0.94 + 0.16 * t + fold * (1. - 0.48 * side) - 0.12 * side * side + 0.10 * grain;
+        let pigment = self.base * shade + Vec3::new(66., 61., 28.) * relief;
+        let dry = smooth((self.age + 0.47 * t + 0.25 * grain - 1.14) * 4.);
+        let margin = Vec3::new(133., 152., 77.).lerp(Vec3::new(170., 95., 39.), dry);
+        (
+            distance,
+            pigment.lerp(margin, edge * (0.20 + 0.42 * dry)) * light,
+        )
+    }
 }
 
 enum Stroke {
@@ -125,63 +239,63 @@ fn brush(
     rect: [f32; 4],
 ) -> impl FnMut(Vec2, Vec2, f32, Stroke, f32) + '_ {
     gutter(texels, stride, rect);
-    let oak = rect == OAK;
-    let broad = rect == LAUREL;
     let [left, top, right, bottom] = rect.map(|x| (stride as f32 * x) as usize);
     for y in top..bottom {
         // Retain the pigments under transparent pixels so filtering does
         // not darken the edges or bleed in unrelated needles and bark.
         texels[y * stride + left..y * stride + right].fill(EDGE);
     }
+    let base = if rect == WHORL {
+        Vec3::new(74., 99., 63.)
+    } else if rect == FERN {
+        Vec3::new(75., 107., 54.)
+    } else {
+        Vec3::new(83., 104., 60.)
+    };
     let size = Vec2::new((right - left) as f32, (bottom - top) as f32);
     move |a: Vec2, b: Vec2, width: f32, stroke: Stroke, light: f32| {
         let leaf = matches!(stroke, Blade);
         let (a, b) = (a * size, b * size);
         let width = width * size.x * if rect == WHORL { 1.19 } else { 1. };
-        let [x0, y0] = (a.min(b) - width - 1.)
-            .max(Vec2::ZERO)
-            .to_array()
-            .map(|c| c as usize);
-        let [x1, y1] = (a.max(b) + width + 1.)
-            .min(size)
-            .to_array()
-            .map(|c| c as usize);
+        // Round the joints of segmented leaders and the ends of
+        // fine twigs thinner than a texel at their midpoint.
+        let round_caps = matches!(stroke, Leader) || (matches!(stroke, Twig) && width < 0.75);
         let edge = b - a;
         let length = edge.length();
         let dir = edge / length;
+        let blade = (leaf && (rect == OAK || rect == LAUREL || rect == SPRIG))
+            .then(|| Lamina::new(rect, a, length, light));
+        // Include the sweep and asymmetric shoulder of broad leaves.
+        let pad = if blade.is_some() { 1.38 * width } else { width } + 1.;
+        let [x0, y0] = (a.min(b) - pad)
+            .max(Vec2::ZERO)
+            .to_array()
+            .map(|c| c as usize);
+        let [x1, y1] = (a.max(b) + pad).min(size).to_array().map(|c| c as usize);
         for y in y0..y1 {
             for x in x0..x1 {
                 let delta = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - a;
+                // Most texels in a diagonal twig's bounding box are
+                // outside its width, including beyond the end caps.
+                let lateral = dir.perp_dot(delta);
+                if lateral.abs() >= pad - 0.5 {
+                    continue;
+                }
                 let t = delta.dot(dir) / length;
-                // Round the cut ends of neighbouring leader sections so
-                // bends do not open up triangular holes in the stem.
-                let d = if matches!(stroke, Leader) && !(0.0..=1.).contains(&t) {
+                let d = if (0.0..=1.).contains(&t) {
+                    lateral
+                } else if round_caps {
                     (delta - edge * t.clamp(0., 1.)).length()
                 } else {
-                    if !(0.0..=1.).contains(&t) {
-                        continue;
-                    }
-                    dir.perp_dot(delta)
+                    continue;
                 };
-                let (span, pigment) = if broad && leaf {
-                    let cell = IVec3::new(x as i32, y as i32, 470);
-                    let fleck = (hash(cell) >> 24) as f32 / 255. - 0.5;
-                    lamina(t, d, width, light, fleck)
+                let (distance, pigment) = if let Some(blade) = &blade {
+                    blade.sample(t, d, width, light, IVec3::new(x as i32, y as i32, 734))
                 } else if leaf {
+                    // A fine blade can resolve a fold and a pale spine,
+                    // but has no room for individual secondary veins.
                     let spine = (1. - d.abs() * 1.8).max(0.);
                     let fold = if d < 0. { 0.78 } else { 1.08 };
-                    // Only the largest foreground leaves resolve side veins.
-                    // A slight asymmetry in the halves gives the veins
-                    // a different angle along each half of the leaf.
-                    let (edge, veins) = if width > 3.5 {
-                        let rib = (t * 6.1 - 0.21 * d.abs() + 0.13 * d.signum()).rem_euclid(1.);
-                        let vein = (1. - (rib - 0.5).abs() * 4.4).max(0.);
-                        (1. - 0.10 * vein, 0.14 * vein)
-                    } else {
-                        (1., 0.)
-                    };
-                    // Irregular, paler margins and small chlorophyll
-                    // variations on the resolved foreground leaflets.
                     let margin = smooth(d.abs() / width.max(0.1) * 2.1 - 0.86);
                     let fleck = if width > 2. {
                         let cell = IVec3::new(x as i32, y as i32, 734);
@@ -189,49 +303,59 @@ fn brush(
                     } else {
                         0.
                     };
-                    let light = light
-                        * (fold + 0.32 * spine + t * 0.16 + veins + 0.09 * margin + 0.12 * fleck);
-                    let pigment =
-                        Vec3::new(83., 104., 60.) + Vec3::new(15., 5., -5.) * (light - 0.87);
-                    // Broad terminal leaves resolve an off-centre midrib,
-                    // serrated margin and a few ochre flecks on old tips.
-                    let mut span = width * 4. * t * (1. - t) * edge;
-                    let mut colour = pigment * light;
-                    if width > 3.5 {
-                        if oak {
-                            // Broad, rounded lobes grow on alternating
-                            // lateral veins, each swept toward the apex.
-                            let rib = (t * 4.2 - 0.038 * d.abs() + 0.09 * d.signum())
-                                * std::f32::consts::TAU;
-                            let lobe = (0.5 + 0.5 * rib.cos()).sqrt();
-                            span = width * (4. * t * (1. - t)).sqrt() * (0.48 + 0.52 * lobe);
-                            colour *= 0.91 + 0.23 * lobe;
-                        } else {
-                            let tooth = (t * 11. + d.signum() * 0.21).fract().abs();
-                            span *= 0.96 + 0.08 * tooth + 0.05 * d.signum() * (t * 9.).sin();
-                        }
-                        let edge_age = smooth((t + margin * 0.42 + fleck * 0.32 - 1.02) * 3.);
-                        colour = colour.lerp(Vec3::new(151., 112., 51.), 0.53 * edge_age)
-                            + Vec3::new(18., 15., 6.) * spine * (1. - t);
-                    }
-                    (span, colour)
+                    let light =
+                        light * (fold + 0.32 * spine + t * 0.16 + 0.09 * margin + 0.12 * fleck);
+                    let pigment = base + Vec3::new(15., 5., -5.) * (light - 0.87);
+                    // Keep the hairline axis attached until its final
+                    // texel, even if it passes between two samples.
+                    let axis = HAIRLINE * ((1. - t) * length).min(1.);
+                    let span = (width * 4. * t * (1. - t)).max(axis);
+                    (span - d.abs(), pigment * light)
                 } else {
                     // A leader continues into the next segment. Only its
                     // terminal twigs taper rapidly into the next bud.
                     let taper = if matches!(stroke, Leader) { 0.08 } else { 0.67 };
-                    let radius = width * (1. - taper * t.clamp(0., 1.));
+                    let radius = (width * (1. - taper * t.clamp(0., 1.))).max(HAIRLINE);
                     let side = (d / radius).clamp(-1., 1.);
                     let light = 1.17 - 0.39 * side * side + 0.17 * side;
-                    (radius, Vec3::new(71., 62., 39.) * light)
+                    // On short leaders retain the bark collar where
+                    // the next segment emerges. Young tips lose the
+                    // reddish outer bark and expose the green cambium.
+                    let young = 1. - smooth((radius - 0.45) / 1.45);
+                    let collar = if matches!(stroke, Leader) {
+                        1. - smooth((t.abs() * length - 0.27) / 1.08)
+                    } else {
+                        0.
+                    };
+                    let bark = Vec3::new(72., 59., 39.).lerp(Vec3::new(79., 78., 47.), young);
+                    (radius - d.abs(), bark * light * (1. + 0.19 * collar))
                 };
-                let coverage = ((span + 0.5 - d.abs()).clamp(0., 1.) * 255.) as u8;
+                let coverage = ((distance + 0.5).clamp(0., 1.) * 255.) as u8;
+                if coverage == 0 {
+                    continue;
+                }
                 let pixel = &mut texels[(y + top) * stride + left + x];
-                if coverage > 0 && coverage >= pixel[3] {
+                if blade.is_some() && coverage < 255 && pixel[3] > 0 {
+                    overlay(pixel, pigment, coverage);
+                } else if coverage >= pixel[3] {
                     *pixel = [pigment.x as u8, pigment.y as u8, pigment.z as u8, coverage];
                 }
             }
         }
     }
+}
+
+// A partially covered foreground leaf shades the older blade or twig
+// beneath it. Composite in the same light space used by filter_edges.
+fn overlay(pixel: &mut [u8; 4], pigment: Vec3, coverage: u8) {
+    let front = f32::from(coverage);
+    let back = f32::from(pixel[3]) * (1. - front / 255.);
+    let weight = front / (front + back);
+    for (out, src) in pixel[..3].iter_mut().zip(pigment.to_array()) {
+        let old = f32::from(*out).powi(2);
+        *out = old.lerp(src * src, weight).sqrt().round() as u8;
+    }
+    pixel[3] = (front + back).round() as u8;
 }
 
 // Render a tangle of sprays into the shared atlas once. Older, shaded
@@ -278,6 +402,23 @@ pub(super) fn crown(texels: &mut [[u8; 4]], stride: usize) {
             }
         }
     }
+}
+
+// Filter the source in approximately linear light, weighting each
+// tap by its own opacity. A bright studio background or the dark gaps
+// between needles must not contaminate the silhouette after rotation.
+// Store straight colour and exactly the same filtered alpha as before.
+fn needle_sample(scan: &[[u8; 4]], u: f32, v: f32) -> Vec4 {
+    let k = v as usize * 56 + u as usize;
+    let sample = |i: usize| {
+        let rgba = Vec4::from_array(scan[i].map(f32::from));
+        let rgb = rgba.truncate();
+        (rgb * rgb * rgba.w).extend(rgba.w)
+    };
+    let row = |i| sample(i).lerp(sample(i + 1), u.fract());
+    let p = row(k).lerp(row(k + 56), v.fract());
+    let linear = p.truncate() / p.w.max(0.0001);
+    Vec3::new(linear.x.sqrt(), linear.y.sqrt(), linear.z.sqrt()).extend(p.w)
 }
 
 // A photographed shoot occupies only a handspan. On a mature spruce
@@ -346,15 +487,15 @@ pub(super) fn fir(texels: &mut [[u8; 4]], stride: usize) {
                     if !(0.0..55.).contains(&u) || !(0.0..177.).contains(&v) {
                         continue;
                     }
-                    let k = v as usize * 56 + u as usize;
-                    let row = |i: usize| {
-                        Vec4::from_array(scan[i].map(f32::from))
-                            .lerp(Vec4::from_array(scan[i + 1].map(f32::from)), u.fract())
-                    };
-                    let p = row(k).lerp(row(k + 56), v.fract());
+                    let p = needle_sample(&scan, u, v);
                     let out = &mut texels[(t + y as usize) * stride + l + x as usize];
                     if p.w > 0. && p.w >= f32::from(out[3]) {
-                        *out = (p.truncate() * light)
+                        // Warm new growth is strongest on the distal
+                        // third. Keep the sheltered heel cooler.
+                        let flush = smooth((73. - v) / 65.) * smooth((light - 0.83) * 3.6);
+                        let tint =
+                            Vec3::new(0.96, 0.99, 1.03).lerp(Vec3::new(1.16, 1.07, 0.90), flush);
+                        *out = (p.truncate() * light * tint)
                             .extend(p.w)
                             .to_array()
                             .map(|v| v as u8);
@@ -373,6 +514,7 @@ fn bough(texels: &mut [[u8; 4]], stride: usize) {
     let mut draw = brush(texels, stride, BOUGH);
     let mut rnd = fate(83249);
     let spine = |t: f32| Vec2::new(0.5 + (t * 8.5).sin() * 0.023, 1. - 0.924 * t);
+    draw(spine(0.), spine(0.014), 0.015, Leader, 1.);
     for i in 0..12 {
         let t = i as f32 / 12.;
         draw(spine(t), spine(t + 1. / 12.), 0.009 - 0.006 * t, Leader, 1.);
@@ -434,6 +576,7 @@ fn whorl(texels: &mut [[u8; 4]], stride: usize) {
     let mut draw = brush(texels, stride, WHORL);
     let mut rnd = fate(49782);
     let spine = |t: f32| Vec2::new(0.975 * t, 0.50 + (t * 12.).sin() * 0.043);
+    draw(spine(0.), spine(0.014), 0.010, Leader, 1.);
     for i in 0..12 {
         let t = i as f32 / 12.;
         draw(
@@ -620,27 +763,69 @@ fn laurel(texels: &mut [[u8; 4]], stride: usize) {
 
 pub(super) fn paint(texels: &mut [[u8; 4]], stride: usize) {
     bough(texels, stride);
-    // Reclaim the entire lower-right corner, including the gap
-    // between the two sprays. A narrow gutter by itself leaves opaque
-    // pieces of the scanned fir in their coarse mips.
-    let x = ((SPRIG[2] + WHORL[0]) * 0.5 * stride as f32) as usize;
-    let y = ((BOUGH[3] + WHORL[1]) * 0.5 * stride as f32) as usize;
-    for row in texels[y * stride..].chunks_exact_mut(stride) {
-        row[x..].fill(EDGE);
+    // The scan extends outside the bark. Clear unused strips before
+    // drawing the lower sprays: a six-texel gutter alone lets opaque
+    // wood into the coarser mips of the fern and oak. Preserve the
+    // full wrap_bark border on both axes, including the end cap.
+    let [l, _, r, b] = BARK.map(|v| (v * stride as f32) as usize);
+    let border = (r - l) / 4;
+    let first_leaf = (FERN[0].min(LEAVES[0]) * stride as f32) as usize;
+    let (upper, lower) = texels.split_at_mut((b + border + 1).min(stride) * stride);
+    let last_shoot = (BOUGH[3].max(TWIG[3]).max(FERN[3]) * stride as f32) as usize;
+    for (y, row) in upper.chunks_exact_mut(stride).enumerate() {
+        let end = if y < last_shoot { first_leaf } else { stride };
+        row[r + border..end].fill(EDGE);
     }
+    lower.fill(EDGE);
     whorl(texels, stride);
     laurel(texels, stride);
     fern(texels, stride);
     oak(texels, stride);
+    sprig(texels, stride);
+    // The branch base lies on the UV boundary. Repeat just its short
+    // woody collar through six texels of gutter so bilinear mip taps
+    // do not clip the connection to the trunk. WHORL grows rightward.
+    let [l, _, r, b] = BOUGH.map(|q| (q * stride as f32) as usize);
+    let x = (l + r) / 2;
+    for i in 0..6 {
+        texels.copy_within(
+            (b - 1) * stride + x - 6..(b - 1) * stride + x + 6,
+            (b + i) * stride + x - 6,
+        );
+    }
+    let [l, t, _, b] = WHORL.map(|q| (q * stride as f32) as usize);
+    let y = (t + b) / 2;
+    for j in y - 6..y + 6 {
+        let edge = j * stride + l;
+        let pigment = texels[edge];
+        texels[edge - 6..edge].fill(pigment);
+    }
+    for rect in [LEAVES, SHOOT, TWIG, BOUGH, WHORL, LAUREL, OAK, SPRIG, FERN] {
+        extend_pigment(texels, stride, rect);
+    }
+}
+
+fn sprig(texels: &mut [[u8; 4]], stride: usize) {
     let mut draw = brush(texels, stride, SPRIG);
     let mut rnd = fate(71853);
-    let stem = Vec2::new(0.5, 1.);
-    let tip = Vec2::new(0.49, 0.08);
-    draw(stem, tip, 0.014, Twig, 1.);
+    // Cross the centre of the rolled shoot at the shrub knee (v = 0.52).
+    let spine = |t: f32| {
+        let rise = 0.92 * t;
+        let bend = (std::f32::consts::PI * rise / (1. - 0.52)).sin();
+        Vec2::new(0.50 + 0.021 * bend, 1. - rise)
+    };
+    for i in 0..8 {
+        let t = i as f32 * 0.125;
+        // A slightly swollen node supports the crossing sprays even
+        // when their joint lies between two texels at the third mip.
+        let collar = (1. - 4. * (t - 0.5).abs()).max(0.);
+        let radius = 0.014 - 0.010 * t + 0.0025 * collar;
+        draw(spine(t), spine(t + 0.125), radius, Leader, 1.);
+    }
     for row in 0..5 {
         for side in [-1., 1.] {
             let t = 0.095 + 0.148 * row as f32 + 0.042 * rnd();
-            let node = stem.lerp(tip, t);
+            let node = spine(t);
             let span = (0.38 + 0.034 * rnd()) * (1. - t * t);
             let end = node + Vec2::new(span * side, -0.15 - 0.09 * rnd());
             let axis = (end - node).normalize();
@@ -654,12 +839,121 @@ pub(super) fn paint(texels: &mut [[u8; 4]], stride: usize) {
             draw(end, end + axis * 0.102, 0.031, Blade, 1.);
         }
     }
-    draw(tip, Vec2::new(0.53, 0.006), 0.025, Blade, 1.1);
+    draw(spine(1.), Vec2::new(0.53, 0.006), 0.025, Blade, 1.1);
+}
+
+// The sampler interpolates straight RGBA. Give the transparent side
+// of a rim the nearest pigment available at the first three mip scales.
+// Restrict taps to this window and weight only by alpha. Empty texels
+// never contribute, so the in-place pass is order independent.
+fn extend_pigment(texels: &mut [[u8; 4]], stride: usize, rect: [f32; 4]) {
+    let [l, t, r, b] = rect.map(|v| (v * stride as f32) as usize);
+    for y in t..b {
+        for x in l..r {
+            let i = y * stride + x;
+            if texels[i][3] != 0 {
+                continue;
+            }
+            for step in [1, 2, 4] {
+                let neighbours = [
+                    texels[i - step.min(x - l)],
+                    texels[i + step.min(r - 1 - x)],
+                    texels[i - stride * step.min(y - t)],
+                    texels[i + stride * step.min(b - 1 - y)],
+                ];
+                if blend_pigment(&mut texels[i], neighbours) {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oak_ribs_run_from_the_midrib_into_opposing_lobes() {
+        // Straighten one full-sized blade and hold the grain constant
+        // so the raised vein, not a bright fleck, must supply contrast.
+        let blade = Lamina {
+            bow: 0.,
+            twist: 0.,
+            pairs: 4.,
+            stagger: 0.125,
+            spacing: 7.,
+            ..Lamina::new(OAK, Vec2::ZERO, 28., 1.)
+        };
+        let sample = |t, d| blade.sample(t, d, 8., 1., IVec3::ZERO);
+        for side in [-1., 1.] {
+            let tip = (2. - side * blade.stagger) / blade.pairs;
+            let d = 4.6 * side;
+            let (inside, rib) = sample(tip, d);
+            assert!(inside > 2.);
+            for sign in [-1., 1.] {
+                assert!(sample(tip + sign * 0.125, d).0 < 0.);
+                assert!(rib.y > sample(tip + sign * 0.05, d).1.y + 5.);
+            }
+            let flat = (sample(tip, -2.).1 + sample(tip, 2.).1) * 0.5;
+            assert!(sample(tip, 0.).1.y > flat.y + 15.);
+        }
+    }
+
+    #[test]
+    fn a_partial_leaf_shades_the_twig_beneath_it() {
+        let mut twig = [30, 90, 0, 255];
+        let leaf = Vec3::new(60., 0., 90.);
+        overlay(&mut twig, leaf, 85);
+        // One third leaf, two thirds wood, averaged in squared light.
+        assert_eq!(twig, [42, 73, 52, 255]);
+        let mut rim = [60, 0, 90, 90];
+        overlay(&mut rim, leaf, 85);
+        assert_eq!(rim, [60, 0, 90, 145]);
+    }
+
+    #[test]
+    fn transparent_rims_ignore_other_windows_and_preserve_alpha() {
+        let mut pixels = [EDGE; 16 * 16];
+        let row = 8 * 16;
+        pixels[row + 1] = [255, 0, 255, 255]; // unrelated scan
+        pixels[row + 4] = [30, 90, 0, 255];
+        pixels[row + 6] = [60, 0, 90, 85];
+        let prior = pixels;
+        extend_pigment(&mut pixels, 16, [0.125, 0.125, 0.875, 0.875]);
+        assert_eq!(pixels[row + 2], [30, 90, 0, 0]);
+        assert_eq!(pixels[row + 5], [40, 78, 45, 0]);
+        assert_eq!(pixels[row + 10], [60, 0, 90, 0]);
+        assert_eq!(pixels[row + 11], EDGE);
+        for (a, b) in prior.into_iter().zip(pixels) {
+            assert_eq!(a[3], b[3]);
+            if a[3] > 0 {
+                assert_eq!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn rotating_a_scanned_shoot_preserves_needle_colour_and_coverage() {
+        let mut scan = [[249, 17, 216, 0]; 56 * 3];
+        scan[0] = [47, 132, 68, 255];
+        for x in [0., 0.37, 0.89, 1.] {
+            for y in [0., 0.46, 0.97, 1.] {
+                let p = needle_sample(&scan, x, y);
+                assert!((p.w - 255. * (1. - x) * (1. - y)).abs() < 0.0001);
+                if p.w > 0. {
+                    assert!(p.truncate().distance(Vec3::new(47., 132., 68.)) < 0.001);
+                } else {
+                    assert_eq!(p, Vec4::ZERO);
+                }
+            }
+        }
+        scan[1] = [119, 56, 43, 85];
+        let half = needle_sample(&scan, 0.5, 0.);
+        assert_eq!(half.w, 170.);
+        let red = (3. * 47. * 47. + 119. * 119.) * 0.25;
+        assert!((half.x * half.x - red).abs() < 0.002);
+    }
 
     #[test]
     fn a_single_leaf_keeps_its_colour_while_coverage_falls() {
@@ -719,13 +1013,16 @@ mod tests {
             NEEDLES, SHOOT, TWIG, LEAVES, BOUGH, WHORL, LAUREL, OAK, SPRIG, FERN,
         ] {
             let [l, t, r, b] = rect.map(|q| (q * side as f32) as usize);
+
             for x in l - 1..=r {
-                for y in [t - 1, b] {
+                let collar = rect == BOUGH && ((l + r) / 2 - 6..(l + r) / 2 + 6).contains(&x);
+                for y in [t - 1, if collar { b + 6 } else { b }] {
                     assert_eq!(atlas[x + y * side][3], 0);
                 }
             }
             for y in t..b {
-                for x in [l - 1, r] {
+                let collar = rect == WHORL && ((t + b) / 2 - 6..(t + b) / 2 + 6).contains(&y);
+                for x in [if collar { l - 7 } else { l - 1 }, r] {
                     assert_eq!(atlas[x + y * side][3], 0);
                 }
             }
@@ -738,6 +1035,23 @@ mod tests {
                     .iter()
                     .all(|p| p[3] == 0)
             );
+        }
+        // A six-texel perimeter is insufficient at the last two mips.
+        // Check the whole gap beside the wrapped wood and the margins
+        // of the lower-left corner, including the outside atlas edge.
+        let [l, _, r, b] = BARK.map(|v| (v * side as f32) as usize);
+        let border = (r - l) / 4;
+        let fern = (FERN[0] * side as f32) as usize;
+        let [oak, _, end, _] = OAK.map(|v| (v * side as f32) as usize);
+        let sprig = (SPRIG[0] * side as f32) as usize;
+        for (y, row) in atlas.chunks_exact(side).enumerate() {
+            if y <= b + border {
+                assert!(row[l - border..r + border].iter().all(|p| p[3] == 255));
+                assert!(row[r + border..fern].iter().all(|p| p[3] == 0));
+            } else {
+                assert!(row[..oak].iter().all(|p| p[3] == 0));
+                assert!(row[end..sprig].iter().all(|p| p[3] == 0));
+            }
         }
         for rect in [BARK, NEEDLES, SHOOT, TWIG] {
             let [l, t, r, b] = rect.map(|q| (q * side as f32) as usize);
@@ -758,8 +1072,11 @@ mod tests {
         paint(&mut texels, stride);
         let windows = [BOUGH, WHORL, LAUREL, SPRIG, FERN, OAK];
         let mut total = 0;
+        let mut unseen: Vec<_> = texels.iter().map(|p| p[3] >= 80).collect();
         for rect in windows {
             let [x0, y0, x1, y1] = rect.map(|x| (x * stride as f32) as usize);
+            let y1 = if rect == BOUGH { y1 + 6 } else { y1 };
+            let x0 = if rect == WHORL { x0 - 6 } else { x0 };
             let mut solid = 0;
             for y in y0..y1 {
                 solid += texels[y * stride + x0..y * stride + x1]
@@ -770,6 +1087,26 @@ mod tests {
             let coverage = solid as f32 / ((x1 - x0) * (y1 - y0)) as f32;
             assert!((0.24..0.56).contains(&coverage), "{coverage}");
             total += solid;
+            // All generated leaflets must reach the same stem at
+            // the shader cutoff. Allow diagonally touching samples.
+            let start = (y0..y1)
+                .flat_map(|y| y * stride + x0..y * stride + x1)
+                .find(|&i| unseen[i])
+                .unwrap();
+            let mut stack = vec![start];
+            unseen[start] = false;
+            let mut connected = 0;
+            while let Some(i) = stack.pop() {
+                connected += 1;
+                for row in [i - stride, i, i + stride] {
+                    for j in row - 1..=row + 1 {
+                        if std::mem::take(&mut unseen[j]) {
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+            assert_eq!(connected, solid, "detached leaflets in {rect:?}");
         }
         assert_eq!(total, texels.iter().filter(|p| p[3] >= 80).count());
         // Two opposed leaf fans share this petiole at the fold.

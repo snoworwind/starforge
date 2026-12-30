@@ -4,6 +4,10 @@
 //! for seating the octagonal pressure pads against the exact geology.
 use super::*;
 
+// Four signed cell coordinates, then five i16 heights at the stops
+// chosen in tools/voyage_contact.py (including maximum rebound).
+const STRUT_RECORD: usize = 14;
+
 #[derive(Clone, Copy)]
 pub(super) struct Jack {
     stroke: f32,
@@ -36,19 +40,23 @@ impl Jack {
     // is concave, so a chord between sampled strokes is conservative.
     fn sections(self) -> impl Iterator<Item = (Column, f32)> {
         const MAP: &[u8] = include_bytes!("strut.bin");
+        const { assert!(MAP.len().is_multiple_of(STRUT_RECORD)) };
         let foot = self.shoe.center.xz();
         let floor = -ships::GROUND_CLEARANCE + self.stroke;
-        let index = if self.stroke < 0. { 4 } else { 8 };
-        let t = self.stroke.abs() / MAX_STROKE;
-        MAP.as_chunks::<10>().0.iter().map(move |record| {
+        let span = self.stroke.abs();
+        let (inner, outer, t) = if span <= 1.8 {
+            (8, if self.stroke < 0. { 6 } else { 10 }, span / 1.8)
+        } else {
+            let (a, b) = if self.stroke < 0. { (6, 4) } else { (10, 12) };
+            (a, b, (span - 1.8) / (MAX_STROKE - 1.8))
+        };
+        MAP.as_chunks::<STRUT_RECORD>().0.iter().map(move |record| {
             let read = |i: usize| i16::from_le_bytes([record[i], record[i + 1]]) as f32 * 0.01;
-            let fitted = read(6).lerp(read(index), t).max(floor);
-            // gear::deploy is affine in extension and spring compression.
-            // Its minimum is either at full extension or where scale
-            // reaches the 8% stop with the 4.8% spring fully compressed.
-            let full = fitted + 0.048 * (floor - fitted);
-            let nested = -5.96 * 0.872 + 0.08 * fitted + 0.048 * floor;
-            let bottom = full.min(nested);
+            let fitted = read(inner).lerp(read(outer), t).max(floor);
+            // Every intermediate deployment is a convex combination of
+            // the fitted and retracted bounds about the fixed trunnion.
+            let nested = -5.96 * 0.92 + 0.08 * fitted;
+            let bottom = fitted.min(nested);
             let local = |i: usize| record[i] as i8 as f32 * 0.125;
             let a = Vec2::new(local(0), local(1));
             let b = Vec2::new(local(2), local(3));

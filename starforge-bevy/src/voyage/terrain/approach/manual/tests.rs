@@ -269,3 +269,129 @@ fn existing_ground_contact_does_not_waive_overhead_clearance() {
         assert!(to.altitude - first < 0.01);
     }
 }
+
+#[test]
+fn fast_turn_across_a_slope_stops_at_the_first_contact_at_any_cadence() {
+    let mut chart = fixture(0., 0., 0.);
+    chart.patch = Patch::area(HALF_TILES, 0., |_, z| -0.28 * z);
+    let mut from = chart.origin;
+    from.altitude = 16.8;
+    from.yaw = std::f32::consts::TAU - 1.24;
+    let mut to = from;
+    to.yaw = 1.24;
+    let path = Move::new(from, to, 0., 0., DVec3::X * 19.);
+    // Independent support function of each leaf against the infinite
+    // plane. No terrain posts, broad boxes or triangle tests are used.
+    let normal = Vec3::new(0., 1., 0.28);
+    let mut guard = Guard {
+        chart: Some(chart),
+        ..default()
+    };
+    for variant in 0..4 {
+        guard.variant = variant;
+        let clearance = |guard: &Guard, pose| {
+            let (origin, rot) = guard.chart.as_ref().unwrap().pose(pose);
+            let n = rot.inverse() * normal;
+            let drop = shell::leaves(variant)
+                .chain(jacks::airborne())
+                .map(|c| n.abs().dot(c.half + Vec3::splat(SKIN)) - n.dot(c.center))
+                .fold(f32::NEG_INFINITY, f32::max);
+            normal.dot(origin) - drop
+        };
+        assert!(clearance(&guard, path.at(0.)) > 0.);
+        assert!(clearance(&guard, path.at(1.)) > 0.);
+        assert!(clearance(&guard, path.at(0.5)) < 0.);
+        let mut reference = None;
+        for frames in [1, 7, 30, 60, 144] {
+            let mut p = from;
+            let delta = path.delta / frames as f64;
+            let mut bank = 0.;
+            let hit = (1..=frames).any(|i| {
+                let initial = p;
+                p.advance(delta);
+                p.yaw = path.at(i as f64 / frames as f64).0.yaw;
+                guard.limit(initial, bank, delta, &mut p, &mut bank, 3.)
+            });
+            assert!(hit);
+            let t = from.offset(p.world()).x / path.delta.x;
+            let gap = clearance(&guard, (p, bank));
+            assert!(
+                (-0.0001..0.001).contains(&gap),
+                "variant={variant} frames={frames} gap={gap} t={t}"
+            );
+            let first = *reference.get_or_insert(t);
+            assert!(
+                (first - t).abs() < 0.0002,
+                "variant={variant} frames={frames} t={t} first={first}"
+            );
+        }
+    }
+}
+
+#[test]
+fn level_turn_preserves_a_submillimetre_gap_above_the_skin() {
+    let chart = fixture(0., 0., 0.);
+    for (offset, strike) in [(0.0004, false), (-0.0004, true)] {
+        let mut from = chart.origin;
+        from.altitude = f64::from(ships::GROUND_CLEARANCE + SKIN) + offset;
+        let mut to = from;
+        to.yaw = 1.3;
+        let path = Move::new(from, to, 0., 0., DVec3::ZERO);
+        assert_eq!(chart.stop(0, path, 0., 1., 0).is_some(), strike);
+    }
+}
+
+#[test]
+fn chords_enclose_rotating_corners_during_radial_and_lateral_motion() {
+    let chart = fixture(0., 0., 0.);
+    let mut from = chart.origin;
+    from.altitude = 38.;
+    from.yaw = std::f32::consts::TAU - 0.032;
+    for i in 0..24 {
+        let angle = i as f32 * 2.3999632;
+        from.pitch = angle.sin() * 1.48;
+        let bank = angle.cos() * 0.31;
+        let mut to = from;
+        to.yaw = (from.yaw + 0.039 * angle.cos()).rem_euclid(std::f32::consts::TAU);
+        to.pitch += 0.026 * angle.sin();
+        let delta = DVec3::new(19., 18. * angle.sin() as f64, -17.);
+        let path = Move::new(from, to, bank, bank - 0.024, delta);
+        let middle = path.at(0.5);
+        let rotation = chart.pose(middle).1;
+        let chord = shell::Chord::new(
+            chart.pose(path.at(0.)),
+            chart.pose(path.at(1.)),
+            rotation,
+            path.bend(1., middle),
+            SKIN,
+        );
+        let samples = (0..=8)
+            .map(|j| {
+                let t = j as f64 / 8.;
+                let (origin, rot) = chart.pose(path.at(t));
+                (t as f32, origin, rot)
+            })
+            .collect::<Vec<_>>();
+        for col in columns(i % 4)
+            .step_by(9)
+            .chain(jacks::airborne().step_by(31))
+        {
+            let (bound, start, travel) = chord.cast(col);
+            for &(t, origin, rot) in &samples {
+                for x in [-1., 1.] {
+                    for y in [-1., 1.] {
+                        for z in [-1., 1.] {
+                            let offset = Vec3::new(x, y, z) * (col.half + Vec3::splat(MARGIN));
+                            let corner = origin + rot * (col.center + offset);
+                            let local = rotation.inverse() * (corner - (start + t * travel));
+                            assert!(
+                                local.abs().cmple(bound.half).all(),
+                                "{i} {t} {col:?} {local:?} {bound:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,7 +1,9 @@
 //! Close-up EVA hardware in metres. Batch rigid fittings by attachment
 //! point, keeping the pressure door, lift and suit skin independent.
+mod drum;
 pub(super) mod harness;
 mod line;
+mod nozzle;
 use super::{Flight, boarding::TETHER_ANCHOR as GUIDE, scene::Scene, suit::Suit};
 use bevy::{light::NotShadowCaster, prelude::*};
 
@@ -77,6 +79,10 @@ impl Fittings {
 
     fn merge(&mut self, mut part: Mesh, colour: [f32; 4]) {
         part.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![colour; part.count_vertices()]);
+        self.append(part);
+    }
+
+    fn append(&mut self, part: Mesh) {
         match &mut self.0 {
             Some(mesh) => mesh.merge(&part).expect("compatible fitting layouts"),
             None => self.0 = Some(part),
@@ -139,12 +145,18 @@ fn propulsion_pack() -> Fittings {
             let end = center + sign * y;
             let out = sign * Vec3::Y;
             kit.shaft(end - out * 0.054, end - out * 0.043, 0.035, SAFETY);
-            for axis in [out, Vec3::Z] {
-                let base = end - out * 0.023;
-                kit.shaft(base, base + axis * 0.044, 0.022, ALLOY);
-                kit.shaft(base + axis * 0.044, base + axis * 0.045, 0.018, SEAL);
-                kit.ferrule(base + axis * 0.046, axis, 0.014, 0.022);
-            }
+            // Mirrored canted ports provide the reverse pair and lateral
+            // trim. Start on the outer side of the manifold so neither
+            // the oxygen vessel nor the vertical collar masks the lip.
+            let base = end - out * 0.023;
+            kit.append(nozzle::bell(base, out));
+            kit.append(nozzle::bell(base, Vec3::Z));
+            let trim = Vec3::new(side * 0.8, 0., -0.6);
+            kit.append(nozzle::bell(base + Vec3::X * (side * 0.006), trim));
+            let clamp = end - out * 0.064;
+            kit.shaft(clamp, clamp + out * 0.008, 0.033, ALLOY);
+            let catch = clamp + Vec3::Z * 0.033 + out * 0.004;
+            kit.shaft(catch - Vec3::X * 0.01, catch + Vec3::X * 0.01, 0.004, ALLOY);
         }
     }
     kit.shaft(SOCKET - 0.09 * Vec3::Z, SOCKET, 0.038, ALLOY);
@@ -161,9 +173,10 @@ fn propulsion_pack() -> Fittings {
 
 #[derive(Component)]
 pub(super) struct Umbilical {
-    radial: Vec3,
+    radial: line::Frame,
     rendered: Option<(line::Route, f32)>,
     mounts: [Entity; 3],
+    indicator: drum::Indicator,
     worn: bool,
 }
 
@@ -250,12 +263,15 @@ pub(super) fn airlock(
         kit.shaft(part.a, end, part.radius, part.colour);
     }
     kit.swivel(GUIDE, Vec3::X, 1.4, RECESS);
+    drum::dial(&mut kit);
     kit.install(commands, pivot, meshes, materials);
+    let [dye, relief, tracer, finish] = line::jacket().map(|img| images.add(img));
     let line = materials.add(StandardMaterial {
-        base_color_texture: Some(images.add(line::jacket(line::Weave::Colour))),
-        normal_map_texture: Some(images.add(line::jacket(line::Weave::Relief))),
-        perceptual_roughness: 0.68,
-        emissive_texture: Some(images.add(line::jacket(line::Weave::Tracer))),
+        base_color_texture: Some(dye),
+        normal_map_texture: Some(relief),
+        metallic_roughness_texture: Some(finish),
+        perceptual_roughness: 1.,
+        emissive_texture: Some(tracer),
         emissive: LinearRgba::rgb(1.6, 1.6, 1.6),
         cull_mode: None,
         ..default()
@@ -265,12 +281,14 @@ pub(super) fn airlock(
         commands.entity(id).insert(Visibility::Hidden);
         id
     });
+    let indicator = drum::Indicator::install(commands, pivot, meshes, materials);
     commands.spawn((
         ChildOf(pivot),
         Umbilical {
+            indicator,
             mounts,
             worn: false,
-            radial: Vec3::Y,
+            radial: default(),
             rendered: None,
         },
         Visibility::Hidden,
@@ -318,7 +336,11 @@ pub(super) fn connect(
         });
         Some((end, mounts, view))
     })();
+    let reel = flight.boarding.eva_reel();
     for (mut cable, handle, mut visibility) in &mut cables {
+        cable
+            .indicator
+            .update(&mut commands, reel.as_ref().map_or(0., |s| s.paid_out));
         let mut path = [Vec3::ZERO; line::PATH];
         let mut count = 0;
         if let Some((_, Some(poses), _)) = connection {
@@ -358,16 +380,14 @@ pub(super) fn connect(
         }
         if count >= 2
             && let Some((end, mounts, view)) = connection
-            && let Some(drum) = flight.boarding.eva_reel()
+            && let Some(drum) = &reel
         {
             let mut route = line::Route::new(&path[..count], view, |a, b, r| {
                 flight.boarding.eva_jacket_clear(a, b, r)
             });
+            route.support();
             if let Some([_, shoe, _]) = mounts {
-                route.plug(
-                    end - shoe.rotation
-                        * (Vec3::Z * (super::boarding::Boarding::RAIL_RADIUS - harness::TRACK)),
-                );
+                route.plug(end - shoe.rotation * (Vec3::Z * harness::FERRULE));
             }
             // A mutable Assets borrow would send the whole dynamic tube
             // back to the GPU, including when both ends are motionless.

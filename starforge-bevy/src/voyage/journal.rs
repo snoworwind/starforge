@@ -110,9 +110,12 @@ impl Journal {
     /// walker before moving anyone, including flood recovery.
     fn align_ground(&mut self) {
         use super::{boarding, handling, ships, terrain};
+        if self.version != 1 {
+            return;
+        }
+        boarding::restore_clearance(self);
         let ship = self.ship;
-        if self.version != 1
-            || !ship.valid()
+        if !ship.valid()
             || ship.body >= 5
             || (self.ground() && (self.mode == Mode::Walk) != self.walker.is_some())
             || self
@@ -297,6 +300,28 @@ pub(super) struct Passport {
     pub trim: Color,
     pub log: Journal,
 }
+// Disposable low orbits keep the Sun to port at the current UTC.
+// Look along the terminator. The dip of the visible limb is different
+// on each world, so a fixed pitch would clip part of the foreground.
+fn rim_view(p: &mut Position, utc: f64) {
+    let sun = super::nav::sun(p.body, utc);
+    let east = super::nav::east(sun);
+    let north = sun.cross(east);
+    let (latitude, elevation, height): (f64, f64, f64) = match p.body {
+        0 => (29., 8.5, 94000.),
+        3 => (-24., 6., 72000.),
+        _ => (-12., 4., 112000.),
+    };
+    let (sy, cy) = latitude.to_radians().sin_cos();
+    let (sl, cl) = elevation.to_radians().sin_cos();
+    p.up = (sun * sl + (east * cy + north * sy) * cl).normalize();
+    p.east = super::nav::east(p.up);
+    p.altitude = height;
+    let local = p.frame().transpose() * sun;
+    p.yaw = ((-local.x).atan2(-local.z) - std::f64::consts::FRAC_PI_2) as f32;
+    p.pitch = (-(p.radius() / (p.radius() + height)).acos() - 10_f64.to_radians()) as f32;
+}
+
 impl Passport {
     pub fn open(home: &str, appearance: &crate::save::Appearance, model: &str) -> io::Result<Self> {
         let color = |s: &str| {
@@ -334,33 +359,75 @@ impl Passport {
         })
     }
     pub fn preview(name: &str, walk: bool) -> Self {
-        let id = BODIES
-            .iter()
-            .position(|b| b.code.eq_ignore_ascii_case(name))
+        let rim = [("moon-rim", 3), ("mercury-rim", 0), ("mars-rim", 4)]
+            .into_iter()
+            .find_map(|(code, id)| code.eq_ignore_ascii_case(name).then_some(id));
+        let id = rim
+            .or_else(|| {
+                BODIES
+                    .iter()
+                    .position(|b| b.code.eq_ignore_ascii_case(name))
+            })
             .unwrap_or(if name.eq_ignore_ascii_case("moon") {
                 3
             } else {
                 2
             });
         let mut log = Journal::new(id);
-        let coast = name.eq_ignore_ascii_case("coast");
-        if coast {
+        let marsh = name.eq_ignore_ascii_case("marsh");
+        let grove = name.eq_ignore_ascii_case("grove");
+        let surf = name.eq_ignore_ascii_case("surf");
+        let coast = surf || grove || name.eq_ignore_ascii_case("coast");
+        if marsh {
+            // Natural clearing on an Amazonian alluvial terrace. The
+            // ship, ramp and footpath use the normal unaltered terrain.
+            log.ship.up = super::nav::normal(-3.1489284467462393, -62.13250297765241);
+            log.ship.east = super::nav::east(log.ship.up);
+            log.ship.yaw = -165_f32.to_radians();
+        } else if coast {
             log.ship = super::sites::orbit(2, super::sites::CORSICA);
             log.ship.altitude = super::terrain::height(2, log.ship.up) + 94.;
             log.ship.yaw = super::sites::COAST_YAW;
             log.ship.pitch = -13_f32.to_radians();
         }
-        if name.eq_ignore_ascii_case("window") {
+        if rim.is_some() && !walk {
+            rim_view(&mut log.ship, log.utc);
+        } else if name.eq_ignore_ascii_case("entry") && !walk {
+            super::aero::preview_position(&mut log);
+        } else if name.eq_ignore_ascii_case("window") {
             super::rooms::window_preview(&mut log);
         } else if name.eq_ignore_ascii_case("decks") {
             super::rooms::preview(&mut log);
-        } else if walk && id < 5 {
+        } else if (walk || grove || marsh || surf) && id < 5 {
             super::land(&mut log);
             super::disembark(&mut log);
             // A normal EVA faces the airlock. Keep the bay in view for this preview.
-            if coast && let Some(walker) = &mut log.walker {
-                walker.yaw = 111_f32.to_radians();
-                walker.pitch = -1.25_f32.to_radians();
+            if marsh && let Some(walker) = &mut log.walker {
+                walker.advance(bevy::math::DVec3::new(-37.95, 0., 2.));
+                walker.altitude = super::terrain::height(2, walker.up);
+                walker.yaw = 93_f32.to_radians();
+                walker.pitch = 8_f32.to_radians();
+            } else if coast && let Some(walker) = &mut log.walker {
+                if surf {
+                    // Place the pilot at the dry edge of the western cove.
+                    // Use the normal Corsica landing for the return trip.
+                    walker.up = super::nav::normal(42.295827, 8.644276);
+                    walker.east = super::nav::east(walker.up);
+                    walker.altitude = super::terrain::height(2, walker.up);
+                    walker.yaw = 131_f32.to_radians();
+                    walker.pitch = -12_f32.to_radians();
+                } else if grove {
+                    // A clear 39 m traverse from the starboard lift. Keep
+                    // the original ship and apron so the pilot can return.
+                    let bearing = 115_f64.to_radians();
+                    walker.advance(bevy::math::DVec3::new(bearing.cos(), 0., bearing.sin()) * 39.);
+                    walker.altitude = super::terrain::height(2, walker.up);
+                    walker.yaw = 175_f32.to_radians();
+                    walker.pitch = 9_f32.to_radians();
+                } else {
+                    walker.yaw = 111_f32.to_radians();
+                    walker.pitch = -1.25_f32.to_radians();
+                }
             }
         }
         Self {
@@ -401,6 +468,85 @@ impl Passport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rim_previews_follow_the_sun_without_moving_the_landing_sites() {
+        for (name, body) in [("MOON-rim", 3), ("mercury-rim", 0), ("mars-rim", 4)] {
+            let preview = Passport::preview(name, false);
+            assert!(preview.home.is_none() && preview.log.walker.is_none());
+            assert_eq!(preview.log.mode, Mode::Flight);
+            let mut p = preview.log.ship;
+            assert_eq!(p.body, body);
+            for day in (0..750).step_by(9) {
+                let utc = 1767225600. + 86400. * f64::from(day);
+                rim_view(&mut p, utc);
+                assert!(p.valid());
+                let sun = p.frame().transpose() * super::super::nav::sun(body, utc);
+                let local = Quat::from_rotation_y(-p.yaw) * sun.as_vec3();
+                assert!(local.x < -0.98 && local.z.abs() < 1e-5);
+                assert!((0.06..0.16).contains(&local.y));
+                let dip = (p.radius() / (p.radius() + p.altitude)).acos();
+                assert!(((p.pitch as f64 + dip).to_degrees() + 10.).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn marsh_preview_reaches_the_reed_belt_on_foot_and_keeps_the_lift_clear() {
+        use crate::voyage::terrain;
+        let pass = Passport::preview("marsh", false);
+        let ship = pass.log.ship;
+        let end = pass.log.walker.unwrap();
+        assert!(pass.home.is_none() && pass.log.valid());
+        assert_eq!(terrain::landing_hazard(ship), None);
+        assert!(!terrain::is_water(end));
+        let mut log = Journal::new(2);
+        log.ship = ship;
+        super::super::land(&mut log);
+        assert!(super::super::disembark(&mut log));
+        let start = log.walker.unwrap();
+        assert!((start.world().distance(end.world()) - 38.).abs() < 0.3);
+        assert!(terrain::Footpath::stations(start).clear_leg(ship, end));
+        assert!(terrain::Footpath::stations(end).clear_leg(ship, start));
+    }
+
+    #[test]
+    fn surf_preview_faces_the_sea_from_a_clear_dry_bank() {
+        use crate::voyage::terrain;
+        let pass = Passport::preview("surf", false);
+        let ship = pass.log.ship;
+        let mut p = pass.log.walker.unwrap();
+        assert!(pass.home.is_none() && pass.log.valid());
+        assert_eq!(terrain::landing_hazard(ship), None);
+        assert!(
+            !terrain::is_water(p) && (0.1..0.75).contains(&p.altitude),
+            "{p:?}"
+        );
+        let (s, c) = (p.yaw as f64).sin_cos();
+        let bearing = bevy::math::DVec3::new(-s, 0., -c);
+        let mut inland = p;
+        inland.advance(-bearing * 4.);
+        inland.altitude = terrain::height(2, inland.up);
+        assert!(terrain::Footpath::stations(inland).clear_leg(ship, p));
+        p.advance(bearing * 5.);
+        assert!(terrain::is_water(p));
+    }
+
+    #[test]
+    fn grove_preview_keeps_a_clear_round_trip_to_the_parked_ship() {
+        use crate::voyage::terrain;
+        let pass = Passport::preview("grove", false);
+        let coast = Passport::preview("coast", true);
+        assert!(pass.home.is_none() && pass.log.valid());
+        let ship = pass.log.ship;
+        assert_eq!(coast.log.ship.world(), ship.world());
+        assert_eq!(terrain::landing_hazard(ship), None);
+        let start = coast.log.walker.unwrap();
+        let end = pass.log.walker.unwrap();
+        assert!((start.world().distance(end.world()) - 39.).abs() < 1.5);
+        assert!(terrain::Footpath::stations(start).clear_leg(ship, end));
+        assert!(terrain::Footpath::stations(end).clear_leg(ship, start));
+    }
+
     #[test]
     fn isolated_checkpoints_guard_unknown_versions_and_malformed_saves() {
         let root = std::env::temp_dir().join(format!("starforge-sol-test-{}", std::process::id()));

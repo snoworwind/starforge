@@ -48,11 +48,11 @@ fn strip_contains_all_extreme_airframe_rotations_and_track_lengths() {
                     start.frame() * bevy::math::DMat3::from_rotation_y(offset.x.atan2(offset.z));
                 let displacement = frame.transpose() * (end.world() - start.world());
                 let err = displacement.distance(path.delta.as_dvec3());
-                let twist = distance / start.radius() * 52.;
-                assert!(err + twist < f64::from(TRANSPORT_PAD));
+                assert!(err < 0.00002, "body={body} distance={distance} err={err}");
+                assert!(path.pad < 0.013);
                 for col in columns(i % 4).chain(jacks::airborne()) {
                     let bound = (path.rotation * col.center).abs()
-                        + col.span(path.rotation, MARGIN + TRANSPORT_PAD);
+                        + col.span(path.rotation, MARGIN + path.pad);
                     assert!(bound.x < 56. && bound.z < 56.);
                 }
             }
@@ -166,4 +166,39 @@ fn audit_spherical_traverses() {
     }
     assert!(accepted > 0 && accepted < attempted);
     assert_eq!(missed, 0);
+}
+
+#[test]
+fn great_circle_leg_catches_a_short_crest_between_all_guidance_checkpoints() {
+    let mut start = Position::anchor(3);
+    start.altitude = 64.;
+    start.pitch = 0.;
+    start.yaw = 0.;
+    let mut path = Track::build(start, DVec3::Z * 216.);
+    // Only the front starboard shoe reaches this crest. Place it on
+    // the seam of two old facets, three metres past a guidance check.
+    let crest = Vec2::new(4.75, 89.125);
+    for (peak, strike) in [(-10.45, true), (-10.57, false)] {
+        path.strip = Patch::corridor(217., move |x, z| {
+            let offset = Vec2::new(x, z) - crest;
+            (-11.3 + 0.03 * offset.x).max(peak - 5. * offset.length())
+        });
+        let pose = |distance: f64| {
+            let mut at = start;
+            at.advance(DVec3::Z * distance * (1. + start.altitude / start.radius()));
+            let rotation = Quat::from_mat3(&(start.frame().transpose() * at.frame()).as_mat3());
+            (start.offset(at.world()).as_vec3(), rotation)
+        };
+        let at = |distance| {
+            let (origin, rot) = pose(distance);
+            shell::airborne(0, |col| {
+                path.strip.intersects(col, rot, origin, Vec3::ZERO, MARGIN)
+            })
+        };
+        for k in 0..=36 {
+            assert!(!at(6. * k as f64), "checkpoint {k}");
+        }
+        assert_eq!(at(111.), strike);
+        assert_eq!(path.blocked(0), strike);
+    }
 }

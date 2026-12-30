@@ -7,20 +7,26 @@ use super::*;
 struct Crown {
     root: Vec2,
     offset: Vec2,
-    cross: Vec2,
-    inv_area: f32,
+    // Affine basis of the crown, in reciprocal metres.
+    side: Vec2,
+    long: Vec2,
     inv_root: f32,
-    needles: bool,
+    // Source mask and gap depth are fixed per crown. Using a zero
+    // or one lets the inner loop update both litter layers together.
+    needle: f32,
+    gap: f32,
 }
 
-const SIDE: usize = 24;
-const CELL: f32 = 8.;
+// Smaller cells reduce point queries in dense stands. Keep the same
+// 96 m extent and use the full crown ellipse at every resolution.
+const SIDE: usize = 48;
+const CELL: f32 = 4.0;
 const EXTENT: f32 = CELL * SIDE as f32 * 0.5;
 
 fn bin(p: Vec2) -> [usize; 2] {
     (p / CELL + 0.5 * SIDE as f32)
         .to_array()
-        .map(|x| (x as usize).min(SIDE - 1))
+        .map(|x| usize::from(x as u8).min(SIDE - 1))
 }
 
 pub(in crate::voyage::terrain::vegetation) struct Shade {
@@ -32,10 +38,21 @@ pub(super) struct Habitat {
     shade: f32,
     drip: f32,
     pub(super) stem: f32,
-    pub(super) needles: bool,
+    fall: [f32; 2],
 }
 
 impl Habitat {
+    // Litter is mixed in gaps between conifer and broadleaf crowns.
+    // Keep this roll on its own geographic stream. Close to an isolated
+    // crown's outer rim, let its contribution fade into regional litter.
+    pub(super) fn needle_fall(self, seed: u32) -> bool {
+        if self.fall[1] <= 0. {
+            return false;
+        }
+        let [leaf, needle] = self.fall.map(smooth);
+        fate(seed ^ 0x89f3_b15e)() * (leaf + needle).max(0.08) < needle
+    }
+
     pub(super) fn cover(self, stand: f32) -> f32 {
         // Gaps remain brighter than the regional average. Leaf fall
         // accumulates under both the outer drip line and the root flare.
@@ -46,7 +63,10 @@ impl Habitat {
         // Shelter slows evaporation. Rainfall is concentrated near
         // the edge of the foliage, with much less effect in dry scrub.
         let rain = (0.16 * self.shade + 0.27 * self.drip + 0.09 * self.stem) * (1. - dry);
-        (local + rain).clamp(-1., 1.)
+        // On dry sites the trees draw water from the soil immediately
+        // around their roots. A thin rain belt can still support herbs.
+        let uptake = 0.18 * self.stem * smooth((dry - 0.23) / 0.61);
+        (local + rain - uptake).clamp(-1., 1.)
     }
 }
 
@@ -57,13 +77,18 @@ impl Shade {
             let Some(space) = tree.footprint(EXTENT) else {
                 continue;
             };
+            // Tree::footprint adds the square of the projection on
+            // cross to the ordinary circular distance. Store the same
+            // ellipse as two projections for the lobes and drip line.
+            let axis = space.cross.normalize() / space.radius;
             let crown = Crown {
                 root: space.root,
                 offset: space.offset,
-                cross: space.cross,
-                inv_area: space.radius.powi(2).recip(),
+                side: axis * (1. + space.cross.length_squared()).sqrt(),
+                long: axis.perp(),
                 inv_root: space.root_radius.powi(2).recip(),
-                needles: space.needles,
+                needle: f32::from(space.needles),
+                gap: if space.needles { 0.46 } else { 1.12 },
             };
             let [left, top] =
                 bin((space.root + space.offset - space.radius).min(space.root - space.root_radius));
@@ -71,40 +96,74 @@ impl Shade {
                 bin((space.root + space.offset + space.radius).max(space.root + space.root_radius));
             for row in top..=bottom {
                 for col in left..=right {
-                    cells[row * SIDE + col].push(crown);
+                    // Skip corners of the rectangular bounds that
+                    // neither the outer crown nor the roots can touch.
+                    // The small pad absorbs rounding at chart seams.
+                    let center = (Vec2::new(col as f32, row as f32) + 0.5) * CELL - EXTENT;
+                    let touches = |p: Vec2, radius: f32| {
+                        let q = ((p - center).abs() - 0.5 * CELL).max(Vec2::ZERO);
+                        q.length_squared() <= (radius + 0.002).powi(2)
+                    };
+                    if touches(space.root + space.offset, space.radius)
+                        || touches(space.root, space.root_radius)
+                    {
+                        cells[row * SIDE + col].push(crown);
+                    }
                 }
             }
         }
         Self { cells }
     }
 
+    #[inline]
     pub(super) fn sample(&self, p: Vec2) -> Habitat {
         let [x, z] = bin(p);
-        let mut shade = [0_f32; 2];
+        // All crown coordinates are finite. Branchless comparisons
+        // keep the cost of overlapping broadleaf and conifer sites low.
+        let larger = |a: f32, b: f32| if a > b { a } else { b };
+        let mut fall = [0_f32; 2];
+        let mut first = 0_f32;
+        let mut second = 0_f32;
         let mut stem = 0_f32;
         let mut drip = 0_f32;
-        // Maxima are order-independent. Adding contributions would turn
-        // both a double canopy and a single dense crown into a hard disk.
+        // Two layers intercept light. Taking the strongest two keeps
+        // the result independent of planting and traversal order, even
+        // when the stand is dense enough to overlap several times.
         for tree in &self.cells[z * SIDE + x] {
             // Subtract the common origin before the sub-metre offset.
             // A translated patch must retain the same crown gradient.
             let local = p - tree.root;
             let v = local - tree.offset;
-            let d = (v.length_squared() + v.dot(tree.cross).powi(2)) * tree.inv_area;
+            let u = v.dot(tree.side);
+            let w = v.dot(tree.long);
+            let ellipse = u * u + w * w;
             let base = 1. - local.length_squared() * tree.inv_root;
-            stem = stem.max(base);
-            // Reach zero inside the ellipse used to populate the bins.
-            drip = drip.max(1. - (d - 0.71).abs() * 3.45);
-            let value = &mut shade[usize::from(tree.needles)];
-            *value = value.max((1. - d).max(base));
+            stem = larger(base, stem);
+            // Leaves fall past the open notches of the crown. Keep a
+            // smooth, unbroken source field for litter in those bays.
+            let weight = larger(1. - ellipse, base);
+            let needle = weight * tree.needle;
+            fall[0] = larger(weight - needle, fall[0]);
+            fall[1] = larger(needle, fall[1]);
+            // Four lobes follow the bole bearing. Indent the gaps
+            // progressively toward the outer twigs. This only shortens
+            // the ellipse, so neither a bin seam nor the tree's drawing
+            // distance can truncate the rain belt.
+            let d = ellipse + tree.gap * (u * w).powi(2) * (1. + 0.32 * u - 0.24 * w).max(0.);
+            let edge = 1. - (d - 0.71).abs() * 3.45;
+            drip = larger(edge, drip);
+            let layer = larger(1. - d, base);
+            let runner_up = if layer < first { layer } else { first };
+            second = larger(runner_up, second);
+            first = larger(layer, first);
         }
-        let [broad, needles] = shade;
-        let shade = smooth(broad.max(needles));
+        let shade = smooth(first);
+        let shade = shade + 0.64 * (1. - shade) * smooth(second);
         Habitat {
             shade,
             drip: smooth(drip) * (1. - 0.73 * shade),
             stem: smooth(stem),
-            needles: needles > broad,
+            fall,
         }
     }
 
@@ -171,7 +230,7 @@ mod tests {
             let shade = Shade::new(&trees);
             [-3., -2., 0., 4., 21.].map(|x| {
                 let a = shade.sample(offset + Vec2::X * x);
-                (a.shade, a.needles)
+                (a.shade, a.needle_fall(72))
             })
         };
         let floor = sample(Vec2::ZERO, 0., false);
@@ -180,6 +239,113 @@ mod tests {
         assert_eq!(floor[4], (0., false));
         assert_eq!(sample(Vec2::new(7.5, -8.), 450., true), floor);
         assert_eq!(sample(Vec2::new(-61., 61.), 59., true), floor);
+    }
+
+    #[test]
+    fn the_second_canopy_layer_darkens_gaps_and_mixes_fallen_leaves() {
+        let tree = |kind, seed, d: f32| {
+            let place = |q: Vec2| Tree::new(Vec3::new(q.x, 43., q.y), seed, kind, 1., 0., true);
+            let c = place(Vec2::ZERO).footprint(EXTENT).unwrap();
+            place(-c.offset - c.cross.perp().normalize() * c.radius * d.sqrt())
+        };
+        let oak = tree(Species::Oak, 32, 0.5);
+        let pine = tree(Species::StonePine, 76, 0.5);
+        let oak_only = Shade::new(&[oak]).sample(Vec2::ZERO);
+        let pine_only = Shade::new(&[pine]).sample(Vec2::ZERO);
+        let mixed = Shade::new(&[oak, pine]).sample(Vec2::ZERO);
+        assert!(mixed.shade > oak_only.shade.max(pine_only.shade) + 0.1);
+        assert!(mixed.shade < 0.9);
+        let sample = |a: Habitat| (0..4096).filter(|&seed| a.needle_fall(seed)).count();
+        assert_eq!(sample(oak_only), 0);
+        assert_eq!(sample(pine_only), 4096);
+        assert!((1880..2200).contains(&sample(mixed)));
+        let mut last = 4096;
+        for i in 0..=10 {
+            let pine = tree(Species::StonePine, 76, 0.1 * i as f32);
+            let pair = Shade::new(&[oak, pine]).sample(Vec2::ZERO);
+            assert_eq!(pair, Shade::new(&[pine, oak]).sample(Vec2::ZERO));
+            let count = sample(pair);
+            assert!(count <= last);
+            last = count;
+        }
+        assert_eq!(last, 0);
+    }
+
+    #[test]
+    fn drought_reverses_the_moisture_gradient_close_to_the_roots() {
+        let oak = Tree::new(Vec3::ZERO, 184, Species::Oak, 0.81, 0., true);
+        let stand = Shade::new(&[oak]);
+        let trunk = stand.sample(Vec2::ZERO);
+        let gap = stand.sample(Vec2::splat(27.));
+        assert!(trunk.moisture(0., 0.25) > gap.moisture(0., 0.25));
+        assert!(trunk.moisture(0., 0.93) < gap.moisture(0., 0.93));
+        assert_eq!(trunk.moisture(-1., 1.), -1.);
+        assert_eq!(trunk.moisture(1., 0.), 1.);
+    }
+
+    #[test]
+    fn overlapping_drip_lines_are_stable_across_geographic_bins() {
+        let stand = |shift: Vec2, reverse: bool| {
+            let mut trees = [
+                Species::Spruce,
+                Species::Aspen,
+                Species::Oak,
+                Species::StonePine,
+            ]
+            .map(|kind| {
+                let c = Vec2::new((kind as u32 % 3) as f32 - 1., 1.) + shift;
+                Tree::new(Vec3::new(c.x, 40., c.y), 56, kind, 0.95, 0., true)
+            });
+            if reverse {
+                trees.reverse();
+            }
+            Shade::new(&trees)
+        };
+        let anchor = Vec2::new(41., -6.);
+        let a = stand(Vec2::ZERO, false);
+        let b = stand(anchor, true);
+        for i in -44..=44 {
+            for j in -44..=44 {
+                let p = Vec2::new(i as f32, j as f32) * 0.25;
+                let h = a.sample(p);
+                assert_eq!(h, b.sample(p + anchor));
+                for x in [h.shade, h.drip, h.stem, h.cover(0.79), h.moisture(0.7, 0.1)] {
+                    assert!((0.0..=1.).contains(&x));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_bins_match_the_full_crown_list_at_outer_grid_seams() {
+        let trees = [
+            (73.5, -87., Species::Kapok),
+            (80., -76., Species::Cypress),
+            (97., -77., Species::Oak),
+            (72., -95., Species::Spruce),
+        ]
+        .map(|(x, z, kind)| Tree::new(Vec3::new(x, 0., z), 31, kind, 0.88, 0., true));
+        let clipped = Shade::new(&trees);
+        let all: Vec<_> = trees
+            .iter()
+            .map(|t| {
+                Shade::new(std::slice::from_ref(t))
+                    .cells
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        let full = Shade {
+            cells: vec![all; SIDE * SIDE],
+        };
+        for i in 0..=144 {
+            for j in 0..=144 {
+                let p = Vec2::new(EXTENT - 0.25 * i as f32, 0.25 * j as f32 - EXTENT);
+                assert_eq!(clipped.sample(p), full.sample(p));
+            }
+        }
     }
 
     #[test]

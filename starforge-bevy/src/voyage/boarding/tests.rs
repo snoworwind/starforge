@@ -280,3 +280,31 @@ fn outer_car_keeps_real_boot_heights_and_normalized_crew_coordinates() {
         }
     }
 }
+
+#[test]
+fn old_lock_checkpoints_move_only_the_last_centimetres_on_the_passage() {
+    for body in 0..BODIES.len() {
+        for (x, y, correct) in [
+            (8.449, TRANSFER, true),
+            (8.46, TRANSFER, false),
+            (8.44, TRANSFER + 0.2, false),
+            (8.31, TRANSFER, false),
+        ] {
+            let mut log = Journal::new(body);
+            let mut p = log.ship;
+            place(log.ship, &mut p, Vec2::new(x, OUTER.y), y);
+            log.walker = Some(p);
+            restore_clearance(&mut log);
+            let next = log.walker.unwrap();
+            if correct {
+                assert!(stable(&log) && Maneuver::available(&log) == Some(Maneuver::Exit));
+                assert!((local(log.ship, next).x - SEALED).abs() < 1e-4);
+                let saved = next.world();
+                restore_clearance(&mut log);
+                assert_eq!(log.walker.unwrap().world(), saved);
+            } else {
+                assert_eq!(next.world(), p.world());
+            }
+        }
+    }
+}

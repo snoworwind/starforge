@@ -3,6 +3,8 @@
 use super::{Flight, Passport, reflections::Reflections, terrain};
 use bevy::{camera::Exposure, light::NotShadowCaster, prelude::*};
 
+mod cabin;
+
 #[derive(Component, Copy, Clone, PartialEq, Debug)]
 pub(super) enum Lamp {
     Forward,
@@ -10,7 +12,7 @@ pub(super) enum Lamp {
     Port,
     Starboard,
     Strobe,
-    Window,
+    Window(usize),
     Reentry,
     Work(usize),
 }
@@ -20,17 +22,6 @@ pub(super) struct Overhead;
 
 #[derive(Component)]
 pub(super) struct Lens(LinearRgba);
-
-// Task pools are aimed across the surfaces, clear of the underside of
-// the ceiling strips. Fade the light before retiring its shadow map.
-const WORK: [(Vec3, Vec3); 3] = [
-    (Vec3::new(-4.49, -0.36, 2.54), Vec3::new(-3.93, -1.89, 4.12)),
-    (Vec3::new(4.63, -0.36, -1.85), Vec3::new(5.97, -1.87, -2.63)),
-    (
-        Vec3::new(-2.55, -0.36, 10.63),
-        Vec3::new(-1.25, -1.92, 12.04),
-    ),
-];
 
 pub(super) fn wing_z(variant: usize) -> f32 {
     [25.22, 20., 22.95, 19.39][variant.min(3)]
@@ -51,17 +42,7 @@ pub(super) fn install(
             Visibility::Inherited,
         ))
         .id();
-    commands.spawn((
-        ChildOf(root),
-        Lamp::Window,
-        Transform::from_xyz(-6.99, -1.04, 3.42),
-        PointLight {
-            radius: 1.03,
-            range: 5.35,
-            intensity: 0.,
-            ..default()
-        },
-    ));
+    cabin::install(commands, root);
     // Forward canopy plasma bounce light during atmospheric reentry.
     commands.spawn((
         ChildOf(root),
@@ -75,25 +56,6 @@ pub(super) fn install(
             ..default()
         },
     ));
-    for (i, (source, target)) in WORK.into_iter().enumerate() {
-        commands.spawn((
-            ChildOf(root),
-            Lamp::Work(i),
-            Transform::from_translation(source).looking_at(target, Vec3::Y),
-            SpotLight {
-                shadow_maps_enabled: true,
-                shadow_depth_bias: 0.005,
-                shadow_normal_bias: 0.84,
-                shadow_map_near_z: 0.075,
-                range: 4.35,
-                radius: 0.16,
-                inner_angle: 0.39,
-                outer_angle: 0.96,
-                intensity: 0.,
-                ..default()
-            },
-        ));
-    }
     let lens = meshes.add(Sphere::new(1.).mesh().uv(16, 10));
     let mut mount = |lamp: Lamp, at: Vec3, normal: Vec3, size: Vec3, lit: LinearRgba| {
         let dye = lit.to_vec3();
@@ -243,16 +205,36 @@ pub(super) fn animate(
         .clamp(0.004, 6.8)
         .lerp(0.5, warp);
     let gain = (incident * (exposure.ev100 - 13.18).exp2()).sqrt();
-    let deck = super::rooms::position(&pass.log);
+    // In EVA the saved walker stays at the pressure door while the
+    // spacesuit moves on a separate path in hull coordinates.
+    let deck = if flight.boarding.eva_position().is_some() {
+        None
+    } else {
+        super::rooms::position(&pass.log)
+    };
+    let hull = super::scene::hull_rotation(p, pass.log.mode, &flight);
+    let spill = if flight.cockpit || deck.is_some() {
+        super::aero::Spill::sample(&pass.log, &flight, hull)
+    } else {
+        super::aero::Spill::default()
+    };
+    let windows = cabin::windows(deck, warp, || {
+        let sky = reflections
+            .as_ref()
+            .map_or([Vec3::ZERO; 2], |r| r.port_halves(p.body, hull));
+        [sky[0] + spill.port[0], sky[1] + spill.port[1]]
+    });
     let cabin_gain = (exposure.ev100 - 13.18).exp2();
-    let reentry = super::entry::thermal_load(&pass.log, &flight);
+    let reentry = spill.canopy.max_element();
     for (lamp, mut vis, spot, flash, lens) in &mut fixtures {
+        let interior = match *lamp {
+            Lamp::Window(i) => Some(windows[i]),
+            Lamp::Work(i) => Some(cabin::work(i, deck, a.lights, a.night)),
+            _ => None,
+        };
         let active = match lamp {
-            Lamp::Window => deck.is_some(),
-            Lamp::Reentry => reentry > 0.01 && (flight.cockpit || deck.is_some()),
-            Lamp::Work(i) => {
-                a.lights && deck.is_some_and(|q| q.distance_squared(WORK[*i].0.xz()) < 49.)
-            }
+            Lamp::Window(_) | Lamp::Work(_) => interior.is_some_and(|output| output.flux > 0.),
+            Lamp::Reentry => reentry > 0.0001,
             Lamp::Forward => a.search,
             Lamp::Approach => flood,
             Lamp::Port | Lamp::Starboard => a.beacon,
@@ -279,17 +261,11 @@ pub(super) fn animate(
         if let Some(mut beam) = spot {
             let intensity = if !active {
                 0.
-            } else if let Lamp::Work(i) = *lamp {
-                let distance = deck.unwrap().distance(WORK[i].0.xz());
-                let fade = ((7. - distance) * 0.5).clamp(0., 1.);
-                beam.color = if a.night {
-                    Color::srgb(1., 0.27, 0.11)
-                } else if i == 0 {
-                    Color::srgb(1., 0.89, 0.76)
-                } else {
-                    Color::srgb(0.84, 0.94, 1.)
-                };
-                (if a.night { 126_000. } else { 364_000. }) * cabin_gain * fade
+            } else if let Some(output) = interior {
+                if beam.color != output.color {
+                    beam.color = output.color;
+                }
+                output.flux * cabin_gain
             } else if *lamp == Lamp::Forward {
                 180_000_000. * gain
             } else {
@@ -304,22 +280,9 @@ pub(super) fn animate(
             let intensity = if !active {
                 0.
             } else if *lamp == Lamp::Reentry {
-                let flicker = 1.
-                    + 0.16 * (pass.log.elapsed * 19.3).sin() as f32
-                    + 0.09 * (pass.log.elapsed * 31.7).cos() as f32;
-                light.color = Color::srgb(1., 0.34 + 0.28 * reentry, 0.10 + 0.14 * reentry);
-                640_000. * reentry * reentry * flicker * cabin_gain
-            } else if *lamp == Lamp::Window {
-                let hull = super::scene::hull_rotation(p, pass.log.mode, &flight);
-                let rgb = reflections
-                    .as_ref()
-                    .map_or(Vec3::ZERO, |r| r.port_light(p.body, hull))
-                    .lerp(Vec3::new(0.058, 0.16, 0.34), warp);
-                let peak = rgb.max_element();
-                let tint = rgb / peak.max(0.001);
-                light.color = Color::linear_rgb(tint.x, tint.y, tint.z);
-                // Roll off direct reflections from sunlit ice and water.
-                342_000. * cabin_gain * peak / (0.38 + peak)
+                let colour = spill.canopy / reentry;
+                light.color = Color::linear_rgb(colour.x, colour.y, colour.z);
+                640_000. * reentry * cabin_gain
             } else {
                 185_000. * gain
             };
@@ -333,6 +296,30 @@ pub(super) fn animate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cruise_keeps_both_pressure_window_lights_hot_after_leaving_the_seat() {
+        use super::super::{Journal, Mode, aero::Spill, rooms};
+        let mut log = Journal::new(2);
+        rooms::window_preview(&mut log);
+        log.mode = Mode::Flight;
+        let delta = 58_000. - log.ship.altitude;
+        log.ship.altitude += delta;
+        log.walker.as_mut().unwrap().altitude += delta;
+        let deck = rooms::position(&log);
+        assert!(deck.is_some());
+        let mut f = Flight::default();
+        f.velocity = Vec3::NEG_Z * 8400.;
+        let lights = |f: &Flight| {
+            let spill = Spill::sample(&log, f, Quat::IDENTITY);
+            cabin::windows(deck, f.warp(), || spill.port).map(|w| w.flux)
+        };
+        assert_eq!(lights(&f), [0.; 2]);
+        f.cruise = 0.6;
+        let [front, aft] = lights(&f);
+        assert!(front > aft && aft > 0.);
+    }
+
     #[test]
     fn beacon_uses_the_flight_clock_and_floods_have_a_manual_override() {
         use super::super::avionics::FloodMode::*;

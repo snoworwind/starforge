@@ -302,3 +302,224 @@ fn short_frames_do_not_turn_steep_faces_into_a_staircase() {
         }
     }
 }
+
+#[test]
+fn a_rim_requires_clearance_at_the_instant_the_boot_reaches_it() {
+    let field = ledge(0.51);
+    // The toe reaches the lip at 60% of this interval. Ascending
+    // above it only at the endpoint is too late, and on descent the
+    // foot can still be above the ledge even if the endpoint is below.
+    for (height, dy, clears) in [
+        (0.48, 0.04, false),
+        (0.49, 0.04, true),
+        (0.51, 0., true),
+        (0.53, -0.04, false),
+        (0.54, -0.04, true),
+        (0.509, 0., false),
+    ] {
+        let from = Vec3::new(-BOOT - 0.03, height, 0.);
+        let travel = field.route(from, Vec2::X * 0.05, true, dy);
+        let expected = if clears { 0.05 } else { 0.03 };
+        assert!(
+            (travel.x - expected).abs() < 0.0001,
+            "{from:?} {dy} {travel:?}"
+        );
+    }
+}
+
+#[test]
+fn touchdown_during_a_cast_does_not_cancel_the_rest_of_the_stride() {
+    let field = ledge(0.51);
+    let from = Vec3::new(0.1, 0.52, 0.);
+    for distance in [0.04, 0.09, 0.2, 0.7] {
+        let step = Vec2::X * distance;
+        let admitted = field.route(from, step, true, -0.13);
+        assert_eq!(admitted, step);
+    }
+}
+
+#[test]
+fn an_adjacent_flat_stone_cannot_supply_a_midair_step() {
+    let mut f = ledge(0.52);
+    for face in ledge(0.49).faces {
+        f.add(Face::new(face.v.map(|p| p - Vec3::X)));
+    }
+    let from = Vec3::new(-BOOT - 0.02, 0.50, 0.);
+    let stride = Vec2::X * 0.05;
+    let short = f.route(from, stride, true, -0.005);
+    assert!((short.x - 0.02).abs() < 0.0001, "{short:?}");
+    assert_eq!(f.route(from, stride, false, 0.), stride);
+}
+
+#[test]
+fn a_suit_descending_next_to_a_wall_can_back_out_of_shoulder_overlap() {
+    let field = ledge(1.1);
+    // A high jumper clears the shoulder but catches the side with
+    // the boot. The shoulders become level with the wall on descent.
+    let from = Vec3::new(-BOOT - 0.005, 0.3, 0.);
+    assert_eq!(
+        field.route(from, Vec2::NEG_X * 0.2, true, -0.1),
+        Vec2::NEG_X * 0.2
+    );
+    assert_eq!(field.route(from, Vec2::Y * 0.2, false, 0.), Vec2::Y * 0.2);
+    assert!(field.route(from, Vec2::X * 0.2, true, -0.1).x < 0.0001);
+}
+
+#[test]
+fn survey_margin_crosses_the_bin_boundary() {
+    let mut f = empty();
+    for face in ledge(1.1).faces {
+        f.add(Face::new(face.v.map(|p| p + Vec3::X * 0.38)));
+    }
+    let q = Vec2::new(-0.01, 0.2);
+    assert!(f.contact(q, SHOULDER, 0.).is_none());
+    assert!(f.contact(q, SHOULDER + 0.055, 0.).is_some());
+}
+
+#[test]
+fn unsupported_motion_starts_at_the_last_point_on_a_sloping_lip() {
+    let mut f = empty();
+    for face in ledge(1.1).faces {
+        f.add(Face::new(face.v.map(|p| p.with_y(p.y - 0.5 * p.x))));
+    }
+    let mut start = f.origin;
+    let mut end = start;
+    start.advance(DVec3::X * f64::from(1. + BOOT - 0.035));
+    end.advance(DVec3::X * f64::from(1. + BOOT + 0.045));
+    let path = Footpath(Some(f));
+    let (t, change) = path.departure(start, end, path.rise(start));
+    assert!((t - 0.035 / 0.08).abs() < 0.0004, "{t}");
+    assert!((change + 0.5 * 0.035).abs() < 0.0001, "{change}");
+}
+
+// A deterministic planar support for tests of the full walk integrator.
+// The underlying journal still follows the real spherical terrain.
+impl Footpath {
+    pub(in crate::voyage) fn ramp_for_test(origin: Position, y: f32, grade: f32) -> Self {
+        let mut f = Field::empty(origin);
+        let [a, b, c, d] = [(-2., -4.), (8., -4.), (-2., 4.), (8., 4.)]
+            .map(|(x, z)| Vec3::new(x, y + grade * x, z));
+        f.add(Face::new([a, b, c]));
+        f.add(Face::new([c, b, d]));
+        Self(Some(f))
+    }
+}
+
+#[test]
+fn a_redirected_stride_does_not_gain_a_free_step_or_midair_lift() {
+    let field = ledge(0.31);
+    let mut from = field.origin;
+    let mut end = from;
+    from.advance(-DVec3::X * 0.24);
+    end.advance(-DVec3::X * 0.18);
+    let path = Footpath(Some(field));
+    assert!(path.blocked_slide(from, end, 0., None));
+    assert!(path.blocked_slide(from, end, 0.30, Some(0.)));
+    assert!(!path.blocked_slide(from, end, 0.33, Some(-0.02)));
+}
+
+#[test]
+fn holding_forward_against_a_cliff_cannot_accumulate_contact_epsilon() {
+    let mut f = empty();
+    f.add(Face::new([
+        Vec3::new(0., 0., -3.),
+        Vec3::new(0., 0., 3.),
+        Vec3::new(1., 2., 0.),
+    ]));
+    let mut from = Vec3::new(-BOOT, 0., 0.2);
+    for _ in 0..2400 {
+        from.x += f.route(from, Vec2::X * 0.0015, false, 0.).x;
+        from.y = f.contact(from.xz(), BOOT, 0.).map_or(0., |c| c.point.y);
+    }
+    assert!(from.y < 0.0001, "{from:?}");
+}
+
+#[test]
+fn a_lower_stone_cannot_mask_the_lip_of_an_unrelated_slope() {
+    for grade in [-1., -0.65, -1.2] {
+        for reverse in [true, false] {
+            let mut field = empty();
+            for face in ledge(0.52).faces {
+                let mut v = face.v.map(|p| p.with_y(p.y + p.x * grade));
+                if reverse {
+                    v.swap(0, 1);
+                }
+                field.add(Face::new(v));
+            }
+            for face in ledge(0.49).faces {
+                field.add(Face::new(face.v.map(|p| p - Vec3::X)));
+            }
+            let start = Vec3::new(-BOOT - 0.02, 0.50, 0.);
+            let stride = Vec2::X * 0.05;
+            let short = field.route(start, stride, true, -0.005);
+            assert!(short.distance(Vec2::X * 0.02) < 0.0001, "{grade} {short:?}");
+            assert_eq!(field.route(start, stride, false, 0.), stride);
+            assert_eq!(
+                field.route(start.with_y(0.524), stride, true, -0.005),
+                stride
+            );
+        }
+    }
+}
+
+#[test]
+fn a_landing_can_follow_a_single_facet_or_cross_a_shared_rock_edge() {
+    let a = Vec3::new(0., 0.52, -3.);
+    let b = Vec3::new(0., 0.52, 3.);
+    for reverse in [false, true] {
+        let mut field = empty();
+        field.add(Face::new([a, b, Vec3::new(-1., 0.02, 0.)]));
+        let mut v = [a, b, Vec3::new(1., 1.22, 0.)];
+        if reverse {
+            v.swap(0, 1);
+        }
+        field.add(Face::new(v));
+        let stride = Vec2::X * 0.05;
+        for x in [-0.07, -0.02] {
+            let from = Vec3::new(x - BOOT, 0.525 + x * 0.5, 0.);
+            let landed = field.route(from, stride, true, -0.005);
+            assert_eq!(landed, stride, "{from:?}");
+        }
+    }
+}
+
+#[test]
+fn the_rock_gradient_uses_the_wearers_tangent_frame_and_the_highest_support() {
+    let grade = Vec2::new(0.45, -0.23);
+    for reverse in [true, false] {
+        let mut field = ledge(0.1);
+        let mut v = [(-5., -4.), (5., -4.), (0., 6.)]
+            .map(|(x, z)| Vec3::new(x, 0.7 + grade.dot(Vec2::new(x, z)), z));
+        if reverse {
+            v.swap(0, 1);
+        }
+        field.add(Face::new(v));
+        let mut p = field.origin;
+        let path = Footpath(Some(field));
+        assert!(path.slope(p).unwrap().distance(grade) < 1e-6);
+        p.east = p.frame() * DVec3::Z;
+        assert!(
+            path.slope(p)
+                .unwrap()
+                .distance(Vec2::new(grade.y, -grade.x))
+                < 1e-6
+        );
+        p.altitude += 2.;
+        assert_eq!(path.slope(p), None);
+        assert_eq!(path.slope(Position::anchor(4)), None);
+        assert_eq!(Footpath::default().slope(p), None);
+    }
+}
+
+#[test]
+fn a_wall_and_its_cap_share_a_lip_but_only_the_cap_supports_the_sole() {
+    let mut field = empty();
+    let a = Vec3::new(0., 0.52, -3.);
+    let b = Vec3::new(0., 0.52, 3.);
+    field.add(Face::new([a, b, Vec3::ZERO]));
+    field.add(Face::new([a, b, Vec3::new(1., 0.27, 0.)]));
+    let p = field.origin;
+    let path = Footpath(Some(field));
+    assert!((path.rise(p) - 0.52).abs() < 1e-6);
+    assert!(path.slope(p).unwrap().distance(Vec2::new(-0.25, 0.)) < 1e-6);
+}

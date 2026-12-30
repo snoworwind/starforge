@@ -116,6 +116,11 @@ fn recovery_brakes_outbound_momentum_then_takes_up_every_leg() {
         let state = f.boarding.eva_reel().unwrap();
         assert!(drum - state.paid_out <= ReelStatus::MAX_TAKE_UP * dt + 0.00002);
         assert!(state.paid_out - drum <= ReelStatus::MAX_FEED * dt + 0.00002);
+        assert_eq!(f.boarding.eva_braking(), s.recovery == Recovery::Braking);
+        assert_eq!(f.boarding.eva_winding(), s.recovery == Recovery::Winding);
+        if s.recovery == Recovery::Winding {
+            assert!(!s.control.braking && !s.control.thrust);
+        }
         if s.recovery == Recovery::Braking && !braking {
             assert!(f.boarding.velocity.x < -4.);
             braking = true;
@@ -518,4 +523,163 @@ fn a_turn_across_the_position_precision_boundary_stays_within_reach() {
     assert!(s.fly(&mut velocity, travel, offset, dt));
     assert!(s.cable.length(s.feet + offset) <= s.reel.reach());
     assert!(velocity.y > 5.);
+}
+
+#[test]
+fn winch_load_begins_only_after_taking_up_the_last_slack() {
+    for hz in [120, 144, 240, 500] {
+        let dt = 1. / hz as f32;
+        for drift in [0., 2., 9.75] {
+            let mut reel = Reel::at(80. + ReelStatus::SLACK);
+            let catch = (reel.deployed() - 80.) / (ReelStatus::MAX_TAKE_UP - drift);
+            let mut impulse = 0_f64;
+            let mut old = 80.;
+            for tick in 1..=hz {
+                let t = tick as f32 * dt;
+                let length = 80. - drift * t;
+                let prior = reel;
+                assert!(reel.recover(old, length, DECEL, dt));
+                let mut load = FrameLoad::default();
+                load.sample(reel);
+                reel.finish_frame(prior, dt, load);
+                let status = reel.status(length);
+                impulse += f64::from(status.impulse);
+                let active = (t - catch).max(0.);
+                let expected = 0.5 * MASS * DECEL * active;
+                assert!((impulse - f64::from(expected)).abs() < 0.001);
+                if t < catch - 0.00001 {
+                    assert_eq!(status.tension, 0.);
+                    assert_eq!(status.peak, 0.);
+                }
+                if active > 0.00001 {
+                    let extension = 0.5 * DECEL / SPRING * (1. - (-SPRING * active / DAMPER).exp());
+                    assert_eq!(status.tension, 0.5 * MASS * DECEL);
+                    assert!((length - status.paid_out - extension).abs() < 0.00001);
+                }
+                old = length;
+            }
+        }
+    }
+}
+
+#[test]
+fn coasting_onto_the_brake_curve_integrates_only_the_loaded_fraction() {
+    for hz in [120, 144, 240, 500] {
+        let dt = 1. / hz as f32;
+        for speed in [0.25, 2., 6., 9.] {
+            for fraction in [0.1, 0.25, 0.5, 0.75, 0.9] {
+                let stopping = speed * speed / (2. * DECEL);
+                let old = TETHER_LENGTH - stopping - speed * dt * fraction;
+                let coast = (TETHER_LENGTH - old - stopping) / speed;
+                let active = dt - coast;
+                let demand = old + speed * dt;
+                let mut reel = Reel::at(old);
+                reel.follow(demand, dt);
+                let (correction, impulse) = reel.constrain(old, demand, speed, 0., dt);
+                let mut load = FrameLoad::default();
+                load.sample(reel);
+                assert!((correction - 0.5 * DECEL * active * active).abs() < 0.000005);
+                assert!((impulse - DECEL * active).abs() < 1e-6);
+                assert!((load.impulse - MASS * DECEL * active).abs() < 0.0001);
+                assert_eq!(load.peak, MASS * DECEL);
+            }
+        }
+    }
+}
+
+#[test]
+fn tight_turn_load_includes_the_radial_catch_and_the_entire_arc() {
+    let dt = 1. / 120.;
+    let mut reel = Reel::at(TETHER_LENGTH);
+    // A deflection adds a component normal to the plane of the turn.
+    // Only the original in-plane component contributes to the arc.
+    let mut velocity = Vec3::new(3., 8., 6.);
+    let from = Vec3::X * 0.2;
+    let to = from + velocity.with_z(0.) * dt;
+    let angle = to.y.atan2(to.x);
+    assert!(reel.redirect(from, to, &mut velocity, dt));
+    assert!(velocity.dot(to).abs() < 1e-6);
+    assert!((velocity.length() - 10.).abs() < 1e-6);
+    let mut load = FrameLoad::default();
+    load.sample(reel);
+    assert_eq!(velocity.z, 6.);
+    assert!((load.impulse - MASS * (3. + 8. * angle)).abs() < 0.0002);
+}
+
+#[test]
+fn loaded_absorber_stops_at_maximum_extension_without_rebound() {
+    let dt = 1. / 120.;
+    let stretch = 0.55;
+    let speed = 0.15;
+    let (impulse, correction, _) = absorb(stretch, stretch + speed * dt, speed, speed, dt);
+    // On a fixed drum the first maximum occurs at x'(t) = 0.
+    let b = speed + FREQUENCY * stretch;
+    let stop = speed / (FREQUENCY * b);
+    let maximum = (stretch + b * stop) * (-FREQUENCY * stop).exp();
+    assert!(stop < dt);
+    assert_eq!(impulse, speed);
+    assert!((stretch + speed * dt - correction - maximum).abs() < 1e-7);
+}
+
+#[test]
+fn a_projection_releasing_slack_keeps_the_impulse_but_clears_live_tension() {
+    let dt = 1. / 120.;
+    let before = Reel::at(60.);
+    let mut reel = before;
+    let mut velocity = Vec3::X;
+    assert!(reel.redirect(Vec3::X, Vec3::X, &mut velocity, dt));
+    reel.settle(before, 59.5, dt);
+    let mut load = FrameLoad::default();
+    load.sample(reel);
+    reel.finish_frame(before, dt, load);
+    let status = reel.status(59.5);
+    assert!(status.slack > 0.);
+    assert_eq!(status.tension, 0.);
+    assert_eq!(status.impulse, MASS);
+    assert_eq!(status.peak, MASS / dt);
+    assert_eq!(status.rate, -ReelStatus::MAX_TAKE_UP);
+}
+
+#[test]
+fn saturated_recovery_payout_integrates_until_the_clutch_opens() {
+    // An outward leg near the feed limit leaves only 63/128 m/s
+    // to unload the initial 1/8 m stretch. Tension falls linearly
+    // from 20 N to zero at 1/252 s, then remains zero.
+    let dt = 1. / 128.;
+    let start = 64.;
+    let length = start + (ReelStatus::MAX_FEED - 63. / 128.) * dt;
+    let mut reel = Reel::at(start - 0.125);
+    assert!(reel.recover(start, length, 0., dt));
+    let status = reel.status(length);
+    assert_eq!(status.rate, ReelStatus::MAX_FEED);
+    assert_eq!(status.tension, 0.);
+    assert_eq!(status.peak, 20.);
+    assert!((status.impulse - 10. / 252.).abs() < 1e-6);
+}
+
+#[test]
+fn stowing_the_service_loop_matches_the_drum_speed_at_both_ends() {
+    for speed in [-8., 8.] {
+        for hz in [128, 256, 512, 1024] {
+            let dt = 1. / hz as f32;
+            let start = if speed > 0. { 107. } else { 111. };
+            let mut reel = Reel::at(start);
+            reel.follow(start, 1.);
+            let mut rate = speed;
+            for tick in 1..=hz / 2 {
+                let length = start + tick as f32 * dt * speed;
+                reel.follow(length, dt);
+                assert!((reel.rate - rate).abs() <= 24. * dt);
+                assert!(reel.rate.abs() >= 0.82 * speed.abs() - 1e-4);
+                assert!(reel.rate.abs() <= speed.abs() + 1e-4);
+                let slack = reel.status(length).slack;
+                if length <= 108. {
+                    assert!((slack - ReelStatus::SLACK).abs() < 1e-5);
+                } else if length >= 110. {
+                    assert_eq!(slack, 0.);
+                }
+                rate = reel.rate;
+            }
+        }
+    }
 }

@@ -19,6 +19,8 @@ mod ocean;
 mod parking;
 pub(super) use parking::Pads;
 mod rocks;
+mod sole;
+use sole::tread_points;
 mod vegetation;
 use super::*;
 use bevy::{
@@ -81,7 +83,11 @@ fn noise(p: DVec3) -> f64 {
     slice(IVec3::ZERO).lerp(slice(IVec3::Z), s.z)
 }
 fn surface(body: usize, n: DVec3) -> (f64, f64) {
-    let land = geology::sample(body, n).land;
+    let land = match body {
+        0 | 3 => geology::airless_height(body, n),
+        4 => geology::mars_height(n),
+        _ => geology::sample(body, n).land,
+    };
     (if body == 2 { land.max(0.) } else { land }, land)
 }
 
@@ -102,6 +108,78 @@ fn survey(body: usize, n: DVec3) -> (f64, [f32; 4], Vec2) {
 
 pub(super) fn height(body: usize, n: DVec3) -> f64 {
     if body >= 5 { 0. } else { surface(body, n).0 }
+}
+
+/// One geology query supplies the physical horizon and the colour of
+/// diffuse light reflected onto the ship. Never use a render patch here:
+/// a camera turn or a late mesh replacement must not change the lighting.
+pub(super) struct GroundLight {
+    pub height: f64,
+    pub albedo: Vec3,
+    pub water: f32,
+}
+
+pub(super) fn ground_light(p: Position) -> GroundLight {
+    let sample = geology::sample(p.body, p.up);
+    let height = sample.land;
+    if p.body != 2 {
+        // The geology tint is a multiplier on the local rock atlas.
+        let multiplier = Vec4::from_array(sample.pigment().0).truncate();
+        let scale = match p.body {
+            0 => Vec3::new(0.27, 0.255, 0.24),
+            1 => Vec3::new(0.78, 0.70, 0.48),
+            3 => Vec3::new(0.19, 0.188, 0.18),
+            4 => Vec3::new(0.446, 0.344, 0.219),
+            _ => unreachable!(),
+        };
+        let mut albedo = multiplier * scale;
+        if p.body == 4 {
+            // Match the surface shader even on dark, dust-covered ice.
+            let frost = geology::frost_cover(multiplier);
+            albedo = albedo.lerp(Vec3::new(0.71, 0.76, 0.81), frost);
+        }
+        return GroundLight {
+            height,
+            albedo: albedo.clamp(Vec3::splat(0.01), Vec3::splat(0.94)),
+            water: 0.,
+        };
+    }
+    let flood = sample.alluvium().x;
+    let sea = height <= 0.;
+    if sea || flood > 1.26 {
+        return GroundLight {
+            height: height.max(0.),
+            albedo: if sea {
+                Vec3::new(0.022, 0.12, 0.24)
+            } else {
+                Vec3::new(0.053, 0.103, 0.086)
+            },
+            water: 1.,
+        };
+    }
+    let world = p.up * p.radius();
+    let (lat, lon) = lat_lon(p.up);
+    let climate = vegetation::Climate::at(lat, lon);
+    let dry = climate.aridity(world, height as f32);
+    let forest = climate.canopy(world, height as f32, dry);
+    let snow = geology::snow_cover(height, geology::snowline(p.up.y.abs(), lat, lon));
+    let ice = sample.ice.clamp(0., 1.);
+    let pack = snow.max((2.1 * ice).min(1.));
+    let bare = Vec4::from_array(pigment(2, p.up, height).0).truncate();
+    let grass = ((height as f32 - 3.) / 9.).clamp(0., 1.)
+        * (1. - ((height as f32 - 1250.) / 950.).clamp(0., 1.));
+    let soil = bare * Vec3::ONE.lerp(climate.ground_tint(world, height as f32, dry), grass);
+    let albedo = soil
+        .lerp(Vec3::new(0.041, 0.094, 0.034), forest.clamp(0., 1.))
+        .lerp(Vec3::new(0.49, 0.333, 0.181), sample.sand.clamp(0., 1.))
+        .lerp(Vec3::new(0.088, 0.083, 0.058), flood.clamp(0., 1.))
+        .lerp(Vec3::new(0.80, 0.87, 0.94), pack)
+        .lerp(Vec3::new(0.36, 0.64, 0.77), ice);
+    GroundLight {
+        height,
+        albedo: albedo.clamp(Vec3::splat(0.01), Vec3::splat(0.94)),
+        water: 0.,
+    }
 }
 
 /// The nearby terrain defines the skyline at touchdown. Treating the
@@ -166,112 +244,62 @@ struct Support {
     loads: [f32; 6],
     submerged: bool,
     seated: bool,
+    spreader_clear: bool,
 }
 
-// Verify the actual returned shoe location. A sharp ledge can cause
-// oscillation even when all candidate strut lengths are in range.
+const CONTACT_TOLERANCE: f32 = 0.00005;
+
+// Move along the tilted strut. Start with the tangent-plane projection,
+// then estimate the actual local derivative from two measurements. A
+// shallow crossing can converge too slowly with projection alone. If an
+// iteration crosses a lip, bisect the bracket and verify the residual:
+// a sign change by itself does not imply any real contact.
 fn seat_shoe(up: f32, mut gap: impl FnMut(f32) -> f32) -> (f32, bool) {
     let mut shift = 0.;
+    let mut residual = gap(shift);
+    let mut scale = up;
     for _ in 0..8 {
-        let residual = gap(shift);
-        if residual.abs() <= 0.0005 {
+        if residual.abs() <= CONTACT_TOLERANCE {
             return (shift, true);
         }
-        shift += residual * up;
-    }
-    (shift, gap(shift).abs() <= 0.0005)
-}
-
-// Match landing_shoe() and box() in tools/voyage_ships.py. Each of
-// the five replaceable pads has an octagonal lower face. The upper
-// bevel does not reduce its footprint. Include vertices, edge midpoints
-// and the centre rib so either side of an interior ridge can carry load.
-fn tread_points() -> impl Iterator<Item = Vec3> {
-    (-2_i32..=2).flat_map(|i| {
-        let (width, cut) = if i.abs() == 2 {
-            (0.873, 0.92)
-        } else {
-            (1.073, 0.26)
-        };
-        let d = 0.2885;
-        let u = d * cut;
-        let z = i as f32 * 0.617;
-        let corners = [
-            (-width + u, -d),
-            (width - u, -d),
-            (width, -d + u),
-            (width, d - u),
-            (width - u, d),
-            (-width + u, d),
-            (-width, d - u),
-            (-width, -d + u),
-        ];
-        let rim = (0..8).flat_map(move |j| {
-            let (a, b) = corners[j];
-            let (c, e) = corners[(j + 1) % 8];
-            [
-                Vec3::new(a, 0., z + b),
-                Vec3::new((a + c) * 0.5, 0., z + (b + e) * 0.5),
-            ]
-        });
-        rim.chain([-0.5, 0., 0.5].map(move |k| Vec3::new(k * width, 0., z)))
-    })
-}
-
-// Narrow crater rims can pass between the fixed probes. After the
-// coarse solve, search each rubber face and refine its local maximum.
-// Clamp probes to the chamfer rather than sampling empty corners.
-#[cfg(test)]
-fn bearing_peak(mut probe: impl FnMut(Vec3) -> f32) -> (f32, Vec3) {
-    bearing_profile(|q, _| probe(q))
-}
-
-fn bearing_profile(mut probe: impl FnMut(Vec3, bool) -> f32) -> (f32, Vec3) {
-    let mut best = (f32::NEG_INFINITY, Vec3::ZERO);
-    for i in -2_i32..=2 {
-        let z0 = i as f32 * 0.617;
-        let (width, cut) = if i.abs() == 2 {
-            (0.873, 0.92)
-        } else {
-            (1.073, 0.26)
-        };
-        let span = |z: f32| width - (z.abs() - 0.2885 * (1. - cut)).max(0.);
-        let mut local = (f32::NEG_INFINITY, Vec3::ZERO);
-        let mut sample = |q: Vec3, peak: &mut (f32, Vec3), regular| {
-            let h = probe(q, regular);
-            if h > peak.0 {
-                *peak = (h, q);
-            }
-        };
-        for row in -4..=4 {
-            let z = row as f32 * 0.072125;
-            for col in -11..=11 {
-                sample(
-                    Vec3::new(col as f32 * span(z) / 11., 0., z0 + z),
-                    &mut local,
-                    true,
-                );
-            }
+        let next = shift + residual * scale;
+        if !next.is_finite() {
+            return (shift, false);
         }
-        for step in [0.05, 0.025, 0.0125, 0.00625] {
-            let from = local.1;
-            for j in -1..=1 {
-                let z = (from.z - z0 + j as f32 * step).clamp(-0.2885, 0.2885);
-                let half = span(z);
-                for k in -1..=1 {
-                    if j == 0 && k == 0 {
-                        continue;
-                    }
-                    let x = (from.x + k as f32 * step).clamp(-half, half);
-                    sample(Vec3::new(x, 0., z0 + z), &mut local, false);
+        let other = gap(next);
+        if other.abs() <= CONTACT_TOLERANCE {
+            return (next, true);
+        }
+        if residual.is_sign_positive() != other.is_sign_positive() {
+            let (mut low, mut high) = if residual > 0. {
+                (shift, next)
+            } else {
+                (next, shift)
+            };
+            for _ in 0..20 {
+                let mid = (low + high) * 0.5;
+                let error = gap(mid);
+                if error.abs() <= CONTACT_TOLERANCE {
+                    return (mid, true);
+                }
+                if error > 0. {
+                    low = mid;
+                } else {
+                    high = mid;
                 }
             }
+            return (high, false);
         }
-        if local.0 > best.0 {
-            best = local;
-        }
+        let inverse = (next - shift) / (residual - other);
+        scale = if inverse.is_finite() && inverse > 0. {
+            inverse.min(8.)
+        } else {
+            up
+        };
+        shift = next;
+        residual = other;
     }
-    best
+    (shift, false)
 }
 
 // Equal-stiffness hydraulic jacks with gravity through the model origin.
@@ -300,14 +328,36 @@ pub(super) fn support_loads(p: Position) -> [f32; 6] {
     support_at(p).loads
 }
 
+/// Index in FEET order and signed travel left on the limiting jack, in
+/// metres. Report the measured demand before clamping the render mesh.
+/// An unresolved contact has no meaningful reserve.
+pub(super) fn support_limit(p: Position) -> Option<(usize, f32)> {
+    if p.body >= 5 {
+        return None;
+    }
+    support_at(p).limit()
+}
+
+impl Support {
+    fn limit(self) -> Option<(usize, f32)> {
+        if !self.seated {
+            return None;
+        }
+        self.stroke
+            .into_iter()
+            .enumerate()
+            .map(|(i, offset)| (i, MAX_STROKE - offset.abs()))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+}
+
 fn survey_feet(p: Position) -> Support {
     let radius = p.radius();
     let floor = height(p.body, p.up);
     let center = p.up * (radius + floor + f64::from(ships::GROUND_CLEARANCE));
     let yaw = Quat::from_rotation_y(p.yaw);
     let frame = p.frame();
-    let mut submerged = false;
-    let probe = |local: Vec3, wet: Option<&mut bool>| {
+    fit_feet(|local, wet| {
         let at = center + frame * (yaw * local).as_dvec3();
         let n = at.normalize();
         let sample = geology::sample(p.body, n);
@@ -318,7 +368,13 @@ fn survey_feet(p: Position) -> Support {
             *wet = true;
         }
         (sample.land - (at.length() - radius)) as f32
-    };
+    })
+}
+
+// Keep the established deck orientation and datum, including when reading
+// old checkpoints. Fit the machinery against the displaced footprints.
+fn fit_feet(probe: impl Fn(Vec3, Option<&mut bool>) -> f32) -> Support {
+    let mut submerged = false;
     let shoes = FEET.map(|q| Vec3::new(q.x, -ships::GROUND_CLEARANCE, q.y));
     let slope = grade(shoes.map(|foot| probe(foot, None)));
     let bounded = slope.clamp_length_max(MAX_TILT);
@@ -327,6 +383,7 @@ fn survey_feet(p: Position) -> Support {
     // Tilting swings each shoe laterally. Re-sample at the new footprint
     // and iterate along the local strut, not the planet's vertical axis.
     let mut seated = true;
+    let mut spreader_clear = true;
     let mut supports = [Vec2::ZERO; 6];
     let stroke = std::array::from_fn(|index| {
         let foot = shoes[index];
@@ -350,38 +407,23 @@ fn survey_feet(p: Position) -> Support {
                     feature = delta;
                 }
             }
-            let mut centroid = Vec3::ZERO;
-            let mut weight = 0.;
-            if refine || peak.abs() <= 0.0005 {
+            if refine || peak.abs() <= CONTACT_TOLERANCE {
                 refine = true;
-                let (residual, q) = bearing_profile(|q, regular| {
-                    let delta = tilt * q;
-                    let error = probe(center + delta, Some(&mut wet));
-                    // Only the regular grid represents area. Exclude the
-                    // extra local searches that converge on each peak.
-                    if regular {
-                        let w = (1. + error / 0.003).clamp(0., 1.);
-                        centroid += delta * w;
-                        weight += w;
-                    }
-                    error
-                });
-                if residual > peak {
-                    peak = residual;
-                    feature = tilt * q;
+                let contact = sole::measure(
+                    |q| probe(center + tilt * q, Some(&mut wet)),
+                    CONTACT_TOLERANCE,
+                );
+                if contact.height > peak {
+                    peak = contact.height;
+                    feature = tilt * contact.feature;
                 }
-            }
-            if peak.abs() <= 0.0005 {
-                // A narrow ridge may touch only the refined peak.
-                let patch = if weight > 0. {
-                    centroid / weight
-                } else {
-                    feature
-                };
-                supports[index] = (center + patch).xz();
-                submerged |= wet;
-                converged = true;
-                break;
+                if peak.abs() <= CONTACT_TOLERANCE {
+                    supports[index] = (center + tilt * contact.centroid).xz();
+                    spreader_clear &= sole::spreader_clear(|q| probe(center + tilt * q, None));
+                    submerged |= wet;
+                    converged = true;
+                    break;
+                }
             }
             let (correction, ok) = seat_shoe(normal.y, |s| probe(at(shift + s) + feature, None));
             shift += correction;
@@ -392,7 +434,13 @@ fn survey_feet(p: Position) -> Support {
         seated &= converged;
         shift
     });
-    let loads = reactions(supports).unwrap_or([0.; 6]);
+    // An unseated leg has no pressure centroid. Never feed the placeholder
+    // at the origin to the load solver or animate a fictitious reaction.
+    let loads = if seated && spreader_clear && stroke.iter().all(|d| d.abs() <= MAX_STROKE) {
+        reactions(supports).unwrap_or([0.; 6])
+    } else {
+        [0.; 6]
+    };
     let lift = apron::fit(tilt, |at| probe(at, None));
     let exit_safe =
         lift.is_some_and(|d| apron::exit_safe(tilt, d, |at| probe(at, Some(&mut submerged))));
@@ -405,6 +453,7 @@ fn survey_feet(p: Position) -> Support {
         stroke,
         submerged,
         seated,
+        spreader_clear,
     }
 }
 
@@ -419,6 +468,7 @@ fn support_at(p: Position) -> Support {
             loads: [0.; 6],
             submerged: false,
             seated: true,
+            spreader_clear: true,
         };
     }
     // Share the completed support fit with rendering, boarding and
@@ -499,6 +549,9 @@ fn support_hazard(p: Position) -> Option<&'static str> {
     if fit.stroke.iter().any(|d| d.abs() > MAX_STROKE) {
         return Some("地面起伏超出支脚行程，请避开沟壑和突起");
     }
+    if !fit.spreader_clear {
+        return Some("支脚承压板会碰到地面，请避开陡坎");
+    }
     if fit.lift.is_none() {
         return Some("舷梯升降台超出行程，请避开台阶和沟壑");
     }
@@ -538,7 +591,7 @@ impl Landing {
         self.center.distance(n) * self.radius
     }
 }
-// Preserve a minimum depth for the sea mesh over submerged ground.
+// Retain the original separation when reading old landing aprons.
 fn bed(body: usize, land: f64) -> f64 {
     if body == 2 && land < 0. {
         land.min(-0.2)
@@ -546,6 +599,20 @@ fn bed(body: usize, land: f64) -> f64 {
         land
     }
 }
+// Keep submerged triangles off the water plane without turning the
+// intertidal zone into a 20 cm cliff aligned with the grid.
+// At fixed chart pitch (level 9 = 256 m), increase the gap only on
+// outer rings to preserve separation after the conversion to f32.
+// Cache rings are keyed by this level, independent of the altitude band.
+fn render_bed(body: usize, land: f64, level: usize) -> f64 {
+    if body == 2 && land < 0. {
+        let scale = 1_u32 << level.saturating_sub(9).min(6);
+        land.min(-(0.005 * f64::from(scale)).min(0.2))
+    } else {
+        land
+    }
+}
+
 pub(super) fn local_height(body: usize, n: DVec3, _site: Option<Landing>) -> f64 {
     height(body, n)
 }
@@ -670,7 +737,8 @@ fn water_mesh(ground: &Batch, p: Position, levels: &[f64]) -> Option<Mesh> {
             if map[i] == u32::MAX {
                 let r = Vec3::from_array(ground.positions[i]).as_dvec3() - centre;
                 let pos = (centre + r.normalize() * radius).as_vec3();
-                map[i] = sea.vertex(pos, -levels[i] as f32);
+                let chart = Vec2::from_array(ground.uv[i]) - ground.phase;
+                map[i] = sea.chart_vertex(pos, -levels[i] as f32, chart);
             }
             map[i]
         });
@@ -944,25 +1012,48 @@ macro_rules! maps {
     };
 }
 fn material(server: &AssetServer, body: usize) -> StandardMaterial {
+    // Airless bodies blend their two scan pairs in the extension.
+    // Keep the vertex pigment free of the old axis-aligned 9 m tile.
+    if matches!(body, 0 | 3) {
+        return StandardMaterial {
+            perceptual_roughness: 0.91,
+            reflectance: 0.33,
+            ..default()
+        };
+    }
     let (diff, nor) = match body {
-        0 | 3 => maps!("moon_01"),
         5 => maps!("rock_boulder_dry"),
         _ => maps!("coast_sand_01"),
     };
-    let load = |bytes: &'static [u8], srgb| {
-        server.add_async(async move {
-            let mut image = planets::decode(bytes, "jpg", srgb, true)?;
-            let desc = image.sampler.get_or_init_descriptor();
-            desc.address_mode_v = ImageAddressMode::Repeat;
-            desc.anisotropy_clamp = 16;
-            Ok::<_, bevy::image::TextureError>(image)
-        })
+    let tile = |mut image: Image| {
+        // The mip builders already enable U repeat and anisotropy.
+        image.sampler.get_or_init_descriptor().address_mode_v = ImageAddressMode::Repeat;
+        Ok::<_, bevy::image::TextureError>(image)
     };
+    let rock = body == 5;
+    let orm = rock.then(|| {
+        server.add_async(async move {
+            let bytes = include_bytes!("../../assets/voyage/surface/rock_boulder_dry_orm.png");
+            tile(planets::orm_mips(planets::unfiltered(bytes, "png", false)?))
+        })
+    });
     StandardMaterial {
-        base_color_texture: Some(load(diff, true)),
-        normal_map_texture: Some(load(nor, false)),
-        perceptual_roughness: 0.91,
-        reflectance: 0.33,
+        base_color_texture: Some(
+            server.add_async(async move { tile(planets::decode(diff, "jpg", true, true)?) }),
+        ),
+        normal_map_texture: Some(server.add_async(async move {
+            tile(planets::signed_mips(planets::unfiltered(
+                nor, "jpg", false,
+            )?))
+        })),
+        // Both our terrain and rock tangents reconstruct +V (down the
+        // image), whereas positive green in these GL maps points up.
+        // Unlike Bevy's MikkTSpace path, we haven't negated tangent.w.
+        flip_normal_map_y: true,
+        occlusion_texture: orm.clone(),
+        metallic_roughness_texture: orm,
+        perceptual_roughness: if rock { 1. } else { 0.91 },
+        reflectance: if rock { 0.43 } else { 0.33 },
         ..default()
     }
 }
@@ -1130,6 +1221,55 @@ pub(super) use vegetation::Foliage;
 mod tests {
     use super::*;
     #[test]
+    fn stone_shares_the_orm_handle_and_both_surfaces_use_gl_normals() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>();
+        let server = app.world().resource::<AssetServer>();
+        let stone = material(server, 5);
+        let soil = material(server, 2);
+        for mat in [&stone, &soil] {
+            assert!(mat.normal_map_texture.is_some() && mat.flip_normal_map_y);
+            assert_ne!(mat.base_color_texture, mat.normal_map_texture);
+        }
+        assert!(stone.occlusion_texture.is_some());
+        assert_eq!(stone.occlusion_texture, stone.metallic_roughness_texture);
+        assert_ne!(stone.occlusion_texture, stone.normal_map_texture);
+        assert_eq!(stone.perceptual_roughness, 1.);
+        assert!(soil.occlusion_texture.is_none());
+        assert!(soil.metallic_roughness_texture.is_none());
+    }
+
+    #[test]
+    fn reflected_ground_uses_the_flight_surface_and_distinguishes_water_from_ice() {
+        let sample = |body, lat, lon| {
+            let mut p = Position::anchor(body);
+            p.up = nav::normal(lat, lon);
+            p.east = nav::east(p.up);
+            let bounce = ground_light(p);
+            assert_eq!(bounce.height, height(body, p.up));
+            assert_eq!(bounce.water > 0., is_water(p));
+            assert!(bounce.albedo.min_element() > 0. && bounce.albedo.max_element() <= 1.);
+            bounce.albedo
+        };
+        let pacific = sample(2, -15., -140.);
+        assert!(pacific.z > pacific.x * 4.);
+        let summit = sample(2, 28.02, 86.93);
+        assert!(summit.min_element() > 0.3 && summit.z > summit.x);
+        let cap = sample(4, 89.99, 0.);
+        let rust = sample(4, 0., 0.);
+        assert!(cap.z > rust.z * 3.);
+        assert!(rust.x > rust.z * 3.);
+        for body in 0..5 {
+            for lat in [-80., -45., 0., 49., 80.] {
+                for lon in [-177., -30., 71., 140.] {
+                    sample(body, lat, lon);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn maps_have_the_right_seams_polar_order_and_units() {
         for i in 0..5 {
             for lat in [-90., -51., 0., 36., 90.] {
@@ -1185,10 +1325,94 @@ mod tests {
 
     #[test]
     fn shoes_require_contact_even_within_stroke_limits() {
+        for gradient in [0.15, 0.25, 0.55, 1.8, 2.4, 4.2, 7.7] {
+            for target in [-0.31, 0.27] {
+                let gap = |s: f32| (target - s) * gradient;
+                let (stroke, ok) = seat_shoe(0.94, gap);
+                assert!(ok && gap(stroke).abs() <= 0.0005);
+            }
+        }
         let (shift, contact) = seat_shoe(0.96, |s| 1.75 - 0.92 * s);
         assert!(contact && (1.75 - 0.92 * shift).abs() <= 0.0005);
         let (shift, contact) = seat_shoe(1., |s| if s < 0.5 { 1. } else { -1. });
         assert!(!contact && shift.abs() < MAX_STROKE);
+    }
+
+    #[test]
+    fn six_independent_terraces_recover_the_plane_and_balance_under_gravity() {
+        let grade = Vec2::new(0.14, -0.08);
+        let normal = Vec3::new(-grade.x, 1., -grade.y).normalize();
+        let h = ships::GROUND_CLEARANCE;
+        for relief in [0., 1.8, -2.4, 3.14] {
+            // Paired offsets cancel both slope moments. The complete
+            // tilted footprint of each pad stays on its own terrace.
+            let mid = relief * FEET[0].x / FEET[2].x;
+            let offsets = [-relief, relief, mid, -mid, 0., 0.];
+            let fit = fit_feet(|v, _| {
+                let dz = FEET
+                    .iter()
+                    .position(|p| p.distance(v.xz()) < 4.5)
+                    .map_or(0., |i| offsets[i]);
+                grade.dot(v.xz()) + dz - h - v.y
+            });
+            assert!(fit.seated && fit.spreader_clear);
+            assert!(fit.slope.distance(grade) < 1e-6);
+            assert!((fit.tilt * Vec3::Y).distance(normal) < 1e-6);
+            let target = offsets.map(|d| h + (d - h) * normal.y);
+            let mut moment = Vec2::ZERO;
+            for i in 0..6 {
+                assert!((fit.stroke[i] - target[i]).abs() < 0.00006);
+                let foot = Vec3::new(FEET[i].x, target[i] - h, FEET[i].y);
+                moment += (fit.tilt * foot).xz() * fit.loads[i];
+            }
+            let (index, left) = fit.limit().unwrap();
+            assert!((left - (MAX_STROKE - target[index].abs())).abs() < 0.00006);
+            if relief > 3. {
+                assert!(left < 0. && index == 1);
+                assert_eq!(fit.loads, [0.; 6]);
+            } else {
+                assert!(left > 0.);
+                assert!(fit.loads.iter().all(|&load| load > 0.));
+                assert!((fit.loads.into_iter().sum::<f32>() - 1.).abs() < 1e-5);
+                assert!(moment.length() < 0.0002, "{moment:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rigid_spreader_strike_cannot_be_used_as_a_seventh_support() {
+        let ridge = FEET[1] + Vec2::Y * 0.3085;
+        let fit = fit_feet(|v, _| {
+            let q = v.xz() - ridge;
+            let h = if q.x.abs() < 0.4 && q.y.abs() < 0.017 {
+                0.16
+            } else {
+                0.
+            };
+            h - ships::GROUND_CLEARANCE - v.y
+        });
+        assert!(fit.seated);
+        assert_eq!(fit.stroke, [0.; 6]);
+        assert!(!fit.spreader_clear);
+        assert_eq!(fit.loads, [0.; 6]);
+    }
+
+    #[test]
+    fn limiting_jack_tracks_each_site_and_heading_before_mesh_clamping() {
+        assert_eq!(support_limit(Position::anchor(5)), None);
+        let mut limiting = [false; 6];
+        for body in 0..5 {
+            for heading in [0., 1.4, 3.8] {
+                let mut p = Position::anchor(body);
+                p.yaw = heading;
+                let (i, reserve) = support_limit(p).unwrap();
+                let offsets = footing(p);
+                assert_eq!(reserve, MAX_STROKE - offsets[i].abs());
+                assert!(offsets.into_iter().all(|d| d.abs() <= offsets[i].abs()));
+                limiting[i] = true;
+            }
+        }
+        assert!(limiting.into_iter().filter(|&v| v).count() > 1);
     }
 
     #[test]
@@ -1214,13 +1438,13 @@ mod tests {
                     })
                     .fold(f64::INFINITY, f64::min);
                 assert!(gap >= -0.0006, "body {body} at {q:?}: {gap}");
-                let (peak, _) = bearing_peak(|offset| {
+                let contact = sole::profile(|offset| {
                     let at = p.world()
                         + p.frame()
                             * (Quat::from_rotation_y(p.yaw) * tilt * (local + offset)).as_dvec3();
                     (height(body, at.normalize()) - (at.length() - p.radius())) as f32
                 });
-                assert!((gap as f32).min(-peak).abs() < 0.0006);
+                assert!((gap as f32).min(-contact.height).abs() < 0.0006);
             }
         }
         assert_eq!(tilt_weight(ships::GROUND_CLEARANCE), 1.);
@@ -1410,6 +1634,59 @@ mod handover {
             p.altitude = terrain + 2300.;
             assert!(near.needs(Plan::new(p, None, Some(near))));
         }
+    }
+
+    #[test]
+    fn marsh_walk_has_tall_growth_on_the_silt_ramp_not_on_open_water() {
+        use bevy::mesh::VertexAttributeValues;
+        let log = Passport::preview("marsh", false).log;
+        let walker = log.walker.unwrap();
+        let plan = Plan::new(walker, Some(Landing::at(log.ship)), None);
+        let patch = build(plan);
+        let Some(VertexAttributeValues::Float32x4(colors)) =
+            patch.ground.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("missing floodplain deposit");
+        };
+        let vertices = patch
+            .ground
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .unwrap()
+            .as_float3()
+            .unwrap();
+        let root = vertices
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let radius = |p: &[f32; 3]| p[0] * p[0] + p[2] * p[2];
+                radius(a).total_cmp(&radius(b))
+            })
+            .unwrap()
+            .0;
+        assert!((-0.70..-0.20).contains(&colors[root][3]));
+        let meadow = patch.plants.as_ref().expect("missing riparian meadow");
+        let Some(VertexAttributeValues::Unorm16x2(uv)) = meadow.attribute(Mesh::ATTRIBUTE_UV_0)
+        else {
+            panic!("missing grass motion");
+        };
+        assert_eq!(uv.len(), meadow.count_vertices());
+        // Count flexible, tall tips only. Tree or shrub vertices and
+        // the rough microtopography of the bank must not satisfy this.
+        let tall = meadow
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .unwrap()
+            .as_float3()
+            .unwrap()
+            .iter()
+            .zip(uv)
+            .filter(|(p, w)| {
+                p[0] * p[0] + p[2] * p[2] < 16. && p[1] > vertices[root][1] + 1.25 && w[0] > 30000
+            })
+            .count();
+        assert!(
+            tall > 64,
+            "only {tall} tall riparian vertices within four metres"
+        );
     }
 
     #[test]

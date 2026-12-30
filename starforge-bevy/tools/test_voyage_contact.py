@@ -64,14 +64,13 @@ class TestContact(unittest.TestCase):
             print(model, count, "surface probes")
 
     def test_compressed_and_retracting_gear_against_the_packed_contact_map(self):
-        grid = np.full((40, 40, 3), np.nan)
+        grid = np.full((40, 40, 5), np.nan)
         raw = contact.OUT.with_name("strut.bin").read_bytes()
-        for x, z, right, end, lo, rest, hi in struct.iter_unpack("<4b3h", raw):
+        for x, z, right, end, *heights in struct.iter_unpack("<4b5h", raw):
             region = grid[z+20:end+20, x+20:right+20]
             self.assertTrue(region.size and np.isnan(region).all())
-            self.assertLessEqual(lo, rest)
-            self.assertLessEqual(rest, hi)
-            region[:] = np.array((lo, rest, hi)) * .01
+            self.assertTrue(np.all(np.diff(heights) >= 0))
+            region[:] = np.array(heights) * .01
         for model in contact.MODELS:
             parts, values = contact.mesh(model)
             attrs = parts[7]["attributes"]
@@ -80,24 +79,50 @@ class TestContact(unittest.TestCase):
             pair = (points[:, 2] > -12).astype(int) + (points[:, 2] > 8)
             x = abs(points[:, 0]) - np.array([4.849, 7.138, 10.842])[pair]
             z = points[:, 2] - np.array([-21.975, -2.388, 20.988])[pair]
-            lo, rest, hi = grid[np.floor(z*8).astype(int)+20, np.floor(x*8).astype(int)+20].T
-            self.assertTrue(np.isfinite(rest).all())
+            def profile_at(u, v):
+                return grid[np.floor(v*8).astype(int)+20, np.floor(u*8).astype(int)+20]
+
+            profile = profile_at(x, z)
+            faces = values(parts[7]["indices"]).reshape(-1, 3)
+            rng = np.random.default_rng(987654)
+            self.assertTrue(np.isfinite(profile).all())
+            stops = np.array([-2.85, -1.8, 0., 1.8, 2.85])
+            strokes = np.unique(np.r_[np.linspace(-2.85, 2.85, 17), stops, -1.7815, 1.7815])
+            count = 0
             # Apply the rig's actual morph followed by its GPU transform.
-            for stroke in np.linspace(-2.85, 2.85, 13):
+            for stroke in strokes:
                 fitted = points[:, 1] + weight * stroke
                 floor = -10.4 + stroke
-                limit = lo if stroke < 0 else hi
-                bound = np.maximum(rest + (limit-rest)*abs(stroke)/2.85, floor)
-                bottom = np.minimum(.952 * bound + .048 * floor,
-                                    -5.96*.872 + .08*bound + .048*floor)
-                for travel in (.08, .10, .128, .32, .7, 1.):
-                    for spring in (0., .024, .048):
-                        scale = max(.08, travel - spring)
-                        local = fitted + (travel-scale)/scale * stroke
-                        y = local * scale - 5.96 * (1-travel) - 10.4 * (travel-scale)
-                        self.assertTrue((y >= bottom-1e-5).all(), (model, stroke, travel))
+                i = min(np.searchsorted(stops, stroke, side='right'), len(stops)-1)
+                f = (stroke - stops[i-1]) / (stops[i] - stops[i-1])
+                def lower_limit(table):
+                    bound = np.maximum(table[:, i-1]*(1-f) + table[:, i]*f, floor)
+                    return np.minimum(bound, -5.96*.92 + .08*bound)
+
+                bottom = lower_limit(profile)
+                amp = min(.082*np.sqrt(2), .1*(1/.34 - abs(stroke)))
+                delta = 4*amp*weight*(1-weight)
+                # Long slanted members cross cells that contain no vertex.
+                # Probe one interior point per face and pose. Interpolate
+                # deformed positions, not the nonlinear weight function.
+                bary = rng.dirichlet([.6, .6, .6], len(faces))
+
+                def interior(channel):
+                    return (channel[faces]*bary).sum(axis=1)
+
+                limit = lower_limit(profile_at(interior(x), interior(z)))
+                for spring in (-1., 1.):
+                    contact_y = interior(fitted + delta*spring)
+                    self.assertTrue((contact_y >= limit-1e-5).all(), (model, stroke, spring))
+                for travel in (0., .02, .1, .32, .7, 1.):
+                    scale = .08 + .92*travel
+                    for spring in (-1., -.15, 0., .52, 1.):
+                        local = fitted + delta*spring*travel
+                        y = local*scale - 5.96*(1-scale)
+                        self.assertTrue((y >= bottom-1e-5).all(), (model, stroke, travel, spring))
                         self.assertLess(y.max(), -5.50)
-            print(model, len(points)*13*6*3, "posed gear vertices")
+                        count += len(y)
+            print(model, count, "posed gear vertices")
 
     def test_vertical_and_degenerate_faces_survive_grid_plane_contact(self):
         tri = np.array([[[0., -4., 0.], [0., 5., 0.], [0., 1., 2.]],

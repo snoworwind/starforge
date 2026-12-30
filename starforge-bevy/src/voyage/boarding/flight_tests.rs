@@ -230,3 +230,96 @@ fn surface_jump_is_ballistic_and_requires_a_fresh_space_press() {
     input(&mut app, Some(Space), 1);
     assert!(app.world().resource::<Flight>().boarding.jump_height > 0.);
 }
+
+#[test]
+fn holding_right_mouse_orbits_without_steering_a_walker_or_a_spacewalk() {
+    for stage in 0..3 {
+        let mut app = simulation();
+        if stage == 0 {
+            app.insert_resource(Passport::preview("moon", true));
+            let mut pass = app.world_mut().resource_mut::<Passport>();
+            let p = pass.log.walker.as_mut().unwrap();
+            p.advance(DVec3::X * 80.);
+            p.altitude = terrain::height(p.body, p.up);
+        } else {
+            reach_lower_deck(&mut app);
+            if stage == 2 {
+                input(&mut app, Some(KeyA), 60);
+                input(&mut app, Some(KeyE), 18);
+                input(&mut app, None, 18);
+            }
+        }
+        input(&mut app, None, 10);
+        let pose = |app: &App| {
+            let f = app.world().resource::<Flight>();
+            let log = log(app);
+            let (cam, fov) = scene::camera_pose(log.eye(), log.mode, f, None);
+            boarding::camera(log, f, cam, fov).0
+        };
+        let before = pose(&app);
+        let body = log(&app).walker.unwrap();
+        let cable = app.world().resource::<Flight>().boarding.eva_distance();
+        let mut buttons = ButtonInput::default();
+        buttons.press(MouseButton::Right);
+        app.insert_resource(buttons);
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseMotion>()
+            .delta = Vec2::new(175., -36.);
+        input(&mut app, None, 3);
+        let after = log(&app).walker.unwrap();
+        assert_eq!((body.yaw, body.pitch), (after.yaw, after.pitch));
+        assert_eq!(
+            cable,
+            app.world().resource::<Flight>().boarding.eva_distance()
+        );
+        let side = pose(&app);
+        assert!(side.forward().dot(*before.forward()) < 0.3, "stage {stage}");
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Right);
+        input(&mut app, None, 1);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseMotion>()
+            .delta = Vec2::ZERO;
+        input(&mut app, None, 14);
+        let returned = log(&app).walker.unwrap();
+        assert_eq!((body.yaw, body.pitch), (returned.yaw, returned.pitch));
+        assert!(pose(&app).forward().dot(*before.forward()) > 0.9999);
+        assert_eq!(app.world().resource::<Flight>().boarding.gaze(), Vec2::ZERO);
+    }
+}
+
+#[test]
+fn ground_freelook_preserves_forward_motion_and_first_person_eye() {
+    let mut app = simulation();
+    app.insert_resource(Passport::preview("moon", true));
+    let mut buttons = ButtonInput::default();
+    buttons.press(MouseButton::Right);
+    app.insert_resource(buttons);
+    app.world_mut().resource_mut::<Flight>().cockpit = true;
+    let p = log(&app).eye();
+    let f = app.world().resource::<Flight>();
+    let a = scene::camera_pose(p, Mode::Walk, f, None).0;
+    app.world_mut()
+        .resource_mut::<AccumulatedMouseMotion>()
+        .delta = Vec2::new(-260., 0.);
+    input(&mut app, Some(KeyW), 2);
+    let f = app.world().resource::<Flight>();
+    let b = scene::camera_pose(p, Mode::Walk, f, None).0;
+    assert_eq!(a.translation, b.translation);
+    // The walker looks up at the airlock. A yaw orbit preserves that
+    // elevation, so the two 3D view directions need not be orthogonal.
+    let expected = Quat::from_rotation_y(2. * 260. * 0.003) * a.rotation;
+    assert!(b.rotation.angle_between(expected) < 0.001);
+    assert!(
+        f.boarding
+            .velocity
+            .xz()
+            .normalize_or_zero()
+            .dot((Quat::from_rotation_y(p.yaw) * Vec3::NEG_Z).xz())
+            > 0.99
+    );
+}

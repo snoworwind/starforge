@@ -271,3 +271,22 @@ fn observation_preview_uses_a_walkable_aisle_and_the_actual_planet_limb() {
     assert!(camera.forward().dot(left) > 0.97);
     assert!(rooms::position(log).unwrap().x < -5.);
 }
+
+#[test]
+fn observation_preview_preserves_utc_and_keeps_the_port_limb_lit() {
+    for month in 0..12 {
+        for hour in 0..24 {
+            let mut log = Journal::new(2);
+            let utc = 1_735_689_600. + f64::from(month * 30 * 24 + hour) * 3600.;
+            log.utc = utc;
+            rooms::window_preview(&mut log);
+            assert_eq!(log.utc, utc);
+            assert!(log.valid() && boarding::inside(&log));
+            let sun = nav::sun(2, utc);
+            let angle = (log.ship.radius() / (log.ship.radius() + log.ship.altitude)).acos();
+            let tangent = log.ship.up * angle.cos() - log.ship.east * angle.sin();
+            assert!(sun.dot(tangent) > 0.71);
+            assert!(sun.dot(log.ship.up) > 0.58);
+        }
+    }
+}

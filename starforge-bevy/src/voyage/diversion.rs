@@ -147,6 +147,28 @@ impl Survey {
 }
 
 impl Flight {
+    pub(super) fn landing_status(&self) -> Option<(&'static str, &'static str)> {
+        if self.diversion.is_some() {
+            return Some((
+                "改降",
+                if self.alignment.is_some() {
+                    "横移前调平"
+                } else {
+                    "转移至备降点"
+                },
+            ));
+        }
+        self.survey.as_ref().map(|scan| {
+            if scan.direct.is_some() {
+                ("预检", "检查进近净空")
+            } else if scan.proposal.is_some() {
+                ("备降", "等待确认")
+            } else {
+                ("备降", "搜索天然落点")
+            }
+        })
+    }
+
     pub(super) fn request_landing(
         &mut self,
         p: Position,
@@ -756,10 +778,28 @@ mod tests {
         let mut app = blocked_coast();
         let start = log(&app).ship;
         input(&mut app, Some(KeyL), 1);
+        assert_eq!(
+            app.world().resource::<Flight>().landing_status(),
+            Some(("备降", "搜索天然落点"))
+        );
         input(&mut app, None, 26);
         let f = app.world().resource::<Flight>();
+        assert_eq!(f.landing_status(), Some(("备降", "等待确认")));
         let leg = f.survey.as_ref().unwrap().proposal.unwrap();
         input(&mut app, Some(KeyL), 1);
+        assert_eq!(
+            app.world().resource::<Flight>().landing_status(),
+            Some(("改降", "转移至备降点"))
+        );
+        for _ in 0..600 {
+            if app.world().resource::<Flight>().diversion.is_none() {
+                break;
+            }
+            input(&mut app, None, 1);
+        }
+        let f = app.world().resource::<Flight>();
+        assert!(matches!(f.course, Some(Course::Descent { .. })));
+        assert_eq!(f.landing_status(), None);
         input(&mut app, None, 600);
         assert!(log(&app).ground() && log(&app).valid());
         assert_eq!(log(&app).ship.up, leg.at(1.).up);

@@ -13,6 +13,9 @@ use bevy::{
 struct SharedShaders {
     _eclipse: Handle<Shader>,
     _wind: Handle<Shader>,
+    _swell: Handle<Shader>,
+    _fronts: Handle<Shader>,
+    _scattering: Handle<Shader>,
 }
 
 // The mesh stage and multiple material passes share these modules. Start
@@ -23,12 +26,18 @@ pub(super) fn preload(app: &mut App) {
     app.insert_resource(SharedShaders {
         _eclipse: server.load("voyage/eclipse.wesl"),
         _wind: server.load("voyage/surface/wind.wesl"),
+        _swell: server.load("voyage/surface/swell.wesl"),
+        _fronts: server.load("voyage/sky/fronts.wesl"),
+        _scattering: server.load("voyage/sky/scattering.wesl"),
     });
 }
 
 #[derive(Resource)]
 pub(super) struct Scene {
     pub(super) weather: Handle<Image>,
+    pub(super) weather_source: reflections::WeatherSource,
+    pub(super) cloud_shade: f32,
+    pub(super) local_sky: bool,
     pub(super) billows: Handle<Image>,
     pub(super) ship: Entity,
     wash: wash::Wash,
@@ -164,7 +173,7 @@ pub(super) fn enter(
         &server,
         pass.trim,
     );
-    let (weather, billows) = clouds::banks(&server);
+    let (weather, billows, weather_source) = clouds::banks(&server);
     let sky = sky::spawn(
         &mut commands,
         &mut meshes,
@@ -207,6 +216,9 @@ pub(super) fn enter(
     let wash = wash::Wash::spawn(&mut commands, &mut meshes, &mut materials, &mut images);
     commands.insert_resource(Scene {
         weather,
+        weather_source,
+        cloud_shade: 0.,
+        local_sky: false,
         billows,
         ship,
         wash,
@@ -415,6 +427,7 @@ pub(super) fn camera_pose(
 
 fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -> (Transform, f32) {
     let walk = mode == Mode::Walk;
+    let p = if walk { f.boarding.view(p) } else { p };
     if f.cockpit {
         let rot = if walk {
             Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, f.bank)
@@ -432,22 +445,21 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
                 let feel = f.feel;
                 let shift = (-feel.accel * Vec3::new(0.0011, 0.0009, 0.0013))
                     .clamp(Vec3::splat(-0.055), Vec3::splat(0.055));
-                let t = feel.phase;
                 let s = feel.shake;
                 let shake_pos = Vec3::new(
-                    (t * 23.7).sin() + 0.5 * (t * 41.3).cos(),
-                    (t * 29.1).cos() + 0.5 * (t * 47.9).sin(),
-                    (t * 19.3).sin(),
+                    feel.sway(23.7) + 0.5 * feel.heave(41.3),
+                    feel.heave(29.1) + 0.5 * feel.sway(47.9),
+                    feel.sway(19.3),
                 ) * (0.018 * s);
-                let settle = -0.095 * feel.impact * (t * 14.0).sin().abs();
+                let settle = -0.085 * feel.compression();
                 let look = if f.head.length_squared() < 0.0001 {
                     feel.look_yaw
                 } else {
                     0.
                 };
                 let pitch_lag = (feel.accel.z * 0.0007).clamp(-0.025, 0.025);
-                let shake_pitch = ((t * 31.3).sin() * 0.0042) * s;
-                let shake_roll = ((t * 27.1).cos() * 0.0055) * s;
+                let shake_pitch = (feel.sway(31.3) * 0.0042) * s;
+                let shake_roll = (feel.heave(27.1) * 0.0055) * s;
                 let head = Quat::from_euler(
                     EulerRot::YXZ,
                     angles.x + look,
@@ -535,9 +547,8 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
         )
     } else {
         let feel = f.feel;
-        let t = feel.phase;
         let jitter =
-            Vec3::new((t * 25.3).sin(), (t * 31.7).cos(), 0.) * (0.28 * feel.shake * (1. - view));
+            Vec3::new(feel.sway(25.3), feel.heave(31.7), 0.) * (0.28 * feel.shake * (1. - view));
         let aim = rot * (Vec3::new(0., 7. * (1. - view), -3.) + jitter);
         // An orbit boom can span the crest of a ridge. Both ends may be
         // clear even when the centre of the ship is completely occluded.
@@ -601,6 +612,16 @@ pub(super) fn horizon_visibility(p: Position, floor: f64, au: f64, sun: Vec3) ->
     solar_visibility(&BODIES[p.body], au, effective, sun.y)
 }
 
+// Keep the solar direction available for diffuse sky fill, including
+// during totality. Only transmitted light depends on the visible disc.
+// Broadleaf and grass transmission both peak in the green band.
+fn foliage_sun(sun: Vec3, visible: f32, beam: Vec3) -> Vec4 {
+    let direction = sun.normalize_or_zero();
+    let daylight = ((direction.y + 0.08) * 5.).clamp(0., 1.);
+    let transmitted = beam.dot(Vec3::new(0.25, 0.65, 0.10)).clamp(0., 1.);
+    direction.extend(daylight * visible.clamp(0., 1.) * transmitted)
+}
+
 // Seen from above the weather, the line of sight still crosses a column
 // of air. Blend into a thin haze across the globe/terrain overlap. Both
 // directions sample the same curve, including during manual flight.
@@ -641,7 +662,12 @@ pub(super) fn sync(
     mut foliage: ResMut<Assets<terrain::Foliage>>,
     server: Res<AssetServer>,
     mut skies: ResMut<Assets<sky::Sky>>,
-    mut ambient: ResMut<GlobalAmbientLight>,
+    lighting: (
+        ResMut<GlobalAmbientLight>,
+        Res<Time<Real>>,
+        Res<crate::visual::ResolvedQuality>,
+        Option<Res<crate::visual::FixedCapture>>,
+    ),
     mut actors: Query<&mut suit::Suit>,
     globes: Query<&reflections::Globe>,
     squad: Res<squad::Squad>,
@@ -675,8 +701,10 @@ pub(super) fn sync(
     };
     let warp = f.warp();
     let depth = haze(p.body, clearance, air, mist, range) * (1. - warp);
+    let eclipse = nav::eclipse(p.body, p.world(), seconds);
+    let horizon = sky::horizon_light(p.body, sun.y, eclipse);
     let fog = DistanceFog {
-        color: sky::ambient_horizon(p, seconds, sun.y),
+        color: Color::linear_rgb(horizon.x, horizon.y, horizon.z),
         directional_light_color: Color::NONE,
         directional_light_exponent: 12.,
         falloff: if p.body == 2 {
@@ -691,7 +719,6 @@ pub(super) fn sync(
     // Exposure tracks incident irradiance, preserving material response from
     // Mercury to Neptune while limiting the required HDR range.
     let illumination = irradiance.clamp(0.004, 6.8);
-    let eclipse = nav::eclipse(p.body, p.world(), seconds);
     let mut open = horizon_visibility(p, ground_level, 1. / (irradiance as f64).sqrt(), sun);
     if p.body == 6
         && let Some(root) = scene.globes[6]
@@ -699,12 +726,29 @@ pub(super) fn sync(
     {
         open *= globe.ring_light(p, sun);
     }
+    let (mut ambient, time, quality, capture) = lighting;
+    scene.local_sky =
+        p.body == 2 && quality.clouds.effective && scene.weather_source.get().is_some();
+    let shade = if scene.local_sky {
+        scene.weather_source.shade(p, seconds, sun)
+    } else {
+        0.
+    };
+    let response = if capture.is_some() || !scene.local_sky {
+        1.
+    } else {
+        -(-time.delta_secs() * 5.).exp_m1()
+    };
+    scene.cloud_shade = scene.cloud_shade.lerp(shade, response);
     let visible = eclipse * open;
-    let (_, _, beam) = reflections::sunlight(p.body, p.altitude, sun.y);
+    let direct = visible * (1. - scene.cloud_shade);
+    let (_, _, beam) = reflections::sunlight(p.body, p.altitude, sun);
     let key_color = Vec3::new(1., 0.966, 0.921) * beam;
     let key_strength = if p.body == 1 { 1. - 0.59 * air } else { 1. };
     // Adapt in linear light to avoid a brief highlight flare at sunset.
-    let ev = 13.18 + illumination.log2() + (0.125 + 0.875 * visible).log2();
+    let ev = 13.18
+        + illumination.log2()
+        + (0.125 + 0.875 * visible * (1. - 0.42 * scene.cloud_shade)).log2();
     let ev = ev.lerp(12.2, warp);
     commands.entity(scene.camera).insert((
         cam,
@@ -723,7 +767,10 @@ pub(super) fn sync(
         4 => space.mix(&Color::srgb(1., 0.81, 0.7), air),
         _ => space,
     };
-    ambient.brightness = (570. + 1630. * air) * illumination * (0.038 + 0.962 * visible);
+    ambient.brightness = (570. + 1630. * air)
+        * illumination
+        * (0.038 + 0.962 * visible)
+        * (1. + 0.61 * scene.cloud_shade);
     // One stable light field inside the jump. The origin can switch
     // without the hull flipping between two different solar exposures.
     ambient.color = ambient.color.mix(&Color::srgb(0.50, 0.79, 1.), warp);
@@ -733,7 +780,7 @@ pub(super) fn sync(
     } else {
         Vec3::Y
     };
-    let illuminance = 117000. * illumination * key_strength * visible * (1. - warp);
+    let illuminance = 117000. * illumination * key_strength * direct * (1. - warp);
     if scene.earth_shadows != (p.body == 2) {
         scene.earth_shadows = p.body == 2;
         commands
@@ -762,7 +809,8 @@ pub(super) fn sync(
         &mut seas,
         &mut foliage,
         p,
-        sun,
+        foliage_sun(sun, direct, beam),
+        horizon.extend(eclipse),
         seconds,
     );
     let spin = Quat::from_mat3(&(local * log.ship.frame()).as_mat3());
@@ -776,7 +824,7 @@ pub(super) fn sync(
             agl: clearance as f32,
             rotation: vessel.rotation,
             camera: cam,
-            daylight: visible * sun.y.max(0.),
+            daylight: direct * sun.y.max(0.),
             grade: Vec2::ZERO,
             // Ground spray only near the surveyed touchdown point.
             apron: site.map_or(0., |a| (1. - a.distance(p.up) as f32 / 10.).clamp(0., 1.)),
@@ -913,6 +961,20 @@ mod tests {
     }
 
     #[test]
+    fn foliage_transmission_follows_the_disc_and_atmospheric_column() {
+        let (_, _, noon) = reflections::sunlight(2, 0., Vec3::Y);
+        let (_, _, sunset) = reflections::sunlight(2, 0., Vec3::X);
+        let full = foliage_sun(Vec3::Y, 1., noon);
+        let half = foliage_sun(Vec3::Y, 0.5, noon);
+        assert!(full.w > 0. && full.w <= 1.);
+        assert_eq!(half.w, full.w * 0.5);
+        assert_eq!(foliage_sun(Vec3::Y, 0., noon), Vec3::Y.extend(0.));
+        assert_eq!(foliage_sun(Vec3::NEG_Y, 1., Vec3::ONE).w, 0.);
+        assert!(foliage_sun(Vec3::X, 1., sunset).w < full.w * 0.4);
+        assert_eq!(foliage_sun(Vec3::Y, 1., Vec3::ZERO).w, 0.);
+    }
+
+    #[test]
     fn cockpit_follows_the_inclined_hull_until_clear_of_the_slope() {
         let mut p = Position::anchor(4);
         let floor = terrain::height(p.body, p.up);
@@ -976,7 +1038,9 @@ mod tests {
 
     #[test]
     fn solar_extinction_is_spectral_and_continuous_above_the_weather() {
-        let beam = |body, altitude, y| reflections::sunlight(body, altitude, y).2;
+        let beam = |body, altitude, y: f32| {
+            reflections::sunlight(body, altitude, Vec3::new((1. - y * y).sqrt(), y, 0.)).2
+        };
         let noon = beam(2, 0., 1.);
         let evening = beam(2, 0., 0.075);
         assert!(noon.x > noon.z && evening.z < noon.z && evening.x > 4. * evening.z);

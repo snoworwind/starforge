@@ -346,6 +346,13 @@ pub(super) struct Remote {
 }
 
 impl Remote {
+    // Phase the crew's breathing by network identity, independent of
+    // local entity allocation, camera resets or crossing a lift sill.
+    pub(super) fn idle_offset(&self) -> f32 {
+        let mixed = self.track.to.id.wrapping_mul(0x9e37_79b9);
+        (mixed >> 8) as f32 * (7. / 16777216.)
+    }
+
     // Cabin and surface updates arrive independently. Either can be first
     // at the lift lip, so sequence equality is valid across the boundary.
     fn crossing(&self, next: Snapshot, hull: Frame, own: Position) -> Option<Frame> {

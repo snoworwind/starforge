@@ -229,7 +229,7 @@ def landing(p, n, c, faces, group):
     return [tuple(map(np.asarray, assembly)) for assembly in assemblies.values()]
 
 
-def reduce(doc, data, buf):
+def reduce(doc, data, buf, *, port_back, keep_lit=()):
     def read(index):
         acc = doc["accessors"][index]
         view = doc["bufferViews"][acc["bufferView"]]
@@ -286,12 +286,17 @@ def reduce(doc, data, buf):
     hull = np.isin(group, (0, 2, 3, 13, 14))
     solid = hull & ((area > 1.85) | (hits > 2) | ((group == 0) & (hits > 0)))
     lights = (group == 5) & (hits > 0)
-    assert solid.sum() + lights.sum() < 20_000
+    # A 20 mm edge guide can fall between every sample centre. Preserve
+    # both halves of each lit viewport on the UV-free fleet silhouettes.
+    if keep_lit:
+        lamp_faces = source(5)[3]
+        lights[group == 5] |= np.isin(lamp_faces, list(keep_lit)).all(axis=1)
+    assert solid.sum() + lights.sum() + 6 < 20_000
     far = far_shell(samples, solid, lights, group)
     # Longitudinal plates and tank walls can be almost edge-on in a
     # sampled view, then open a multi-metre slit as the observer moves.
     far |= (group == 0) & (hits > 0) & (area > 1.85) & (np.ptp(tris[:, :, 2], axis=1) > 10.)
-    assert far.sum() + lights.sum() <= 4_000
+    assert far.sum() + lights.sum() + 6 <= 4_000
 
     def undercarriage():
         pieces = landing(*combine((7, 10, 11)))
@@ -304,14 +309,23 @@ def reduce(doc, data, buf):
         for piece, first in zip(pieces, starts):
             yield emit(*piece, parked=parked, first=int(first))
 
-    def part(mask):
+    def part(mask, *, backing=False):
         used, remap = np.unique(faces[mask].ravel(), return_inverse=True)
-        return emit(p[used], n[used], c[used], remap)
+        if not backing:
+            return emit(p[used], n[used], c[used], remap)
+        # The reduced ships have no cabin. Their subpixel pressure ribs
+        # can vanish independently, leaving slits between the three panes.
+        # Close only the proxy, inboard of even the swept-back side panes.
+        cap = np.array([(0,i,i+1) for i in range(1,7)]) + len(used)
+        return emit(np.vstack((p[used],port_back)),
+                    np.vstack((n[used],np.tile((-1.,0.,0.),(8,1)))),
+                    np.vstack((c[used],np.tile((4,6,8,255),(8,1)))),
+                    np.vstack((remap.reshape(-1,3),cap)))
 
     # Keep the lamp footprints identical through the second fade. Both
     # primitives can reference the same accessors. Markings, opaque glazing
     # and the independently animated plume retain every original vertex.
-    mid = part(solid)
+    mid = part(solid, backing=True)
     lamps = part(lights)
-    return [mid, lamps, part(far), lamps, emit(*source(1)), emit(*source(4)),
+    return [mid, lamps, part(far, backing=True), lamps, emit(*source(1)), emit(*source(4)),
             emit(*source(8)), *undercarriage()]

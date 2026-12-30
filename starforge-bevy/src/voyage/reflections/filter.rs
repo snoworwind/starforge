@@ -88,6 +88,10 @@ impl Tap {
     }
 }
 
+pub(super) fn sample(data: &[Vec3], ray: Vec3, size: usize) -> Vec3 {
+    Tap::new(ray, size).read(data, size + 2)
+}
+
 pub(super) struct Filter {
     pitch: usize,
     weights: Vec<f32>,

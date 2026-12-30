@@ -7,6 +7,9 @@ const ROAM: f32 = 40.;
 const SEGMENT: f64 = 32.;
 const HALF_TILES: i32 = 26;
 const NEAR: f64 = 220.;
+// Includes the existing centimetre for the tangent patch, f32 transforms
+// and the ship centre's spherical chord error (< 0.2 mm over 32 m).
+const SKIN: f32 = MARGIN + 0.01;
 
 #[derive(Default)]
 pub(in crate::voyage) struct Guard {
@@ -44,6 +47,26 @@ impl Move {
             ),
         }
     }
+
+    // On a unit time interval linear interpolation errs by at most
+    // max |f''| / 8. Each factor of the rotating frame contributes its
+    // angle squared plus mixed terms twice the product of two angles.
+    // The pure yaw term is perpendicular to the local vertical. Keep
+    // that projection so a level turn cannot invent vertical motion.
+    fn bend(self, fraction: f32, mid: (Position, f32)) -> Vec3 {
+        let increments = self.angles.abs() * fraction;
+        let yaw = increments.x;
+        let transport = self.delta.xz().length() as f32 * fraction / 1_600_000.;
+        let other = increments.y + increments.z + transport;
+        let tilt = Quat::from_rotation_x(mid.0.pitch) * Quat::from_rotation_z(mid.1);
+        let up = tilt.inverse() * Vec3::Y;
+        // During the interval only parallel transport rotates the yaw
+        // axis in world space, by at most half the transport angle.
+        let perpendicular = Vec3::new(up.y.hypot(up.z), up.x.hypot(up.z), up.x.hypot(up.y))
+            + Vec3::splat(transport * 0.5);
+        (perpendicular * (yaw * yaw) + Vec3::splat(other * (other + 2. * yaw))) * 0.125
+    }
+
     fn at(self, t: f64) -> (Position, f32) {
         let mut p = self.from;
         p.advance(self.delta * t);
@@ -86,9 +109,6 @@ impl Chart {
         (self.origin.offset(p.world()).as_vec3(), orientation)
     }
 
-    // Test a whole interval at the midpoint orientation. The Euclidean
-    // motion of each corner is bounded by its radius times the sum of
-    // absolute Euler increments, including bank and frame transport.
     fn stop(&self, variant: usize, path: Move, a: f64, b: f64, depth: u8) -> Option<f64> {
         let mid = (a + b) * 0.5;
         let fraction = (b - a) as f32;
@@ -101,17 +121,21 @@ impl Chart {
         if arc > 0.045 && depth < 16 {
             return split();
         }
-        let start = self.pose(path.at(a)).0;
-        let travel = self.pose(path.at(b)).0 - start;
-        let rotation = self.pose(path.at(mid)).1;
+        let middle = path.at(mid);
+        let rotation = self.pose(middle).1;
+        let chord = shell::Chord::new(
+            self.pose(path.at(a)),
+            self.pose(path.at(b)),
+            rotation,
+            path.bend(fraction, middle),
+            SKIN,
+        );
         if shell::airborne(variant, |col| {
-            // One extra centimetre covers sag and radial expansion of a
-            // 32 m chord even on the Moon, as well as f32 conversion.
-            let pad = MARGIN + 0.01 + (col.center.abs() + col.half).length() * arc;
-            self.patch.intersects(col, rotation, start, travel, pad)
-                || self.trees.crosses(col, rotation, start, travel, pad)
+            let (bounds, start, travel) = chord.cast(col);
+            self.patch.intersects(bounds, rotation, start, travel, 0.)
+                || self.trees.crosses(bounds, rotation, start, travel, 0.)
         }) {
-            if depth >= 16 || linear + 104. * arc < 0.002 {
+            if depth >= 20 || linear + 104. * arc < 0.0005 {
                 return Some(a);
             }
             return split();

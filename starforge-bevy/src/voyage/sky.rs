@@ -96,21 +96,44 @@ fn ramp(low: f32, high: f32, value: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-fn haze(body: usize, height: f32) -> Vec3 {
-    let (noon, dusk) = match body {
-        1 => (Vec3::new(0.94, 0.57, 0.21), Vec3::new(0.73, 0.19, 0.034)),
-        2 => (Vec3::new(0.46, 0.65, 0.86), Vec3::new(0.86, 0.32, 0.135)),
-        4 => (Vec3::new(0.76, 0.43, 0.245), Vec3::new(0.29, 0.345, 0.45)),
+// Two stages of twilight: the low, sunlit aerosol layer disappears
+// before the high, increasingly violet scattering column. Match fog
+// and the reflected horizon even once the direct beam is occluded.
+fn haze(body: usize, mu: f32) -> Vec3 {
+    let (noon, dusk, twilight, night) = match body {
+        1 => (
+            Vec3::new(0.94, 0.57, 0.21),
+            Vec3::new(0.73, 0.29, 0.071),
+            Vec3::new(0.36, 0.116, 0.045),
+            Vec3::new(0.0031, 0.0019, 0.0013),
+        ),
+        2 => (
+            Vec3::new(0.46, 0.65, 0.86),
+            Vec3::new(0.78, 0.38, 0.188),
+            Vec3::new(0.159, 0.115, 0.254),
+            Vec3::new(0.0012, 0.0028, 0.0061),
+        ),
+        4 => (
+            Vec3::new(0.76, 0.43, 0.245),
+            Vec3::new(0.53, 0.33, 0.253),
+            Vec3::new(0.22, 0.172, 0.236),
+            Vec3::new(0.0021, 0.0019, 0.0026),
+        ),
         _ => return Vec3::ZERO,
     };
-    let day = ramp(-0.158, 0.076, height);
-    let colour = dusk.lerp(noon, ramp(-0.017, 0.346, height));
-    Vec3::new(0.0012, 0.0028, 0.0061).lerp(colour, day)
+    let day = ramp(-0.214, 0.103, mu);
+    let low = twilight.lerp(dusk, ramp(-0.136, -0.027, mu));
+    night.lerp(low.lerp(noon, ramp(-0.017, 0.346, mu)), day * day)
+}
+
+// Water and aerial perspective meet on this same, eclipse-dimmed sky.
+pub(super) fn horizon_light(body: usize, mu: f32, eclipse: f32) -> Vec3 {
+    haze(body, mu) * (0.05 + 0.95 * eclipse.clamp(0., 1.))
 }
 
 /// Shared with the terrain's distance fog to avoid a discontinuous skyline.
 pub(super) fn ambient_horizon(p: nav::Position, utc: f64, mu: f32) -> Color {
-    let c = haze(p.body, mu) * (0.05 + 0.95 * nav::eclipse(p.body, p.world(), utc));
+    let c = horizon_light(p.body, mu, nav::eclipse(p.body, p.world(), utc));
     Color::linear_rgb(c.x, c.y, c.z)
 }
 
@@ -152,21 +175,54 @@ impl Atmosphere {
         (-height.max(0.) / self.scale).exp()
     }
 
-    // Chapman function approximation, also used per ray in celestial.wesl.
-    // The inverse slant column approaches mu at the zenith and has slope
-    // 2/pi at tangency. Below horizontal, reflect the outward ray about
-    // the tangent point. Planet occultation is handled separately.
-    pub fn column(&self, radius: f32, height: f32, mu: f32) -> f32 {
+    // Rational Chapman approximation, mirrored by celestial.wesl.
+    // x is the cosine of the zenith angle, e = scale height / radius.
+    // The leading half-chord term is sqrt(pi/2e)*(1+3e/8) at the
+    // horizon and one at the zenith. Near the horizon the derivative
+    // of the inverse column is 2/pi. Fit the remaining coefficients to
+    // quadrature on 0 <= e <= 0.00326 (Earth, Mars and Venus).
+    pub(super) fn outward(x: f32, e: f32) -> f32 {
+        const Q: f32 = std::f32::consts::FRAC_2_PI;
+        let b2 = Q * e * (1. - x * x);
+        let b = b2.sqrt();
+        let xb = x * b;
+        let x2 = x * x;
+        let d = b * (b2 + 0.20649 * x2) + x * ((1.32261 - Q) * b2 + Q * 0.04420 * x2);
+        let curvature = e * b * (0.375 * b2 + 0.40882 * xb - 0.01650 * x2);
+        (d + curvature) / (x * d + b2 * (b2 + 0.32261 * xb + 0.04420 * x2))
+    }
+
+    #[cfg(test)]
+    fn column(&self, radius: f32, height: f32, mu: f32) -> f32 {
+        self.ray_column(
+            radius,
+            height,
+            Vec3::new(((1. - mu) * (1. + mu)).max(0.).sqrt(), mu, 0.),
+        )
+    }
+
+    // Reflect an inward ray about its tangent point, removing the
+    // column behind the eye. Planet occultation is handled separately.
+    pub fn ray_column(&self, radius: f32, height: f32, dir: Vec3) -> f32 {
+        let mu = dir.y;
         let r = radius + height.max(0.);
         let x = mu.abs().min(1.);
-        let curve = std::f32::consts::FRAC_2_PI * self.scale;
-        let outward =
-            self.density(height) / (0.64 * x + (0.1296 * x * x + (1. - x * x) * curve / r).sqrt());
+        let outward = self.density(height) * Self::outward(x, self.scale / r);
         if mu >= 0. {
             return outward;
         }
-        let tangent = (height - r * x * x / (1. + ((1. - x) * (1. + x)).sqrt())).max(0.);
-        let half = self.density(tangent) * ((radius + tangent) / curve).sqrt();
+        // Near nadir the vertical component may round all the way to
+        // -1. Preserve the small transverse component of the input.
+        let radial = dir.xz().length();
+        let tangent = if mu < -0.72 {
+            r.mul_add(radial, -radius)
+        } else {
+            height - r * x * x / (1. + radial)
+        }
+        .max(0.);
+        let e = self.scale / (radius + tangent);
+        let half =
+            self.density(tangent) * (1. + 0.375 * e) / (std::f32::consts::FRAC_2_PI * e).sqrt();
         (2. * half - outward).max(outward)
     }
 }
@@ -191,7 +247,7 @@ fn parameters(body: usize, altitude: f32, sun: Vec3, seconds: f64, tangent: Quat
             };
             // Glare is formed by light from the solar disc. A clear line
             // of sight to a point in the halo does not imply a visible Sun.
-            let beam = (-air.extinction * air.column(radius, altitude, sun.y)).exp();
+            let beam = (-air.extinction * air.ray_column(radius, altitude, sun)).exp();
             let glare = beam.dot(Vec3::new(0.213, 0.715, 0.072));
             (
                 air.zenith,
@@ -238,9 +294,8 @@ pub(super) fn update(
     let mut params = parameters(body, p.altitude as f32, sun, seconds, tangent);
     params.zenith.w *= open;
     let visible = nav::eclipse(body, observer, seconds);
-    let attenuation = Vec4::splat(0.05 + 0.95 * visible).with_w(1.);
     params.optical.w = visible;
-    params.horizon *= attenuation;
+    params.horizon = horizon_light(body, sun.y, visible).extend(params.horizon.w);
     let spin = nav::body_to_inertial(body, seconds);
     let eye = nav::solar_position(body, seconds) + spin * observer;
     for (id, b) in BODIES.iter().enumerate() {
@@ -328,12 +383,73 @@ mod tests {
                         * step
                         / scale;
                     assert!(
-                        (approx - exact).abs() < 0.025 * exact + 1e-6,
+                        (approx - exact).abs() < 0.00035 * exact + 1e-6,
                         "{body} {altitude} {mu}: {approx} / {exact}"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn distant_grazing_sun_keeps_its_tangent_height() {
+        let air = atmosphere(2).unwrap();
+        let radius = BODIES[2].radius;
+        let tangent = 11760.;
+        let expected = 2. * air.ray_column(radius as f32, tangent as f32, Vec3::X);
+        for i in 0..2048 {
+            let h = 12. * radius - i as f64 * 73.;
+            let x = (radius + tangent) / (radius + h);
+            let d = Vec3::new(x as f32, -(1. - x * x).sqrt() as f32, 0.);
+            let column = air.ray_column(radius as f32, h as f32, d);
+            assert!(
+                (column / expected - 1.).abs() < 0.00025,
+                "{h} {column} {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn curved_air_reaches_the_tangent_without_a_density_jump() {
+        for body in [1, 2, 4] {
+            let air = atmosphere(body).unwrap();
+            let r = BODIES[body].radius as f32;
+            for h in [0., 100., 8_000., 32_000., 100_000.] {
+                let tangent = air.column(r, h, 0.);
+                let above = air.column(r, h, 1e-6);
+                let below = air.column(r, h, -1e-6);
+                assert!(above < tangent && tangent < below);
+                assert!((below - above) < 0.0001 * tangent);
+                assert!((air.column(r, h, 1.) - air.density(h)).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn the_fog_palette_preserves_twilight_and_scales_an_eclipse_once() {
+        for body in [1, 2, 4] {
+            let horizon = |deg: f32| horizon_light(body, deg.to_radians().sin(), 1.);
+            let energy = |deg| horizon(deg).dot(Vec3::new(0.213, 0.715, 0.072));
+            let mut previous = energy(-18.);
+            for i in -179..=30 {
+                let d = i as f32 * 0.1;
+                let current = energy(d);
+                assert!(current >= previous - 1e-6);
+                assert!(current - previous < 0.012);
+                previous = current;
+            }
+            assert!(energy(-6.) > energy(-12.) * 2.);
+            assert!(energy(0.) > energy(-6.) * 4.);
+            for mu in [-0.4, -0.08, 0., 0.4] {
+                let c = horizon_light(body, mu, 1.);
+                assert!(c.min_element() > 0.);
+                assert!(horizon_light(body, mu, 0.).distance(c * 0.05) < 1e-6);
+                assert!(horizon_light(body, mu, 0.5).distance(c * 0.525) < 1e-6);
+            }
+        }
+        assert_eq!(horizon_light(3, 1., 1.), Vec3::ZERO);
+        let earth = horizon_light(2, -0.15, 1.);
+        assert!(earth.z > earth.x);
     }
 
     #[test]
@@ -398,7 +514,9 @@ fn orbital_shaders_validate_without_a_gpu() {
             .split_once("import package::voyage::eclipse::disc_light;")
             .unwrap();
         let source = interface.to_owned()
+            + include_str!("../../assets/voyage/sky/fronts.wesl")
             + include_str!("../../assets/voyage/eclipse.wesl")
+            + include_str!("../../assets/voyage/sky/scattering.wesl")
             + &body.replace("constants::MATERIAL_BIND_GROUP", "2");
         let module = wgsl::parse_str(&source)
             .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));

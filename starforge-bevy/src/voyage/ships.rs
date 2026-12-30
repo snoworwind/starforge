@@ -193,20 +193,41 @@ fn pressure_glass(alpha_mode: AlphaMode) -> StandardMaterial {
         // A remote ship has no cabin behind its window. Keep its backing
         // dark through the transition between the two squad meshes.
         base_color: if alpha_mode == AlphaMode::Opaque {
-            Color::linear_rgb(0.009, 0.019, 0.028)
+            Color::linear_rgb(0.026, 0.047, 0.064)
         } else {
-            Color::linear_rgba(0.021, 0.078, 0.105, 0.87)
+            Color::linear_rgba(0.082, 0.128, 0.161, 0.94)
         },
         alpha_mode,
         metallic: 0.,
         // The laminate reflects about 3% head-on (0.16 * 0.43²), the
-        // smoother outer film contributes another 1.7% before attenuation.
+        // smoother outer film contributes another 1.3% before attenuation.
         reflectance: 0.43,
-        perceptual_roughness: 0.19,
-        clearcoat: 0.43,
-        clearcoat_perceptual_roughness: 0.105,
+        perceptual_roughness: 0.16,
+        clearcoat: 0.32,
+        clearcoat_perceptual_roughness: 0.092,
         ..default()
     }
+}
+
+// Only the full mesh has aperture UVs. A distant vessel must never
+// sample the coating at (0, 0), which is deliberately black ceramic.
+fn glazing(server: &AssetServer, mode: AlphaMode, full: bool) -> StandardMaterial {
+    let mut glass = pressure_glass(mode);
+    if full {
+        glass.base_color_texture = Some(image(server, "voyage/ships/laminate.png", true));
+    } else {
+        // Area-weighted linear response of the exterior glazing at the
+        // handover (~0.8 m/pixel with foreshortening). Include the tint
+        // vertices and clipped corners, rather than averaging a UV square.
+        let base = glass.base_color.to_linear();
+        glass.base_color = Color::linear_rgba(
+            base.red * 0.369,
+            base.green * 0.497,
+            base.blue * 0.529,
+            base.alpha,
+        );
+    }
+    glass
 }
 
 fn emissions(
@@ -274,7 +295,6 @@ fn skin(
         // all 22 parts together, including the landing gear.
         let material = match primitive {
             PAINT => paint.clone(),
-            GLASS => materials.add(pressure_glass(AlphaMode::Blend)),
             SCREENS => displays.clone(),
             PLUME => plasma.clone(),
             LAMPS | CABIN_INDICATORS => lamps.clone(),
@@ -403,7 +423,7 @@ pub(super) fn refresh_hull(
                     .remove::<bevy::camera::primitives::Aabb>();
                 // All variants use the same pressure-cabin finishes. Keep
                 // their live switch state and never bind two material types.
-                if !(UPHOLSTERY..=CABIN_CARBON).contains(&index) {
+                if !cabin::extended(index) {
                     panel.insert(part.1.clone());
                 }
             }
@@ -562,20 +582,23 @@ pub(super) fn spawn(
             }
             for (primitive, part) in home.parts.iter().enumerate() {
                 if let Some(finish) = cabin::finish(primitive, server) {
-                    parts[primitive] = children
-                        .spawn((
-                            part.0.clone(),
-                            MeshMaterial3d(cabins.add(finish)),
-                            Moving::Interior,
-                        ))
-                        .id();
+                    let mut panel =
+                        children.spawn((part.0.clone(), MeshMaterial3d(cabins.add(finish))));
+                    // The cockpit and the outboard faces share one glass
+                    // batch. Leave that batch visible even at rear cruise.
+                    if primitive == GLASS {
+                        panel.insert(NotShadowCaster);
+                    } else {
+                        panel.insert(Moving::Interior);
+                    }
+                    parts[primitive] = panel.id();
                     continue;
                 }
                 let mut child = children.spawn(part.clone());
                 parts[primitive] = child.id();
                 if matches!(
                     primitive,
-                    GLASS | PLUME | LAMPS | SCREENS | CABIN_LIGHTS | CABIN_INDICATORS
+                    PLUME | LAMPS | SCREENS | CABIN_LIGHTS | CABIN_INDICATORS
                 ) {
                     child.insert(NotShadowCaster);
                 }
@@ -700,17 +723,15 @@ pub(super) fn fit_gear(
         } else {
             super::terrain::footing(target)
         };
-        // A level landing on a flat plain can share the original GLB.
-        if !rails && feet == [0.; 6] {
-            continue;
-        }
+        // Even level gravel needs suspension travel. A fitted mesh
+        // keeps its own response and leaves the shared GLB untouched.
         let Some(mut local) = assets.get(&mesh.0).cloned() else {
             continue;
         };
         let fitted = if rails {
             actuator::fit(&mut local)
         } else {
-            gear::fit(&mut local, feet)
+            gear::fit(&mut local, feet, super::terrain::support_loads(target))
         };
         if !fitted {
             continue;
@@ -907,7 +928,10 @@ pub(super) fn animate(
         }
     }
     // Zero intensity alone still leaves a light in the clustered-light lists.
-    let inside = super::rooms::position(&pass.log).is_some() || flight.boarding.busy();
+    // During EVA the stored walker still stands by the airlock. Keep
+    // the lock lit without submitting the fourteen hidden lower-deck lights.
+    let inside = flight.boarding.eva_position().is_none()
+        && (super::rooms::position(&pass.log).is_some() || flight.boarding.busy());
     for (source, mut visibility) in &mut fixed {
         if matches!(source, Spill::Below(..) | Spill::EngineRoom(_)) {
             visibility.set_if_neq(if inside {
@@ -950,7 +974,8 @@ pub(super) fn animate(
                 flux * cabin_gain
             }
             Spill::Cabin(flux, day) | Spill::Below(flux, day) => {
-                let night = flight.avionics.night;
+                // A stored night preference must not tint emergency power.
+                let night = flight.avionics.lights && flight.avionics.night;
                 let tint = if night {
                     Color::srgb(1., 0.256, 0.092)
                 } else {
@@ -978,7 +1003,7 @@ pub(super) fn animate(
     } else {
         0.
     };
-    let compression = 0.048 * flight.feel.impact * (flight.feel.phase * 14.0).sin().abs();
+    let compression = flight.feel.compression();
     for (parent, part, mut transform, mut visibility, mut morph) in &mut parts {
         let Ok((target, drive)) = ships.get(parent.parent()) else {
             continue;
@@ -1280,9 +1305,10 @@ mod tests {
         let original = app.world().get::<Airframe>(ship).unwrap();
         let panels = original.parts;
         let check_finishes = |app: &App| {
-            panels[UPHOLSTERY..=CABIN_CARBON]
-                .iter()
-                .map(|&e| {
+            std::iter::once(GLASS)
+                .chain(UPHOLSTERY..=CABIN_CARBON)
+                .map(|i| {
+                    let e = panels[i];
                     assert!(
                         app.world()
                             .get::<MeshMaterial3d<StandardMaterial>>(e)
@@ -1297,6 +1323,15 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let finishes = check_finishes(&app);
+        let glass = app
+            .world()
+            .resource::<Assets<cabin::Cabin>>()
+            .get(finishes[0])
+            .unwrap();
+        assert_eq!(glass.base.alpha_mode, AlphaMode::Blend);
+        assert!(glass.base.base_color_texture.is_some());
+        assert!(app.world().get::<Moving>(panels[GLASS]).is_none());
+        assert!(app.world().get::<NotShadowCaster>(panels[GLASS]).is_some());
         let coat = original.home.parts[PAINT].1.0.clone();
         app.world_mut().resource_mut::<Flight>().crew.livery = Some((0, [255; 3]));
         app.update();
@@ -1363,7 +1398,7 @@ mod tests {
         assert_eq!(check_finishes(&app), finishes);
         for (i, (part, (mesh, material))) in panels.into_iter().zip(&home.home.parts).enumerate() {
             assert_eq!(app.world().get::<Mesh3d>(part).unwrap().0, mesh.0);
-            if (UPHOLSTERY..=CABIN_CARBON).contains(&i) {
+            if cabin::extended(i) {
                 continue;
             }
             assert_eq!(
@@ -1478,6 +1513,20 @@ mod tests {
                     Vec2::new(0.083, 1.144),
                 );
             }
+            // The dining light and the two hab ceiling lenses are what
+            // the innermost face of the observation port reflects.
+            rectangle(
+                CABIN_LIGHTS,
+                Vec3::new(-4.22, -0.4465, 5.391),
+                Vec2::new(0.796, 0.0815),
+            );
+            for side in [-0.205, 0.205] {
+                rectangle(
+                    CABIN_LIGHTS,
+                    Vec3::new(-4.475, 0.090, 1.8 + side),
+                    Vec2::new(0.605, 0.1215),
+                );
+            }
             for side in [-2.873, 2.873] {
                 for row in 0..4 {
                     rectangle(
@@ -1566,6 +1615,34 @@ mod tests {
                 let floor = vertices(i).filter(|p| (p.y - deck).abs() <= 0.016).count();
                 assert!(floor >= 8, "{model} primitive {i} has no landing surface");
             }
+            // The glass selector is interpolated. Mixed inner/outer
+            // triangles would flip their reflection source mid-pane.
+            let stream = |key: &serde_json::Value, component: u32| {
+                let acc = &doc["accessors"][key.as_u64().unwrap() as usize];
+                assert_eq!(acc["componentType"], component);
+                let view = &doc["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
+                let start = offset + view["byteOffset"].as_u64().unwrap() as usize;
+                &data[start..start + view["byteLength"].as_u64().unwrap() as usize]
+            };
+            let pane = &parts[GLASS];
+            let tint = stream(&pane["attributes"]["COLOR_0"], 5121);
+            let index = stream(&pane["indices"], 5123);
+            let mut sides = [0; 2];
+            for tri in index.chunks_exact(6) {
+                let inner = [0, 2, 4].map(|i| {
+                    let v = u16::from_le_bytes([tri[i], tri[i + 1]]) as usize;
+                    tint[4 * v + 3] < 128
+                });
+                assert_eq!(inner, [inner[0]; 3], "{model}");
+                sides[usize::from(inner[0])] += 1;
+            }
+            assert!(sides.into_iter().all(|n| n > 0));
+            let window = &doc["materials"][GLASS];
+            let surface = &window["pbrMetallicRoughness"];
+            assert_eq!(uri(&surface["baseColorTexture"]), "laminate.png");
+            assert_eq!(window["alphaMode"], "BLEND");
+            assert_ne!(window["doubleSided"], true);
+            assert!(coat(GLASS) < surface["roughnessFactor"].as_f64().unwrap());
             for i in [0, PAINT, GEAR, PLATFORM, CAB, DOOR_FORE, DOOR_AFT] {
                 let part = &doc["meshes"][0]["primitives"][i];
                 assert_eq!(part["material"], i, "{model}");

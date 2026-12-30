@@ -15,6 +15,55 @@ const EMPTY: Column = Column {
     half: Vec3::ZERO,
 };
 
+// A moving box expressed in the axes of the midpoint orientation. Sweep
+// its centre along the chord between the two actual endpoint centres.
+// Each corner's own chord lies inside that translated box if its extent
+// contains both endpoint offsets. Only the curvature remains to be added.
+pub(super) struct Chord {
+    first: (Vec3, Quat),
+    last: (Vec3, Quat),
+    opening: Mat3,
+    closing: Mat3,
+    bend: Vec3,
+    skin: f32,
+}
+
+impl Chord {
+    pub(super) fn new(
+        first: (Vec3, Quat),
+        last: (Vec3, Quat),
+        rotation: Quat,
+        bend: Vec3,
+        skin: f32,
+    ) -> Self {
+        let inverse = rotation.inverse();
+        Self {
+            first,
+            last,
+            opening: Mat3::from_quat(inverse * first.1).abs(),
+            closing: Mat3::from_quat(inverse * last.1).abs(),
+            bend,
+            skin,
+        }
+    }
+
+    pub(super) fn cast(&self, col: Column) -> (Column, Vec3, Vec3) {
+        let start = self.first.0 + self.first.1 * col.center;
+        let end = self.last.0 + self.last.1 * col.center;
+        let extent = col.half + Vec3::splat(self.skin);
+        let radius = (col.center.abs() + extent).length();
+        let half = (self.opening * extent).max(self.closing * extent) + radius * self.bend;
+        (
+            Column {
+                center: Vec3::ZERO,
+                half,
+            },
+            start,
+            end - start,
+        )
+    }
+}
+
 struct Node {
     shape: Column,
     // First index outside this subtree. Empty quadrants consume no space.

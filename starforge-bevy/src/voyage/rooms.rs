@@ -95,7 +95,7 @@ pub(super) fn nearby(q: Vec2) -> Option<Station> {
 
 pub(super) fn position(log: &Journal) -> Option<Vec2> {
     let p = deck::local(log.ship, log.walker?);
-    ((p.y - ships::LOWER_DECK).abs() < 0.1).then_some(p.xz())
+    deck::on_lower_deck(p).then_some(p.xz())
 }
 
 pub(super) fn preview(log: &mut Journal) {
@@ -109,12 +109,18 @@ pub(super) fn preview(log: &mut Journal) {
 pub(super) fn window_preview(log: &mut Journal) {
     // A low, level pass puts the horizon inside the aperture. Use exactly
     // the same globe, ship, walker and camera as a saved expedition.
+    // The preview used to open on the unlit hemisphere for half of
+    // each day. Place this disposable flight east of local noon; the
+    // port window faces the bright limb without looking into the Sun.
+    let (lat, lon) = nav::lat_lon(nav::sun(log.ship.body, log.utc));
+    log.ship.up = nav::normal(lat, lon + 51.);
+    log.ship.east = nav::east(log.ship.up);
     log.ship.altitude = 118_000.;
     log.ship.pitch = 0.;
     let mut p = log.ship;
     deck::place(log.ship, &mut p, Vec2::new(-5.42, 2.55), ships::LOWER_DECK);
     p.yaw += std::f32::consts::FRAC_PI_2 + 0.15;
-    p.pitch = -0.084;
+    p.pitch = -0.157;
     log.walker = Some(p);
 }
 

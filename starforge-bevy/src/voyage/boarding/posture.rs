@@ -185,8 +185,15 @@ pub(in crate::voyage) fn aim_ray(log: &Journal, origin: Vec3, dir: Vec3) -> Opti
         .map(|(place, _)| place)
 }
 
+#[cfg(test)]
 pub(in crate::voyage) fn aim(log: &Journal) -> Option<Place> {
-    let p = log.walker?;
+    aim_offset(log, Vec2::ZERO)
+}
+
+pub(super) fn aim_offset(log: &Journal, gaze: Vec2) -> Option<Place> {
+    let mut p = log.walker?;
+    p.yaw += gaze.x;
+    p.pitch = (p.pitch + gaze.y).clamp(-1.535, 1.535);
     let origin = local(log.ship, p) + Vec3::Y * EYE;
     let head = Quat::from_euler(EulerRot::YXZ, p.yaw - log.ship.yaw, p.pitch, 0.);
     aim_ray(log, origin, head * Vec3::NEG_Z)
@@ -223,7 +230,7 @@ impl Boarding {
     }
 
     pub(in crate::voyage) fn seated_view(&self) -> Option<(Vec2, Vec2)> {
-        let (eye, _) = self.posture?.view();
+        let (eye, _) = self.posture?.panned(self.gaze);
         Some((eye.translation.xz(), eye.forward().xz().normalize_or_zero()))
     }
 
@@ -258,7 +265,7 @@ impl Posture {
 
     // Keep every intermediate eye clear of the frame of the berth, table
     // edges and seat shells. Reverse this exact path on standing up.
-    fn view(self) -> (Transform, f32) {
+    pub(super) fn view(self) -> (Transform, f32) {
         let start = self.start;
         let t = self.phase;
         let span = |a, b| smooth((t - a) / (b - a));
@@ -325,9 +332,23 @@ impl Posture {
         )
     }
 
+    fn panned(self, gaze: Vec2) -> (Transform, f32) {
+        let (mut head, fov) = self.view();
+        if gaze != Vec2::ZERO {
+            let (yaw, pitch, roll) = head.rotation.to_euler(EulerRot::YXZ);
+            head.rotation = Quat::from_euler(
+                EulerRot::YXZ,
+                yaw + gaze.x,
+                (pitch + gaze.y).clamp(-1.535, 1.535),
+                roll,
+            );
+        }
+        (head, fov)
+    }
+
     pub(super) fn camera(self, log: &Journal, f: &Flight) -> (Transform, f32) {
         let ship = log.ship;
-        let (head, fov) = self.view();
+        let (head, fov) = self.panned(f.boarding.gaze);
         let origin = log.eye();
         let spin = Quat::from_mat3(&(origin.frame().transpose() * ship.frame()).as_mat3());
         let rotation = spin * scene::hull_rotation(ship, log.mode, f);
@@ -378,7 +399,13 @@ pub(super) fn update(
         }
         return true;
     }
-    let Some(place) = clicked.or_else(|| if trigger { aim(log) } else { None }) else {
+    let Some(place) = clicked.or_else(|| {
+        if trigger {
+            aim_offset(log, f.boarding.gaze)
+        } else {
+            None
+        }
+    }) else {
         return false;
     };
     let Some(p) = log.walker else { return false };
@@ -404,7 +431,7 @@ pub(super) fn update(
         pitch: p.pitch,
     });
     f.boarding.velocity = Vec3::ZERO;
-    f.boarding.step = 0.;
+    f.boarding.helmet = default();
     f.boarding.held = 0.;
     f.boarding.pending = None;
     f.mouse = Vec2::ZERO;
@@ -444,6 +471,27 @@ mod tests {
         assert_eq!(aim_ray(&log, origin, aim_at), Some(which));
         assert_eq!(aim(&log), Some(which));
         log
+    }
+
+    #[test]
+    fn seated_free_look_reverses_at_the_real_head_stop() {
+        let log = face(Starboard);
+        let mut f = Flight::default();
+        let dt = 1. / 60.;
+        assert!(update(&log, &mut f, true, None, Vec2::ZERO, dt));
+        for _ in 0..180 {
+            update(&log, &mut f, false, None, Vec2::ZERO, dt);
+        }
+        let posture = f.boarding.posture.as_mut().unwrap();
+        posture.gaze.y = 1.15;
+        let seat = *posture;
+        f.boarding.pan(log.walker, true, Vec2::new(210., -700.), dt);
+        let pitch = |b: &Boarding| seat.panned(b.gaze).0.rotation.to_euler(EulerRot::YXZ).1;
+        assert!((pitch(&f.boarding) - 1.535).abs() < 0.0001);
+        f.boarding.pan(log.walker, true, Vec2::new(0., 100.), dt);
+        assert!((pitch(&f.boarding) - 1.235).abs() < 0.0001);
+        let heading = f.boarding.seated_view().unwrap().1;
+        assert!(heading.dot(seat.panned(f.boarding.gaze).0.forward().xz().normalize()) > 0.9999);
     }
 
     #[test]

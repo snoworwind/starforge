@@ -1,4 +1,4 @@
-// Pressure cabin fittings only. Keep the standard prepass, normal maps,
+// Pressure cabin fittings and optical laminate. Keep the standard prepass, normal maps,
 // direct sun, point and spot lights, SSAO, fog and camera exposure.
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
@@ -81,6 +81,21 @@ fn landing(p: vec3f, r: vec3f, rough: f32, pixel: vec2f) -> vec3f {
     return side*smoothstep(0.08,0.28,r.y)*(shaft*COOL*strips+door*WARM*exit);
 }
 
+// The horizontal instruments can also be seen in the inclined glass.
+// Their emitting sides face up, so a ray from below the console is dark.
+fn console_top(p: vec3f, r: vec3f, rough: f32, pixel: vec2f) -> f32 {
+    let h = max(vec2f(0.0),vec2f(p.y)-vec2f(4.83,4.7975));
+    let t = h/max(0.08,-r.y);
+    let a = p.xz+r.xz*t.x;
+    let b = p.xz+r.xz*t.y;
+    let ra = footprint(t.x,-r.y,r.xz,rough,pixel);
+    let rb = footprint(t.y,-r.y,r.xz,rough,pixel);
+    let table = stripe(a.x,0.3815,ra.x)*stripe(a.y+19.58,0.2215,ra.y)*smoothstep(0.,0.006,h.x);
+    let side = (stripe(b.x-0.767,0.166,rb.x)+stripe(b.x+0.767,0.166,rb.x))*
+        stripe(b.y+19.647,0.0955,rb.y)*smoothstep(0.,0.006,h.y);
+    return (table+side)*smoothstep(0.08,0.25,-r.y);
+}
+
 // console.rs draws 13 LCDs, including a 3 mm bleed over each bezel.
 // Restrict reflections to the fittings in front of each station.
 fn displays(p: vec3f, r: vec3f, rough: f32, pixel: vec2f) -> f32 {
@@ -115,16 +130,7 @@ fn displays(p: vec3f, r: vec3f, rough: f32, pixel: vec2f) -> f32 {
     let down = dot(delta+r.yz*flight,v);
     let upright = dot(panes,vec4f(1.0))*stripe(down,0.129,radius.y)*
         smoothstep(0.0,0.006,front)*smoothstep(0.08,0.25,angle);
-    let h = max(vec2f(0.0),vec2f(p.y)-vec2f(4.83,4.7975));
-    let t = h/max(0.08,-r.y);
-    let a = p.xz+r.xz*t.x;
-    let b = p.xz+r.xz*t.y;
-    let ra = footprint(t.x,-r.y,r.xz,rough,pixel);
-    let rb = footprint(t.y,-r.y,r.xz,rough,pixel);
-    let table = stripe(a.x,0.3815,ra.x)*stripe(a.y+19.58,0.2215,ra.y)*smoothstep(0.,0.006,h.x);
-    let side = (stripe(b.x-0.767,0.166,rb.x)+stripe(b.x+0.767,0.166,rb.x))*
-        stripe(b.y+19.647,0.0955,rb.y)*smoothstep(0.,0.006,h.y);
-    return cabin.z*fade*saturate(upright+(table+side)*smoothstep(0.08,0.25,-r.y));
+    return cabin.z*fade*saturate(upright+console_top(p,r,rough,pixel));
 }
 
 // Penumbra under the three fixed seat pans and the forward console.
@@ -149,9 +155,58 @@ fn stripe(distance_to_axis: f32, half_width: f32, radius: f32) -> f32 {
     return saturate((hi-lo)/(2.0*radius));
 }
 
+// Ray projected onto the luminous underside of a warm cabin fitting.
+fn hab_lens(p: vec3f, r: vec3f, pixel: vec2f, centre: vec3f, half_size: vec2f) -> f32 {
+    let h = max(0.0,centre.y-p.y);
+    let distance = h/max(r.y,0.08);
+    let delta = p.xz+distance*r.xz-centre.xz;
+    let rad = footprint(distance,r.y,r.xz,0.155,pixel);
+    return smoothstep(0.,0.025,h)*smoothstep(0.08,0.24,r.y)*
+        stripe(delta.x,half_size.x,rad.x)*stripe(delta.y,half_size.y,rad.y);
+}
+
+// Only the low-reflection side sees lamps inside the pressure shell.
+// Limit the virtual sources to the same room as the actual aperture.
+fn cabin_image(p: vec3f, r: vec3f, pixel: vec2f, bridge: f32) -> vec3f {
+    let lights = vec3f(2.58,2.71,2.93)*cabin.x+vec3f(2.82,0.084,0.026)*cabin.y;
+    if bridge>0.0 {
+        let strips = roof(p,r,0.155,pixel,1.0,0.0).rgb;
+        let instruments = console_top(p,r,0.155,pixel);
+        return lights*strips+vec3f(0.14,0.37,0.51)*cabin.z*instruments;
+    }
+    let dinner = hab_lens(p,r,pixel,vec3f(-4.22,-0.4465,5.391),vec2f(0.796,0.0815));
+    let a = hab_lens(p,r,pixel,vec3f(-4.475,0.09,1.595),vec2f(0.605,0.1215));
+    let b = hab_lens(p,r,pixel,vec3f(-4.475,0.09,2.005),vec2f(0.605,0.1215));
+    return lights*WARM*saturate(dinner+a+b);
+}
+
+// Normal-incidence opacity includes the tint, ceramic mask and coating.
+// The longer path inside the laminate follows Snell's law (n=1.52).
+// Schlick's grazing increment consumes only the remaining transmission.
+fn laminate(alpha: f32, facing: f32) -> vec2f {
+    let t = 1.0-facing;
+    let grazing = t*t*t*t*t;
+    let path = inverseSqrt(1.0-(1.0-facing*facing)/(1.52*1.52));
+    let transmitted = pow(max(0.,1.0-alpha),path)*(1.0-grazing);
+    return vec2f(1.0-transmitted, mix(0.012,1.0,grazing));
+}
+
+fn optical_roughness(roughness: f32, variance: f32) -> f32 {
+    let a = roughness*roughness;
+    return sqrt(sqrt(a*a+variance));
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_standard_material(in,front);
+    // Transparent panes do not write the normal prepass. With SSAO
+    // enabled the default material can read the wall *behind* the pane,
+    // or decoded black over space, turning a head-on window into a
+    // grazing mirror. Use the pane normal for both optical interfaces.
+    if cabin.w < 0.0 {
+        pbr.N = normalize(pbr.world_normal);
+        pbr.clearcoat_N = pbr.N;
+    }
     let local = get_local_from_world(in.instance_index);
     let p = (local*in.world_position).xyz;
     let n = (local*vec4f(pbr.N,0.0)).xyz;
@@ -159,7 +214,43 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let strip = vec4f(vec3f(0.94,0.97,1.0)*cabin.x+vec3f(0.59,0.042,0.012)*cabin.y,cabin.w);
     let pixel = 0.5*vec2f(length(fwidth(p)),min(1.0,length(fwidth(r))));
     let bridge = smoothstep(3.5,4.6,p.y)*smoothstep(14.6,16.4,-p.z);
-    let port = smoothstep(3.0,6.8,-p.x)*(1.0-smoothstep(0.7,2.3,abs(p.z-3.42)))*(1.0-bridge);
+    // A negative finish selector is uniform for the entire transparent
+    // batch. Do not run the floor-paint or opaque contact model on glass.
+    if cabin.w<0.0 {
+        let facing = saturate(dot(pbr.N,pbr.V));
+        let base = pbr.material.base_color;
+        // Select from the unfiltered vertex stream. Changing tint or
+        // sampling the opaque rim must not swap the two emitting sides.
+        @if(VERTEX_COLORS)
+        let inner = in.color.a<0.5;
+        @else
+        let inner = false;
+        let film = laminate(base.a,facing);
+        let delta = fwidth(n);
+        let variance = min(0.0016,0.12*dot(delta,delta));
+        pbr.material.perceptual_roughness = optical_roughness(select(0.16,0.24,inner),variance);
+        @if(STANDARD_MATERIAL_CLEARCOAT) {
+            pbr.material.clearcoat_perceptual_roughness = optical_roughness(0.092,variance);
+            pbr.material.clearcoat *= select(1.0,0.16,inner);
+        }
+        // The external planetary probe is on the wrong side of the glass
+        // for an eye in the cabin. Keep the transmitted world unobscured.
+        pbr.material.base_color = vec4f(base.rgb*select(1.0,0.18,inner),film.x);
+        pbr.material.reflectance *= select(1.0,0.46,inner);
+        pbr.specular_occlusion *= select(1.0,0.0,inner);
+        pbr.diffuse_occlusion *= select(1.0,0.02,inner);
+        var color = apply_pbr_lighting(pbr);
+        if inner {
+            // Straight-alpha output. Apply the Fresnel coefficient once,
+            // independently of the dye opacity, then let blending attenuate.
+            let reflection = cabin_image(p,r,pixel,bridge);
+            color = vec4f(color.rgb+reflection*min(1.0,film.y/max(film.x,0.001)),film.x);
+        }
+        var out: FragmentOutput;
+        out.color = main_pass_post_lighting_processing(pbr,color);
+        return out;
+    }
+    let port = smoothstep(3.0,6.8,-p.x)*(1.0-smoothstep(0.7,2.3,abs(p.z-3.86)))*(1.0-bridge);
     let sky = bridge*clamp(0.48-0.40*n.z+0.19*n.y+0.14*abs(n.x),0.0,1.0)
             + port*clamp(0.34-0.54*n.x,0.0,1.0);
     // Lower-hemisphere radiance represents soil outside the pressure hull.

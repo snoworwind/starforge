@@ -389,7 +389,7 @@ fn follow(s: &mut Squad, pass: &mut Passport, f: &mut Flight, cap: u32, me: u32,
         boarding::carry(&mut pass.log, f, before);
     }
     if !was_ground && pose.landed {
-        f.feel.impact = 1.;
+        f.feel.touchdown(pass.log.ship.body);
         f.notify("已着陆   ·   走到右舷外梯，长按 E 下船");
     }
     f.bank = if f.crew.capture.is_some() {

@@ -6,10 +6,31 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Stones {
     highest: f32,
-    faces: Vec<[Vec3; 3]>,
-    cells: Vec<Vec<u32>>,
+    faces: Vec<Face>,
+    cells: Vec<Cell>,
     half: i32,
     rows: usize,
+}
+
+struct Face {
+    tri: [Vec3; 3],
+    low: Vec2,
+    high: Vec3,
+}
+
+#[derive(Clone)]
+struct Cell {
+    highest: f32,
+    indices: Vec<u32>,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            highest: f32::NEG_INFINITY,
+            indices: Vec::new(),
+        }
+    }
 }
 
 impl Stones {
@@ -36,10 +57,16 @@ impl Stones {
         let (x1, z1) = self.cell(high.x, high.z);
         for z in z0..=z1 {
             for x in x0..=x1 {
-                self.cells[z * side + x].push(self.faces.len() as u32);
+                let cell = &mut self.cells[z * side + x];
+                cell.highest = cell.highest.max(high.y);
+                cell.indices.push(self.faces.len() as u32);
             }
         }
-        self.faces.push(tri);
+        self.faces.push(Face {
+            tri,
+            low: low.xz(),
+            high,
+        });
     }
 
     pub(super) fn crosses(
@@ -55,6 +82,9 @@ impl Stones {
         }
         let start = origin + attitude * col.center;
         let end = start + delta;
+        // Avoid losing a grazing rim when the forward and inverse transforms
+        // round to opposite sides of a bin boundary on a long approach.
+        let pad = pad + 0.00005;
         let extent = col.half + Vec3::splat(pad);
         let span = col.span(attitude, pad);
         let low = start.min(end) - span;
@@ -67,14 +97,43 @@ impl Stones {
         let inv = attitude.inverse();
         let up = Some(inv * Vec3::Y);
         let travel = inv * delta;
+        // The diagonal of a fast low pass can cover many empty corners.
+        // A separator across the track rejects these before the 3-D cast.
+        let across = delta.xz().perp();
+        let width = across.abs().dot(span.xz() + Vec2::splat(0.0001));
+        let diagonal = delta.x.abs().min(delta.z.abs()) > 0.5;
+        let side = self.half as usize * 2;
         for z in z0..=z1 {
+            let row = (z as i32 - self.half) as f32 * SPACING;
             for x in x0..=x1 {
-                for &i in &self.cells[z * self.half as usize * 2 + x] {
-                    let tri = self.faces[i as usize];
-                    if tri.iter().all(|p| p.y < low.y) {
+                let cell = &self.cells[z * side + x];
+                if cell.highest < low.y {
+                    continue;
+                }
+                let column = (x as i32 - self.half) as f32 * SPACING;
+                for &i in &cell.indices {
+                    let face = &self.faces[i as usize];
+                    // Only the first cell shared by the two footprints owns
+                    // the exact cast. A shelf can span dozens of cells.
+                    if face.high.y < low.y
+                        || face.high.x < low.x
+                        || face.high.z < low.z
+                        || face.low.x > high.x
+                        || face.low.y > high.z
+                        || (x > x0 && face.low.x < column)
+                        || (z > z0 && face.low.y < row)
+                    {
                         continue;
                     }
-                    if sweep(tri.map(|p| inv * (p - start)), extent, travel, up).is_some() {
+                    if diagonal {
+                        let left = face.low - start.xz();
+                        let right = face.high.xz() - start.xz();
+                        let offset = across.dot(left + right).abs();
+                        if offset > 2. * width + across.abs().dot(right - left) {
+                            continue;
+                        }
+                    }
+                    if sweep(face.tri.map(|p| inv * (p - start)), extent, travel, up).is_some() {
                         return true;
                     }
                 }
@@ -93,7 +152,7 @@ impl Patch {
             highest: f32::NEG_INFINITY,
             half: self.half,
             rows: self.rows,
-            cells: vec![Vec::new(); self.half as usize * 2 * self.rows],
+            cells: vec![Cell::default(); self.half as usize * 2 * self.rows],
             faces: Vec::new(),
         };
         let mesh = if self.rows > self.half as usize * 2 {
@@ -123,7 +182,7 @@ mod tests {
         let mut stones = Stones {
             half: HALF,
             rows: 2 * HALF as usize,
-            cells: vec![vec![]; 4 * (HALF * HALF) as usize],
+            cells: vec![Cell::default(); 4 * (HALF * HALF) as usize],
             ..default()
         };
         // Small enough to fit entirely within a one-metre cell.
@@ -208,9 +267,9 @@ mod tests {
             };
             let inv = rot.inverse();
             let start = origin + rot * col.center;
-            let expected = stones.faces.iter().any(|tri| {
+            let expected = stones.faces.iter().any(|face| {
                 sweep(
-                    tri.map(|q| inv * (q - start)),
+                    face.tri.map(|q| inv * (q - start)),
                     col.half + Vec3::splat(MARGIN),
                     inv * delta,
                     Some(inv * Vec3::Y),
@@ -225,5 +284,103 @@ mod tests {
             hits += usize::from(expected);
         }
         assert!((1..256).contains(&hits));
+    }
+
+    #[test]
+    fn cross_cell_rims_and_solid_interiors_match_independent_prisms() {
+        let mut stones = Stones {
+            half: HALF,
+            rows: 2 * HALF as usize,
+            cells: vec![Cell::default(); 4 * (HALF * HALF) as usize],
+            ..default()
+        };
+        for i in 0..48 {
+            let t = i as f32;
+            let at = Vec3::new(
+                31. * (t * 1.88).sin(),
+                (t * 0.94).cos() * 2.,
+                26. * (t * 2.03).sin(),
+            );
+            stones.insert([at, at + Vec3::new(5., -1., 1.), at + Vec3::new(1., 1., 6.)]);
+        }
+        stones.insert([
+            Vec3::new(-48., 3., -32.),
+            Vec3::new(44., 2., 16.),
+            Vec3::new(44., 2.1, 16.02),
+        ]);
+        let mut hits = 0;
+        for i in 0..1024 {
+            let t = i as f32;
+            let origin = Vec3::new(
+                30. * (t * 1.21).cos(),
+                2. * (t * 0.91).cos(),
+                30. * (t * 1.77).sin(),
+            );
+            let rot = Quat::from_euler(EulerRot::YXZ, t, 0.31 * t.sin(), 0.29 * t.cos());
+            let col = Column {
+                center: Vec3::ZERO,
+                half: Vec3::new(0.16, 0.33, 0.43),
+            };
+            let d = match i % 3 {
+                0 => Vec3::ZERO,
+                1 => Vec3::NEG_Y * 6.,
+                _ => Vec3::new(19. * (t * 1.72).cos(), -1., 22. * t.sin()),
+            };
+            let exact = |pad| {
+                stones.faces.iter().any(|f| {
+                    canopy::oracle::overlap(
+                        f.tri,
+                        origin,
+                        rot,
+                        col.half + Vec3::splat(pad),
+                        d,
+                        true,
+                    )
+                })
+            };
+            let reference = exact(0.);
+            let forward = stones.crosses(col, rot, origin, d, 0.);
+            let back = stones.crosses(col, rot, origin + d, -d, 0.);
+            if forward != reference || back != reference {
+                assert!(
+                    !reference && exact(0.0002),
+                    "rock {i} expected={reference} forward={forward} back={back}"
+                );
+            }
+            hits += usize::from(reference);
+        }
+        eprintln!("rock prisms 1024 casts: {hits} contacts");
+        assert!((1..1024).contains(&hits));
+    }
+
+    #[test]
+    fn moving_tilted_corners_keep_exact_rock_rim_witnesses() {
+        let mut stones = Stones {
+            half: HALF,
+            rows: 2 * HALF as usize,
+            cells: vec![Cell::default(); 4 * (HALF * HALF) as usize],
+            ..default()
+        };
+        let witness = Vec3::new(-8., 3., 4.);
+        stones.insert([
+            witness,
+            witness + Vec3::new(0.38, -0.8, 0.31),
+            witness + Vec3::new(1., -0.24, 0.04),
+        ]);
+        let col = Column {
+            center: Vec3::ZERO,
+            half: Vec3::new(0.28, 0.55, 0.83),
+        };
+        for i in 0..4096 {
+            let t = i as f32;
+            let rot = Quat::from_euler(EulerRot::YXZ, t, 0.38 * (t * 1.21).cos(), 0.3 * t.sin());
+            let travel = Vec3::new(54. * t.cos(), -33., 64. * t.sin());
+            let at = witness - rot * col.half - travel * (t * 0.78).sin().abs();
+            assert!(stones.crosses(col, rot, at, travel, 0.), "forward {i}");
+            assert!(
+                stones.crosses(col, rot, at + travel, -travel, 0.),
+                "reverse {i}"
+            );
+        }
     }
 }

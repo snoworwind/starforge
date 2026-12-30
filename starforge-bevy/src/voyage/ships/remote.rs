@@ -116,6 +116,62 @@ impl View {
     }
 }
 
+// Coverage (0..1), silhouette to middle (1..2), middle to full (2..3).
+// The CPU keeps subpixel progress even while a 4x4 coverage mask is held.
+#[derive(Default)]
+struct Handover {
+    level: Option<f32>,
+    pixels: u8,
+    full_only: bool,
+}
+
+impl Handover {
+    fn advance(&mut self, view: View, compact: bool, full: bool) -> u8 {
+        // Keep the same producer while a nearby full mesh is fading in.
+        // A late proxy would otherwise replace fifteen shaded samples
+        // with a silhouette, only to undo that transition a few frames later.
+        let finish_fade =
+            self.full_only && self.level.is_some_and(|l| l < 1.) && view.level() >= 2.;
+        let compact = compact && !(full && finish_fade);
+        let full_only = full && !compact;
+        let target = match (compact, full) {
+            (true, true) => view.level(),
+            (true, false) => view.level().min(2.),
+            (false, true) => view.level().min(1.),
+            (false, false) => 0.,
+        };
+        let level = self.level.get_or_insert(target);
+        if !compact {
+            // A missing or reloading proxy must not turn the 13–15 km
+            // visibility ramp into an abrupt cut. Keep coverage, but draw
+            // it with the full model until the proxy is available again.
+            *level = level.min(1.);
+        } else if self.full_only && *level == 1. && target >= 1. {
+            // A fully visible replacement is already drawn in full detail.
+            // Do not jump back to silhouette first on a close approach.
+            *level = 3.;
+        }
+        if !full {
+            // Immediately cover any part vacated by a reloading full model.
+            *level = level.min(if compact { 2. } else { 0. });
+        }
+        self.full_only = full_only;
+        let step = view.dt.clamp(0., 0.06) * 7.;
+        *level += (target - *level).clamp(-step, step);
+        let desired = *level * 16.;
+        // A quarter pixel of hysteresis on either side of the rounding
+        // boundary keeps radio jitter from flipping the same dither bit.
+        if (desired - f32::from(self.pixels)).abs() >= 0.75 {
+            self.pixels = desired.round() as u8;
+        }
+        if full_only {
+            32 + self.pixels
+        } else {
+            self.pixels
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Band {
     Full,
@@ -314,7 +370,7 @@ pub(in crate::voyage) struct RemoteParts {
     compact: Group,
     full: Option<Group>,
     idle: f32,
-    level: Option<f32>,
+    handover: Handover,
     thrust: f32,
     extension: f32,
     shift: f32,
@@ -334,7 +390,7 @@ impl RemoteParts {
             materials.add(fleet_paint(self.tint, true))
         };
         let (lamps, plasma) = emissions(materials);
-        let glass = materials.add(pressure_glass(AlphaMode::Opaque));
+        let glass = materials.add(glazing(server, AlphaMode::Opaque, close));
         let file = if close {
             self.path.to_owned()
         } else {
@@ -411,7 +467,7 @@ impl RemoteParts {
         shift: f32,
     ) {
         let travel = 1.25 * view.dt.min(0.16);
-        let extension = if self.level.is_none() || gear == 1. {
+        let extension = if self.handover.level.is_none() || gear == 1. {
             gear
         } else {
             self.extension + (gear - self.extension).clamp(-travel, travel)
@@ -446,26 +502,16 @@ impl RemoteParts {
             group.advance(view.rendered);
         }
         let full = self.full.as_ref().is_some_and(|g| g.ready);
-        let target = if !self.compact.ready {
-            if full { 3. } else { 0. }
-        } else if full {
-            view.level()
-        } else {
-            view.level().min(2.)
-        };
-        let level = self.level.get_or_insert(target);
-        if full && !self.compact.ready {
-            *level = 3.;
-        } else if !full && self.compact.ready {
-            // Do not crossfade from a full mesh that is being uploaded.
-            // Its mask is empty for now, so cover the entire silhouette.
-            *level = level.min(2.);
-        }
-        let step = view.dt.clamp(0., 0.06) * 7.;
-        *level += (target - *level).clamp(-step, step);
-        let steps = (*level * 16.).round() as u8;
-        self.compact
-            .apply(commands, steps, extension, self.thrust, shift, changed);
+        let steps = self.handover.advance(view, self.compact.ready, full);
+        let proxy_steps = if self.handover.full_only { 0 } else { steps };
+        self.compact.apply(
+            commands,
+            proxy_steps,
+            extension,
+            self.thrust,
+            shift,
+            changed,
+        );
         if let Some(group) = &mut self.full {
             group.apply(commands, steps, extension, self.thrust, shift, changed);
         }
@@ -506,7 +552,7 @@ pub(in crate::voyage) fn remote(
         compact: default(),
         full: None,
         idle: 0.,
-        level: None,
+        handover: default(),
         thrust: 0.,
         extension: 0.,
         shift: 0.,
@@ -586,6 +632,96 @@ mod tests {
                 ..view
             };
             assert!(approach.spare() < 640. && approach.level() == 2.);
+        }
+    }
+
+    #[test]
+    fn a_missing_proxy_preserves_long_range_visibility_through_reloads() {
+        let mut fade = Handover::default();
+        let mut draw = |distance, compact, full| {
+            fade.advance(
+                View {
+                    distance,
+                    gain: 1.,
+                    dt: 1. / 60.,
+                    rendered: None,
+                },
+                compact,
+                full,
+            )
+        };
+        // At 14 km eight pixels survive. Their producer can change, but
+        // there must never be a frame with sixteen pixels or none.
+        assert_eq!(draw(14_000., true, true), 8);
+        assert_eq!(draw(14_000., false, true), 40);
+        assert_eq!(draw(14_000., true, true), 8);
+        for _ in 0..20 {
+            draw(15_000., false, true);
+        }
+        assert_eq!(draw(15_000., false, true), 32);
+        for _ in 0..20 {
+            draw(100., false, true);
+        }
+        assert_eq!(draw(100., true, true), 48);
+        assert_eq!(draw(100., true, false), 32);
+        assert_eq!(draw(100., false, false), 0);
+    }
+
+    #[test]
+    fn late_proxy_never_replaces_a_nearby_full_mesh_during_fade_in() {
+        for hz in [30., 60., 120., 144.] {
+            let view = View {
+                distance: 100.,
+                gain: 1.,
+                dt: 1. / hz,
+                rendered: None,
+            };
+            for first in 1..=22 {
+                let mut fade = Handover::default();
+                assert_eq!(fade.advance(view, false, false), 0);
+                let mut previous = 32;
+                for frame in 0..50 {
+                    let steps = fade.advance(view, frame >= first, true);
+                    if hz == 60. && first == 8 && frame == 7 {
+                        assert_eq!(steps, 47);
+                    }
+                    assert!(steps >= previous);
+                    assert!(steps == 48 || fade.full_only);
+                    previous = steps;
+                }
+                assert_eq!(previous, 48);
+                assert!(!fade.full_only);
+                assert_eq!(fade.advance(view, true, false), 32);
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_dither_bit_does_not_flicker_at_a_noisy_threshold() {
+        // Middle to full hits 8.5 bits at ~781.87 m. Approach it from
+        // both directions, and ensure the continuous fade still finishes.
+        for (start, expected, end, final_mask) in [(785., 40, 710., 48), (779., 41, 860., 32)] {
+            let mut fade = Handover::default();
+            let mut draw = |distance| {
+                fade.advance(
+                    View {
+                        distance,
+                        gain: 1.,
+                        dt: 1. / 120.,
+                        rendered: None,
+                    },
+                    true,
+                    true,
+                )
+            };
+            assert_eq!(draw(start), expected);
+            for distance in [781., 782.7].into_iter().cycle().take(120) {
+                assert_eq!(draw(distance), expected);
+            }
+            for _ in 0..20 {
+                draw(end);
+            }
+            assert_eq!(draw(end), final_mask);
         }
     }
 

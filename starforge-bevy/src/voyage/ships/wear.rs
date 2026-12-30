@@ -15,6 +15,13 @@ pub(super) fn needs_filter(image: &Image) -> bool {
 
 pub(super) fn filtered(pixels: Image, name: &str) -> Image {
     let srgb = pixels.texture_descriptor.format.is_srgb();
+    if srgb
+        && name == "laminate.png"
+        && pixels.width() == pixels.height()
+        && pixels.width().is_power_of_two()
+    {
+        return laminate_mips(pixels);
+    }
     let mut mip = if !srgb && (name == "coating.png" || name.ends_with("_orm.png")) {
         let mut orm = super::super::planets::orm_mips(pixels);
         if matches!(
@@ -43,6 +50,110 @@ pub(super) fn filtered(pixels: Image, name: &str) -> Image {
     desc.address_mode_v = ImageAddressMode::Repeat;
     desc.anisotropy_clamp = 4;
     mip
+}
+
+// The glass uses straight alpha. A dark opaque heater trace and clear
+// sky in one footprint must integrate as a premultiplied colour, or the
+// clear part adds light to the opaque mask as the camera pulls back.
+// Carry the linear sums through the whole chain. Only the emitted mip
+// is unpremultiplied and quantized, never the input to the next level.
+fn laminate_mips(mut image: Image) -> Image {
+    let sampler = image.sampler.get_or_init_descriptor();
+    sampler.mipmap_filter = bevy::image::ImageFilterMode::Linear;
+    sampler.address_mode_u = ImageAddressMode::ClampToEdge;
+    sampler.address_mode_v = ImageAddressMode::ClampToEdge;
+    sampler.anisotropy_clamp = 8;
+    let mut side = image.width() as usize;
+    let data = image.data.as_mut().expect("decoded pressure laminate");
+    // Convert on either side of the average. Tabulate the sRGB code
+    // boundaries once instead of running a power per output channel.
+    let decode: [f32; 256] =
+        std::array::from_fn(|v| Srgba::gamma_function(v as f32 / 255.) * 65535.);
+    let mut encode = vec![255u8; 65536];
+    let mut start = 0;
+    for code in 0..255 {
+        let end = (Srgba::gamma_function((code as f32 + 0.5) / 255.) * 65535.).ceil() as usize;
+        encode[start..end].fill(code as u8);
+        start = end;
+    }
+    // Left-to-right reduction consumes each 2x2 block before reusing
+    // its memory. One quarter-size scratch level is enough for the chain.
+    let mut sums = vec![[0f32; 4]; side * side / 4];
+    let mut first = true;
+    data.reserve(data.len() / 3);
+    while side > 1 {
+        let next = side / 2;
+        for y in 0..next {
+            for x in 0..next {
+                let i = 2 * (y * side + x);
+                let mut sum = [0f32; 4];
+                for j in [i, i + 1, i + side, i + side + 1] {
+                    if first {
+                        let a = f32::from(data[4 * j + 3]);
+                        for k in 0..3 {
+                            sum[k] += decode[usize::from(data[4 * j + k])] * a;
+                        }
+                        sum[3] += a;
+                    } else {
+                        for k in 0..4 {
+                            sum[k] += sums[j][k];
+                        }
+                    }
+                }
+                let average = sum.map(|v| v * 0.25);
+                sums[y * next + x] = average;
+                let inverse = 1. / average[3].max(1.0e-8);
+                let rgb = |v: f32| encode[((v * inverse + 0.5) as usize).min(65535)];
+                data.extend_from_slice(&[
+                    rgb(average[0]),
+                    rgb(average[1]),
+                    rgb(average[2]),
+                    (average[3] + 0.5) as u8,
+                ]);
+            }
+        }
+        image.texture_descriptor.mip_level_count += 1;
+        first = false;
+        side = next;
+    }
+    image
+}
+
+#[test]
+fn opaque_frit_keeps_its_colour_across_transparent_texels() {
+    use bevy::image::ImageFilterMode;
+    use bevy::render::render_resource::TextureFormat;
+    let mut tile = Image::default();
+    tile.texture_descriptor.format = TextureFormat::Rgba8UnormSrgb;
+    tile.texture_descriptor.size.width = 4;
+    tile.texture_descriptor.size.height = 4;
+    let mut base = [255, 255, 255, 0].repeat(16);
+    base[..4].copy_from_slice(&[33, 66, 99, 255]);
+    tile.data = Some(base.clone());
+    let mut mips = filtered(tile, "laminate.png");
+    let desc = mips.sampler.get_or_init_descriptor();
+    assert_eq!(desc.mipmap_filter, ImageFilterMode::Linear);
+    assert_eq!(desc.address_mode_u, ImageAddressMode::ClampToEdge);
+    assert_eq!(desc.address_mode_v, ImageAddressMode::ClampToEdge);
+    assert_eq!(desc.anisotropy_clamp, 8);
+    assert_eq!(mips.texture_descriptor.mip_level_count, 3);
+    let data = mips.data.unwrap();
+    assert_eq!(data[..64], base);
+    assert_eq!(data[64..68], [33, 66, 99, 64]);
+    assert_eq!(data[68..80], [0; 12]);
+    assert_eq!(data[80..], [33, 66, 99, 16]);
+
+    // Opaque red and one-third-opaque blue contribute a 3:1 ratio
+    // in linear light. The two completely clear whites add no colour.
+    let mut tint = Image::default();
+    tint.texture_descriptor.format = TextureFormat::Rgba8UnormSrgb;
+    tint.texture_descriptor.size.width = 2;
+    tint.texture_descriptor.size.height = 2;
+    tint.data = Some(vec![
+        255, 0, 0, 255, 0, 0, 255, 85, 255, 255, 255, 0, 255, 255, 255, 0,
+    ]);
+    let data = filtered(tint, "laminate.png").data.unwrap();
+    assert_eq!(data[16..], [225, 0, 137, 85]);
 }
 
 // Repeatedly rounding 2×2 averages upward tilts an otherwise level

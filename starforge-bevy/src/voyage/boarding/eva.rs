@@ -80,11 +80,39 @@ impl Eva {
     // The waist traveller moves its socket on a circular arc. Expand the
     // swept chord by the sagitta, including after a spring projection.
     fn clear_wire(&self, shell: &hull::Hull, guide: Vec3, feet: Vec3, offset: Vec3) -> bool {
-        let end = feet + offset;
-        let radius = offset.xz().length();
-        let half_chord2 = offset.distance_squared(self.socket_offset) * 0.25;
-        let sag = radius - (radius * radius - half_chord2).max(0.).sqrt();
-        shell.wire_sweep(guide, self.feet + self.socket_offset, end, sag.max(0.))
+        // A single expanded fan overestimates the sweep close to the
+        // fixed guide. Subdivide only inconclusive arcs, interpolating
+        // feet linearly but following the traveller's actual circle.
+        fn leg(
+            shell: &hull::Hull,
+            guide: Vec3,
+            a: Vec3,
+            u: Vec3,
+            b: Vec3,
+            v: Vec3,
+            depth: u8,
+        ) -> bool {
+            if u == v {
+                return shell.wire_sweep(guide, a + u, b + v, 0.);
+            }
+            let radius = u.xz().length().max(v.xz().length());
+            let half_chord2 = u.distance_squared(v) * 0.25;
+            let sag =
+                half_chord2 / (radius + (radius * radius - half_chord2).max(0.).sqrt()).max(1e-8);
+            if shell.wire_sweep(guide, a + u, b + v, sag + 0.000015) {
+                return true;
+            }
+            if depth == 0 || sag < 0.00002 {
+                return false;
+            }
+            let Some(dir) = (u + v).with_y(0.).try_normalize() else {
+                return false;
+            };
+            let m = a.midpoint(b);
+            let w = dir * radius + Vec3::Y * ((u.y + v.y) * 0.5);
+            leg(shell, guide, a, u, m, w, depth - 1) && leg(shell, guide, m, w, b, v, depth - 1)
+        }
+        leg(shell, guide, self.feet, self.socket_offset, feet, offset, 4)
     }
 
     // Commit a reel step only after the new socket and all guide changes
@@ -172,7 +200,7 @@ impl Eva {
         } else {
             (
                 "WASD 推进    空格 / Ctrl 升降    Shift 加速    X 制动",
-                "按住 Q 微推    ·    长按 E 收缆回舱",
+                "按住右键环视   ·   Q 微推   ·   长按 E 收缆回舱",
             )
         }
     }
@@ -200,6 +228,20 @@ impl Boarding {
     pub(in crate::voyage) fn eva_recovery_bend(&self) -> Option<Vec3> {
         let s = self.eva.as_ref()?;
         (s.cycle == 1. && s.line.count > 2).then(|| s.line.last())
+    }
+
+    pub(in crate::voyage) fn eva_braking(&self) -> bool {
+        self.eva.as_ref().is_some_and(|s| match s.recovery {
+            Recovery::Free => s.control.braking,
+            Recovery::Braking => true,
+            Recovery::Winding => false,
+        })
+    }
+
+    pub(in crate::voyage) fn eva_winding(&self) -> bool {
+        self.eva
+            .as_ref()
+            .is_some_and(|s| s.recovery == Recovery::Winding)
     }
 
     pub(in crate::voyage) fn eva_returning(&self) -> bool {
@@ -373,11 +415,17 @@ impl Line {
     }
 
     fn length(&self, end: Vec3) -> f32 {
-        self.points[..self.count]
+        if self.count == 1 {
+            return self.last().distance(end);
+        }
+        // A sequence of short guide legs after a long payout can
+        // otherwise lose more than the absorber's position tolerance.
+        let tail = self.last().as_dvec3().distance(end.as_dvec3());
+        (self.points[..self.count]
             .windows(2)
-            .map(|p| p[0].distance(p[1]))
-            .sum::<f32>()
-            + self.last().distance(end)
+            .map(|p| p[0].as_dvec3().distance(p[1].as_dvec3()))
+            .sum::<f64>()
+            + tail) as f32
     }
 
     fn route(&self, previous: Vec3, end: Vec3, hull: Option<&hull::Hull>) -> Option<Self> {
@@ -467,6 +515,29 @@ impl Line {
     }
 }
 
+// Split only when a long press or the last reverse pulse finishes
+// inside the tick. Return true to latch the recall after the manual
+// portion, even if the key is released on the very next frame.
+fn recovery_slice(b: &mut Boarding, down: bool, dt: f32) -> (f32, bool) {
+    let pilot = b.eva.as_ref().unwrap();
+    match pilot.recovery {
+        Recovery::Free if pilot.cycle == 1. && down && !b.release => {
+            // Accumulating the 520 ms hold at 1 kHz can lose a few
+            // microseconds. Coalesce events at the tick boundary.
+            const EPSILON: f32 = 0.000004;
+            let until = (HOLD - b.held).max(0.);
+            let slice = if until + EPSILON < dt { until } else { dt };
+            b.held += slice;
+            (slice, b.held >= HOLD - EPSILON)
+        }
+        Recovery::Braking => {
+            let stop = b.velocity.length() / reel::DECEL;
+            (if stop > 0. { dt.min(stop) } else { dt }, false)
+        }
+        _ => (dt, false),
+    }
+}
+
 pub(super) fn update(
     log: &mut Journal,
     f: &mut Flight,
@@ -485,21 +556,46 @@ pub(super) fn update(
     let motion = mouse.clamp_length_max(500.) / steps as f32;
     let mut load = reel::FrameLoad::default();
     for _ in 0..steps {
-        advance(log, f, keys, motion, step);
-        let Some(pilot) = f.boarding.eva.as_mut() else {
-            return;
-        };
-        if pilot.cycle == 1. {
-            let tail = pilot.feet + pilot.socket_offset - pilot.cable.last();
-            pilot
-                .control
-                .swing_loop(tail, pilot.socket_offset, f.boarding.velocity, step);
+        let mut left = step;
+        while left > 0. {
+            let (slice, latch) = recovery_slice(&mut f.boarding, keys.pressed(KeyCode::KeyE), left);
+            let velocity = f.boarding.velocity;
+            if slice > 0. {
+                advance(log, f, keys, motion * (slice / step), slice);
+                f.boarding
+                    .helmet
+                    .accelerate(f.boarding.velocity - velocity, slice);
+                let Some(pilot) = f.boarding.eva.as_mut() else {
+                    return;
+                };
+                if pilot.cycle == 1. {
+                    let tail = pilot.feet + pilot.socket_offset - pilot.cable.last();
+                    pilot
+                        .control
+                        .swing_loop(tail, pilot.socket_offset, f.boarding.velocity, slice);
+                }
+                load.sample(pilot.reel);
+                left -= slice;
+            }
+            if latch {
+                if f.notice == RETURN_BLOCKED {
+                    f.notice.clear();
+                    f.notice_time = 0.;
+                }
+                let b = &mut f.boarding;
+                b.held = 0.;
+                let pilot = b.eva.as_mut().unwrap();
+                pilot.recovery = Recovery::Braking;
+                pilot.control.precision = false;
+                pilot.control.thrust = false;
+                pilot.control.braking = true;
+            }
         }
-        load.sample(pilot.reel, step);
     }
+    let view = log.walker.map(|p| f.boarding.view(p));
     let pilot = f.boarding.eva.as_mut().unwrap();
     pilot.reel.finish_frame(prior, dt, load);
-    if let Some(p) = log.walker {
+    if let Some(p) = view {
         // Sweep once between the positions actually shown, even when
         // one rendered frame integrates several suit simulation ticks.
         let head = Quat::from_euler(EulerRot::YXZ, p.yaw - log.ship.yaw, p.pitch, 0.);
@@ -517,8 +613,7 @@ fn advance(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse
     let suit = f.boarding.eva.as_mut().unwrap();
     let fine = keys.pressed(KeyQ) && suit.cycle == 1. && !suit.returning();
     let turn = suit.control.turn(mouse, p.pitch, dt, fine);
-    p.yaw = (p.yaw + turn.x).rem_euclid(2. * PI);
-    p.pitch = (p.pitch + turn.y).clamp(-1.51, 1.51);
+    suit.control.orient(&mut p.yaw, &mut p.pitch, turn);
 
     let b = &mut f.boarding;
     let s = b.eva.as_mut().unwrap();
@@ -552,6 +647,9 @@ fn advance(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse
                 }
                 s.control.unhook = None;
                 if jam || step == ReelStep::TooLong {
+                    if step == ReelStep::TooLong {
+                        s.reel.follow(s.cable.length(s.feet + s.socket_offset), dt);
+                    }
                     p.yaw = old_yaw;
                     s.control.cancel_yaw();
                     s.recovery = Recovery::Free;
@@ -606,23 +704,27 @@ fn advance(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse
         return;
     }
     let offset = s.carriage(dt);
-    if !s.returning() && keys.pressed(KeyE) && !b.release {
-        b.held += dt;
-        if b.held >= HOLD {
-            if f.notice == RETURN_BLOCKED {
-                f.notice.clear();
-                f.notice_time = 0.;
-            }
-            s.recovery = Recovery::Braking;
-            b.held = 0.;
-        }
-    }
     if s.recovery == Recovery::Braking && b.velocity == Vec3::ZERO {
         s.recovery = Recovery::Winding;
+        // Winding bypasses the manual thrust branch below. Release
+        // the braking cue even if recovery started during a boost.
+        s.control.braking = false;
+        s.control.thrust = false;
     }
     if s.recovery == Recovery::Winding {
         let before = s.feet;
         let target = s.line.target();
+        // Waypoints are rest-to-rest. Keep the suit and its traveller
+        // stationary for any guide release, never interrupt a moving leg.
+        if b.velocity == Vec3::ZERO
+            && !s.reel.waiting
+            && s.line.count > 2
+            && s.cable.count > 1
+            && before != EXIT
+            && s.ease_checkpoint(dt)
+        {
+            return;
+        }
         let initial = b.velocity.length();
         let (distance, speed) = Reel::travel(initial, before.distance(target), dt);
         // Normalizing the route can round a constant cruise speed down
@@ -653,13 +755,20 @@ fn advance(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse
         };
         return;
     }
-    let view = Quat::from_euler(EulerRot::YXZ, p.yaw - log.ship.yaw, p.pitch, 0.);
-    let drive = view * Vec3::new(axis(keys, KeyD, KeyA), 0., axis(keys, KeyS, KeyW))
+    // Integrate the thrust vector at mid-turn. The helmet's independent
+    // viewing offset is used only after the entire simulation frame.
+    let attitude = Quat::from_euler(
+        EulerRot::YXZ,
+        old_yaw - log.ship.yaw + turn.x * 0.5,
+        p.pitch - turn.y * 0.5,
+        0.,
+    );
+    let drive = attitude * Vec3::new(axis(keys, KeyD, KeyA), 0., axis(keys, KeyS, KeyW))
         + Vec3::Y * axis(keys, Space, ControlLeft);
     let drive = drive.clamp_length_max(1.);
     let v = &mut b.velocity;
-    s.control.thrust = drive != Vec3::ZERO;
     s.control.braking = s.returning() || keys.pressed(KeyX);
+    s.control.thrust = !s.control.braking && drive != Vec3::ZERO;
     // Releasing the modifier together with the translation keys must
     // still complete a trim stop. A new free-flight input overrides it.
     s.control.precision = !s.control.braking
@@ -670,13 +779,20 @@ fn advance(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse
         s.trim(v, drive, dt)
     } else {
         let boost = keys.any_pressed([ShiftLeft, ShiftRight]);
-        let initial = *v;
-        *v += drive * dt * if boost { reel::DECEL } else { 3. };
-        *v = v.clamp_length_max(SUIT_SPEED);
-        (initial + *v) * (0.5 * dt)
+        control::thrust(v, drive * if boost { reel::DECEL } else { 3. }, dt)
     };
-    // A stalled carriage does not prevent the pilot from looking around.
-    s.maneuver(v, travel, offset, dt);
+    // Compensated displacement keeps even a millimetre-per-second
+    // coast moving at long payout. Carry only representation error on
+    // an unconstrained chord, never travel rejected by the wall or reel.
+    let before = s.feet;
+    let proposed = travel + s.control.drift_carry;
+    let velocity = *v;
+    s.maneuver(v, proposed, offset, dt);
+    s.control.drift_carry = if *v != Vec3::ZERO && *v == velocity && s.feet == before + proposed {
+        proposed - (s.feet - before)
+    } else {
+        Vec3::ZERO
+    };
 }
 
 impl Eva {
@@ -832,7 +948,7 @@ impl Eva {
 
 pub(super) fn camera(log: &Journal, f: &Flight) -> Option<(Transform, f32, bool)> {
     let s = f.boarding.eva.as_ref()?;
-    let p = log.walker?;
+    let p = f.boarding.view(log.walker?);
     let ship = log.ship;
     let hull = Quat::from_euler(EulerRot::YXZ, ship.yaw, ship.pitch, f.bank);
     let head = Quat::from_euler(EulerRot::YXZ, p.yaw - ship.yaw, p.pitch, 0.);
@@ -842,12 +958,18 @@ pub(super) fn camera(log: &Journal, f: &Flight) -> Option<(Transform, f32, bool)
     } else {
         eye
     };
-    let third = pos.distance(eye) > boom::MIN_RANGE;
-    let tilt = if third { -0.14 } else { 0. };
+    let optics = boom::optics(pos - eye, head);
+    let third = optics.is_some();
+    let (tilt, fov) = optics.unwrap_or((0., 73.));
+    let roll = if third || s.cycle < 1. {
+        0.
+    } else {
+        f.boarding.helmet.roll(head)
+    };
     Some((
         Transform::from_translation(hull * pos)
-            .with_rotation(hull * head * Quat::from_rotation_x(tilt)),
-        if third { 60. } else { 73. },
+            .with_rotation(hull * head * Quat::from_rotation_x(tilt) * Quat::from_rotation_z(roll)),
+        fov,
         third,
     ))
 }
@@ -855,6 +977,147 @@ pub(super) fn camera(log: &Journal, f: &Flight) -> Option<(Transform, f32, bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn outside(x: f32) -> (Journal, Flight) {
+        let mut log = Journal::new(2);
+        let mut walker = log.ship;
+        walker.pitch = 0.;
+        log.walker = Some(walker);
+        let feet = EXIT.with_x(x);
+        let offset = harness::eye(feet, TETHER_ANCHOR);
+        let mut f = Flight::default();
+        f.cockpit = false;
+        f.boarding.eva = Some(Eva {
+            feet,
+            door: THRESHOLD,
+            cycle: 1.,
+            control: Default::default(),
+            recovery: Recovery::Free,
+            line: Line::new(),
+            cable: Line::direct(),
+            reel: Reel::at(TETHER_ANCHOR.distance(feet + offset)),
+            socket_offset: offset,
+            request: Default::default(),
+        });
+        (log, f)
+    }
+
+    #[test]
+    fn free_look_during_thrust_braking_and_winding_changes_only_the_view() {
+        use KeyCode::*;
+        for hz in [10, 60, 144, 500] {
+            let dt = 1. / hz as f32;
+            let (mut log, mut f) = outside(50.);
+            let (mut other, mut orbit) = outside(50.);
+            // Begin an ordinary turn. The body must finish that turn
+            // identically whether or not the visor starts orbiting.
+            let aim = Vec2::new(-100., 30.);
+            for (journal, pilot) in [(&mut log, &mut f), (&mut other, &mut orbit)] {
+                update(journal, pilot, &ButtonInput::default(), aim, dt);
+                assert_eq!(pilot.boarding.eva_drift(Vec3::Z).unwrap().swing, Vec3::ZERO);
+            }
+            for i in 0..5 * hz {
+                let mut keys = ButtonInput::default();
+                if i < hz {
+                    keys.press(KeyD);
+                    keys.press(ShiftLeft);
+                } else {
+                    keys.press(KeyE);
+                }
+                let held = i < 4 * hz;
+                let delta = Vec2::new(1100., -140.) * dt;
+                orbit.boarding.pan(other.walker, held, delta, dt);
+                update(&mut log, &mut f, &keys, Vec2::ZERO, dt);
+                update(&mut other, &mut orbit, &keys, Vec2::ZERO, dt);
+                let a = log.walker.unwrap();
+                let b = other.walker.unwrap();
+                assert_eq!((a.yaw, a.pitch), (b.yaw, b.pitch));
+                assert_eq!(f.boarding.velocity, orbit.boarding.velocity);
+                assert_eq!(f.boarding.eva_position(), orbit.boarding.eva_position());
+                assert_eq!(f.boarding.eva_socket(), orbit.boarding.eva_socket());
+                let reel = |f: &Flight| {
+                    let r = f.boarding.eva_reel().unwrap();
+                    (r.paid_out, r.tension, r.impulse, r.peak)
+                };
+                assert_eq!(reel(&f), reel(&orbit));
+                if i == hz - 1 || i == 5 * hz - 1 {
+                    let base = camera(&log, &f).unwrap().0;
+                    let actual = camera(&other, &orbit).unwrap().0;
+                    if held {
+                        assert!(base.translation.distance(actual.translation) > 5.);
+                    } else {
+                        assert_eq!(base.translation, actual.translation);
+                    }
+                }
+            }
+            assert!(f.boarding.eva_winding());
+        }
+    }
+
+    #[test]
+    fn releasing_exactly_at_the_hold_threshold_keeps_the_recall() {
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyE);
+        for hz in [25, 50, 100, 250, 500, 1000] {
+            let (mut log, mut f) = outside(30.);
+            let dt = 1. / hz as f32;
+            for _ in 0..hz * 52 / 100 {
+                assert!(!f.boarding.eva_returning());
+                update(&mut log, &mut f, &keys, Vec2::ZERO, dt);
+            }
+            assert!(f.boarding.eva_returning(), "{hz} Hz");
+            update(&mut log, &mut f, &ButtonInput::default(), Vec2::ZERO, dt);
+            assert!(f.boarding.eva_winding());
+        }
+    }
+
+    #[test]
+    fn a_held_recall_spends_exactly_the_remaining_time_on_each_burn() {
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyE);
+        for hz in [10, 37, 60, 100, 144, 240, 500] {
+            let (mut log, mut f) = outside(72.);
+            f.boarding.velocity = Vec3::X * 6.;
+            for _ in 0..2 * hz {
+                update(&mut log, &mut f, &keys, Vec2::ZERO, 1. / hz as f32);
+            }
+            // Coast during the hold, brake to zero, then accelerate
+            // towards the lock with the remaining fraction of two seconds.
+            let pull = 2. - HOLD - 6. / reel::DECEL;
+            let expected = 72. + 6. * HOLD + 18. / reel::DECEL - 0.5 * reel::DECEL * pull * pull;
+            let pos = f.boarding.eva_position().unwrap();
+            assert!((pos.x - expected).abs() < 0.0005, "{hz} Hz: {pos}");
+            assert!((f.boarding.velocity.x + reel::DECEL * pull).abs() < 0.0003);
+        }
+    }
+
+    #[test]
+    fn millimetre_coast_and_powered_turns_agree_across_frame_rates() {
+        let mut reference = None;
+        for hz in [10, 37, 60, 144, 240, 500] {
+            let (mut log, mut f) = outside(75.);
+            let dt = 1. / hz as f32;
+            let mut keys = ButtonInput::default();
+            f.boarding.velocity = Vec3::X * 0.001;
+            for _ in 0..hz {
+                update(&mut log, &mut f, &keys, Vec2::ZERO, dt);
+            }
+            assert!((f.boarding.eva_position().unwrap().x - 75.001).abs() < 0.00001);
+            keys.press(KeyCode::KeyW);
+            for i in 0..3 * hz {
+                let aim = if i < hz {
+                    Vec2::new(780., -215.) * dt
+                } else {
+                    Vec2::ZERO
+                };
+                update(&mut log, &mut f, &keys, aim, dt);
+            }
+            let pos = f.boarding.eva_position().unwrap();
+            let (target, v) = *reference.get_or_insert((pos, f.boarding.velocity));
+            assert!(pos.distance(target) < 0.001, "{hz} Hz: {pos}");
+            assert!(f.boarding.velocity.distance(v) < 0.0005);
+        }
+    }
 
     #[test]
     fn headless_airlock_preserves_vertical_coast_and_full_winch_return() {

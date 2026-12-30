@@ -43,6 +43,52 @@ SLOT_FLOOR, PRESS_RIM, PRESS_FACE = 75, 156, 182
 COUPLINGS = ((129, 795), (492, 756), (1036, 318), (1285, 1800), (1874, 719))
 
 
+def laminate(out, size=1024):
+    """Single-sheet radiused ceramic mask, frit fade and heater return.
+
+    A front window shares one UV square across both halves. Side wells and
+    the observation cupola each occupy a whole tile. All four borders close
+    onto the same seal colour so bilinear repeat cannot leak bright texels.
+    RGB is sRGB filter colour; opacity is linear and stays clear at eye level.
+    """
+    x = (np.arange(size, dtype=np.float32) + .5) / size
+    u, v = x[None, :], x[:, None]
+    # Measure distance from a rounded pressure aperture in image space.
+    dx, dy = (np.abs(u-.5)-.346)*1.21, np.abs(v-.5)-.315
+    edge = .186 - (np.hypot(np.maximum(dx,0),np.maximum(dy,0))
+                   + np.minimum(np.maximum(dx,dy),0))
+
+    def ramp(z):
+        z = np.clip(z,0.,1.)
+        return z*z*(3.-2.*z)
+
+    # A neutral viewing band, with thicker blue-grey solar coating at the
+    # crown. Keep all highlights in the real dielectric reflection lobes.
+    top = ramp((.39-v)/.37)
+    base = ramp((v-.68)/.27)
+    shade = ramp((.15-edge)/.125)
+    alpha = 161. + 78.*top + 47.*base + 21.*shade
+    ink = np.stack([202.-86.*top-54.*base-46.*shade,
+                    225.-61.*top-46.*base-44.*shade,
+                    230.-38.*top-57.*base-42.*shade, alpha], axis=2)
+
+    def layer(mask, colour):
+        ink[:] += mask[...,None]*(np.array(colour,dtype=np.float32)-ink)
+
+    # Sintered dots shrink towards the clear opening. Stagger alternate
+    # rows and prefilter their edges before the runtime mip chain.
+    px, py = u*84., v*70.
+    radius = .465*ramp((.087-edge)/.056)
+    dot = np.hypot((px + .5*(np.floor(py)%2))%1.-.5, py%1.-.5)
+    dots = ramp((radius-dot)*10.+.5)*ramp(radius*12.)
+    layer(dots,(38,48,54,251))
+    layer(ramp((.034-edge)*550.),(45,58,62,255))
+    layer(ramp((.0026-np.abs(edge-.024))*900.),(213,166,102,255))
+    layer(ramp((.0012-np.abs(edge-.018))*900.),(151,130,106,255))
+    layer(ramp((.014-edge)*340.),(22,28,34,255))
+    Image.fromarray(np.clip(ink+.5,0,255).astype(np.uint8)).save(out/"laminate.png")
+
+
 def swatch(size):
     """Lay out the five skin runs and their removable fittings in plan view."""
     rng = Random(174)

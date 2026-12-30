@@ -122,10 +122,14 @@ def undercarriage():
 
     Rig weights are vertex displacements per metre of suspension stroke.
     At fixed XZ, the minimum of affine heights is concave. Chords between
-    the three measured poses bound the lowest face from below.
+    measured poses bound the lowest face from below. Include the maximum
+    signed recoil, bounded by min(.116, .296 - .1 * abs(stroke)). Each
+    interval ends where this conservative amplitude changes slope.
     """
-    grids = np.empty((3, 40, 40, 2), dtype="<i2")
+    stops = (-2.85, -1.8, 0., 1.8, 2.85)
+    grids = np.empty((len(stops), 40, 40, 2), dtype="<i2")
     grids[:] = (32767, -32768)
+    seen = set()
     for model in MODELS:
         parts, values = mesh(model)
         part = parts[7]
@@ -133,19 +137,30 @@ def undercarriage():
         xyz = values(attrs["POSITION"]).reshape(-1, 3).astype(np.float64)
         weight = values(attrs["TEXCOORD_1"]).reshape(-1, 2)[:, 0].astype(np.float64)
         face = values(part["indices"]).reshape(-1, 3)
+        # All variants currently share an undercarriage. Skip duplicate
+        # rasterization only after comparing all geometry-driving data.
+        signature = (xyz.tobytes(), weight.tobytes(), face.tobytes())
+        if signature in seen:
+            continue
+        seen.add(signature)
         pair = np.searchsorted([-12., 8.], xyz[:, 2], side="right")
         leg = pair * 2 + (xyz[:, 0] > 0)
         assert not np.ptp(leg[face], axis=1).any()
         xyz[:, 0] = np.abs(xyz[:, 0]) - np.array([4.849, 7.138, 10.842])[pair]
         xyz[:, 2] -= np.array([-21.975, -2.388, 20.988])[pair]
-        for grid, stroke in zip(grids, (-2.85, 0., 2.85)):
+        assert np.max(abs(1 - 2 * weight)) <= 1.05
+        for grid, stroke in zip(grids, stops):
             pose = xyz.copy()
             pose[:, 1] += stroke * weight
-            assert pose[:, 1].max() < -5.50
+            # Slanted end caps extend slightly beyond the two pivot centres.
+            recoil = 4 * abs(weight * (1 - weight)) * min(.116, .296 - .1 * abs(stroke))
+            assert (pose[:, 1] + recoil).max() < -5.50
+            pose[:, 1] -= recoil
+            assert pose[:, 1].min() >= -10.4 + stroke - 1.e-5
             rasterize(grid, pose[face], scale=8)
 
     # Merge adjacent equal profiles along each row, then vertically.
-    # Retain the three centimetre heights as signed little-endian words.
+    # Retain the five centimetre heights as signed little-endian words.
     bounds = grids[:, :, :, 0].transpose(1, 2, 0)
     assert np.all((bounds == 32767).all(axis=2) | (bounds != 32767).all(axis=2))
     used = bounds[:, :, 0] == 32767
@@ -161,8 +176,8 @@ def undercarriage():
             while end < 40 and match[end, x:right].all():
                 end += 1
             used[z:end, x:right] = True
-            packed.extend(struct.pack("<4b3h", x-20, z-20, right-20, end-20, *bounds[z, x]))
-    print(len(packed)//10, "articulated undercarriage columns per leg")
+            packed.extend(struct.pack("<4b5h", x-20, z-20, right-20, end-20, *bounds[z, x]))
+    print(len(packed)//14, "articulated undercarriage columns per leg")
     return bytes(packed)
 
 

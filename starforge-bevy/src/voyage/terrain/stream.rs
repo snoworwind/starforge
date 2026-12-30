@@ -17,6 +17,7 @@ type Patch = (Plan, TerrainMeshes);
 
 struct Resident {
     plan: Plan,
+    shore: strata::Shore,
     root: Entity,
     parts: Vec<Entity>,
     detail: Vec<Detail>,
@@ -221,7 +222,7 @@ pub(in crate::voyage) struct Ground {
     task: Option<Task<(Patch, samples::Cache)>>,
     cache: samples::Cache,
     surfaces: [Option<Handle<strata::Crust>>; 5],
-    grain: Option<Handle<Image>>,
+    grain: strata::GrainCache,
     stone: Option<Handle<StandardMaterial>>,
     branches: Option<Handle<vegetation::Foliage>>,
     stalks: Option<Handle<vegetation::Foliage>>,
@@ -431,6 +432,29 @@ impl Ground {
         (patch.plan.p.body == 2).then(|| patch.plan.chart.sand_waves())
     }
 
+    pub(in crate::voyage) fn shore_masks(&self) -> (strata::Shore, strata::Shore, f32) {
+        // Both patch generations share one material. Their two masks may
+        // be offset, even when they describe the very same shoreline.
+        let current = self
+            .active
+            .as_ref()
+            .filter(|p| p.plan.p.body == 2)
+            .map(|p| p.shore);
+        let next = self
+            .incoming
+            .as_ref()
+            .filter(|p| p.plan.p.body == 2)
+            .map(|p| p.shore);
+        let first = current.or(next).unwrap_or_default();
+        if let Some(second) = next
+            && first != second
+            && self.upload.fraction > 0.
+        {
+            return (first, second, self.upload.fraction);
+        }
+        (first, strata::Shore::default(), 0.)
+    }
+
     pub fn weight(&self, pos: Position) -> f32 {
         if self.active.as_ref().is_some_and(|o| nearby(o.plan, pos)) {
             transition(pos)
@@ -536,7 +560,8 @@ impl Ground {
         seas: &mut Assets<ocean::Sea>,
         foliage: &mut Assets<vegetation::Foliage>,
         p: Position,
-        sun: Vec3,
+        sun: Vec4,
+        horizon: Vec4,
         seconds: f64,
     ) {
         self.stone
@@ -553,23 +578,28 @@ impl Ground {
                 .sea
                 .get_or_insert_with(|| seas.add(ocean::material(server)));
             if let Some(mut mat) = seas.get_mut(water) {
-                mat.extension.params.x = phase;
+                // Keep the diffuse sky during twilight even when the
+                // direct key and the foliage transmission have gone dark.
+                mat.extension.params = Vec4::new(phase, sun.x, sun.y, sun.z);
+                mat.extension.horizon = horizon;
+                mat.extension.advance(phase, p.altitude as f32);
+                let air = crate::voyage::sky::atmosphere(2).expect("Earth atmosphere");
+                mat.extension.zenith = air.zenith.extend(p.radius().recip() as f32);
             }
-            let sun_dir = sun.normalize_or_zero();
-            let day = ((sun_dir.y + 0.08) * 5.0).clamp(0., 1.);
+            let sun_dir = sun.truncate();
             let meadow = self
                 .stalks
                 .get_or_insert_with(|| foliage.add(vegetation::meadow_material()));
             if let Some(mut mat) = foliage.get_mut(meadow) {
                 mat.extension.advance(p, seconds);
-                mat.extension.sun = sun_dir.extend(0.32 * day);
+                mat.extension.sun = sun_dir.extend(0.32 * sun.w);
             }
             let canopy = self
                 .branches
                 .get_or_insert_with(|| foliage.add(vegetation::canopy_material(server)));
             if let Some(mut mat) = foliage.get_mut(canopy) {
                 mat.extension.advance(p, seconds);
-                mat.extension.sun = sun_dir.extend(0.24 * day);
+                mat.extension.sun = sun_dir.extend(0.24 * sun.w);
             }
         }
     }
@@ -583,7 +613,7 @@ impl Ground {
         body: usize,
     ) -> Option<Vec<AssetId<Image>>> {
         let surface = crust.get(self.surfaces[body].as_ref()?)?;
-        let mut ids = Vec::with_capacity(9);
+        let mut ids = Vec::with_capacity(12);
         surface.extension.texture_ids(&mut ids);
         let mut add = |m: &StandardMaterial| {
             for texture in [
@@ -602,7 +632,9 @@ impl Ground {
         if body == 2 {
             let sea = seas.get(self.sea.as_ref()?)?;
             add(&sea.base);
-            add(&foliage.get(self.branches.as_ref()?)?.base);
+            let canopy = foliage.get(self.branches.as_ref()?)?;
+            add(&canopy.base);
+            ids.push(canopy.extension.timber.as_ref()?.id());
             ids.push(sea.extension.ripples.id());
         }
         ids.iter()
@@ -616,6 +648,11 @@ impl Ground {
         (plan, tiles): Patch,
         textures: Vec<AssetId<Image>>,
     ) {
+        let shore = if plan.band == 2 && tiles.sea.is_some() {
+            strata::Shore::from_ground(&tiles.ground, plan.chart.phase)
+        } else {
+            strata::Shore::default()
+        };
         let terrain = meshes.add(tiles.ground);
         let mut ids = vec![terrain.id()];
         let root = commands
@@ -696,6 +733,7 @@ impl Ground {
             && detail.iter().all(|part| part.prime == 0);
         self.incoming = Some(Resident {
             plan,
+            shore,
             root,
             parts,
             detail,
@@ -721,14 +759,15 @@ impl Ground {
         seas: &mut Assets<ocean::Sea>,
         foliage: &mut Assets<vegetation::Foliage>,
         p: Position,
-        sun: Vec3,
+        sun: Vec4,
+        horizon: Vec4,
         seconds: f64,
     ) {
         self.prune(commands, p);
         if p.body >= 5 || p.altitude > 185_000. {
             return;
         }
-        self.prepare(server, mats, crust, seas, foliage, p, sun, seconds);
+        self.prepare(server, mats, crust, seas, foliage, p, sun, horizon, seconds);
         if self.incoming.is_none()
             && self.pending.is_some()
             && self.task.as_ref().is_some_and(Task::is_finished)
@@ -898,6 +937,58 @@ mod tests {
     }
 
     #[test]
+    fn tide_mask_tracks_the_visible_patch_through_reload_and_handoff() {
+        let mut world = World::new();
+        let p = sites::orbit(2, sites::CORSICA);
+        let make = |world: &mut World, phase: Vec2| {
+            let mut bed = Batch::default();
+            for h in [-0.5, 0.2] {
+                bed.vertex(
+                    Vec3::Y * h,
+                    [1.; 4],
+                    (phase + Vec2::new(0.09, 0.12) * h) / 6.,
+                );
+            }
+            let mesh = bed
+                .with_normals(Some(vec![[0., 1., 0.]; 2]))
+                .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, vec![[-0.5f32, 0.], [0.2, 0.]]);
+            let root = world.spawn_empty().id();
+            Resident {
+                shore: strata::Shore::from_ground(&mesh, phase),
+                plan: Plan::new(p, None, None),
+                root,
+                parts: vec![root],
+                detail: vec![],
+                low: false,
+                coverage: None,
+            }
+        };
+        let mut ground = Ground::default();
+        let empty = ground.shore_masks();
+        ground.incoming = Some(make(&mut world, Vec2::ZERO));
+        let first = ground.shore_masks();
+        assert_ne!(first, empty);
+        ground.active = ground.incoming.take();
+        ground.incoming = Some(make(&mut world, Vec2::splat(8.)));
+        assert_eq!(ground.shore_masks(), first);
+        let next = ground.incoming.as_ref().unwrap().shore;
+        assert_ne!(next, first.0);
+        for step in 1..=16 {
+            ground.upload.fraction = step as f32 / 16.;
+            assert_eq!(
+                ground.shore_masks(),
+                (first.0, next, ground.upload.fraction)
+            );
+        }
+        ground.active = ground.incoming.take();
+        assert_eq!(ground.shore_masks(), (next, empty.1, 0.));
+        ground.active = None;
+        assert_eq!(ground.shore_masks(), empty);
+        ground.incoming = Some(make(&mut world, Vec2::ZERO));
+        assert_eq!(ground.shore_masks(), first);
+    }
+
+    #[test]
     fn parked_arrival_waits_for_its_stand_but_not_an_unrelated_rebuild() {
         let mut world = World::new();
         let mut ship = sites::orbit(1, 1);
@@ -909,6 +1000,7 @@ mod tests {
         let mut patch = |stands| {
             let root = world.spawn_empty().id();
             Resident {
+                shore: strata::Shore::default(),
                 plan: Plan::new(eye, stands, None),
                 root,
                 parts: vec![root],
@@ -943,6 +1035,7 @@ mod tests {
         let root = world.spawn_empty().id();
         let mut ground = Ground {
             incoming: Some(Resident {
+                shore: strata::Shore::default(),
                 plan: Plan::new(p, None, None),
                 root,
                 parts: vec![root],
@@ -976,6 +1069,7 @@ mod tests {
         let make = |world: &mut World| {
             let root = world.spawn_empty().id();
             Resident {
+                shore: strata::Shore::default(),
                 plan: Plan::new(p, None, None),
                 root,
                 parts: vec![root],
@@ -1032,6 +1126,7 @@ mod tests {
                 .spawn((ChildOf(root), MeshMaterial3d::<Foliage>::default()))
                 .id();
             Resident {
+                shore: strata::Shore::default(),
                 plan: earth,
                 root,
                 parts: vec![root, sea, trees],

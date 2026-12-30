@@ -16,29 +16,35 @@ impl Eva {
     // Let the roller stay put under small sideways loads. This also
     // prevents a servo from pumping energy into a taut pendulum.
     pub(super) fn carriage(&self, dt: f32) -> Vec3 {
+        self.carriage_at(self.feet, dt)
+    }
+
+    // A HUD prediction may shift the feet along a prospective coast.
+    // Use the same guide and play limits as a real carriage movement.
+    pub(super) fn carriage_at(&self, feet: Vec3, dt: f32) -> Vec3 {
         let guide = if self.request.hull().is_none() && self.cable.count > 1 {
             self.line.points[..self.line.count]
                 .iter()
                 .rev()
-                .find(|p| (**p - self.feet).with_y(0.).length() > 0.48)
+                .find(|p| (**p - feet).with_y(0.).length() > 0.48)
                 .copied()
                 .unwrap_or(self.cable.last())
         } else {
             self.cable.last()
         };
-        self.turn_eye(guide, dt, self.returning() && self.feet == super::EXIT)
+        self.turn_eye(guide, feet, dt, self.returning() && feet == super::EXIT)
     }
 
     pub(super) fn dock_eye(&self, dt: f32) -> Vec3 {
-        self.turn_eye(super::TETHER_ANCHOR, dt, true)
+        self.turn_eye(super::TETHER_ANCHOR, self.feet, dt, true)
     }
 
     pub(super) fn centre_eye(&self, dt: f32) -> Vec3 {
-        self.turn_eye(self.cable.last(), dt, true)
+        self.turn_eye(self.cable.last(), self.feet, dt, true)
     }
 
-    fn turn_eye(&self, guide: Vec3, dt: f32, centre: bool) -> Vec3 {
-        let dir = (guide - self.feet).with_y(0.);
+    fn turn_eye(&self, guide: Vec3, feet: Vec3, dt: f32, centre: bool) -> Vec3 {
+        let dir = (guide - feet).with_y(0.);
         let last = self.socket_offset.with_y(0.).normalize_or(Vec3::NEG_X);
         let target = dir.normalize_or(last);
         let x = target.dot(last);
@@ -147,6 +153,39 @@ pub(super) fn release(a: Vec3, b: Vec3, c: Vec3, feet: Vec3) -> bool {
     true
 }
 
+// Certify a grazing roller arc against each guard separately. The
+// upper guide can move centimetres while the jacket alongside the
+// rail moves only microns. Expanding the whole wire by the guide's
+// travel would reject even a turn which increases that clearance.
+fn clears_roller(a: Vec3, b: Vec3, c: Vec3, d: Vec3, mid: Vec3) -> bool {
+    if b.y != HEIGHT || d.y != HEIGHT {
+        return false;
+    }
+    let chord = (a.midpoint(c) - mid).with_y(0.);
+    let closest = -mid.dot(chord) / chord.length_squared().max(1e-15);
+    let r = Boarding::CABLE_RADIUS;
+    GUARD.into_iter().all(|(lo, hi, radius)| {
+        // Each inflated guard includes the eye height. This bounds
+        // how far along any interpolated span can still be inside it.
+        let far = if a.y.min(c.y) > hi + r {
+            (hi + r - HEIGHT) / (a.y.min(c.y) - HEIGHT)
+        } else if a.y.max(c.y) < lo - r {
+            (HEIGHT - lo + r) / (HEIGHT - a.y.max(c.y))
+        } else {
+            1.
+        };
+        let axis = (mid + chord * closest.clamp(0., far))
+            .with_y(0.)
+            .normalize_or_zero();
+        // Positive support at both ends also bounds the shorter arc
+        // between them. The guide moves linearly in the suit frame.
+        let eye = b.dot(axis).min(d.dot(axis));
+        let guide = a.dot(axis).min(c.dot(axis));
+        let limit = radius + r + 0.00001;
+        eye >= limit && eye + far * (guide - eye) >= limit
+    })
+}
+
 // Work in the moving suit frame. Each point on the interpolated wire
 // moves by at most the larger endpoint excursion from the middle chord.
 // The eye follows a circular arc. Its midpoint bisects the shorter arc,
@@ -178,7 +217,9 @@ fn swept(a: Vec3, b: Vec3, c: Vec3, d: Vec3, roller: bool, depth: u8) -> bool {
         .max(start.distance(c))
         .max(end.distance(b))
         .max(end.distance(d));
-    if clear_span(start, end, Vec3::ZERO, R + margin + 0.00001) {
+    if clear_span(start, end, Vec3::ZERO, R + margin + 0.00001)
+        || (roller && clears_roller(a, b, c, d, end))
+    {
         return true;
     }
     // A stationary socket in the suit frame makes the swept span an
@@ -322,6 +363,7 @@ impl Line {
 
 impl Boarding {
     pub(in crate::voyage) const RAIL_HEIGHT: f32 = HEIGHT;
+    #[cfg(test)]
     pub(in crate::voyage) const RAIL_RADIUS: f32 = RADIUS;
 }
 
@@ -329,6 +371,30 @@ impl Boarding {
 mod tests {
     use super::super::{Recovery, Reel, TETHER_ANCHOR, THRESHOLD};
     use super::*;
+
+    #[test]
+    fn lifting_the_wire_past_the_rail_can_turn_and_translate_together() {
+        // A guide below the starboard hatch. The jacket starts about
+        // 44 microns clear of the raised lip and lifts away throughout
+        // the turn. Holding the old roller while translating would clip.
+        let guide = Vec3::new(9.564264, -2.1319566, -12.903275);
+        let a = guide - Vec3::new(9.048759, -6.7024236, -12.449286);
+        let c = guide - Vec3::new(9.054087, -6.7126923, -12.409861);
+        let b = Vec3::new(0.42206547, HEIGHT, 0.19515578);
+        let d = Vec3::new(0.43684494, HEIGHT, 0.1593471);
+        for i in 0..=256 {
+            let t = i as f32 / 256.;
+            let eye = b.lerp(d, t).with_y(0.).normalize() * RADIUS + Vec3::Y * HEIGHT;
+            assert!(clear_span(
+                a.lerp(c, t),
+                eye,
+                Vec3::ZERO,
+                Boarding::CABLE_RADIUS
+            ));
+        }
+        assert!(swept(a, b, c, d, true, 8));
+        assert!(!swept(a, b, c, b, true, 8));
+    }
 
     #[test]
     fn guide_release_tests_the_interior_and_cap_edges_of_the_fan() {

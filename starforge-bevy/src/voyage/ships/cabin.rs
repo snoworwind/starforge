@@ -59,9 +59,23 @@ fn switches(
     }
 }
 
+pub(super) fn extended(part: usize) -> bool {
+    matches!(part, GLASS | UPHOLSTERY..=CABIN_CARBON)
+}
+
 // Keep the GLB's maps and metre-scale projections. The exposed nickel
 // and carbon use the same images as the hull, but different finishes.
 pub(super) fn finish(part: usize, server: &AssetServer) -> Option<Cabin> {
+    // A negative selector separates the one transparent draw from
+    // the opaque fittings, but keeps the lamp circuit uniforms in sync.
+    if part == GLASS {
+        return Some(ExtendedMaterial {
+            base: glazing(server, AlphaMode::Blend, true),
+            extension: CabinLighting {
+                levels: cabin_levels(true, false, 1.).extend(-1.),
+            },
+        });
+    }
     let (name, metallic, roughness, reflectance, kind) = match part {
         UPHOLSTERY => ("upholstery", 0., 1., 0.32, 0.),
         LINER => ("enamel", 1., 1.10, 0.43, 1.),

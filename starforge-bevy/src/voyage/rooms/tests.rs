@@ -111,3 +111,35 @@ fn only_the_captain_simulates_and_files_one_probe_return() {
     assert_eq!(readings(&visitor.log, &view)[2].value, "01 / 14");
     assert_eq!(serde_json::to_vec(&visitor.log).unwrap(), original);
 }
+
+#[test]
+fn equal_height_outside_does_not_activate_the_deck_map_or_lighting() {
+    let mut pass = Passport::preview("decks", false);
+    let ship = pass.log.ship;
+    for (q, inside) in [
+        (deck::INNER, true),
+        (deck::OUTER, true),
+        (Vec2::new(7.9, -12.), true),
+        (Vec2::new(-5.42, 2.55), true),
+        (Vec2::new(4.5, -3.), true),
+        (Vec2::new(0., 8.4), true),
+        (Vec2::new(-12., 3.), false),
+        (Vec2::new(93., -12.), false),
+        (Vec2::new(0., -75.), false),
+    ] {
+        deck::place(
+            ship,
+            pass.log.walker.as_mut().unwrap(),
+            q,
+            ships::LOWER_DECK,
+        );
+        assert_eq!(position(&pass.log).is_some(), inside, "{q:?}");
+    }
+    deck::place(
+        ship,
+        pass.log.walker.as_mut().unwrap(),
+        deck::INNER,
+        ships::UPPER_DECK,
+    );
+    assert!(position(&pass.log).is_none());
+}

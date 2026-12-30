@@ -14,12 +14,62 @@ use bevy::{
 };
 
 use std::sync::{Arc, OnceLock};
+mod air;
+mod atlas;
+mod earth;
+mod stone;
+use atlas::{Albedo, Coast, Location, Polar, Slopes};
 mod filter;
+mod limb;
+use limb::{Horizon, SurfaceHit};
 mod rings;
+mod weather;
 use filter::{DIFFUSE, Filters};
 use rings::Rings;
+use weather::Weather;
+pub(super) use weather::WeatherSource;
 
 const DAYLIGHT: f32 = 117_000. / (7200. * std::f32::consts::PI);
+
+// Aperture seen from the pressure pane in voyage_port.py. Integrate six
+// strips of the central light and one per return. Use projected areas on
+// the opening plane, not glass surface area. The two factors of cosine
+// and inverse-square falloff give cos^4 for a parallel receiver.
+fn port_samples() -> &'static [(Vec3, f32); 48] {
+    static SAMPLES: OnceLock<[(Vec3, f32); 48]> = OnceLock::new();
+    SAMPLES.get_or_init(|| {
+        let mut reference = 0.;
+        let mut samples = std::array::from_fn(|i| {
+            let row = (i / 8) as f32 - 2.5;
+            let col = (i % 8) as f32 - 3.5;
+            let old = Vec3::new(-6.58, row * 3.5 / 3. - 0.332, col * 4.29 / 4.);
+            reference += old.normalize().x.powi(4) * (3.5 / 3.) * (4.29 / 4.);
+            let y = row * 3.324 / 3.;
+            let rib = 3.085 + 0.235 * y / 3.5;
+            let corner = (y.abs() - 3.324 + 0.19 * 3.5).max(0.);
+            let (z, width, depth) = if col.abs() > 3. {
+                let outer = 4.114 - (y.abs() - 2.881).max(0.);
+                let width = outer - rib - 0.176;
+                let z = outer - 0.5 * width;
+                (col.signum() * z, width, 6.71 - 0.265 * (z - rib))
+            } else {
+                let width = rib * (1. - 0.176 / 3.085 - corner / 3.5) / 3.;
+                (col * width, width, 6.81 - 0.11 * (col / 3.).powi(2))
+            };
+            let ray = Vec3::new(-depth, y - 0.332, z).normalize();
+            (
+                ray,
+                ray.x.powi(4) * width * (3.324 / 3.) * (6.58 / depth).powi(2),
+            )
+        });
+        // Normalize against the old open aperture, so the metal actually
+        // attenuates the flux instead of brightening the remaining glass.
+        for (_, w) in &mut samples {
+            *w /= reference;
+        }
+        samples
+    })
+}
 
 /// Produced by the existing planet texture worker. The last copy drops
 /// with the globe or its in-flight lighting job. No persistent world cache.
@@ -28,9 +78,10 @@ pub(super) struct Globe {
     body: usize,
     map: Arc<OnceLock<Arc<Albedo>>>,
     rings: Arc<OnceLock<Arc<Rings>>>,
+    polar: Arc<OnceLock<Arc<Polar>>>,
+    rock: Arc<OnceLock<Arc<Slopes>>>,
+    coast: Arc<OnceLock<Arc<Coast>>>,
 }
-
-struct Albedo(Box<[[u8; 4]]>);
 
 impl Globe {
     pub fn new(body: usize) -> Self {
@@ -38,6 +89,27 @@ impl Globe {
             body,
             map: default(),
             rings: default(),
+            coast: default(),
+            rock: default(),
+            polar: default(),
+        }
+    }
+
+    pub fn publish_coast(self, image: &Image) {
+        if let Some(coast) = Coast::from_fields(image) {
+            let _ = self.coast.set(Arc::new(coast));
+        }
+    }
+
+    pub fn publish_polar(self, image: &Image) {
+        if let Some(map) = Polar::read(image) {
+            let _ = self.polar.set(Arc::new(map));
+        }
+    }
+
+    pub fn publish_rock(self, image: &Image) {
+        if let Some(rock) = Slopes::read(image) {
+            let _ = self.rock.set(Arc::new(rock));
         }
     }
 
@@ -58,53 +130,21 @@ impl Globe {
     }
 
     pub fn publish(self, image: &Image) {
-        let Some(data) = image.data.as_ref() else {
-            return;
-        };
-        let mut width = image.width() as usize;
-        if image.height() as usize * 2 != width || !width.is_power_of_two() {
-            return;
+        if let Some(map) = Albedo::read(image, self.body) {
+            let _ = self.map.set(Arc::new(map));
         }
-        let mut start = 0;
-        while width > Albedo::W {
-            start += 2 * width * width;
-            width /= 2;
-        }
-        if width == Albedo::W
-            && let Some(mip) = data.get(start..start + 2 * width * width)
-        {
-            let _ = self
-                .map
-                .set(Arc::new(Albedo(mip.as_chunks::<4>().0.into())));
-        }
-    }
-}
-
-impl Albedo {
-    const W: usize = 256;
-    // Address the centres of texels in the same convention as globe.wesl.
-    // Decode the RMS mip before interpolation and wrap the date line only.
-    fn sample(&self, n: Vec3) -> Vec3 {
-        let w = Self::W;
-        let h = w / 2;
-        let u = (0.5 - n.z.atan2(n.x) / std::f32::consts::TAU) * w as f32 - 0.5;
-        let v = ((0.5 - n.y.clamp(-1., 1.).asin() / std::f32::consts::PI) * h as f32 - 0.5)
-            .clamp(0., (h - 1) as f32);
-        let x = (u.floor() as i32).rem_euclid(w as i32) as usize;
-        let y = v as usize;
-        let rgb = |i: usize| {
-            let [r, g, b, _] = self.0[i];
-            let c = Vec3::new(f32::from(r), f32::from(g), f32::from(b)) / 255.;
-            c * c
-        };
-        let row = |j| rgb(j * w + x).lerp(rgb(j * w + (x + 1) % w), u - u.floor());
-        row(y).lerp(row((y + 1).min(h - 1)), v - y as f32)
     }
 }
 
 pub(super) fn install(app: &mut App) {
     app.add_systems(OnEnter(GameState::Voyage), enter)
-        .add_systems(PostUpdate, refresh.run_if(in_state(GameState::Voyage)))
+        .add_systems(
+            Update,
+            refresh
+                .after(super::scene::sync)
+                .before(super::lighting::animate)
+                .run_if(in_state(GameState::Voyage)),
+        )
         .add_systems(OnExit(GameState::Voyage), exit);
 }
 
@@ -117,16 +157,19 @@ pub(super) struct Reflections {
     generated: Option<GeneratedEnvironmentMapLight>,
     original: Option<EnvironmentMapLight>,
     filters: Arc<OnceLock<Filters>>,
+    current: Option<Probe>,
     active: Option<Probe>,
     pending: Option<(Probe, Task<(Image, Image)>)>,
 }
 
 impl Reflections {
-    pub(super) fn port_light(&self, body: usize, hull: Quat) -> Vec3 {
-        self.active
+    // Samples describe the outside view. Fore (-Z) light enters
+    // through the forward half of the bay and travels aft in the cabin.
+    pub(super) fn port_halves(&self, body: usize, hull: Quat) -> [Vec3; 2] {
+        self.current
             .as_ref()
             .filter(|probe| probe.body == body)
-            .map_or(Vec3::ZERO, |probe| probe.through_port(hull))
+            .map_or([Vec3::ZERO; 2], |probe| probe.port_halves(hull))
     }
 }
 
@@ -145,6 +188,7 @@ fn enter(mut commands: Commands, camera: Single<Previous, With<Camera3d>>) {
         generated: generated.cloned(),
         original: original.cloned(),
         filters: default(),
+        current: None,
         active: None,
         pending: None,
     });
@@ -179,6 +223,7 @@ fn refresh(
     mut state: ResMut<Reflections>,
     mut images: ResMut<Assets<Image>>,
     globes: Query<&Globe>,
+    scene: Res<super::scene::Scene>,
 ) {
     let mut now = Probe::new(pass.log.eye(), pass.log.utc);
     let intensity = probe_intensity(super::solar_flux(now.body, pass.log.utc), flight.warp());
@@ -189,9 +234,18 @@ fn refresh(
     }
     if let Some(globe) = globes.iter().find(|g| g.body == now.body) {
         now.map = globe.map.get().cloned();
+        now.polar = globe.polar.get().cloned();
+        now.rock = globe.rock.get().cloned();
         now.rings = globe.rings.get().cloned();
+        if now.body == 2 {
+            now.coast = globe.coast.get().cloned();
+        }
         now.open *= globe.ring_light(pass.log.eye(), now.sun);
     }
+    now.apply_weather(scene.local_sky, &scene.weather_source, scene.cloud_shade);
+    // Window bounce uses today's orientation and illumination even if
+    // the much heavier environment convolution is still in flight.
+    state.current = Some(now.clone());
     // Never leave an inner-planet exposure bound during an outer-planet jump.
     if state.active.as_ref().is_some_and(|p| p.body != now.body) {
         commands
@@ -200,7 +254,9 @@ fn refresh(
         state.active = None;
     }
     if let Some((old, task)) = &mut state.pending {
-        if old.body != now.body {
+        // Never publish a bake from the previous cloud quality or grow
+        // a clear sky over the first cloudy bake after asset load.
+        if !old.same_sky(&now) {
             state.pending = None;
         } else if let Some((diffuse, specular)) = check_ready(task) {
             let baked = old.clone();
@@ -239,6 +295,18 @@ fn probe_intensity(flux: f32, warp: f32) -> f32 {
 struct Probe {
     map: Option<Arc<Albedo>>,
     rings: Option<Arc<Rings>>,
+    polar: Option<Arc<Polar>>,
+    rock: Option<Arc<Slopes>>,
+    solar_radius: f32,
+    coast: Option<Arc<Coast>>,
+    weather: Option<Arc<Weather>>,
+    wind: Vec3,
+    weather_opacity: f32,
+    layer: weather::Layer,
+    cloud_grid: Option<Arc<weather::CloudGrid>>,
+    shade: f32,
+    altitude: f32,
+    eclipse: f32,
     body: usize,
     frame: Mat3,
     inertial: Mat3,
@@ -254,16 +322,18 @@ struct Probe {
     shadow: super::shadow::Shadow,
     bounce: Vec3,
     ground: Vec3,
+    average: Vec3,
+    local_water: f32,
 }
 
 /// Match direct sunlight and the reflected sky across the atmosphere.
 /// The altitude law is continuous and the tangent path stays finite.
-pub(super) fn sunlight(b: usize, altitude: f64, sun_y: f32) -> (f32, Vec3, Vec3) {
+pub(super) fn sunlight(b: usize, altitude: f64, sun: Vec3) -> (f32, Vec3, Vec3) {
     let Some(air) = sky::atmosphere(b) else {
         return (0., Vec3::ZERO, Vec3::ONE);
     };
     let height = altitude as f32;
-    let column = air.column(nav::BODIES[b].radius as f32, height, sun_y);
+    let column = air.ray_column(nav::BODIES[b].radius as f32, height, sun);
     (
         air.density(height),
         air.zenith,
@@ -272,19 +342,33 @@ pub(super) fn sunlight(b: usize, altitude: f64, sun_y: f32) -> (f32, Vec3, Vec3)
 }
 
 impl Probe {
+    fn site_limit(p: Position) -> f64 {
+        // On smaller worlds the atlas can take over before the local
+        // horizon has flattened out. Preserve 32 km of clearance over
+        // even a 28 km summit before dropping the terrain query.
+        (p.radius() * (1. / 0.986 - 1.)).max(60_000.)
+    }
+
     fn new(p: Position, seconds: f64) -> Self {
         let b = p.body;
         let frame = p.frame();
         let sun = (frame.transpose() * nav::sun(b, seconds)).as_vec3();
-        let height = if b < 5 && p.altitude < 100_000. {
-            terrain::height(b, p.up)
-        } else {
-            0.
-        };
+        // Match the handoff to the orbital atlas, including while its
+        // lower mip is still loading. Above that height a new beach or
+        // forest under the ship no longer invalidates the whole probe.
+        let site = (b < 5 && p.altitude < Self::site_limit(p)).then(|| terrain::ground_light(p));
+        let height = site.as_ref().map_or(0., |s| s.height);
+        let radius =
+            (terrain::horizon_radius(p, height) / (p.radius() + p.altitude)).min(1.) as f32;
+        let orbital = Self::atlas_weight(radius);
+        let local_water = site
+            .as_ref()
+            .filter(|_| orbital < 1.)
+            .map_or(0., |s| s.water);
         let horizon = sky::ambient_horizon(p, seconds, sun.y)
             .to_linear()
             .to_vec3();
-        let (air, zenith, transmission) = sunlight(b, p.altitude, sun.y);
+        let (air, zenith, transmission) = sunlight(b, p.altitude, sun);
         let eclipse = nav::eclipse(b, p.world(), seconds);
         let au = 1. / f64::from(super::solar_flux(b, seconds)).sqrt();
         let open = super::scene::horizon_visibility(p, height, au, sun);
@@ -297,14 +381,10 @@ impl Probe {
         let transmission = transmission * eclipse;
         let zenith = zenith * (0.05 + 0.95 * eclipse);
         let zenith = zenith * ((sun.y + 0.12) * 5.).clamp(0., 1.);
-        let ground = match b {
+        let average = match b {
             0 => Vec3::new(0.17, 0.15, 0.13),
             1 => Vec3::new(0.68, 0.38, 0.14),
-            2 if height <= 0. => Vec3::new(0.022, 0.12, 0.24),
-            2 => Vec3::new(0.12, 0.21, 0.073).lerp(
-                Vec3::new(0.86, 0.93, 1.),
-                ((height as f32 - 1900.) / 2200.).clamp(0., 1.),
-            ),
+            2 => Vec3::new(0.022, 0.12, 0.24),
             3 => Vec3::new(0.17, 0.16, 0.15),
             4 => Vec3::new(0.46, 0.16, 0.059),
             5 => Vec3::new(0.86, 0.64, 0.44),
@@ -312,21 +392,39 @@ impl Probe {
             7 => Vec3::new(0.25, 0.74, 0.82),
             _ => Vec3::new(0.075, 0.25, 0.81),
         };
+        let ground = site.map_or(average, |s| s.albedo);
+        let diffuse = ground.lerp(average, orbital);
         // A Lambertian horizontal surface receives the cosine integral of
         // our quartic horizon gradient. Sum a bounded series of additional
         // bounces between soil and atmosphere, retaining the spectral tint.
         let dome = zenith.lerp(horizon, 1. / 15.) * air;
-        let returned = (Vec3::ONE - transmission) * (0.24 * air) * ground;
+        let returned = (Vec3::ONE - transmission) * (0.24 * air) * diffuse;
         let bounce = (dome + 0.002) / (Vec3::ONE - returned);
         let sidereal = Mat3::from_quat(super::sky::equatorial(b, seconds));
         Self {
             body: b,
             map: None,
             rings: None,
+            rock: None,
+            polar: None,
+            solar_radius: (0.00465047 / au) as f32,
+            coast: None,
+            weather: None,
+            weather_opacity: 0.,
+            cloud_grid: None,
+            layer: weather::Layer::new(p.altitude as f32, seconds),
+            shade: 0.,
+            altitude: p.altitude as f32,
+            eclipse,
+            wind: if b == 2 {
+                weather::phase(seconds)
+            } else {
+                Vec3::ZERO
+            },
             frame: frame.as_mat3(),
             inertial: sidereal * frame.as_mat3(),
             sun,
-            radius: (terrain::horizon_radius(p, height) / (p.radius() + p.altitude)).min(1.) as f32,
+            radius,
             air,
             horizon,
             zenith,
@@ -336,81 +434,157 @@ impl Probe {
             shadow: super::shadow::Shadow::new(b, seconds),
             bounce,
             ground,
+            average,
+            local_water,
         }
     }
 
-    // Check the angular size rather than linear altitude. Walking and
-    // turning the camera do not trigger continuous re-filtering.
-    fn matches(&self, other: &Self) -> bool {
+    // While Earth is the active body the globe shader delegates all
+    // clouds, including orbital views, to the optional volume pass.
+    fn apply_weather(&mut self, enabled: bool, source: &WeatherSource, shade: f32) {
+        if self.body == 2 && enabled {
+            let opacity = super::clouds::local_weather(self.body, self.altitude);
+            if opacity > 0.
+                && let Some(weather) = source.get()
+            {
+                self.weather = Some(weather.clone());
+                self.shade = shade;
+                self.weather_opacity = opacity;
+            }
+        }
+    }
+
+    fn same_sky(&self, other: &Self) -> bool {
+        // A survey may finish while an average-colour probe is in
+        // flight. Reject that bake before it can replace the active one.
         self.body == other.body
+            && self.weather.is_some() == other.weather.is_some()
             && self.map.is_some() == other.map.is_some()
             && self.rings.is_some() == other.rings.is_some()
+            && self.polar.is_some() == other.polar.is_some()
+            && self.rock.is_some() == other.rock.is_some()
+            && self.coast.is_some() == other.coast.is_some()
+    }
+
+    // Do not reuse a clear-sky bake across hundreds of kilometres of
+    // ocean or ice just because the planet has the same angular size.
+    fn same_region(&self, other: &Self) -> bool {
+        let delta = self.frame.y_axis.distance_squared(other.frame.y_axis);
+        if !matches!(self.body, 0 | 2 | 3 | 4)
+            || self.orbital_weight().max(other.orbital_weight()) <= 0.
+        {
+            return delta < 0.0025;
+        }
+        let altitude = self.altitude.min(other.altitude).max(0.);
+        // Resolve at least four positions per equatorial texel in low
+        // orbit. At greater range the cube footprint limits resolution.
+        let pitch = (2. / SIZE as f32) * altitude / nav::BODIES[self.body].radius as f32;
+        let width = if self.body == 2 {
+            atlas::FINE
+        } else if self.rock.is_some() || self.polar.is_some() {
+            atlas::RELIEF
+        } else {
+            atlas::ROCK
+        };
+        let tolerance = (0.25 * (std::f32::consts::TAU / width as f32).max(pitch)).min(0.05);
+        delta < tolerance * tolerance
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        // The low Sun can cross a crater rim while the old general
+        // angular threshold would still consider its direction unchanged.
+        let sun_step = if self.rock.is_some() && self.orbital_weight() > 0. {
+            (self.solar_radius + 0.003).min(0.025)
+        } else {
+            0.025
+        };
+        self.same_sky(other)
+            && (self.weather_opacity - other.weather_opacity).abs() < 0.035
+            && (self.shade - other.shade).abs() < 0.065
+            && (self.weather.is_none()
+                || self.orbital_weight().min(other.orbital_weight()) >= 1.
+                || self.layer.matches(
+                    other.layer,
+                    self.frame.y_axis.distance_squared(other.frame.y_axis),
+                ))
+            && (self.weather.is_none() || self.radius > 0.998 || {
+                let phase = self.wind - other.wind;
+                (phase - phase.round()).abs().max_element() < 0.008
+            })
             && self.shadow.occultor.distance_squared(other.shadow.occultor) < 0.01_f32.powi(2)
-            && (self.radius.asin() - other.radius.asin()).abs() < 0.045
+            && (self.radius.asin() - other.radius.asin()).abs() < 1.75 / SIZE as f32
+            // The orbital texture can gain nearly 20% within one
+            // angular tolerance near the middle of the transition.
+            && (self.orbital_weight() - other.orbital_weight()).abs() < 0.035
             && (self.air - other.air).abs() < 0.085
-            && self.sun.distance_squared(other.sun) < 0.025_f32.powi(2)
+            && self.sun.distance_squared(other.sun) < sun_step * sun_step
             && self.transmission.distance_squared(other.transmission) < 0.01
             && (self.open - other.open).abs() < 0.08
             && self.reflected_sun.distance_squared(other.reflected_sun) < 0.01
             && self.horizon.distance_squared(other.horizon) < 0.004
             && self.zenith.distance_squared(other.zenith) < 0.004
+            && self.local_water == other.local_water
             && self.ground.distance_squared(other.ground) < 0.01
-            && self.frame.y_axis.distance_squared(other.frame.y_axis) < 0.0025
+            && self.same_region(other)
             && self.inertial.x_axis.distance_squared(other.inertial.x_axis) < 0.004
     }
 
-    // Integrate the same sky that lights the hull through the flared port
-    // in voyage_port.py. Sample at cell centres on the outer opening, 6.58 m
-    // from the pressure glass. The solid angle and cosine factors give cos⁴.
-    fn through_port(&self, hull: Quat) -> Vec3 {
-        let mut sum = Vec3::ZERO;
-        let mut weight = 0.;
-        for y in 0..6 {
-            for x in 0..8 {
-                let ray = Vec3::new(
-                    -6.58,
-                    (y as f32 - 2.5) * (3.50 / 3.) - 0.332,
-                    (x as f32 - 3.5) * (4.29 / 4.),
-                )
-                .normalize();
-                let w = ray.x.powi(4);
-                sum += self.radiance(hull * ray) * w;
-                weight += w;
-            }
+    // Keep the original 48 radiance queries. Quadrature follows the clear
+    // part of each shield, excluding the web, gasket and corner shoes.
+    fn port_halves(&self, hull: Quat) -> [Vec3; 2] {
+        let mut halves = [Vec3::ZERO; 2];
+        for &(ray, weight) in port_samples() {
+            halves[usize::from(ray.z > 0.)] += self.radiance(hull * ray) * (2. * weight);
         }
-        sum / weight
+        halves
     }
 
+    #[cfg(test)]
+    fn through_port(&self, hull: Quat) -> Vec3 {
+        let [fore, aft] = self.port_halves(hull);
+        (fore + aft) * 0.5
+    }
+
+    fn orbital_weight(&self) -> f32 {
+        Self::atlas_weight(self.radius)
+    }
+
+    fn atlas_weight(radius: f32) -> f32 {
+        let t = ((0.998 - radius) / 0.012).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    }
+
+    #[cfg(test)]
     fn albedo(&self, n: Vec3) -> Vec3 {
+        self.material(Location::at(n, 0.)).truncate()
+    }
+
+    fn material(&self, loc: Location) -> Vec4 {
         // Keep close soil colour for the ground bounce. In orbit, highlands,
         // cloud belts and ice must face the same way as on the visible world.
-        let distant = ((0.998 - self.radius) / 0.012).clamp(0., 1.);
+        let distant = self.orbital_weight();
         let Some(map) = self.map.as_ref().filter(|_| distant > 0.) else {
-            return self.ground;
+            return self.ground.lerp(self.average, distant).extend(0.);
         };
-        let c = map.sample(n);
+        let pixel = map.colour(loc);
+        let c = pixel.truncate();
         let globe = match self.body {
-            0 => c * Vec3::new(1.23, 1.12, 0.99),
+            0 => c * Vec3::new(1.085, 1.028, 0.957),
             1 => c * Vec3::new(0.95, 0.9, 0.83),
             2 => {
                 let ocean = Vec3::new(0.009, 0.047, 0.125);
-                let earth = c.max(ocean * (1. - 5. * c.x).max(0.));
-                let bank = (19. * n.y + (13. * n.x).sin() + (7. * n.z).sin()).cos();
-                let detail = (51. * n.x + (77. * n.z).sin()).sin();
-                let cover = (1.36 * bank + 0.19 * detail - 0.47).clamp(0., 1.);
-                earth.lerp(Vec3::new(0.68, 0.79, 0.95), cover * cover)
+                c.max(ocean * (1. - 5. * c.x).max(0.))
             }
-            3 => c * 0.45,
-            4 => c * Vec3::new(1.23, 0.8, 0.65),
+            3 => c * Vec3::new(0.67, 0.67, 0.68),
+            4 => c * Vec3::new(1.15, 0.88, 0.79),
             5 => c * Vec3::new(1.52, 1.2, 1.03),
             6 => c * Vec3::new(1.09, 1.12, 1.04),
             7 => c * Vec3::new(0.74, 1.35, 1.54),
             _ => c * Vec3::new(0.38, 0.72, 1.18),
         };
-        self.ground.lerp(
-            globe.min(Vec3::ONE),
-            distant * distant * (3. - 2. * distant),
-        )
+        self.ground
+            .lerp(globe.min(Vec3::ONE), distant)
+            .extend(pixel.w * distant)
     }
 
     fn haze(&self, cos: f32) -> Vec3 {
@@ -421,66 +595,50 @@ impl Probe {
     }
 
     fn radiance(&self, ray: Vec3) -> Vec3 {
+        self.light(ray, self.trace(ray))
+    }
+
+    fn light(&self, ray: Vec3, hit: Horizon) -> Vec3 {
         let sun = self.sun;
-        let cos = ray.dot(sun).max(0.);
-        // Intersect a unit sphere in scaled coordinates. For a gas
-        // giant this keeps the poles and reflected limb aligned with
-        // the oblate visible disc, including its occultation of rings.
-        let flatten = super::planets::POLAR[self.body].recip() - 1.;
-        let pole = self.frame.row(1);
-        let (eye, dir, scale) = if flatten > 0. {
-            let origin = Vec3::Y + pole * (pole.y * flatten);
-            let dir = ray + pole * (pole.dot(ray) * flatten);
-            let scale = origin.length_recip();
-            (origin * scale, dir * scale, scale)
-        } else {
-            (Vec3::Y, ray, 1.)
-        };
-        let radius = self.radius * scale;
-        let inv_length = if flatten > 0. { dir.length_recip() } else { 1. };
-        let cosine = eye.dot(dir) * inv_length;
-        let limb = (1. - radius * radius).max(0.).sqrt();
-        let rim = cosine + limb;
+        let cos = ray.dot(sun).clamp(0., 1.);
+        let rim = hit.rim;
         let mut light;
+        let mut distant = None;
+        let mut weight = self.orbital_weight();
         let mut distance = f32::INFINITY;
-        if rim < 0. {
-            // Sphere intersection in units of observer distance. Use the
-            // illuminated hemisphere, not a constant blue lower hemisphere.
-            let t = (-cosine - (cosine * cosine - limb * limb).max(0.).sqrt()) * inv_length;
+        if let Some(SurfaceHit {
+            distance: t,
+            globe,
+            normal: n,
+        }) = hit.surface
+        {
             distance = t;
-            let globe = (eye + dir * t).normalize_or_zero();
-            let n = if flatten > 0. {
-                (globe + pole * (globe.dot(pole) * flatten)).normalize()
-            } else {
-                globe
-            };
-            let mut incidence = n.dot(sun).max(0.);
-            if incidence > 0.
-                && let Some(rings) = &self.rings
-            {
-                let point = self.frame * (Vec3::Y + ray * t) / self.radius;
-                incidence *= rings.sunlight(point, self.frame * sun);
-            }
             let point = self.frame * globe;
-            incidence *= self.shadow.light(point);
-            let soil = self.albedo(point);
-            let variation = 0.95 + 0.09 * (ray.x * 19. + (ray.z * 31.).sin()).sin();
-            // E / pi for a sunlit Lambertian surface at 1 AU. The same
-            // inverse-square scaling as the direct light is applied on upload.
-            light = soil * (self.bounce + self.reflected_sun * (DAYLIGHT * incidence)) * variation;
-            if self.body == 2 {
-                // Soil red is lowest over unobscured water, fading the
-                // glint continuously under clouds and over ice.
-                let edge = (1. - (-ray.dot(n)).max(0.)).powi(3);
-                let water = (1. - 10. * soil.x).clamp(0., 1.);
-                let spec = ray.reflect(n).dot(sun).max(0.).powi(64);
-                light += self.reflected_sun
-                    * Vec3::new(1., 0.91, 0.76)
-                    * (spec * water * incidence * (6. + 36. * edge));
-            }
+            light = if self.body == 2 {
+                let footprint = (2. / SIZE as f32) * t / self.radius.max(1e-6);
+                weight = self.bank_weight(t);
+                let (base, covered) = self.earth_surface(ray, point, n, footprint, weight);
+                distant = Some(covered);
+                base
+            } else if matches!(self.body, 0 | 3 | 4) {
+                let footprint = (2. / SIZE as f32) * t / self.radius.max(1e-6);
+                self.rock_light(point, -ray, footprint)
+            } else {
+                let mut incidence = n.dot(sun).max(0.) * self.shadow.light(point);
+                if incidence > 0.
+                    && let Some(rings) = &self.rings
+                {
+                    let p = self.frame * (Vec3::Y + ray * t) / self.radius;
+                    incidence *= rings.sunlight(p, self.frame * sun);
+                }
+                let soil = self.material(Location::at(point, 0.)).truncate();
+                soil * (self.bounce + self.reflected_sun * (DAYLIGHT * incidence))
+            };
             if self.air > 0. {
                 let grazing = (1. + ray.dot(n)).clamp(0., 1.).powi(6);
-                light = light.lerp(self.haze(cos), self.air * grazing);
+                let haze = |rgb: Vec3| rgb.lerp(self.haze(cos), self.air * grazing);
+                light = haze(light);
+                distant = distant.map(haze);
             }
         } else {
             // Low-order approximation of the same moving Milky Way as the
@@ -492,12 +650,24 @@ impl Probe {
             let space = Vec3::new(0.0026, 0.0049, 0.0097)
                 + Vec3::new(0.016, 0.022, 0.036) * band
                 + Vec3::new(0.18, 0.108, 0.057) * (band * centre.powi(8));
-            let horizon = (1. - ray.y.max(0.)).powi(4);
-            let atmosphere = self.zenith.lerp(self.haze(cos), horizon);
-            light = space.lerp(atmosphere, self.air);
+            let atmosphere = self.skylight(ray, ray.dot(sun).clamp(-1., 1.));
+            light = space * (1. - self.air) + atmosphere;
             // Resolve the solar aureole, leaving the disk to the key light.
-            let halo = cos.powi(40) * (0.17 + 0.93 * self.air) + cos.powi(320) * 2.45;
+            let halo =
+                cos.powi(40) * (0.17 + 0.40 * self.air) + cos.powi(320) * (2.45 - 0.48 * self.air);
             light += self.transmission * Vec3::new(1., 0.89, 0.72) * halo * self.open;
+        }
+        if let Some(weather) = &self.weather {
+            // Crossfade complete radiances against the same background.
+            // Stacking two partially faded clouds leaks light at mid-blend.
+            let far = distant.unwrap_or(light);
+            light = if weight >= 1. {
+                far
+            } else {
+                weather
+                    .reflected(self, ray, distance, light)
+                    .lerp(far, weight)
+            };
         }
         // Spread the sub-texel atmospheric arc across both sides of the
         // silhouette. Airless bodies have no arc. Near the ground the
@@ -640,9 +810,18 @@ fn cube(size: usize, levels: usize, data: Vec<u8>) -> Image {
 }
 
 fn bake(probe: &Probe, filters: &Filters) -> (Image, Image) {
+    let mut probe = probe.clone();
+    if probe.orbital_weight() < 1.
+        && let Some(weather) = probe.weather.as_ref()
+    {
+        probe.cloud_grid = Some(Arc::new(weather::CloudGrid::new(&probe, weather)));
+    }
+    let probe = &probe;
     let base: Vec<_> = (0..6)
-        .flat_map(|face| directions(SIZE, face))
-        .map(|ray| probe.radiance(ray))
+        .flat_map(|face| {
+            let uv = |i: usize| (i as f32 + 0.5) * (2. / SIZE as f32) - 1.;
+            (0..SIZE * SIZE).map(move |i| probe.pixel(face, uv(i % SIZE), uv(i / SIZE)))
+        })
         .collect();
     // Build a pre-filtered box pyramid so wider roughness lobes sample
     // variance-reduced lower mips with fewer taps and better cache locality.
@@ -833,6 +1012,27 @@ mod tests {
     }
 
     #[test]
+    fn unloaded_globe_fades_out_local_soil_before_dropping_the_site() {
+        for body in 0..5 {
+            let mut p = Position::anchor(body);
+            let end = Probe::site_limit(p);
+            p.altitude = end - 2.;
+            let near = Probe::new(p, 0.);
+            p.altitude += 4.;
+            let far = Probe::new(p, 0.);
+            assert!(
+                near.albedo(Vec3::Y).distance(far.albedo(Vec3::Y)) < 1e-5,
+                "body {body}, weights {} and {}",
+                near.orbital_weight(),
+                far.orbital_weight()
+            );
+            assert!((near.radius - far.radius).abs() < 4e-6);
+            assert!(far.albedo(Vec3::Y).distance(far.average) < 1e-5);
+            assert_eq!(far.local_water, 0.);
+        }
+    }
+
+    #[test]
     fn orbit_separates_the_sunlit_limb_from_deep_space() {
         let probe = Probe {
             sun: Vec3::X,
@@ -858,6 +1058,77 @@ mod tests {
         p.altitude = 100.;
         let low = Probe::new(p, 0.);
         assert!(low.reflected_sun.distance(low.transmission) < 1e-6);
+    }
+
+    #[test]
+    fn port_samples_clear_the_raked_webs_and_conserve_left_right_balance() {
+        let mut flux = 0.;
+        for row in port_samples().chunks_exact(8) {
+            for (i, &(ray, weight)) in row.iter().enumerate() {
+                let (other, w) = row[7 - i];
+                assert!(weight > 0. && ray.is_normalized());
+                assert_eq!(weight, w);
+                assert_eq!(ray.z, -other.z);
+                let p = ray * (-6.68 / ray.x);
+                let rib = 3.085 + 0.235 * (p.y + 0.332) / 3.5;
+                assert!((p.z.abs() - rib).abs() > 0.176);
+                assert_eq!(p.z.abs() > rib, i == 0 || i == 7);
+                flux += weight;
+            }
+        }
+        assert!((0.72..0.9).contains(&flux), "{flux}");
+    }
+
+    #[test]
+    fn fore_and_aft_admit_different_hemispheres_without_changing_total_flux() {
+        let p = Probe {
+            sun: Vec3::Y,
+            ..Probe::new(Position::anchor(3), 0.)
+        };
+        let down = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let tilt = Quat::from_rotation_x(0.36) * down;
+        let [fore, aft] = p.port_halves(tilt);
+        assert!(aft.length() > 2. * fore.length(), "{fore} {aft}");
+        let reference: Vec3 = port_samples()
+            .iter()
+            .map(|&(ray, w)| p.radiance(tilt * ray) * w)
+            .sum();
+        assert!(reference.distance((fore + aft) * 0.5) < 1e-5);
+        let [a, b] = p.port_halves(tilt * Quat::from_rotation_x(std::f32::consts::PI));
+        assert!(a.length() > b.length());
+    }
+
+    #[test]
+    fn orbital_land_fraction_rejects_mirror_glints_on_dark_inland_soil() {
+        let mut p = Probe {
+            sun: Vec3::Y,
+            ground: Vec3::splat(0.01),
+            average: Vec3::splat(0.01),
+            ..Probe::new(Position::anchor(2), 0.)
+        };
+        let baseline = p.radiance(Vec3::NEG_Y);
+        let image = Image::new(
+            Extent3d {
+                width: 256,
+                height: 128,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            vec![255; 256 * 128 * 4],
+            TextureFormat::Rgba8Unorm,
+            RenderAssetUsages::MAIN_WORLD,
+        );
+        let globe = Globe::new(2);
+        globe.clone().publish_coast(&image);
+        let old = p.clone();
+        p.coast = globe.coast.get().cloned();
+        assert!(!p.matches(&old));
+        let inland = p.radiance(Vec3::NEG_Y);
+        assert!(baseline.min_element() > inland.max_element() + 2.);
+        p.radius = 1.;
+        let local = p.radiance(Vec3::NEG_Y);
+        p.coast = None;
+        assert_eq!(local, p.radiance(Vec3::NEG_Y));
     }
 
     #[test]

@@ -250,6 +250,12 @@ pub(super) fn blend_materials(ground: &mut Batch, blends: &[Blend]) {
         if !ground.ecology.is_empty() {
             let parent = (ground.ecology[a][1] + ground.ecology[b][1]) * 0.5;
             ground.ecology[i][1] = ground.ecology[i][1].lerp(parent, weight);
+        } else if !ground.uv.is_empty() {
+            // Rocky charts include the original height and a warp.
+            // Collapse both with the disappearing vertex. UVs remain
+            // unwrapped within a patch, even across the texture seam.
+            let uv = |j: usize| Vec2::from_array(ground.uv[j]);
+            ground.uv[i] = uv(i).lerp((uv(a) + uv(b)) * 0.5, weight).to_array();
         }
         let color = |j: usize| Vec4::from_array(ground.colors[j]);
         ground.colors[i] = color(i)
@@ -286,9 +292,11 @@ pub(super) fn contact_slope(ground: &Batch, point: Vec2, span: Vec2) -> Option<(
 
 /// Query the same ice and sand ramps the fragment shader interpolates.
 /// Low maritime glaciers can be hundreds of metres below the tree line.
-pub(super) fn plant_contact(ground: &Batch, point: Vec2) -> Option<f32> {
+/// Keep the signed deposit from that very face for rushes and sedges.
+/// A second search can choose the other side of a fading grid seam.
+pub(super) fn plant_contact(ground: &Batch, point: Vec2) -> Option<(f32, f32)> {
     sample_face::<true, true>(ground, point, Vec2::ZERO)
-        .and_then(|(h, _, soil)| (soil >= -0.70).then_some(h))
+        .and_then(|(h, _, soil)| (soil >= -0.70).then_some((h, soil)))
 }
 
 /// Gravel extends beyond the last reeds to the lip of the water.
@@ -400,6 +408,28 @@ mod tests {
     }
 
     #[test]
+    fn disappearing_rock_inherits_unwrapped_parent_uv_and_pigment() {
+        for weight in [0., 0.5, 1.] {
+            let mut ground = Batch {
+                uv: vec![[255., -1.], [257., 3.], [254., 5.]],
+                colors: vec![[0.; 4], [1.; 4], [0.; 4]],
+                ..default()
+            };
+            blend_materials(
+                &mut ground,
+                &[Blend {
+                    i: 2,
+                    a: 0,
+                    b: 1,
+                    weight,
+                }],
+            );
+            assert_eq!(ground.uv[2], [254. + 2. * weight, 5. - 4. * weight]);
+            assert_eq!(ground.colors[2], [0.5 * weight; 4]);
+        }
+    }
+
+    #[test]
     fn a_disappearing_creek_sample_inherits_parent_soil_and_cover() {
         let mut ground = Batch {
             colors: vec![[0.; 4], [1.; 4], [0., 0., 0., -1.]],
@@ -480,7 +510,11 @@ mod tests {
             (1.49, false, false),
         ] {
             let q = Vec2::new(x, 0.36);
-            assert_eq!(plant_contact(&ground, q).is_some(), roots);
+            let root = plant_contact(&ground, q);
+            assert_eq!(root.is_some(), roots);
+            if roots {
+                assert_eq!(root, loose_contact(&ground, q));
+            }
             let contact = loose_contact(&ground, q);
             assert_eq!(contact.is_some(), grains);
             if let Some((h, soil)) = contact {

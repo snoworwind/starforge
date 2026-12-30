@@ -1,5 +1,5 @@
 //! Weathered granite on jointed coastal shelves. All blocks, from chips to
-//! stacks, share one indexed draw and the existing dry-rock texture pair.
+//! stacks, share one indexed draw and the same dry-rock material.
 use super::*;
 mod inland;
 mod mesh;
@@ -48,6 +48,17 @@ impl Seed {
     fn range(&mut self, low: f32, high: f32) -> f32 {
         low + (high - low) * self.unit()
     }
+}
+
+// Unfold (a,b,c) about its already mapped edge, preserving the metre
+// scale even under a shelf or on a cap almost parallel to a cliff.
+// Use the cross product for altitude: subtracting squared lengths
+// loses precision on thin seams. The same winding applies to every face.
+fn unfold(a: Vec3, b: Vec3, c: Vec3, u: Vec2, v: Vec2) -> Vec2 {
+    let edge = b - a;
+    let leg = c - a;
+    let basis = (v - u) / edge.length_squared().max(1e-20);
+    u + basis * edge.dot(leg) - basis.perp() * edge.cross(leg).length()
 }
 
 /// The draw pass samples the streamed ground. For a collision survey,
@@ -229,29 +240,36 @@ impl Block {
         // Keep individual mineral grains legible on the largest stacks.
         let repeat = 1. / (2.3 + 0.62 * r).min(8.);
         let offset = Vec2::new(rng.unit(), rng.unit());
-        // Keep broad mineral stains across a whole block, decorrelate the
-        // strata between fragments and shear them over the broken facets.
+        // An affine rotation keeps an unfolded hairline fracture from
+        // folding over again. Consume both old draws even on surveys.
         let angle = rng.range(-0.59, 0.59);
-        let u = Vec2::new(angle.cos(), angle.sin());
-        let v = u.perp() + u * rng.range(-0.34, 0.34);
-        let project = |p: Vec2| {
-            let q = p * repeat;
-            let warp = (q.y * 4.6 + 2.5 * q.x).sin() * 0.044;
-            offset + u * (q.x + warp) + v * (q.y - warp * 0.67)
-        };
+        let step = rng.range(0.31, 0.67);
+        let axis = Vec2::from_angle(angle) * repeat;
+        let draw = ground.scan.is_none();
         // Split vertical joints so Bevy and the off-line export both retain
         // sharp normal breaks. The UV strip follows each fracture wall.
         for k in 0..8 {
             let j = (k + 1) % 8;
-            let s = (rings[1][j] - rings[1][k]).xz().normalize_or_zero();
+            let origin = offset + Vec2::X * (step * k as f32);
+            let mut strip = [Vec2::ZERO; 2];
             let quartz = !self.chipped && rng.unit() < 0.18;
             let value = rng.range(0.77, 1.09);
             for (row, &layer) in order.iter().enumerate() {
                 let first = mesh.positions.len() as u32;
-                for corner in [k, j] {
+                let c = rings[layer][k];
+                let d = rings[layer][j];
+                if draw {
+                    if row == 0 {
+                        strip[1] = Vec2::new(c.xz().distance(d.xz()), c.y - d.y);
+                    } else {
+                        let prev = &rings[order[row - 1]];
+                        let u = unfold(prev[k], prev[j], c, strip[0], strip[1]);
+                        strip = [u, unfold(c, prev[j], d, u, strip[1])];
+                    }
+                }
+                for (corner, tex) in [(k, strip[0]), (j, strip[1])] {
                     let p = rings[layer][corner];
-                    let local = p - self.foot;
-                    let uv = project(Vec2::new(local.xz().dot(s), -local.y));
+                    let uv = origin + axis.rotate(tex);
                     let mut c = shades[layer][corner] * value;
                     if quartz && layer == 4 {
                         c = c.lerp(Vec3::new(1.22, 1.17, 1.09), 0.44);
@@ -269,11 +287,28 @@ impl Block {
         let crown = rings[6].iter().copied().sum::<Vec3>() / 8.
             + Vec3::Y * (self.height * rng.range(0.03, 0.15));
         let shade = shades[6].iter().copied().sum::<Vec3>() / 8.;
-        let top = |p: Vec3| project((p - self.foot).xz());
-        mesh.vertex(crown, shade.extend(1.).to_array(), top(crown));
-        for k in 0..8 {
+        // Close the fan without a radial seam. Keep the true length of
+        // each spoke and spread the angular defect across the whole cap.
+        let mut angles = [0.; 8];
+        let mut turn = 0.;
+        if draw {
+            for (k, angle) in angles.iter_mut().enumerate() {
+                *angle = turn;
+                let a = rings[6][k] - crown;
+                let b = rings[6][(k + 1) % 8] - crown;
+                turn += a.cross(b).length().atan2(a.dot(b));
+            }
+        }
+        let sweep = -std::f32::consts::TAU / turn.max(1e-6);
+        mesh.vertex(crown, shade.extend(1.).to_array(), offset);
+        for (k, angle) in angles.into_iter().enumerate() {
             let p = rings[6][k];
-            mesh.vertex(p, shades[6][k].extend(1.).to_array(), top(p));
+            let uv = if draw {
+                offset + axis.rotate(Vec2::from_angle(angle * sweep)) * p.distance(crown)
+            } else {
+                Vec2::ZERO
+            };
+            mesh.vertex(p, shades[6][k].extend(1.).to_array(), uv);
             mesh.idx.extend([
                 center,
                 center + 1 + k as u32,
@@ -308,6 +343,19 @@ fn coastal_rims_remain_buried_and_keep_the_same_faces_during_fade() {
             for i in (0..8).map(|i| i * stride) {
                 let p = Vec3::from_array(out.positions[i]);
                 assert!(p.y < contact(&ground, p.xz()).unwrap());
+            }
+            // Even the thin joint under a pitched lip must not flip
+            // the normal map. Wall edges retain the mineral grain scale.
+            let period = (2.3 + 0.62 * radius).min(8.);
+            for tri in out.idx.as_chunks::<3>().0 {
+                let [a, b, c] = tri.map(|i| Vec2::from_array(out.uv[i as usize]));
+                assert!((b - a).perp_dot(c - a) < 0.);
+                if tri[0] < (stride * 8) as u32 {
+                    let [x, y, z] = tri.map(|i| Vec3::from_array(out.positions[i as usize]));
+                    assert!((x.distance(y) - a.distance(b) * period).abs() < 1e-4);
+                    assert!((y.distance(z) - b.distance(c) * period).abs() < 1e-4);
+                    assert!((z.distance(x) - c.distance(a) * period).abs() < 1e-4);
+                }
             }
             out.idx
         };
@@ -379,19 +427,37 @@ fn tidal_rocks_need_a_nearby_sea_independent_of_patch_extent() {
         > 800.));
 }
 
+// A surveyed block must retain its full silhouette over the swept
+// route, even when its plot centre is outside the 53 m corridor.
+const SHELVES: [(f64, i32, f32); 5] = [
+    (201., 11, 0.16),
+    (64., 13, 0.17),
+    (17., 16, 0.12),
+    (4.6, 18, 0.16),
+    (1.31, 16, 0.21),
+];
+
+#[test]
+fn surveyed_shelves_keep_full_scale_across_the_collision_corridor() {
+    for (pitch, reach, _) in SHELVES {
+        if pitch >= 4. {
+            let outer_plot = 53. + 1.6 * pitch as f32;
+            assert_eq!(
+                fringe(outer_plot, pitch as f32 * reach as f32),
+                1.,
+                "{pitch}"
+            );
+        }
+    }
+}
+
 fn shelves(p: Position, ground: Bed, out: &mut Batch) {
     let mut tides = std::collections::HashMap::new();
     let radius = p.radius();
     let sea = |q: Vec2| -q.length_squared() / (2. * radius as f32);
     let frame = p.frame().transpose();
     let (latitude, longitude) = lat_lon(p.up);
-    for (pitch, reach, frequency) in [
-        (201., 11, 0.16),
-        (64., 13, 0.17),
-        (17., 16, 0.12),
-        (4.6, 14, 0.16),
-        (1.31, 16, 0.21),
-    ] {
+    for (pitch, reach, frequency) in SHELVES {
         if ground.scan.is_some() && pitch < 4. {
             continue;
         }

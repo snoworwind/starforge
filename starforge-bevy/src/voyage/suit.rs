@@ -1,7 +1,7 @@
 //! Sol expedition suit. The skin binds fifteen sibling joints in root space,
 //! in metres with +Y up and -Z forward. See tools/voyage_suit.py for geometry.
 use bevy::{gltf::GltfAssetLabel, mesh::skinning::SkinnedMesh, prelude::*};
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 
 const MODEL: &str = "voyage/suit/sol.glb";
 const JOINTS: usize = 15;
@@ -145,22 +145,46 @@ pub(super) fn spawn(
     root
 }
 
+// Metres per left-to-left cycle, calibrated to deck walking and the
+// outdoor sprint. This clock also drives footsteps and the helmet view.
+pub(super) fn stride(speed: f32, climb: f32) -> f32 {
+    let level = (1.08 + 0.64 * (speed - 1.35).max(0.) - 0.25 * (speed - 2.5).max(0.)).min(3.25);
+    // Keep the support foot travelling at ground speed even when a
+    // shortened uphill stride reaches the cadence limit.
+    (level * (1. - 0.28 * climb.clamp(0., 1.))).max(speed.min(6.2) / 2.4)
+}
+
+mod eva;
+mod gait;
+#[cfg(test)]
+mod transitions;
+use eva::{FloatPose, FloatResponse};
+
 #[derive(Default)]
 struct Motion {
+    response: FloatResponse,
+    ascent: f32,
     phase: f32,
     direction: Vec3,
     gait: f32,
     run: f32,
+    pace: f32,
+    coast: f32,
     turn: f32,
     bearing: f32,
     reverse: bool,
     airborne: f32,
     floating: f32,
     harness: bool,
+    gloves: f32,
     climb: f32,
+    // Signed terrain rise per horizontal metre along the root's X and Z.
+    slope: Vec2,
     recoil: f32,
     compression: f32,
     falling: bool,
+    clearance: f32,
+    right_leads: bool,
     hip_drop: f32,
 }
 
@@ -174,98 +198,15 @@ impl Motion {
     // the explorer reappears after first-person view. An old running
     // stride, a ramp lean or a landing recoil must not spread the limbs
     // beyond the EVA sweep during a camera switch.
-    fn eva(floating: f32, turn: f32) -> Self {
+    fn eva(floating: f32, turn: f32, response: FloatResponse) -> Self {
         Self {
             floating,
             harness: true,
+            response,
             airborne: 1. - (1. - floating).powf(13. / 8.),
             turn,
             ..Default::default()
         }
-    }
-
-    fn advance(&mut self, delta: Vec3, yaw: f32, flying: bool, ramp: f32, dt: f32) {
-        let flat = delta.with_y(0.);
-        let distance = flat.length();
-        let speed = distance / dt;
-        let ramp = ramp.clamp(0., 1.);
-        let weight = 1. - (-dt * 13.).exp();
-        if !flying && self.falling {
-            // Critical damping. Knees flex over ~60 ms after contact.
-            self.compression = 0.103 * 16. * std::f32::consts::E * self.airborne;
-        }
-        self.falling = flying;
-        let settle = (-dt * 16.).exp();
-        self.recoil = (self.recoil + self.compression * dt) * settle;
-        self.compression *= settle;
-        self.climb += (ramp - self.climb) * weight;
-        self.turn += ((yaw / dt * 0.33).clamp(-1., 1.) - self.turn) * weight;
-        self.airborne += (f32::from(flying) - self.airborne) * weight;
-        let run = smooth((speed - 1.9) / 2.7);
-        self.run += (run - self.run) * (1. - (-dt * 8.).exp());
-        let target = if flying {
-            0.
-        } else {
-            smooth((speed + delta.y.abs() / dt * ramp + self.turn.abs() * 0.46) / 0.75)
-        };
-        self.gait += (target - self.gait) * weight;
-        if !flying {
-            let goal = flat.try_normalize().unwrap_or(Vec3::ZERO);
-            self.direction = if self.gait < 0.15 {
-                goal
-            } else {
-                self.direction.lerp(goal, 1. - (-dt * 23.).exp())
-            };
-            // Turn the hips into lateral travel so the boots don't cross
-            // through one another. Hysteresis avoids flipping at 90 degrees.
-            if self.direction.z.abs() > 0.26 {
-                self.reverse = self.direction.z > 0.;
-            }
-            let facing = if self.reverse {
-                -self.direction
-            } else {
-                self.direction
-            };
-            let target = if facing.length_squared() < 0.01 {
-                0.
-            } else {
-                (-facing.x).atan2(-facing.z).clamp(-1.31, 1.31) * self.gait
-            };
-            self.bearing += (target - self.bearing) * weight;
-            let travel = distance.hypot(delta.y * ramp).max(yaw.abs() * 0.25);
-            self.phase = (self.phase + (travel / self.stride()).min(2.4 * dt)).fract();
-        }
-    }
-
-    fn stride(&self) -> f32 {
-        (1.08 + self.run * 1.52) * (1. - 0.28 * self.climb)
-    }
-
-    fn stance(&self) -> f32 {
-        // A longer running stride also has a shorter stance. The horizontal
-        // reach of a planted foot remains at most 0.297 m each side.
-        0.594 / (1.08 + self.run * 1.52)
-    }
-
-    fn foot(&self, direction: Vec3, bind: Vec3, offset: f32) -> (Vec3, f32) {
-        let phase = (self.phase + offset).fract();
-        // Match the speed of the sole to the ground through stance. The cubic
-        // return matches position and velocity at toe-off and heel-strike.
-        let contact = self.stance();
-        let swing = ((phase - contact) / (1. - contact)).clamp(0., 1.);
-        let step = self.stride() * (contact * 0.5 - phase + smooth(swing));
-        let lift = (PI * swing).sin().powi(2) * self.gait;
-        let height = 0.136 + 0.083 * self.run + 0.185 * self.climb;
-        let target = bind + direction * (step * self.gait) + Vec3::Y * (lift * height);
-        let tuck = if offset == 0. {
-            Vec3::new(0., 0.24, -0.155)
-        } else {
-            Vec3::new(0., 0.108, 0.17)
-        };
-        let pitch = (swing - 0.64) * lift * 0.65 - self.airborne * 0.23;
-        let relaxed = Vec3::new(bind.x * 0.65, 0.135, 0.05 + offset * 0.18);
-        let tuck = tuck.lerp(relaxed, self.floating);
-        (target.lerp(bind + tuck, self.airborne), pitch)
     }
 
     fn pose(&self, now: f32) -> [Transform; JOINTS] {
@@ -273,22 +214,73 @@ impl Motion {
         let rest = bind();
         let frame = Quat::from_rotation_y(self.bearing);
         let direction = frame.inverse() * self.direction;
-        let (shift, beat) = (self.phase * TAU).sin_cos();
+        let slope = (frame.inverse() * Vec3::new(self.slope.x, 0., self.slope.y)).xz();
+        let incline = smooth(slope.length() / 0.2);
+        let (shift, beat) = self.beat();
+        let free = if self.harness { self.floating } else { 0. };
+        let eva = FloatPose::new(free, self.response, now);
+        let torso = eva.torso();
+        let gaze = eva.gaze(self.turn);
         let sitting = (self.hip_drop / 0.25).min(1.);
         let weight = self.gait * (1. - sitting);
+        // A jumping suit has no planted foot to counter the leading knee.
+        // Counter-rotate the trunk during ascent, then sight the landing.
+        let flight = if self.harness { 0. } else { self.airborne };
+        let lead_side = if self.right_leads { -1. } else { 1. };
+        let rise = self.ascent * flight;
         let sway = shift * weight;
         let reach = beat * weight;
         let rest_weight = (1. - weight) * (1. - self.airborne);
-        let squat = weight * (0.026 + 0.041 * beat * beat + self.climb * 0.045) + self.recoil;
-        let mut hips = PELVIS + Vec3::new(-sway * 0.017, -squat - self.hip_drop, 0.);
-        let twist = 0.067 * reach * (-direction.z);
-        let pelvis = Quat::from_rotation_y(-twist);
+        // The walking leg vaults over a straightening knee; a runner
+        // compresses over the support foot and rises during flight.
+        let drive =
+            ((self.pace - self.coast) / 2.4).clamp(-1., 1.) * (1. - sitting) * (-direction.z);
+        let compression = ((self.phase - 0.5 * self.stance() * self.run) * TAU).cos();
+        let extension = ((self.stride() * self.stance() - 0.57) / 0.228).clamp(0., 1.);
+        let depth = 0.043 + 0.024 * extension + 0.006 * self.run;
+        let squat = weight
+            * (0.028
+                + 0.032 * self.run
+                + 0.011 * extension
+                + depth * compression.powi(2)
+                + self.climb * 0.045)
+            + self.recoil;
+        // Flex ahead of the support change. On a steep ascent the hips
+        // sit behind the boots so the front of the greaves clears the face.
+        let grade = smooth(slope.length() / 0.62);
+        let steep = smooth((slope.length() - 0.82) / 0.42);
+        let squat = squat.lerp(
+            weight * (0.135 + 0.035 * compression.powi(2)) + self.recoil * (1. - 0.65 * steep),
+            grade,
+        );
+        let sit_back = 0.12 * steep * smooth(-slope.y / 0.82);
+        let mut hips = PELVIS
+            + Vec3::new(
+                -sway * (0.026 - 0.011 * self.run) - 0.054 * steep * slope.x,
+                -squat - self.hip_drop,
+                0.19 * self.recoil + 0.017 * drive + sit_back,
+            );
+        // Separate pelvic rotation, shoulder counter-rotation and wrist
+        // follow-through. The supporting leg still targets a planted sole.
+        let twist = (0.084 + self.run * 0.044) * reach * (-direction.z)
+            + lead_side * (0.089 * flight + 0.052 * rise)
+            + eva.twist();
+        hips.x += rest_weight * 0.009 * (now * 0.67).sin();
+        let pelvis = Quat::from_rotation_y(-twist)
+            * Quat::from_rotation_z(
+                0.32 * slope.x.atan() - sway * 0.045 - lead_side * 0.047 * flight,
+            )
+            * Quat::from_rotation_x(self.recoil * 0.58 + 0.068 * rise);
         // Extend the stride by lowering the hip before toe-off, including
         // fast strafes. Otherwise the support foot lifts on long steps.
-        let mut feet = [
-            self.foot(direction, rest[8], 0.),
-            self.foot(direction, rest[14], 0.5),
-        ];
+        let mut feet = if self.harness {
+            [eva.boot(rest[8]), eva.boot(rest[14])]
+        } else {
+            [
+                self.foot(direction, rest[8], 0.),
+                self.foot(direction, rest[14], 0.5),
+            ]
+        };
         // Bend at the hips, knees and ankles while the soles stay on the
         // floor. The higher mess seats leave less room to extend the shins.
         if sitting > 0. {
@@ -298,90 +290,142 @@ impl Motion {
                 *pitch *= 1. - sitting;
             }
         }
+        // Apply the signed contact heights before choosing a pelvis height.
+        // The downhill boot sets the reach limit; the uphill knee can flex.
+        let alignment = gait::plant(&mut feet, slope);
         for (leg, (sole, _)) in [6, 12].into_iter().zip(feet) {
             let hip = hips + pelvis * (rest[leg] - PELVIS);
-            let reach =
-                rest[leg].distance(rest[leg + 1]) + rest[leg + 1].distance(rest[leg + 2]) - 0.001;
+            let reach = rest[leg].distance(rest[leg + 1]) + rest[leg + 1].distance(rest[leg + 2])
+                - 0.001
+                - 0.012 * grade;
             let drop = (reach * reach - (hip - sole).with_y(0.).length_squared())
                 .max(0.)
                 .sqrt();
-            hips.y -= (hip.y - sole.y - drop).max(0.);
+            // Round the reach limit before IK. A hard clamp straightens
+            // the knee almost instantly as a running foot passes toe-off.
+            let excess = hip.y - sole.y - drop;
+            let blend = (0.035 + 0.045 * grade) * weight;
+            hips.y -= if excess.abs() < blend {
+                (excess + blend).powi(2) / (4. * blend)
+            } else {
+                excess.max(0.)
+            };
         }
         let breath = (now * 1.91).sin() * rest_weight;
-        let upper = Quat::from_euler(
-            EulerRot::YXZ,
-            twist + self.turn * 0.134,
+        // The EVA collar limits combined pitch and roll, leaving yaw
+        // free. At the maximum helmet tilt the visor still has 26 mm of
+        // radial clearance. Reserve 22 mm for neck travel, including sway
+        // as the suit lifts from the deck.
+        let orient = |limit, yaw, pitch, roll| {
+            let tilt = Vec2::new(pitch, roll);
+            let tilt = if self.harness {
+                tilt.clamp_length_max(limit)
+            } else {
+                tilt
+            };
+            Quat::from_euler(EulerRot::YXZ, yaw, tilt.x, tilt.y)
+        };
+        let upper = orient(
+            0.044 - 0.018 * rest_weight,
+            torso.y
+                + twist
+                + self.turn * 0.134
+                + 0.028 * sway
+                + 0.032 * rest_weight * (now * 0.83).cos(),
             -(0.087 + self.run * 0.193) * weight * (-direction.z)
-                - self.recoil
-                - 0.167 * self.climb
-                + breath * 0.012,
-            0.03 * sway - weight * direction.x * 0.108 + self.turn * 0.042,
+                - 1.22 * self.recoil
+                - (0.116 + 0.083 * self.run) * flight
+                - 0.062 * rise
+                - 0.115 * drive
+                - 0.167 * self.climb * (1. - incline)
+                + 0.175 * slope.y.atan()
+                + breath * 0.012
+                + weight * (0.019 * (self.phase * 2. * TAU).sin())
+                + torso.x,
+            0.046 * sway - weight * direction.x * 0.108 - 0.11 * slope.x.atan()
+                + self.turn * (0.042 - 0.037 * free)
+                + lead_side * (0.024 * flight + 0.048 * rise)
+                + torso.z,
         );
         let chest = hips + (CHEST - PELVIS) + Vec3::Y * (0.003 * breath);
         pose[0] = Transform::from_translation(hips).with_rotation(pelvis);
         pose[1] = Transform::from_translation(chest).with_rotation(upper);
         let neck = chest + upper * (NECK - CHEST);
-        let head = Quat::from_euler(
-            EulerRot::YXZ,
-            self.turn * 0.31 + rest_weight * 0.094 * (now * 0.78).sin(),
-            0.075 * self.climb + 0.029 * (now * 1.22).cos() - self.recoil,
-            sway * 0.016,
+        let head = orient(
+            0.21,
+            self.turn * 0.31 + rest_weight * 0.122 * (now * 0.78).sin() + gaze.y,
+            0.075 * self.climb + 0.029 * (now * 1.22).cos() - self.recoil + 0.127 * rise
+                - 0.048 * flight
+                + gaze.x,
+            sway * 0.016 - lead_side * 0.023 * rise + gaze.z,
         );
         pose[2] = Transform::from_translation(neck).with_rotation(head);
         for ((base, side), (foot, pitch)) in [(3, -1.), (9, 1.)].into_iter().zip(feet) {
             let shoulder = chest + upper * (rest[base] - CHEST);
-            let swing = side * reach * (-direction.z);
-            let grab = self.climb * (0.81 + side * sway * 0.23);
-            let elbow = 0.052
-                + weight * 0.21
-                + weight * self.run * 0.76
-                + self.airborne * 0.39
-                + self.floating * 0.8
-                + sitting * 1.23
-                + grab * 0.73;
-            let arm = upper
-                * Quat::from_rotation_x(
-                    swing * (0.39 + self.run * 0.16) + grab - elbow * 0.29
-                        + 0.45 * sitting
-                        + self.floating * 0.23,
-                )
-                * Quat::from_rotation_z(
-                    side * (0.039
-                        + self.airborne * 0.39
-                        + self.floating * (-0.235 + 0.035 * (now * 1.3).sin())
-                        + self.climb * 0.11
-                        + 0.12 * sitting),
-                );
-            // Fold both gloves over the controls before the waist
-            // carriage starts moving, including during suit reveal.
-            let (arm, lower) = if self.harness {
-                let pulse = (now * 1.3).sin();
-                let arm = upper
-                    * Quat::from_rotation_x(-0.105 + self.floating * 0.018)
-                    * Quat::from_rotation_z(side * (0.105 + 0.014 * pulse));
-                let lower = arm
-                    * Quat::from_rotation_y(side * 0.53)
-                    * Quat::from_rotation_x(1.19 + self.floating * 0.085);
-                (arm, lower)
+            let grab = self.climb * (1. - incline) * (0.81 + side * sway * 0.23);
+            let (arm, lower, hand) = if self.harness {
+                eva.arm(upper, side)
             } else {
-                (
-                    arm,
-                    arm * Quat::from_rotation_y(side * self.floating * 0.4)
-                        * Quat::from_rotation_x(elbow),
-                )
+                // Shoulder, elbow and wrist peak in sequence. The outside
+                // glove also opens away from the hip during a turn.
+                let swing = side * (0.978 * reach + 0.208 * sway) * (-direction.z);
+                let follow = side * (0.87 * reach + 0.49 * sway) * (-direction.z);
+                let jump = side * lead_side * (0.47 * flight + 0.18 * rise) + 0.19 * rise;
+                let elbow = 0.081
+                    + weight * (0.31 + self.run * 0.74)
+                    + 0.21 * follow
+                    + self.airborne * 0.45
+                    + sitting * 1.23
+                    + grab * 0.73
+                    + self.recoil * 1.4;
+                let arm = upper
+                    * Quat::from_rotation_x(
+                        swing * (0.39 + self.run * 0.24) + grab
+                            - elbow * 0.29
+                            - self.recoil * 1.76
+                            - drive * 0.07
+                            + 0.45 * sitting
+                            + jump
+                            + rest_weight * 0.045 * (1.44 * now + side).sin(),
+                    )
+                    * Quat::from_rotation_z(
+                        side * (0.039
+                            + (self.airborne * (0.39 - 0.18 * self.ascent) + 1.24 * self.recoil)
+                                * (1. - 0.75 * steep)
+                            + 0.065 * (side * self.turn).max(0.)
+                            + (0.14 - 0.094 * swing * swing) * self.run * weight
+                            + self.climb * 0.11
+                            + 0.12 * sitting
+                            + 0.041 * swing.abs()),
+                    );
+                let lower = arm
+                    * Quat::from_rotation_y(side * 0.12 * self.run * weight)
+                    * Quat::from_rotation_x(elbow);
+                let hand = lower
+                    * Quat::from_rotation_x(-grab * 0.33 - side * sway * 0.14 + follow * 0.095)
+                    * Quat::from_rotation_z(0.071 * reach + side * (self.recoil + jump * 0.18));
+                if self.gloves > 0. {
+                    // Raise the gloves before clipping on. Blend rotations
+                    // before forward kinematics to preserve arm lengths.
+                    let (a, b, c) = eva.arm(upper, side);
+                    let t = smooth(self.gloves);
+                    (arm.slerp(a, t), lower.slerp(b, t), hand.slerp(c, t))
+                } else {
+                    (arm, lower, hand)
+                }
             };
             let elbow_at = shoulder + arm * (rest[base + 1] - rest[base]);
             let wrist = elbow_at + lower * (rest[base + 2] - rest[base + 1]);
             pose[base] = Transform::from_translation(shoulder).with_rotation(arm);
             pose[base + 1] = Transform::from_translation(elbow_at).with_rotation(lower);
-            pose[base + 2] = Transform::from_translation(wrist)
-                .with_rotation(lower * Quat::from_rotation_x(-grab * 0.33));
+            pose[base + 2] = Transform::from_translation(wrist).with_rotation(hand);
 
             let leg = base + 3;
             let hip = hips + pelvis * (rest[leg] - PELVIS);
             let femur = rest[leg + 1] - rest[leg];
             let tibia = rest[leg + 2] - rest[leg + 1];
-            let [thigh, shin, ankle] = solve_leg(hip, foot, femur, tibia, pitch);
+            let rotation = alignment * Quat::from_rotation_x(pitch);
+            let [thigh, shin, ankle] = solve_leg(hip, foot, femur, tibia, rotation);
             pose[leg..leg + 3].copy_from_slice(&[thigh, shin, ankle]);
         }
         for bone in &mut pose {
@@ -395,7 +439,7 @@ impl Motion {
 
 /// Two-bone solution with distinct upper/lower lengths. The knee follows
 /// the projected forward axis, including on sidesteps and reverse motion.
-fn solve_leg(hip: Vec3, foot: Vec3, femur: Vec3, tibia: Vec3, pitch: f32) -> [Transform; 3] {
+fn solve_leg(hip: Vec3, foot: Vec3, femur: Vec3, tibia: Vec3, rotation: Quat) -> [Transform; 3] {
     let dir = (foot - hip).normalize_or(Vec3::NEG_Y);
     let a = femur.length();
     let b = tibia.length();
@@ -415,26 +459,32 @@ fn solve_leg(hip: Vec3, foot: Vec3, femur: Vec3, tibia: Vec3, pitch: f32) -> [Tr
             tibia.normalize(),
             (ankle - knee).normalize(),
         )),
-        Transform::from_translation(ankle).with_rotation(Quat::from_rotation_x(pitch)),
+        Transform::from_translation(ankle).with_rotation(rotation),
     ]
 }
 
-/// Run after writing the root transform. First person and teleport transitions
-/// reset history, keeping animation phase independent from the scene origin.
+/// Run after writing the root transform. An occluded EVA suit still
+/// integrates its motion when the camera retreats into the helmet.
 pub(super) fn animate(
     time: Res<Time>,
+    flight: Option<Res<super::Flight>>,
     mut pilots: Query<(
         &Transform,
         &Visibility,
         &mut Suit,
-        Has<super::formation::Remote>,
+        Option<&super::formation::Remote>,
         Option<&super::formation::Aboard>,
     )>,
     mut joints: Query<&mut Transform, Without<Suit>>,
 ) {
     let dt = time.delta_secs().clamp(0.0001, 0.1);
     for (root, visibility, mut pilot, remote, member) in &mut pilots {
-        if *visibility == Visibility::Hidden {
+        let now = time.elapsed_secs() + remote.map_or(0., super::formation::Remote::idle_offset);
+        let remote = remote.is_some();
+        let hidden = *visibility == Visibility::Hidden;
+        let local = flight.as_deref().filter(|_| !remote).map(|f| &f.boarding);
+        let phase = local.and_then(|b| b.gait_phase());
+        if hidden && !pilot.floating && phase.is_none() {
             pilot.previous = None;
             continue;
         }
@@ -445,38 +495,80 @@ pub(super) fn animate(
             super::formation::Aboard::pose,
         );
         let current = (point, rotation);
-        if let Some((last, old)) = pilot.previous.replace(current)
-            && last.distance_squared(current.0) < 4.
-            // Getting into a bunk or chair moves the whole rig between
-            // supports. It is not a sprint across the intervening aisle.
-            && (member.is_none() || (hip_drop == 0. && pilot.motion.hip_drop == 0.
-                && (rotation * Vec3::Y).y > 0.99 && (old * Vec3::Y).y > 0.99))
-        {
-            // Camera motion also moves remote roots. A stationary teammate
-            // must keep a true zero velocity when the observer walks past.
-            let delta = rotation.inverse()
-                * if remote || pilot.velocity.length_squared() > 1e-6 {
-                    pilot.velocity * dt
-                } else {
-                    current.0 - last
+        let previous = pilot.previous.replace(current).filter(|&(last, old)| {
+            last.distance_squared(point) < 4.
+                // Sitting and standing are changes of support, not a sprint
+                // across the intervening aisle.
+                && (member.is_none() || (hip_drop == 0. && pilot.motion.hip_drop == 0.
+                    && (rotation * Vec3::Y).y > 0.99 && (old * Vec3::Y).y > 0.99))
+        });
+        let yaw = previous.map_or(0., |(_, old)| {
+            let direction = old.inverse() * (rotation * Vec3::NEG_Z);
+            (-direction.x).atan2(-direction.z)
+        });
+        if pilot.floating {
+            let mut response = pilot.motion.response;
+            let velocity = rotation.inverse() * pilot.velocity;
+            let winding = local.is_some_and(|b| b.eva_winding());
+            let braking = local.is_some_and(|b| b.eva_braking());
+            let tension = local.and_then(|b| b.eva_reel()).map_or(0., |r| r.tension);
+            response.follow(velocity, yaw, braking, winding, tension, dt);
+            let turn = pilot
+                .motion
+                .turn
+                .lerp((yaw / dt * 0.33).clamp(-1., 1.), 1. - (-13. * dt).exp());
+            let mut free = pilot.motion.floating.lerp(1., 1. - (-8. * dt).exp());
+            // At the inboard end of the pressure lock the boots follow
+            // the door cycle down to the deck before the rail is removed.
+            if let Some(b) = local
+                && b.eva_opening() < 1.
+                && b.eva_socket()
+                    .is_some_and(|end| b.eva_segment(0, end).is_none())
+            {
+                free = free.min(b.eva_opening());
+            }
+            pilot.motion = Motion::eva(free, turn, response);
+        } else {
+            if pilot.motion.harness {
+                pilot.motion = Motion {
+                    gloves: 1.,
+                    ..default()
                 };
-            let direction = old.inverse() * (current.1 * Vec3::NEG_Z);
-            let yaw = (-direction.x).atan2(-direction.z);
-            let (air, board) = (pilot.airborne, pilot.boarding);
-            pilot.motion.advance(delta, yaw, air, board, dt);
-        } else {
-            pilot.motion = Motion::default();
+            } else if let Some((last, _)) = previous {
+                // Camera motion also moves remote roots. A stationary teammate
+                // must keep a true zero velocity when the observer walks past.
+                let delta = rotation.inverse()
+                    * if remote || pilot.velocity.length_squared() > 1e-6 {
+                        pilot.velocity * dt
+                    } else {
+                        point - last
+                    };
+                let (air, board) = (pilot.airborne, pilot.boarding);
+                pilot.motion.advance(delta, yaw, air, board, dt);
+            } else {
+                pilot.motion = Motion::default();
+            }
+            pilot.motion.hip_drop = hip_drop;
+            pilot.motion.slope = if pilot.airborne || hip_drop > 0. {
+                Vec2::ZERO
+            } else {
+                local.map_or(Vec2::ZERO, |b| b.foot_slope())
+            };
+            let prepare = local.map_or(0., |b| b.eva_prepare());
+            pilot.motion.prepare(prepare, dt);
+            if let Some(phase) = phase {
+                pilot.motion.phase = phase;
+            }
+            if pilot.airborne
+                && let Some(b) = local
+            {
+                pilot.motion.extend(b.jump_height, b.velocity.y);
+            }
         }
-        pilot.motion.floating = pilot
-            .motion
-            .floating
-            .lerp(f32::from(pilot.floating), 1. - (-8. * dt).exp());
-        pilot.motion.hip_drop = hip_drop;
-        let pose = if pilot.floating {
-            Motion::eva(pilot.motion.floating, pilot.motion.turn).pose(time.elapsed_secs())
-        } else {
-            pilot.motion.pose(time.elapsed_secs())
-        };
+        if hidden {
+            continue;
+        }
+        let pose = pilot.motion.pose(now);
         for (&joint, tf) in pilot.joints.iter().zip(pose) {
             if let Ok(mut bone) = joints.get_mut(joint) {
                 *bone = tf;
@@ -488,8 +580,19 @@ pub(super) fn animate(
 // Exercise the collision envelope against the actual animation and
 // inverse bind translations, without a renderer or an AssetServer.
 #[cfg(test)]
-pub(super) fn eva_skin(floating: f32, turn: f32, now: f32) -> [Mat4; JOINTS] {
-    let motion = Motion::eva(floating, turn);
+pub(super) fn eva_skin(
+    floating: f32,
+    turn: f32,
+    now: f32,
+    thrust: Vec3,
+    returning: bool,
+    tension: f32,
+) -> [Mat4; JOINTS] {
+    let mut response = FloatResponse::default();
+    for _ in 0..4 {
+        response.follow(thrust, 0., false, returning, tension, 0.075);
+    }
+    let motion = Motion::eva(floating, turn, response);
     let pose = motion.pose(now);
     let rest = bind();
     std::array::from_fn(|i| pose[i].to_matrix() * Mat4::from_translation(-rest[i]))
@@ -498,6 +601,49 @@ pub(super) fn eva_skin(floating: f32, turn: f32, now: f32) -> [Mat4; JOINTS] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helmet_view_keeps_drift_and_knee_fold_on_return_to_third_person() {
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(20));
+        app.insert_resource(time).add_systems(Update, animate);
+        let mut actor = |visibility| {
+            let joints = std::array::from_fn(|_| app.world_mut().spawn(Transform::IDENTITY).id());
+            app.world_mut()
+                .spawn((
+                    Transform::IDENTITY,
+                    visibility,
+                    Suit {
+                        airborne: true,
+                        floating: true,
+                        velocity: Vec3::new(2., -2., -3.),
+                        boarding: 0.,
+                        joints,
+                        previous: None,
+                        motion: default(),
+                    },
+                ))
+                .id()
+        };
+        let helmet = actor(Visibility::Hidden);
+        let chase = actor(Visibility::Inherited);
+        for _ in 0..50 {
+            app.update();
+        }
+        app.world_mut()
+            .entity_mut(helmet)
+            .insert(Visibility::Inherited);
+        app.update();
+        let suit = |id| app.world().get::<Suit>(id).unwrap();
+        assert!(suit(helmet).motion.floating > 0.99);
+        for (&a, &b) in suit(helmet).joints.iter().zip(&suit(chase).joints) {
+            assert_eq!(
+                app.world().get::<Transform>(a),
+                app.world().get::<Transform>(b)
+            );
+        }
+    }
 
     #[test]
     fn skin_and_runtime_have_identical_bind_poses() {
@@ -604,6 +750,64 @@ mod tests {
             }
             assert!((motion.recoil - 0.103).abs() < 0.002);
             assert!(motion.pose(0.)[0].translation.y < PELVIS.y - 0.06);
+        }
+    }
+
+    #[test]
+    fn unpowered_drift_keeps_moving_without_translating_the_root() {
+        let suit = Motion::eva(1., 0., FloatResponse::default());
+        let start = suit.pose(0.);
+        let mut travel = [0_f32; JOINTS];
+        for i in 1..240 {
+            let current = suit.pose(i as f32 / 30.);
+            for (joint, max) in travel.iter_mut().enumerate() {
+                *max = max.max(
+                    current[joint]
+                        .translation
+                        .distance(start[joint].translation),
+                );
+            }
+        }
+        assert_eq!(travel[0], 0.);
+        for joint in [5, 8, 11, 14] {
+            assert!(travel[joint] > 0.06, "stationary limb {joint}: {travel:?}");
+        }
+        assert!(travel[2] > 0.008);
+    }
+
+    #[test]
+    fn drift_bracing_tracks_real_load_and_settles_across_frame_rates() {
+        let rest = bind();
+        let mut poses = Vec::new();
+        for fps in [10, 30, 60, 144] {
+            let mut response = FloatResponse::default();
+            let dt = 1. / fps as f32;
+            for _ in 0..fps {
+                response.follow(Vec3::X * 5., 0., false, false, 1700., dt);
+            }
+            assert!(response.brace() > 0.99);
+            let loaded = Motion::eva(1., 0., response).pose(0.3);
+            for _ in 0..fps {
+                response.follow(Vec3::ZERO, 0., false, true, 0., dt);
+            }
+            assert!(response.haul > 0.99 && response.load < 0.001);
+            for _ in 0..2 * fps {
+                response.follow(Vec3::ZERO, 0., false, false, 0., dt);
+            }
+            assert!(response.brace() < 0.001 && response.trail.length() < 0.001);
+            let relaxed = Motion::eva(1., 0., response).pose(0.3);
+            assert!(loaded[8].translation.distance(relaxed[8].translation) > 0.03);
+            assert!(loaded[11].translation.distance(relaxed[11].translation) > 0.04);
+            for i in [3, 4, 6, 7, 9, 10, 12, 13] {
+                let end = loaded[i].transform_point(rest[i + 1] - rest[i]);
+                assert!(end.distance(loaded[i + 1].translation) < 0.0001);
+            }
+            poses.push(loaded);
+        }
+        for pair in poses.windows(2) {
+            for (a, b) in pair[0].iter().zip(pair[1]) {
+                assert!(a.translation.distance(b.translation) < 0.00001);
+            }
         }
     }
 }

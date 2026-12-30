@@ -1,9 +1,11 @@
 //! Sol instrument glass, the seated pilot overlay and the chart and pause menus.
 use super::*;
+mod drift;
 #[path = "hud_jump.rs"]
 mod jump_glass;
 #[path = "hud_missions.rs"]
 mod mission_desk;
+mod thermal;
 #[path = "hud_transect.rs"]
 mod transect;
 use bevy_egui::{
@@ -542,7 +544,7 @@ fn interior(d: &Deck, width: f32, height: f32, log: &Journal, f: &Flight) {
         if let Some(pin) = missions::deck_pin(log) {
             d.p.circle_stroke(at(pin), 6.0 * d.s, Stroke::new(1.6 * d.s, SKY));
         }
-        let dir = Quat::from_rotation_y(walker.yaw - log.ship.yaw) * Vec3::NEG_Z;
+        let dir = Quat::from_rotation_y(f.boarding.view(walker).yaw - log.ship.yaw) * Vec3::NEG_Z;
         // Match the port and the two seats on the printed, bow-up plan.
         d.p.line_segment(
             [at(Vec2::new(-7.4, 2.2)), at(Vec2::new(-7.4, 5.52))],
@@ -664,7 +666,7 @@ fn project_marker(view: Box2, fov: f32, ray: Vec3) -> (Pos2, bool) {
 // Keep the bends fixed over the short coast prediction. A transverse
 // drift can pay out significant line when the final segment is short.
 fn coast_payout(cable: Vec3, velocity: Vec3, swing: Vec3) -> f32 {
-    (cable + velocity * 1.5 + swing).length() - cable.length()
+    (cable + velocity * boarding::Boarding::EVA_LOOKAHEAD + swing).length() - cable.length()
 }
 
 fn tether_alert(length: f32, payout: f32, returning: bool) -> Option<&'static str> {
@@ -730,9 +732,7 @@ fn eva_glass(d: &Deck, w: f32, h: f32, log: &Journal, f: &Flight, length: f32) {
         .find_map(|i| f.boarding.eva_segment(i, socket).map(|(a, _)| (i, a)))
         .unwrap_or((0, boarding::TETHER_ANCHOR));
     let cable = socket - target;
-    let forward = log.walker.map_or(Vec3::NEG_Z, |p| {
-        Quat::from_euler(EulerRot::YXZ, p.yaw - log.ship.yaw, p.pitch, 0.) * Vec3::NEG_Z
-    });
+    let forward = drift::sight(log, f);
     let drift = f.boarding.eva_drift(forward);
     let swing = drift.as_ref().map_or(Vec3::ZERO, |state| state.swing);
     let payout = coast_payout(cable, f.boarding.velocity, swing);
@@ -754,7 +754,8 @@ fn eva_glass(d: &Deck, w: f32, h: f32, log: &Journal, f: &Flight, length: f32) {
     let color = if warning.is_some() { AMBER } else { SKY };
     let speed = f.boarding.velocity.length();
     let impact = drift.as_ref().is_some_and(|state| state.impact > 0.);
-    let left = if impact { AMBER } else { SKY };
+    let critical = drift.as_ref().is_some_and(|state| state.collision);
+    let left = if impact || critical { AMBER } else { SKY };
     d.glass([inset, inset, 229., 119.], left);
     d.text(inset + 14., inset + 20., LEFT, 16., TEXT, "太空行走");
     d.mono(
@@ -804,6 +805,30 @@ fn eva_glass(d: &Deck, w: f32, h: f32, log: &Journal, f: &Flight, length: f32) {
                 14.,
                 left,
                 format!("Δv {:.2} m/s", state.impact),
+            );
+        } else if !returning
+            && let Some(margin) = drift::reserve(state.distance, state.range, state.stop, speed)
+        {
+            let urgent = critical || margin < 0.;
+            d.text(
+                inset + 14.,
+                inset + 101.,
+                LEFT,
+                14.,
+                SOFT,
+                if margin < 0. {
+                    "制动距离不足"
+                } else {
+                    "制动余量"
+                },
+            );
+            d.mono(
+                inset + 215.,
+                inset + 101.,
+                RIGHT,
+                14.,
+                if urgent { AMBER } else { TEXT },
+                format!("{:.2} m", margin.abs()),
             );
         } else {
             d.text(inset + 14., inset + 101., LEFT, 14., SOFT, "控制模式");
@@ -894,6 +919,17 @@ fn eva_glass(d: &Deck, w: f32, h: f32, log: &Journal, f: &Flight, length: f32) {
     let to_ship = camera.rotation.inverse() * (hull * target - camera.translation);
     let view = d.area([0., 0., w, h]);
     let (at, edge) = eva_marker(view, fov, to_ship, d.s, inset);
+    if !returning {
+        drift::vector(
+            d,
+            view,
+            fov,
+            camera.rotation.inverse() * (hull * f.boarding.velocity),
+            at,
+            inset,
+            critical,
+        );
+    }
     let s = d.s;
     if edge {
         let v = (at - view.center()).normalized();
@@ -995,6 +1031,35 @@ fn landing_strip(width: f32, top: f32) -> [f32; 4] {
     [width * 0.5 + (278. - 240.) * 0.5 - 117., top, 234., 75.]
 }
 
+const SHOE_NAMES: [&str; 6] = ["左前", "右前", "左中", "右中", "左后", "右后"];
+
+fn remaining_stroke(limit: Option<(usize, f32)>) -> (&'static str, String, Ink) {
+    let Some((leg, margin)) = limit else {
+        return ("支脚", "未就位".to_owned(), AMBER);
+    };
+    let name = if margin >= terrain::MAX_STROKE - 0.005 {
+        "全架"
+    } else {
+        SHOE_NAMES[leg]
+    };
+    let (state, ink) = if margin < 0. {
+        ("越界".to_owned(), AMBER)
+    } else if margin < 0.01 {
+        ("<1 cm".to_owned(), AMBER)
+    } else {
+        // Round down. Never promise a centimetre that a shoe doesn't have.
+        (
+            format!("余 {} cm", (margin * 100.).floor() as i32),
+            if margin <= terrain::MAX_STROKE * 0.15 {
+                AMBER
+            } else {
+                TEXT
+            },
+        )
+    };
+    (name, state, ink)
+}
+
 fn landing_glass(d: &Deck, area: [f32; 4], ship: Position) {
     let [x, y, ..] = area;
     let slopes = landing_angles(terrain::stance(ship));
@@ -1013,6 +1078,7 @@ fn landing_glass(d: &Deck, area: [f32; 4], ship: Position) {
         Stroke::NONE,
     ));
     let loads = terrain::support_loads(ship);
+    let limiting = terrain::support_limit(ship);
     for (i, offset) in terrain::footing(ship).into_iter().enumerate() {
         let limit = terrain::MAX_STROKE;
         let extension = -offset.clamp(-limit, limit);
@@ -1036,6 +1102,13 @@ fn landing_glass(d: &Deck, area: [f32; 4], ship: Position) {
                 SKY
             },
         );
+        // Bracket the shoe named on the status glass when stroke is low.
+        if limiting.is_some_and(|(leg, margin)| leg == i && margin <= 0.15 * limit) {
+            for side in [-1., 1.] {
+                let edge = column + side * 18.;
+                d.fill([edge - 0.75, row - 7., 1.5, 13.], AMBER);
+            }
+        }
         let cm = (extension * 100.).round() as i32;
         d.mono(column, row, CENTER, 13., ink, format!("{cm:+}"));
         d.fill([column - 18., row + 8., 36., 2.], RULE);
@@ -1148,6 +1221,9 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
             TEXT,
             distance(gate.distance()),
         );
+    } else if let Some((phase, detail)) = flight.landing_status() {
+        d.text(rx - 205., y + 55., LEFT, 14., SOFT, phase);
+        d.text(rx - 14., y + 55., RIGHT, 14., AMBER, detail);
     } else if log.mode == Mode::Landed || matches!(flight.course, Some(Course::Descent { .. })) {
         let site = match flight.course {
             Some(Course::Descent { from }) => from,
@@ -1156,33 +1232,18 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
         let slope = (terrain::stance(site) * Vec3::Y)
             .angle_between(Vec3::Y)
             .to_degrees();
-        let travel = terrain::footing(site)
-            .into_iter()
-            .map(f32::abs)
-            .fold(0., f32::max);
-        let color = if travel > 0.85 * terrain::MAX_STROKE || slope > 15. {
-            AMBER
-        } else {
-            TEXT
-        };
+        let (name, margin, color) = remaining_stroke(terrain::support_limit(site));
         d.text(rx - 205., y + 55., LEFT, 14., SOFT, "坡度");
         d.mono(
-            rx - 125.,
+            rx - 132.,
             y + 55.,
             RIGHT,
             14.,
-            color,
+            if slope >= 15. { AMBER } else { TEXT },
             format!("{slope:.1}°"),
         );
-        d.text(rx - 109., y + 55., LEFT, 14., SOFT, "行程");
-        d.mono(
-            rx - 14.,
-            y + 55.,
-            RIGHT,
-            14.,
-            color,
-            format!("{travel:.2} m"),
-        );
+        d.text(rx - 116., y + 55., LEFT, 14., SOFT, name);
+        d.text(rx - 14., y + 55., RIGHT, 13., color, margin);
     } else {
         d.text(rx - 205., y + 55., LEFT, 14., SOFT, "目标");
         let target = &BODIES[flight.target];
@@ -1196,6 +1257,7 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
         );
     }
 
+    let eye = if walk { flight.boarding.view(eye) } else { eye };
     let ship_delta = eye.offset(boarding::target(log));
     let bearing = walk.then(|| {
         let angle =
@@ -1367,6 +1429,8 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
         || (descent && flight.diversion.is_none() && scene::gear_extension(agl) > 0.)
     {
         landing_glass(&d, landing_strip(width, metric), log.ship);
+    } else if let Some(a) = thermal::display(log, flight) {
+        thermal::glass(&d, landing_strip(width, metric), a);
     } else if width >= 1030. {
         let hints = if walk {
             "WASD 移动   Shift 快跑   F 视角   H 仪表"
@@ -1608,9 +1672,25 @@ fn pilot(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
             [view.width() * 0.5 / s - 117., 64., 234., 75.],
             log.ship,
         );
+    } else if !f.helm.active()
+        && let Some(reading) = thermal::display(log, f)
+    {
+        let s = scale.min(view.width() / 820.).min(view.height() / 475.);
+        let deck = Deck {
+            p: p.clone(),
+            origin: view.min,
+            s,
+        };
+        let top = (62. * scale / s).max(64.);
+        if (top + 75.) * s < view.height() * 0.4 {
+            thermal::glass(
+                &deck,
+                [view.width() * 0.5 / s - 117., top, 234., 75.],
+                reading,
+            );
+        }
     }
     let y = if f.helm.active() { 78. } else { 32. };
-    let reentry = entry::thermal_load(log, f);
     if f.boarding.progress() > 0. {
         line(y, "长按 E 离座", SKY, f.boarding.progress());
     } else if !f.notice.is_empty() {
@@ -1622,8 +1702,6 @@ fn pilot(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
             AMBER,
             0.,
         );
-    } else if reentry > 0.14 && !f.helm.active() {
-        line(y, "大气再入   ·   热防护生效", AMBER, reentry);
     } else if !f.helm.active()
         && let Some(seconds) = avionics::touchdown_seconds(f, log)
     {
@@ -2183,7 +2261,7 @@ fn pause(ui: &mut Ui, d: &Deck, pass: &Passport, f: &mut Flight) {
         ("WASD   /   Shift", "移动   /   加速"),
         ("Space   /   Ctrl", "地表跳跃、起飞或上升   /   下降"),
         ("P   /   X", "环绕镜头   /   巡航制动"),
-        ("F   /   H", "切换视角   /   隐藏界面"),
+        ("F / 右键 / H", "切换视角 / 按住环视 / 隐藏界面"),
         ("Alt   /   C", "按住操作座舱   /   切换操作模式"),
         ("M  /  1–9  /  G", "星图   /   选星   /   收起航点"),
         ("J   /   L", "对准后跃迁   /   自动降落"),
@@ -2233,6 +2311,31 @@ mod tests {
             assert!(left >= inset + 278. + 8.);
             assert!(left + span <= width - inset - 240. - 8.);
         }
+    }
+
+    #[test]
+    fn gear_readout_distinguishes_unseated_overstroke_and_low_reserve() {
+        assert_eq!(remaining_stroke(None), ("支脚", "未就位".into(), AMBER));
+        assert_eq!(
+            remaining_stroke(Some((2, -0.001))),
+            ("左中", "越界".into(), AMBER)
+        );
+        assert_eq!(
+            remaining_stroke(Some((5, 0.008))),
+            ("右后", "<1 cm".into(), AMBER)
+        );
+        assert_eq!(
+            remaining_stroke(Some((0, 0.329))),
+            ("左前", "余 32 cm".into(), AMBER)
+        );
+        assert_eq!(
+            remaining_stroke(Some((1, 0.458))),
+            ("右前", "余 45 cm".into(), TEXT)
+        );
+        assert_eq!(
+            remaining_stroke(Some((4, terrain::MAX_STROKE))),
+            ("全架", "余 285 cm".into(), TEXT)
+        );
     }
 
     #[test]

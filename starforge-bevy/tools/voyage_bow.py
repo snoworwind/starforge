@@ -108,8 +108,8 @@ def pressure_window(g, s, j, a, b, c, d, *, inside=False):
     u = .158/w
     left, right = u if j else 0., 1-u
     rows = []
-    for v, tint in ((.158/h, (126, 177, 185, 244)), (.48, (220, 248, 255, 202)),
-                    (1-.158/h, (68, 110, 153, 255))):
+    for v, tint in ((.158/h, (175, 200, 202, 252)), (.48, (225, 248, 255, 224)),
+                    (1-.158/h, (122, 165, 192, 255))):
         # Interpolate the *offset* corners to keep pane midpoints on the
         # straight edges of the seal, even on a twisted cheek panel.
         rows.append([])
@@ -118,12 +118,24 @@ def pressure_window(g, s, j, a, b, c, d, *, inside=False):
         far = g.mix(previous[1][0], previous[2][0], t)
         for x in (left, (left+right)*.5, right):
             p = g.mix(near, far, (x-left)/(right-left))
-            rows[-1].append((p, point(x, v, .023)[1], tint))
+            # The forward pair is one uninterrupted aperture. Give the
+            # centre edge the exact same optical coordinates on both sides.
+            u = (x-left)/(right-left)
+            u = .5 + s*u*.5 if j == 0 else u
+            rows[-1].append((p, point(x, v, .023)[1], tint, (u, 1-t)))
     for lower, upper in zip(rows, rows[1:]):
         for k in range(2):
             quad = (lower[k], lower[k+1], upper[k+1], upper[k])
-            positions, normals, colours = zip(*quad)
-            g.face(g.GLASS, list(colours), positions, normals[0], smooth=normals)
+            positions, normals, colours, uv = zip(*quad)
+            g.face(g.GLASS, list(colours), positions, normals[0], uv, smooth=normals)
+            # A low-reflection inner coating catches the edges of the opening.
+            # Follow the identical diagonal backwards, even on a warped cheek.
+            # With back-face culling, only one side contributes to any ray.
+            order = (0, 3, 2, 1)
+            inward = [g.flip(normals[i]) for i in order]
+            back = [(233, 241, 247, 12 if .25 < uv[i][1] < .75 else 43) for i in order]
+            g.face(g.GLASS, back, [positions[i] for i in order], inward[0],
+                   [uv[i] for i in order], smooth=inward)
 
 
 def objective(g, p, r, tint, sides, length):

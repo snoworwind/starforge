@@ -5,6 +5,7 @@ import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
 };
 
+import package::voyage::sky::scattering::{chapman,twilight_arc,solar_scatter};
 import package::voyage::eclipse::disc_light;
 
 struct SkyUniform {
@@ -120,59 +121,134 @@ fn catalogue(ray: vec3f, footprint: f32) -> vec3f {
     return star_response(field,footprint) + dust + vec3f(0.00011,0.00017,0.00029);
 }
 
-// Curved shell intersection. Factor r_outer²-r_eye² to retain precision
-// near a deck. Anchor the resulting point in the body frame so the clouds
-// drift over the surface rather than following the pilot's camera.
-fn cloud_uv(ray: vec3f, height: f32, repeat_width: f32) -> vec2f {
-    let eye = sky.weather.x + sky.weather.y;
-    let shell = sky.weather.x + height;
-    let delta = max((height-sky.weather.y)*(shell+eye),0.0);
-    let b = eye*max(ray.y,0.0);
-    let t = delta/max(1.0,sqrt(b*b+delta)+b);
-    let p = rotate(sky.inverse,vec3f(0.0,eye,0.0)+ray*t);
-    // An integral number of repeats makes the longitude seam continuous.
-    let repeats = round(6.283185307*shell / repeat_width);
-    return vec2f(atan2(p.z,p.x),asin(clamp(p.y / shell,-1.0,1.0)))*(repeats*0.159154943);
+// The observer on a chase boom can sit tens of metres above or
+// beside the simulation origin. Keep the small offset separate from
+// the planetary radius when computing the observer's elevation.
+fn eye_height() -> f32 {
+    let d = view.world_position;
+    let h = sky.weather.y+d.y;
+    return h+dot(d.xz,d.xz)/(2.0*(sky.weather.x+h));
 }
 
-fn high_cirrus(air: vec3f, ray: vec3f) -> vec3f {
-    let h = sky.weather.y;
-    if h>=sky.layers.y || ray.y<0.001 { return air; }
-    let day = smoothstep(-0.18,0.19,sky.sun.y)*sky.optical.w;
-    let drift = sky.weather.zw;
-    let opacity = sky.layers.z;
-    let grazing = smoothstep(0.0,0.109,ray.y);
-    let tint = mix(sky.horizon.rgb,vec3f(1.0,0.949,0.896),0.6*day);
-    let uv = cloud_uv(ray,sky.layers.y,189000.0) * vec2f(1.0,4.0) + drift.yx;
-    let thread = textureSampleLevel(banks,weather_filter,uv,0.0).b;
-    let cirrus = smoothstep(0.36,0.77,thread) * (1.0-smoothstep(0.8*sky.layers.y,sky.layers.y,h));
-    let colour = mix(air,tint*0.97,cirrus*min(0.25*opacity,0.47)*grazing);
-    return colour;
+// Venusian cloud tops and thin Martian high ice. Use the body-fixed
+// longitude away from the poles. A tangent chart carries the last
+// few degrees so the local wind does not rotate around a texture pole.
+fn veil(uv: vec2f, lod: f32) -> f32 {
+    let drift = fract(sky.weather.zw);
+    let base = uv*vec2f(1.0,2.0)+drift.yx;
+    let sheets = textureSampleLevel(banks,weather_filter,base,lod).b;
+    // Shear latitude only, so crossing either wrapping wind period
+    // advances each detail coordinate by a whole number of repeats.
+    let detail = vec2f(3.0*base.x+1.12*uv.y,3.0*base.y)+drift;
+    let knots = textureSampleLevel(banks,weather_filter,detail,lod+1.59).b;
+    return 0.74*sheets+0.26*knots;
 }
 
-fn sunlight(ray: vec3f, gap: f32, footprint: f32) -> vec3f {
+fn high_cirrus(air: vec3f, ray: vec3f, footprint: f32) -> vec3f {
+    let h = eye_height();
+    let top = sky.layers.y;
+    let origin = view.world_position+vec3f(0.0,sky.weather.x+sky.weather.y,0.0);
+    let b = dot(origin,ray);
+    if h >= top || b <= 0.0 { return air; }
+    let eye = sky.weather.x + h;
+    let shell = sky.weather.x + top;
+    let delta = (top-h)*(shell+eye);
+    let length_to_tangent = sqrt(b*b+delta);
+    let t = delta/(length_to_tangent+b);
+    let p = rotate(sky.inverse,origin+ray*t)/shell;
+    let pole = smoothstep(0.78,0.945,abs(p.y));
+    let venus = sky.layers.w==1.0;
+    // Both the lattice and the transformed detail repeat by exactly
+    // integral amounts at longitude zero. The mips integrate unresolved
+    // cloud cells into a thin veil, including at grazing angles.
+    let turns = round(6.28318531*shell/select(322000.0,780000.0,venus));
+    let cycles = turns*0.159154943;
+    let texels = f32(textureDimensions(banks).x);
+    let span = t*footprint*cycles*texels*2.0/length_to_tangent;
+    let lod = log2(max(1.0,span));
+    var thread = 0.0;
+    if pole < 1.0 {
+        let uv = vec2f(atan2(p.z,p.x),atan2(p.y,length(p.xz)))*cycles;
+        thread = veil(uv,lod);
+    }
+    if pole > 0.0 {
+        thread = mix(thread,veil(p.xz*cycles,lod),pole);
+    }
+    let cover = smoothstep(0.17,0.83,thread);
+    let layer = 1.0-smoothstep(0.72*top,top,h);
+    let grazing = smoothstep(0.0,0.092,b/eye);
+    let thickness = select(0.09+0.91*cover,1.72+0.63*cover,venus);
+    let tau = sky.layers.z*layer*thickness/max(0.43,length_to_tangent/shell);
+    let weight = grazing*(1.0-exp(-tau));
+    let mu = sky.sun.y;
+    let day = smoothstep(-0.20,0.11,mu);
+    let visibility = day*day*(0.05+0.95*sky.optical.w);
+    let warm = exp(-abs(mu)*7.6);
+    let forward = max(0.0,dot(ray,sky.sun.xyz));
+    let ice = mix(vec3f(0.91,0.82,0.75),vec3f(0.44,0.55,0.89),warm*forward);
+    let sulphur = mix(vec3f(0.87,0.535,0.23),vec3f(0.69,0.23,0.056),warm);
+    let source = select(ice,sulphur,venus)*visibility*(0.82+0.35*forward*forward);
+    let diffuse = mix(sky.horizon.rgb,source,0.78)*(1.07-0.19*cover);
+    return mix(air,diffuse,weight);
+}
+
+// The image of an unresolved disc is a point spread function. The
+// quadratic B-spline weights sum to one for every subpixel position.
+fn small_sun(delta: vec3f, dx: vec3f, dy: vec3f, radius: f32) -> f32 {
+    let xx = dot(dx,dx);
+    let yy = dot(dy,dy);
+    let xy = dot(dx,dy);
+    let inv = 1.0/max(1.0e-28,xx*yy-xy*xy);
+    let offset = abs(vec2f(dot(delta,yy*dx-xy*dy),dot(delta,xx*dy-xy*dx))*inv);
+    let tail = max(vec2f(0.0),vec2f(1.5)-offset);
+    let psf = select(0.5*tail*tail,vec2f(0.75)-offset*offset,offset<vec2f(0.5));
+    return (3.14159265*radius*radius)*sqrt(inv)*psf.x*psf.y;
+}
+
+fn sunlight(ray: vec3f, gap: f32, footprint: f32, dx: vec3f, dy: vec3f) -> vec3f {
     let radius = sky.sun.w;
-    let width = max(0.000001,footprint*0.56);
-    let apparent = max(radius,width);
-    let coverage = min(1.0,radius/width);
-    let disk = (1.0-smoothstep(apparent-width,apparent+width,gap))*coverage*coverage;
-    let halo = radius/(gap + radius);
-    // Scope the six-blade diffraction term to the immediate solar aureole.
+    let width = max(0.000001,footprint*0.62);
+    var radiance = vec3f(0.0);
+    if gap < radius+3.0*footprint {
+        let wide = smoothstep(0.89,1.68,radius/footprint);
+        if wide < 1.0 {
+            radiance = vec3f(small_sun(ray-sky.sun.xyz,dx,dy,radius))*(1.0-wide);
+        }
+        if wide > 0.0 {
+            // A cubic edge is the mean of discs with radius variance
+            // width²/5. Two Gauss points integrate coverage exactly and
+            // give the limb colour a stable subpixel transition.
+            let coverage = radius*radius/(radius*radius+0.2*width*width);
+            let h = clamp(0.5+0.5*(radius-gap)/width,0.0,1.0);
+            let t = h*vec2f(0.211324865,0.788675135);
+            let weight = (3.0*h)*t*(1.0-t);
+            let r = (radius+width)-2.0*width*t;
+            let radial = gap/r;
+            let limb = sqrt(max(vec2f(0.0),1.0-radial*radial));
+            // Limb darkening is stronger in blue. The integral of mu
+            // over the disc averages to 2/3 in every colour channel.
+            let darkening = dot(weight,limb-2.0/3.0)*smoothstep(1.5,5.0,radius/width);
+            let disk = vec3f(weight.x+weight.y)+vec3f(0.73,0.865,1.025)*darkening;
+            radiance += disk*(wide*coverage);
+        }
+    }
+    let halo = radius/(gap+radius);
+
+    // Convolve the six aperture spikes with a pixel footprint. Integrate
+    // the core rather than selecting a subpixel shaft on alternating frames.
     var glint = 0.0;
-    if gap < 0.194 {
+    if gap < 0.128 {
         let v = (view.view_from_world * vec4f(ray-sky.sun.xyz,0.0)).xy;
         let d = min(abs(v.y),abs(0.8660254*abs(v.x)-0.5*abs(v.y)));
-        let spike = exp(-d/max(0.00037,0.186*radius+0.014*gap));
-        glint = spike * (1.0-smoothstep(0.029,0.194,gap))*halo;
+        let core = 0.115*radius+0.009*gap;
+        let kernel = core*core+footprint*footprint/12.0;
+        let spike = core*inverseSqrt(kernel)*exp(-0.5*d*d/kernel);
+        glint = spike*(1.0-smoothstep(0.021,0.128,gap))*halo*sqrt(halo);
     }
-    // The opaque companion occults the disc. Its penumbra also dims
-    // glare outside the silhouette, where the depth test cannot help.
-    // Resolve solar limb darkening only when the disc spans several pixels.
-    let radial = min(1.0,gap/apparent);
-    let limb = sqrt(max(0.0,1.0-radial*radial));
-    let photosphere = mix(1.0,0.5+0.75*limb,smoothstep(1.5,5.0,radius/width));
-    let strength = 21.0*disk*photosphere + sky.zenith.w*sky.optical.w*(2.2*glint + halo*halo*4.2);
-    return vec3f(1.0,0.946,0.825) * strength;
+    // The occulting body covers the photosphere by depth. Only the
+    // camera veil uses the visible fraction of the solar disc.
+    let glare = sky.zenith.w*sky.optical.w*(1.92*glint+4.2*halo*halo);
+    return vec3f(1.0,0.946,0.825)*(21.0*radiance+glare);
 }
 
 struct Air {
@@ -180,86 +256,130 @@ struct Air {
     transmission: vec3f,
 }
 
-// Inverse Chapman approximation shared with sky.rs. An inward ray sees
-// both halves of a grazing chord, minus the air behind the camera.
-fn atmosphere(ray: vec3f, gap: f32) -> Air {
+// Soft shell chords for two overlapping nightglow layers. Full chords
+// are visible on inward rays above the layer, half-chords from below.
+// Smooth the transition through horizontal as the eye crosses a layer.
+fn nightglow(r: f32, h: f32, elevation: f32, radial: f32, footprint: f32) -> vec3f {
+    let center = vec2f(87000.0,96500.0);
+    let half = vec2f(6400.0,7100.0);
+    let impact = select(h-r*elevation*elevation/(1.0+radial),
+        r*radial-sky.weather.x,abs(elevation)>0.72);
+    let delta = center-impact;
+    let blur = max(half*0.51,vec2f(0.52*footprint*r*abs(elevation)));
+    let upper = delta+half;
+    let lower = delta-half;
+    let a = sqrt(max(vec2f(0.0),upper+sqrt(upper*upper+blur*blur)));
+    let b = sqrt(max(vec2f(0.0),lower+sqrt(lower*lower+blur*blur)));
+    let chord = (a-b)*inverseSqrt(half*4.0);
+    let fade = smoothstep(center-half,center+half,vec2f(h));
+    let part = 0.5*(1.0-fade*clamp(elevation*inverseSqrt(2.0*half/r),vec2f(-1.0),vec2f(1.0)));
+    let glow = max(vec2f(0.0),part*chord);
+    return glow.x*vec3f(0.0041,0.0017,0.00053)+glow.y*vec3f(0.00078,0.0087,0.0038);
+}
+
+// Inward rays see both halves of the atmospheric chord, minus the air
+// behind the camera. The same path sets extinction and sky radiance.
+fn atmosphere(ray: vec3f, gap: f32, footprint: f32) -> Air {
     let scale = sky.layers.x;
     let vacuum = Air(vec3f(0.0),vec3f(1.0));
     if scale <= 0.0 { return vacuum; }
     let radius = sky.weather.x;
-    let altitude = max(0.0,sky.weather.y);
+    let altitude = max(0.0,eye_height());
     let r = radius + altitude;
-    let down = max(-ray.y,0.0);
-    let radial = length(ray.xz);
+    let up = normalize(vec3f(view.world_position.x/r,1.0,view.world_position.z/r));
+    let normal = cross(up,ray);
+    let radial = length(normal);
+    let y = dot(up,ray);
+    let down = max(-y,0.0);
     // Factored sagitta retains precision at the surface. Use the impact
     // parameter at interplanetary distances to avoid cancellation there.
     let height = max(0.0, select(altitude-r*down*down/(1.0+radial),
         r*radial-radius, down>0.72));
     if height > scale*18.0 { return vacuum; }
 
-    let x = min(abs(ray.y),1.0);
-    let curve = 0.63661977*scale;
-    let outward = sky.horizon.a / (0.64*x + sqrt(0.1296*x*x + (1.0-x*x)*curve/r));
+    let x = min(abs(y),1.0);
+    let path = chapman(x,scale/r);
+    let local_density = exp(-altitude/scale);
+    let outward = local_density*path;
     var column = outward;
-    var mu = sky.sun.y;
+    let cosine = clamp(dot(ray,sky.sun.xyz),-1.0,1.0);
+    let solar_height = dot(up,sky.sun.xyz);
+    var mu = solar_height;
     if down > 0.0 {
-        let half_path = exp(-height/scale)*sqrt((radius+height)/curve);
+        let e = scale/(radius+height);
+        let half_path = exp(-height/scale)*(1.0+0.375*e)*inverseSqrt(0.63661977*e);
         column = max(outward,2.0*half_path-outward);
-        // Exact normal at the tangent point. The Sun can still reach it
-        // long after setting at the sub-observer point.
-        let tangent = vec3f(ray.x*down,radial*radial,ray.z*down)/max(radial,0.000001);
+        let tangent = cross(ray,normal)/max(radial,0.000001);
         mu = dot(tangent,sky.sun.xyz);
     }
+    // At twilight the sunward half of the column stays illuminated
+    // longer. Approximate its density centroid in the tangent plane.
+    let along = cosine-y*solar_height;
+    let shift = 0.68*path*scale/r;
+    let near_eye = 1.0-smoothstep(0.0,2.1*scale,altitude-height);
+    mu += along*near_eye*shift;
     let transmission = exp(-sky.optical.rgb*column);
-    let cosine = clamp(dot(ray,sky.sun.xyz),-1.0,1.0);
-    let phase = 0.78 + 0.22*cosine*cosine;
-    // Sunlight incident at the scattering point can be quite different
-    // from the fraction of the disc visible to the camera in space.
+
+    // Local eclipse at the tangent point, distinct from the apparent
+    // solar disc occulted along the observer's own line of sight.
     var illumination = sky.optical.w;
-    if altitude>scale*0.6 {
+    let orbital = smoothstep(0.6,3.8,altitude/scale);
+    if orbital>0.0 {
         var local = 1.0;
         if sky.occultor.w>0.0 {
-            let point = (vec3f(0.0,1.0,0.0)+ray*down)*(r/radius);
+            let point = (up+ray*down)*(r/radius);
             local = disc_light(rotate(sky.inverse,point),sky.occultor,sky.solar_disc);
         }
-        illumination = mix(illumination,local,smoothstep(0.6,3.8,altitude/scale));
+        illumination = mix(illumination,local,orbital);
     }
     let eclipse = 0.05 + 0.95*illumination;
     let martian = sky.layers.w==2.0;
     let earth = sky.layers.w==0.0;
-
-    // Upper air is illuminated after the ground below has gone dark.
-    // Account for the depression of its horizon using the planet's radius.
-    let lift = sqrt(2.0*(height + 0.65*scale)/radius);
-    let day = smoothstep(-0.13,0.15,mu+lift);
+    let lift = sqrt(2.0*(height + 0.72*scale)/radius);
+    let dusk = smoothstep(-0.206,0.085,mu+0.56*lift);
+    let day = dusk*dusk;
     let twilight = exp(-abs(mu+0.32*lift)*11.0);
-    let sunward = smoothstep(0.76,1.0,cosine);
+    let sunward = smoothstep(0.42,1.0,cosine);
     let sunset = select(vec3f(1.0,0.258,0.054),vec3f(0.23,0.52,1.0),martian);
     let tint = select(vec3f(0.81,0.47,0.21),vec3f(0.17,0.38,0.79),earth);
-    let orbital = smoothstep(0.6,3.8,altitude/scale);
-    let long_path = 1.0-exp(-0.142*max(0.0,column-1.0));
     let warm = twilight*(0.11+0.89*sunward)*exp(-height/(4.8*scale));
     let limb = mix(tint,sunset,warm)*(0.39+0.58*max(0.0,mu)+0.65*warm);
-    // Preserve the terrain fog colour at the local horizon. The same
-    // path becomes a thin, blue arc when viewed from the stratosphere.
     let haze = mix(sky.horizon.rgb,limb*day*eclipse,orbital);
     let scatter = (vec3f(1.0)-transmission)/(vec3f(1.0)-exp(-sky.optical.rgb));
-    let molecular = sky.zenith.rgb * (1.55*scatter/(1.0+0.55*scatter)) * (phase*day*eclipse);
+    let phase = 0.73 + 0.27*cosine*cosine;
+    var molecular = sky.zenith.rgb*(1.55*scatter/(1.0+0.55*scatter))*(phase*day*eclipse);
+    // Ozone absorbs the middle of the visible spectrum. A tangent
+    // path through the lower stratosphere therefore looks bluer than
+    // the same pressure level seen at normal incidence.
+    if earth && orbital>0.0 {
+        let offset = (height-23700.0)/15300.0;
+        let belt = orbital*exp(-offset*offset)*min(1.0,column);
+        molecular *= exp(-vec3f(0.51,0.62,0.052)*belt);
+    }
     let night = vec3f(0.0008,0.0017,0.0045)*(1.0-day)*min(column,1.0);
+    let long_path = 1.0-exp(-0.153*column*column/(column+1.5));
     var colour = mix(molecular+night,haze,long_path);
 
-    // Forward aerosol lobe falls off faster with tangent altitude than
-    // Rayleigh scattering. Upper-atmosphere sunsets retain a blue cap.
+    if earth && altitude<3.8*scale {
+        let elevation = y + sqrt(altitude*(r+radius))/r;
+        let density = local_density*(1.0-orbital);
+        colour = twilight_arc(colour,elevation,solar_height,cosine,density,day*eclipse);
+        colour = solar_scatter(colour,elevation,solar_height,cosine,density,day*eclipse);
+    }
+
+    // Aerosol forward scattering falls off more rapidly with height
+    // than the molecular sky. The Martian opposition colour is reversed.
     let lobe = exp(-4.6*gap)*min(1.0,column);
     let aerosol = exp(-height/(scale*0.34)-10.8*gap);
     let beam = mix(vec3f(1.0,0.92,0.78),sunset,twilight);
-    colour += beam*(0.34*lobe+0.76*aerosol)*day*eclipse;
-    if earth && down>0.0 {
-        // Weak oxygen airglow, concentrated near a 90 km tangent and
-        // only visible on the unlit limb.
-        let band = (height-90000.0)/12500.0;
-        let glow = exp(-band*band)*smoothstep(0.0,0.07,down);
-        colour += vec3f(0.0012,0.0074,0.0049)*glow*(1.0-day);
+    let core = exp(-height/(scale*0.81)-39.0*gap);
+    let gain = select(1.0,0.17,sky.layers.w==1.0);
+    colour += beam*(0.34*lobe+0.76*aerosol+0.64*core)*day*eclipse*gain;
+    if earth && day<1.0 {
+        // The filtered emission has a longer tail than the molecular
+        // column. Ease that tail out before the vacuum fast path.
+        let glow = (1.0-day)*(1.0-smoothstep(13.0*scale,18.0*scale,height));
+        colour += nightglow(r,altitude,y,radial,footprint)*glow*sqrt(transmission);
     }
     return Air(colour,transmission);
 }
@@ -269,8 +389,10 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let ray = normalize(in.world_position.xyz-view.world_position);
     // Chord length stays stable across the subpixel solar disc at Neptune.
     let gap = length(ray-sky.sun.xyz);
-    let footprint = max(length(dpdx(ray)),length(dpdy(ray)));
-    let air = atmosphere(ray,gap);
+    let dx = dpdx(ray);
+    let dy = dpdy(ray);
+    let footprint = max(length(dx),length(dy));
+    let air = atmosphere(ray,gap,footprint);
     // Physical extinction and loss of contrast against a bright sky
     // are different. Keep dark-adapted stars overhead at night.
     let luminance = dot(air.scatter,vec3f(0.213,0.715,0.072));
@@ -288,11 +410,11 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
         colour*=visible_stars;
     }
     if gap < 0.54 {
-        colour += sunlight(ray,gap,footprint)*(1.0-smoothstep(0.35,0.54,gap));
+        colour += sunlight(ray,gap,footprint,dx,dy)*(1.0-smoothstep(0.35,0.54,gap));
     }
     colour = colour*air.transmission+air.scatter;
     if sky.layers.y>0.0 {
-        colour = high_cirrus(colour,ray);
+        colour = high_cirrus(colour,ray,footprint);
     }
     var out: FragmentOutput;
     out.color=vec4f(colour,1.0);

@@ -2,7 +2,11 @@
 //! The tree is sampled at its mature size, independent of render LOD.
 //! The hull moves against the same tree throughout the entire sweep.
 use super::*;
+mod branches;
+#[cfg(test)]
+pub(super) mod oracle;
 mod section;
+use branches::Plant;
 use section::Sweep;
 use std::{cell::RefCell, collections::HashMap};
 
@@ -72,7 +76,7 @@ impl Cylinder {
 // Geographic coordinates are identical for repeated visits to a seeded
 // plot. Never cache relative root heights or observer-dependent LOD sizes.
 type Key = ([u64; 3], u32, bool);
-type Tree = (f64, f32, f32, f32, f32);
+type Tree = (f64, vegetation::MatureTree, f32, f32);
 fn tree(p: Position, n: DVec3, seed: u32, dominant: bool) -> Option<Tree> {
     thread_local! {
         static TREES: RefCell<HashMap<Key,Option<Tree>>> = RefCell::default();
@@ -86,7 +90,10 @@ fn tree(p: Position, n: DVec3, seed: u32, dominant: bool) -> Option<Tree> {
         if cache.len() >= 8192 {
             cache.clear();
         }
-        let value = vegetation::mature_tree(p, n, seed, dominant);
+        let value = vegetation::mature_tree(p, n, seed, dominant).map(|(level, tree)| {
+            let (top, radius, _, _) = tree.bounds();
+            (level, tree, top, radius)
+        });
         cache.insert(key, value);
         value
     })
@@ -94,8 +101,14 @@ fn tree(p: Position, n: DVec3, seed: u32, dominant: bool) -> Option<Tree> {
 
 #[derive(Default)]
 pub(super) struct Forest {
+    // Soil-contact volumes and the facet trees above them are separate:
+    // a ship escaping an existing root overlap can still catch a limb.
     bounds: Vec<Cylinder>,
+    plants: Vec<Plant>,
+    ground: Option<Box<dyn Fn(Vec3) -> f32 + Send + Sync>>,
+    yaw: Quat,
     top: f32,
+    root_top: f32,
 }
 impl Forest {
     // The longest horizontal hull radius is <51 m. Allow 75 m for
@@ -106,13 +119,28 @@ impl Forest {
     }
 
     pub(super) fn buffered(p: Position, level: f64, offset: Vec3, roam: f32) -> Self {
-        let mut result = Self::default();
+        // A survey centred at flight altitude often has *all* its tops
+        // below zero. Preserve that negative upper bound for early outs.
+        let mut result = Self {
+            top: f32::NEG_INFINITY,
+            root_top: f32::NEG_INFINITY,
+            ..default()
+        };
         if p.body != 2 {
             return result;
         }
         let frame = p.frame().transpose();
         let yaw = Quat::from_rotation_y(-p.yaw);
+        result.yaw = yaw.inverse();
         let base = p.up * (p.radius() + level);
+        let chart = p.frame();
+        // Return local relief relative to each tree's geological anchor.
+        // Offsets are in the unyawed survey frame, never in hull axes.
+        result.ground = Some(Box::new(move |v| {
+            let world = base + chart * v.as_dvec3();
+            let n = world.normalize();
+            (n * (p.radius() + height(p.body, n)) - world).dot(p.up) as f32
+        }));
         let distance = offset.length();
         let along = offset.xz().normalize_or_zero();
         for (pitch, layer, old) in [(23.8, 3, true), (7.25, 2, false)] {
@@ -127,13 +155,11 @@ impl Forest {
                     if q.distance_squared(projection) >= (Self::BAND + roam).powi(2) {
                         return true;
                     }
-                    if let Some((elevation, height, radius, floor, stem)) = tree(p, n, seed, old) {
+                    if let Some((elevation, plant, height, radius)) = tree(p, n, seed, old) {
                         let root = yaw * (frame * (n * (p.radius() + elevation) - base)).as_vec3();
                         // Discard distant plots only after accounting for the crown.
-                        if root.xz().distance_squared(projection)
-                            <= (52. + roam + radius.max(stem)).powi(2)
-                        {
-                            result.insert(root, height, radius, floor, stem);
+                        if root.xz().distance_squared(projection) <= (53. + roam + radius).powi(2) {
+                            result.plant(root, plant, height, radius);
                         }
                     }
                     true
@@ -141,12 +167,50 @@ impl Forest {
             );
         }
         result
+            .plants
+            .sort_unstable_by(|a, b| b.bound.top.total_cmp(&a.bound.top));
+        result
     }
 
+    fn plant(&mut self, root: Vec3, tree: vegetation::MatureTree, height: f32, radius: f32) {
+        let (base, _, r) = tree.stem()[0];
+        // Solid flare around the buried end ring. The extended buttresses
+        // and every higher span are resolved by their own geometry.
+        let bottom = root.y + base.y - 2.12 * r;
+        let flare = Cylinder {
+            axis: root.xz(),
+            bottom,
+            top: root.y + 0.25 * r,
+            radius: 2.12 * r,
+        };
+        self.root_top = self.root_top.max(flare.top);
+        self.bounds.push(flare);
+        // Include the rotated local safety box of each wind-loaded fan.
+        let bound = Cylinder {
+            axis: root.xz(),
+            bottom: bottom.min(root.y - height),
+            top: root.y + height + 0.4,
+            radius: radius + 0.5,
+        };
+        self.top = self.top.max(bound.top);
+        self.plants.push(Plant {
+            root,
+            bound,
+            tree,
+            mesh: default(),
+            roots: default(),
+            // The longest kapok toe reaches 7.36 radii. Also include
+            // a crooked stem's displaced socket above the collar.
+            root_reach: 8. * r + 0.12 * height,
+        });
+    }
+
+    #[cfg(test)]
     pub(super) fn insert(&mut self, root: Vec3, height: f32, width: f32, floor: f32, stem: f32) {
         let axis = root.xz();
         let top = root.y + height;
         self.top = self.top.max(top);
+        self.root_top = self.root_top.max(top);
         self.bounds.push(Cylinder {
             axis,
             bottom: root.y - 0.5,
@@ -250,6 +314,17 @@ impl Forest {
                 clear = (free - 0.002).max(0.);
             }
         }
+        for plant in &self.plants {
+            if bottom > plant.bound.top {
+                break;
+            }
+            let travel = Vec3::Y * clear;
+            if plant.bound.contact(center, travel, broad)
+                && plant.visit(center, half, rotation, travel, self, Some(&mut clear))
+            {
+                return 0.;
+            }
+        }
         clear
     }
 
@@ -275,18 +350,36 @@ impl Forest {
         // the broad phase. Most high-altitude sweeps never build them.
         let mut shape = None;
         let broad = half + Vec3::splat(0.0001);
-        self.bounds.iter().any(|tree| {
-            (tree.axis - middle)
+        let low = center.y + travel.y.min(0.) - broad.y;
+        for plant in &self.plants {
+            if low > plant.bound.top {
+                break;
+            }
+            let tree = plant.bound;
+            if (tree.axis - middle)
                 .abs()
                 .cmple(extent + Vec2::splat(tree.radius + 0.0001))
                 .all()
                 && tree.contact(center, travel, broad)
-                && shape
-                    .get_or_insert_with(|| {
-                        Sweep::new(center, col.half + Vec3::splat(pad), rot, travel)
-                    })
-                    .intersects(*tree)
-        })
+                && plant.visit(center, col.half + Vec3::splat(pad), rot, travel, self, None)
+            {
+                return true;
+            }
+        }
+        low <= self.root_top
+            && self.bounds.iter().any(|tree| {
+                tree.top >= low
+                    && (tree.axis - middle)
+                        .abs()
+                        .cmple(extent + Vec2::splat(tree.radius + 0.0001))
+                        .all()
+                    && tree.contact(center, travel, broad)
+                    && shape
+                        .get_or_insert_with(|| {
+                            Sweep::new(center, col.half + Vec3::splat(pad), rot, travel)
+                        })
+                        .intersects(*tree)
+            })
     }
 }
 

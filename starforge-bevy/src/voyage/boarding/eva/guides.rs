@@ -1,7 +1,7 @@
 //! Ship-local contact history. A new bend starts at the previous socket,
 //! then slides down the incoming span. A shorter route around the opposite
 //! side of the ship is never an excuse to pass through its skin.
-use super::{Eva, Line, Vec3, hull::Hull};
+use super::{CABLE_SEGMENTS, Eva, Line, Vec3, hull::Hull};
 
 const RUNNING_CLEARANCE: f32 = 0.025;
 
@@ -50,7 +50,7 @@ impl Line {
         // Preserve the outbound turn if a shortcut would take the guide
         // inside the rail radius and closer than *either* endpoint.
         // Endpoints already close to a guide must remain escapable.
-        let rounds_guide = |point: Vec3| {
+        let rounds_guide = |point: Vec3, to: Vec3| {
             if wire.count == 1 {
                 return true;
             }
@@ -65,18 +65,23 @@ impl Line {
             // About 1 mm of hysteresis at the ring.
             (a + axis * t).length_squared() + 0.001 >= limit
         };
-        if !shell.clear(path.last(), to) || (path.last() != from && !rounds_guide(path.last())) {
+        if !shell.clear(path.last(), to) || (path.last() != from && !rounds_guide(path.last(), to))
+        {
             if !shell.clear(from, to) {
                 return None;
             }
-            path.push(from)?;
+            // Tight, convex trim can consume a checkpoint every few
+            // centimetres even with dozens of metres left on the drum.
+            if !path.lift_tail(shell, from, to, rounds_guide) {
+                path.push(from)?;
+            }
         }
         while path.count > 2 {
             if path.contacts[path.count - 1] != 0 {
                 break;
             }
             let previous = path.points[path.count - 2];
-            if !rounds_guide(previous)
+            if !rounds_guide(previous, to)
                 || !shell.clear(previous, to)
                 || !shell.wire_sweep(previous, path.last(), to, 0.)
             {
@@ -85,6 +90,45 @@ impl Line {
             path.count -= 1;
         }
         Some((path, wire, length))
+    }
+
+    // Move only an unpinned recovery waypoint. The physical cable has
+    // separate guides and must not be shortened or moved by this step.
+    // Both replacement legs must fit the full suit. The three fans prove
+    // the new centreline stays on the same side of thin protrusions.
+    fn lift_tail(
+        &mut self,
+        shell: &Hull,
+        from: Vec3,
+        to: Vec3,
+        rounds: impl Fn(Vec3, Vec3) -> bool,
+    ) -> bool {
+        let i = self.count - 1;
+        if self.count < CABLE_SEGMENTS / 2 || self.contacts[i] != 0 || self.last() == from {
+            return false;
+        }
+        let a = self.points[i - 1];
+        let b = self.points[i];
+        let Some((_, normal)) = shell.probe(b, to - b, 0.) else {
+            return false;
+        };
+        // Lift from the interfering face by a few millimetres. Bound
+        // attempts and excursion even when the notch is impassable.
+        for rise in [0.004, 0.012, 0.036] {
+            let q = b + normal * rise;
+            if rounds(a, q)
+                && rounds(q, to)
+                && shell.clear(q, to)
+                && shell.clear(a, q)
+                && shell.wire_sweep(a, b, q, 0.)
+                && shell.wire_sweep(q, b, from, 0.)
+                && shell.wire_sweep(q, from, to, 0.)
+            {
+                self.points[i] = q;
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn payout(self, pilot: &Eva, feet: Vec3, offset: Vec3) -> Option<(Self, f32)> {
@@ -144,7 +188,13 @@ impl Line {
             // A momentary gap during a turn may close again before the
             // next waypoint. A premature release can hook the opposite
             // lip of a nacelle, so preview the rest of this recovery leg.
-            if pilot.recovery == super::Recovery::Winding && self.count > 2 {
+            // Also protect recorded bends while the suit is still
+            // outbound. A gap at the current pose alone can leave a
+            // new contact inside the waist ring on the reverse leg.
+            if self.count > 2
+                && (pilot.recovery == super::Recovery::Winding
+                    || self.contacts[2..self.count].contains(&(wire.count as u8)))
+            {
                 let target = self.target() + offset;
                 if !shell.wire_clear(previous, target)
                     || !shell.wire_sweep(previous, socket, target, 0.)
@@ -241,40 +291,143 @@ impl Line {
 }
 
 impl Eva {
-    // At the stationary lock checkpoint a fold around the end of a
-    // railing may obstruct the flat release fan. Draw the contact around
+    // At rest above a checkpoint the suit can see the previous guide
+    // yet the wire can still wrap around the far side of a lip. A short
+    // controlled slide here prevents a fold over an entire nacelle on
+    // the following leg. A failed trial spends no motor time.
+    pub(super) fn ease_checkpoint(&mut self, dt: f32) -> bool {
+        // A clear next leg is not enough if an earlier checkpoint
+        // still needs this bend. Let the suit retrace that turn first.
+        if self.line.contacts[2..self.line.count].contains(&(self.cable.count as u8)) {
+            return false;
+        }
+        let socket = self.feet + self.socket_offset;
+        let old = self.cable.last();
+        let length = self.cable.length(socket);
+        if self.ease_guide(dt) {
+            let mut drum = self.reel;
+            if drum.recover(length, self.cable.length(socket), 0., dt) {
+                self.reel = drum;
+                return true;
+            }
+            self.cable.points[self.cable.count - 1] = old;
+        }
+        self.control.unhook = None;
+        false
+    }
+
+    // At a stationary checkpoint a fold around the end of a railing
+    // may obstruct the flat release fan. Draw the contact around
     // the lip first. Both moving legs and the final unwrap have to clear
     // the ship and suit. Never pull a loop through an enclosed eye.
     pub(super) fn ease_guide(&mut self, dt: f32) -> bool {
+        let last = self.cable.count - 1;
+        // At the lock, both ends are stationary. A fold between two
+        // guides can pin the final leg even when that leg itself cannot
+        // be shortened. Away from the lock, inner bends may protect an
+        // earlier waypoint and must stay fixed.
+        let first = if self.feet == super::EXIT && self.line.count == 2 {
+            1
+        } else {
+            last.max(1)
+        };
+        if let Some((i, target)) = self.control.unhook.take()
+            && (first..=last).contains(&i)
+        {
+            return self.ease_bend(i, Some(target), dt);
+        }
+        if (first..=last).rev().any(|i| self.ease_bend(i, None, dt)) {
+            return true;
+        }
+        // A pair of adjacent folds may leave no clear shortcut. At
+        // the dock, draw the outer bend under tension in short strokes
+        // until one of the release fans opens. Require strict progress.
+        if first != 1 || last < 3 {
+            return false;
+        }
+        let a = self.cable.points[last - 1];
+        let b = self.cable.last();
+        let c = self.feet + self.socket_offset;
+        let pull = (a - b).normalize_or_zero() + (c - b).normalize_or_zero();
+        let step = (super::ReelStatus::MAX_TAKE_UP * dt * 0.5).min(0.016);
+        for scale in [1., 0.5, 0.25, 0.125] {
+            for axis in [
+                pull.normalize_or_zero(),
+                Vec3::Y,
+                -Vec3::Y,
+                Vec3::Z,
+                -Vec3::Z,
+                Vec3::X,
+                -Vec3::X,
+            ] {
+                let q = b + axis * (step * scale);
+                if q.distance(a) + q.distance(c) + 0.0001 < b.distance(a) + b.distance(c)
+                    && self.ease_bend(last, Some(q), dt)
+                {
+                    self.control.unhook = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn ease_bend(&mut self, i: usize, target: Option<Vec3>, dt: f32) -> bool {
         let Some(shell) = self.request.hull() else {
             return false;
         };
-        let i = self.cable.count - 1;
-        if i == 0 {
-            return false;
-        }
         let a = self.cable.points[i - 1];
         let b = self.cable.points[i];
-        let c = self.feet + self.socket_offset;
+        let inner = i + 1 < self.cable.count;
+        let c = if inner {
+            self.cable.points[i + 1]
+        } else {
+            self.feet + self.socket_offset
+        };
         let free =
             |p, q, r| super::harness::release(p, q, r, self.feet) && shell.wire_sweep(p, q, r, 0.);
         let cost = |q: Vec3| q.distance(a) + q.distance(c);
         let length = cost(b);
-        let goal = if let Some(target) = self.control.unhook {
+        // Recheck the whole release fan at the actual rounded pose.
+        // Any excess cable becomes slack on the unchanged drum. The
+        // last guide is released by payout on its normal motion sweep.
+        if inner && shell.wire_clear(a, c) && free(a, b, c) {
+            self.cable.points.copy_within(i + 1..self.cable.count, i);
+            self.cable.count -= 1;
+            return true;
+        }
+        let goal = if let Some(target) = target {
             target
         } else {
             if !shell.wire_clear(a, c)
                 || !super::harness::clear_span(a, c, self.feet, super::Boarding::CABLE_RADIUS)
+                || free(a, b, c)
             {
                 return false;
             }
-            // Try both sides of the plane of tension, then the two
-            // tangents of the lock face. Require shortening all along
+            // Do not draw a bend away from an edge it must protect
+            // again before reaching the next waypoint.
+            if self.feet != super::EXIT
+                && !shell.wire_sweep(a, c, self.line.target() + self.socket_offset, 0.)
+            {
+                return false;
+            }
+            // Try both sides of the plane of tension, then the
+            // three local axes. Require shortening all along
             // the slide: the slope of this convex cost is largest at q.
             let n = (b - a).cross(c - a).normalize_or_zero();
             let pull = (a - b).normalize_or_zero() + (c - b).normalize_or_zero();
-            let axes = [pull + n, pull - n, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
-            let Some(target) = [0.1, 0.2, 0.4, 0.8, 1.6]
+            let axes = [
+                pull + n,
+                pull - n,
+                Vec3::Y,
+                -Vec3::Y,
+                Vec3::Z,
+                -Vec3::Z,
+                Vec3::X,
+                -Vec3::X,
+            ];
+            let Some(target) = [0.004, 0.008, 0.016, 0.032, 0.064, 0.1, 0.2, 0.4, 0.8, 1.6]
                 .into_iter()
                 .flat_map(|d| axes.map(|axis| b + axis * d))
                 .find(|&q| {
@@ -288,11 +441,10 @@ impl Eva {
             else {
                 return false;
             };
-            self.control.unhook = Some(target);
             target
         };
         // Either leg can shorten by the entire displacement. The motor
-        // has already run once in try_reel and catches up next tick.
+        // runs once for this tick, independently of trial displacements.
         let step = super::ReelStatus::MAX_TAKE_UP * dt * 0.5;
         let next = if b.distance(goal) <= step {
             goal
@@ -302,6 +454,7 @@ impl Eva {
         if b == next || cost(next) > length || !free(a, b, next) || !free(c, b, next) {
             return false;
         }
+        self.control.unhook = Some((i, goal));
         self.cable.points[i] = next;
         true
     }

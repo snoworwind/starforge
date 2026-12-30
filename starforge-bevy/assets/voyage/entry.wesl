@@ -5,7 +5,14 @@ import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
 };
 
-@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> plasma: vec4f;
+struct PlasmaUniform {
+    state: vec4f,
+    tint: vec4f,
+    ions: vec4f,
+    axis: vec4f,
+    cross: vec4f,
+}
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> plasma: PlasmaUniform;
 
 // Carry the phase and its two screen gradients together. Warping one
 // filtered wave by another must not take derivatives of fwidth results.
@@ -27,41 +34,127 @@ fn band(phase: vec3f) -> f32 {
     return sin(phase.x) * band_weight(phase);
 }
 
+// A wrapped lattice convects in metres along the relative wind. The
+// integer hash is independent of fragment scheduling and screen position.
+fn random_pair(cell: vec2i) -> f32 {
+    let indices = vec2u(cell & vec2i(127));
+    var h = (indices.x*16777619u) ^ (indices.y*374761393u);
+    h = (h ^ (h>>13u))*1274126177u;
+    return f32((h ^ (h>>16u)) & 65535u)*(2.0/65535.0)-1.0;
+}
+
+fn billow(u: vec3f, v: vec3f) -> f32 {
+    let grid = vec2f(u.x,v.x);
+    let cell = vec2i(floor(grid));
+    let t = fract(grid);
+    let k = t*t*(3.0-2.0*t);
+    let a = mix(random_pair(cell),random_pair(cell+vec2i(1,0)),k.x);
+    let b = mix(random_pair(cell+vec2i(0,1)),random_pair(cell+vec2i(1,1)),k.x);
+    let footprint = max(dot(u.yz,u.yz),dot(v.yz,v.yz));
+    return mix(a,b,k.y)*(1.0-smoothstep(0.15,1.30,footprint));
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> FragmentOutput {
-    let ray = normalize(view.world_position - in.world_position.xyz);
-    let mu = abs(dot(ray, normalize(in.world_normal)));
-    // A thin transparent skin has a discontinuity at its silhouette. Give
-    // the shock a finite falloff and feather subpixel edges under minification.
-    let soft = smoothstep(0.075, 0.48 + min(0.25, fwidth(mu)), mu);
-    let path = soft * (1.13 - 0.34 * smoothstep(0.42, 1.0, mu));
-
-    let a = in.color.x;
+    let to_eye = view.world_position - in.world_position.xyz;
+    let range = length(to_eye);
+    let ray = to_eye / max(0.0001,range);
+    let mu = clamp(abs(dot(ray, normalize(in.world_normal))),0.0,1.0);
+    let t = plasma.state.x;
+    let heat = plasma.state.y;
+    let excitation = plasma.state.z;
+    let compression = plasma.state.w;
+    let outer = in.color.w < 0.0;
     let along = in.color.y;
-    let t = plasma.x;
-    let heat = plasma.y;
-    // Integer turns close the seam across azimuth. Pin the stagnation
-    // region and advect filaments downstream, not around the hull.
-    let azimuth = phase_at(a);
+    let tail = smoothstep(-0.29,0.37,along);
+    let crest = smoothstep(-0.91,-0.22,along);
+    let azimuth = phase_at(in.color.x);
     let axis = phase_at(along);
-    let clock = vec3f(t, 0.0, 0.0);
-    let curl = warp(6.0*azimuth - 4.0*axis + 0.6*clock);
-    let phase = azimuth + 0.027 * curl + 0.015 * warp(13.0*azimuth + 11.0*axis - 3.6*clock);
-    let lanes = band(17.0*phase + 1.4*curl);
-    let eddies = band(37.0*phase + 17.0*axis - 6.7*clock);
-    let fine = band(79.0*phase + 22.0*axis - 10.4*clock);
-    let plume = smoothstep(-0.36, 0.28, along);
-    let strength = smoothstep(-0.87, -0.06, along);
-    let variation = strength * (0.32 * lanes + 0.19 * eddies + 0.155 * fine);
-    let stream = max(0.0, 1.0 + variation * (0.85 + 0.9 * plume));
-    let flux = heat * (1.0 - 0.85 * smoothstep(-0.08, 0.54, along));
-    let hot = clamp(flux * (0.9 + 0.29 * variation), 0.0, 1.0);
-    let warm = mix(vec3f(1.09, 0.077, 0.021), vec3f(1.78, 0.56, 0.12), hot);
-    let tint = mix(warm, vec3f(2.18, 1.56, 1.04), smoothstep(0.58, 1.0, hot));
-    let intensity = in.color.z * in.color.w * stream * path * heat;
+    let clock = vec3f(t,0.0,0.0);
+
+    // Evaluate metres in the transported frame. The second set of
+    // coordinates keeps the streaks fine on long, nearly flat panels
+    // where many metres of hull fit into a tiny interval of azimuth.
+    let right = plasma.cross.xyz;
+    let down = plasma.axis.xyz;
+    let p = in.world_position.xyz;
+    let x = phase_at(dot(p,right));
+    let y = phase_at(dot(p,cross(right,down)));
+    let z = phase_at(dot(p,down));
+    let along_flow = 0.47*z + 6.0*axis;
+    let advance = along_flow - 7.8*clock;
+    let swirl = warp(0.34*x+0.19*y+0.66*along_flow-5.1*clock);
+    let braid = warp(6.0*azimuth - 4.0*axis + 0.6*clock);
+    let arc = azimuth + 0.038*braid + 0.016*warp(13.0*azimuth+11.0*axis-3.6*clock);
+    let lanes = band(17.0*arc+1.9*swirl+0.51*braid);
+    let ripple = 1.0+0.14*swirl.x;
+
+    // A grazing chord through a finite thickness sheet is brightest
+    // just inside the tangent. Smooth the outside edge over a pixel.
+    let width = min(0.29,fwidth(mu));
+    let edge = smoothstep(0.023,0.26+width,mu);
+    let limb = 1.0-smoothstep(0.18,0.64+width,mu);
+    let length_factor = inverseSqrt(0.076 + 5.4*mu*mu);
+    let depth = edge*(0.06+0.19*length_factor+0.97*limb);
+    // The free camera can pass through the thin wake. Feather its
+    // near clip rather than filling the image with one bright streak.
+    let glow = in.color.z*abs(in.color.w)*heat*plasma.tint.w*smoothstep(0.15,1.85,range);
+
+    // The exterior ionisation front is thin and fast. Broader warm
+    // radiation comes from the compressed gas and its recombining wake.
+    let energy = clamp(heat*(0.73+0.27*excitation),0.0,1.0);
+    let line = smoothstep(0.18,0.78,0.59*heat+0.41*excitation)*plasma.ions.w;
+    let lines = mix(vec3f(1.0,0.155,0.024),plasma.ions.rgb,line);
+    let narrow = 0.046+0.41*limb+0.03*crest;
+    let arc_light = lines*(0.92+0.51*excitation)*narrow*(1.0+0.11*crest*lanes)*ripple;
+    // The exterior layer is still laminar. Only the inner wake
+    // needs the two hash fields and high-frequency mixing.
+    var radiance = arc_light*glow*depth;
+    if !outer {
+        let shear = warp(3.0*arc+0.21*x-0.13*y+0.7*along_flow-5.4*clock);
+        let eddies = band(31.0*arc+0.53*y-0.42*x+advance+2.65*shear);
+        let thread = band(69.0*arc+0.88*x+0.75*y+0.5*advance+2.2*swirl);
+        let filament = band(2.82*x-2.17*y+29.0*arc+1.5*advance+3.5*shear+1.8*swirl);
+        let micro = band(3.91*x+3.02*y+0.72*z+82.0*arc+3.2*shear+2.3*swirl-8.9*clock);
+        // One or two full lattice turns per 20 pi seconds.
+        let drift = (128.0/62.8318530718)*clock;
+        let coarse = billow(0.77*x+0.36*y+0.43*shear,0.126*z+1.14*axis-drift);
+        let fine = billow(1.43*y-0.67*x+0.68*swirl,0.252*z+2.28*axis-2.0*drift);
+        let texture = 0.22*lanes+0.16*eddies+0.16*thread+0.15*filament+0.11*micro+
+                      0.41*coarse+0.33*fine;
+        let variation = crest*texture;
+        let contrast = 0.96+1.27*tail;
+        let stream = max(0.0,1.0+variation*contrast);
+        let ridge = smoothstep(0.082,0.71,variation);
+        let cooling = smoothstep(-0.39,0.42,along);
+        let afterglow = mix(vec3f(1.0,0.009,0.0003),vec3f(1.0,0.118,0.003),energy);
+        let thermal = plasma.tint.rgb*vec3f(1.0,0.89,0.36);
+        let hot = mix(thermal,afterglow,clamp(0.73+0.36*cooling-0.24*ridge,0.0,1.0));
+        let core = hot*(2.86+1.37*compression+3.3*ridge)
+            + plasma.ions.rgb*line*(0.013+0.09*ridge)*(1.0-cooling);
+        let edge_glow = (1.0-0.71*tail)*(0.39+0.68*energy)*limb;
+        let hot_edge = vec3f(1.0,0.68,0.13)*edge_glow;
+        let light = (core+hot_edge)*stream*ripple;
+        // Looking straight down the open wake projects its entire length
+        // around the aft silhouette. Preserve holes between separate jets.
+        let aft = smoothstep(0.60,0.98,dot(ray,down));
+        let breakup = smoothstep(-0.16,0.47,0.56*coarse+0.44*lanes+0.23*thread);
+        let gaps = mix(1.0,0.26+0.88*breakup,tail*(0.58+0.42*aft));
+        let fade = 1.0-smoothstep(0.01,0.66,along)*(0.24+0.34*aft);
+        let intensity = glow*depth*gaps*fade;
+        radiance = light*intensity;
+    }
     var out: FragmentOutput;
-    // Zero alpha with a premultiplied pass adds light without darkening
-    // the cloud deck or the actual hull seen through the sheet.
-    out.color = vec4f(tint * intensity, 0.0);
+    // Optically thin, depth tested against the ship and instruments.
+    if plasma.tint.w < 1.0 {
+        // Simulate a protective visor. A smooth highlight shoulder
+        // leaves the pilot's sightline legible through hot filaments.
+        // The low-energy glow remains visible in the periphery.
+        let local = (view.view_from_world * vec4f(ray,0.0)).xyz;
+        let centre = smoothstep(0.64,0.995,local.z);
+        let peak = max(radiance.x,max(radiance.y,radiance.z));
+        radiance /= 1.0 + peak * mix(6.0,25.0,centre);
+    }
+    out.color = vec4f(radiance,0.0);
     return out;
 }

@@ -2,6 +2,7 @@
 //! vertices. All coordinates are local metres. Use f64 for grazing roots,
 //! especially on long, nearly parallel return paths past thin vanes.
 use bevy::math::{DVec3, Vec3};
+mod shaft;
 
 pub(super) const WIRE_RADIUS: f64 = 0.016;
 
@@ -29,6 +30,7 @@ const ASPECT: f64 = 0.75;
 pub(super) struct Sweep {
     start: DVec3,
     delta: DVec3,
+    inv: DVec3,
     pad: DVec3,
     spheres: &'static [(f64, f64)],
     margin: f64,
@@ -67,9 +69,13 @@ impl Sweep {
         let pad = spheres.iter().fold(DVec3::ZERO, |pad, &(y, radius)| {
             pad.max(DVec3::new(radius, radius * aspect + y.abs(), radius))
         });
+        let start = start.as_dvec3();
+        let delta = end.as_dvec3() - start;
         Self {
-            start: start.as_dvec3(),
-            delta: end.as_dvec3() - start.as_dvec3(),
+            start,
+            delta,
+            // Parallel slabs use the containment branch below.
+            inv: delta.recip(),
             pad,
             spheres,
             margin: 0.,
@@ -103,9 +109,16 @@ impl Sweep {
     // Querying with a diagonal sweep's axis-aligned box alone would visit
     // most of the ship when testing a cable across the opposite wing.
     pub fn overlaps(&self, lo: Vec3, hi: Vec3) -> bool {
+        self.overlaps_until(lo, hi, 1.)
+    }
+
+    // The original cast remains unchanged. Only cull boxes strictly
+    // beyond the best witness so far. The slop covers reciprocal
+    // rounding where two slabs meet, never enlarging a contact.
+    pub fn overlaps_until(&self, lo: Vec3, hi: Vec3, limit: f64) -> bool {
         let lo = lo.as_dvec3() - self.pad - self.start;
         let hi = hi.as_dvec3() + self.pad - self.start;
-        let (mut enter, mut exit) = (0_f64, 1_f64);
+        let (mut enter, mut exit) = (0_f64, limit);
         for i in 0..3 {
             let v = self.delta[i];
             if v == 0. {
@@ -113,11 +126,11 @@ impl Sweep {
                     return false;
                 }
             } else {
-                let a = lo[i] / v;
-                let b = hi[i] / v;
+                let a = lo[i] * self.inv[i];
+                let b = hi[i] * self.inv[i];
                 enter = enter.max(a.min(b));
                 exit = exit.min(a.max(b));
-                if enter > exit {
+                if enter > exit + 8. * f64::EPSILON {
                     return false;
                 }
             }
@@ -126,10 +139,14 @@ impl Sweep {
     }
 
     pub fn hit(&self, face: [Vec3; 3]) -> Option<Hit> {
+        self.hit_until(face, 1.)
+    }
+
+    pub fn hit_until(&self, face: [Vec3; 3], mut limit: f64) -> Option<Hit> {
         // A leaf can include small rivets beside a much larger panel.
         // Cull these before computing any of the sphere roots.
         let [a, b, c] = face;
-        if !self.overlaps(a.min(b).min(c), a.max(b).max(c)) {
+        if !self.overlaps_until(a.min(b).min(c), a.max(b).max(c), limit) {
             return None;
         }
         // In the vertically stretched frame all four caps are balls.
@@ -140,8 +157,24 @@ impl Sweep {
         let delta = self.delta * scale;
         let edges = [(a, b - a), (b, c - b), (c, a - c)];
         let normal = (b - a).cross(c - a).try_normalize();
+        // A slanted panel can fill its box while lying completely
+        // outside the swept body. In stretched space the support of a
+        // whole tapered segment is attained at one of its endpoint balls.
+        if let Some(n) = normal {
+            let gap = a.dot(n);
+            let travel = delta.dot(n) * limit;
+            let sign = gap.signum();
+            let separation = gap.abs() - (travel * sign).max(0.) - self.margin;
+            let projection = sign * n.y * scale.y;
+            if self
+                .spheres
+                .iter()
+                .all(|&(y, r)| y * projection + r + 1e-10 < separation)
+            {
+                return None;
+            }
+        }
         let mut first = None;
-        let mut limit = 1.;
         let mut accept = |t: f64, n: DVec3| {
             if (0.0..=limit).contains(&t) {
                 limit = t;

@@ -4,6 +4,7 @@
 //! directions, irrespective of the camera.
 use super::*;
 use std::f32::consts::TAU;
+mod bough;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Species {
@@ -103,14 +104,16 @@ fn crown_profile(kind: Species, t: f32, gene: f32) -> (f32, f32) {
             let tier = ((t * layers).floor() + 0.31 + 0.38 * gene) / layers;
             (t.lerp(tier, 0.72), 1.10 - 0.26 * t + 0.07 * gene)
         }
-        Cypress => (t, 0.72 + 0.24 * dome),
-        Acacia | StonePine => {
+        Cypress => (t, 0.80 + 0.25 * dome),
+        Acacia => {
             let shoulder = 1. - (1. - t) * (1. - t);
             (t.lerp(shoulder, 0.71), 0.77 + 0.32 * shoulder)
         }
+        StonePine => (t + 0.12 * dome, 0.74 + 0.22 * dome + 0.13 * t),
         Aspen => (t, 0.67 + 0.39 * dome),
-        Fig | Kapok => (t, 1.16 - 0.46 * t * t),
-        Oak => (t, 0.83 + 0.21 * dome + 0.10 * (gene - 0.5)),
+        Kapok => (t + 0.08 * dome, 0.79 + 0.29 * dome + 0.08 * t),
+        Fig => (t, 1.16 - 0.46 * t * t),
+        Oak => (t, 0.77 + 0.31 * dome + 0.10 * (gene - 0.5)),
     }
 }
 
@@ -126,23 +129,32 @@ const SPIRE: f32 = 0.39;
 // Wrapping one texture around a closed shell makes the outline opaque
 // wherever it crosses the middle of the atlas. The crest and side sprays
 // have independent UVs so both end in the irregular fringe of the atlas.
-pub(super) fn lobe(
+fn lobe(
     mesh: &mut Batch,
     center: Vec3,
     size: Vec3,
     tint: Vec3,
-    taper: f32,
+    kind: Species,
     seed: u32,
-    needle: bool,
     aerial: bool,
+    distant: f32,
 ) {
-    let [left, top, right, bottom] = if needle { NEEDLES } else { LEAVES };
+    use Species::*;
+    let taper = kind.habit().taper;
+    // The overhead window represents a whole irregular mass. Mapping
+    // the single pointed fir onto an umbrella pine made parallel stripes
+    // from above and dangling columns under a level treetop.
+    let [left, top, right, bottom] = if taper >= SPIRE { NEEDLES } else { LEAVES };
     let mid = Vec2::new(left + right, top + bottom) * 0.5;
     let scale = Vec2::new(right - left, bottom - top) * 0.484;
     let start = mesh.positions.len() as u32;
     let phase = lane(seed, 1) * TAU;
     let direction = radial(phase);
+    let cross = direction.cross(Vec3::Y);
+    let squeeze = 0.035 + 0.12 * lane(seed, 68);
     let point = |mesh: &mut Batch, p: Vec3, light: f32, uv: Vec2| {
+        // Narrow across the tree's own axis, not geographic north.
+        let p = p - cross * (squeeze * cross.dot(p));
         mesh.vertex(
             center + p,
             (tint * light).extend(1.).to_array(),
@@ -182,11 +194,18 @@ pub(super) fn lobe(
             return;
         }
 
-        // Four folded skirts sweep across the interior at the golden
-        // angle. They share paired edges and curl in toward the trunk.
-        // The sunlit shoulder is deliberately broader than the foot.
+        // Upper and lower radii of the folded skirts. Umbrella
+        // pines and acacias expose their long lower forks, while the
+        // fig retains a curtain of low limbs around the bole.
+        let (rim, skirt) = match kind {
+            Aspen => (0.86, 0.70),
+            Acacia | StonePine => (1., 0.66),
+            Fig => (0.94, 0.93),
+            Kapok => (1., 0.86),
+            _ => (0.94, 0.79),
+        };
         let mut bearing = direction.xz();
-        let turn = Vec2::from_angle(-2.39996);
+        let turn = Vec2::from_angle(-2.24 - 0.28 * lane(seed, 54));
         for i in 0..=4 {
             let off =
                 Vec3::new(bearing.x, 0., bearing.y) * size * (1.14 + 0.16 * lane(seed, 90 + i));
@@ -196,11 +215,15 @@ pub(super) fn lobe(
             } else {
                 0.87 + 0.19 * lane(seed, 79 + i)
             };
-            let low = 0.83 + 0.24 * lane(seed, 82 + i);
-            let base = off * (0.64 + 0.17 * lane(seed, 96 + i));
+            // At eye level break the long hanging strips into short,
+            // staggered folds high among the actual leafy branches.
+            let crest = [1., 0.74, 0.38, 0.53, 0.92][i as usize];
+            let top = top * crest.lerp(1., distant);
+            let low = (0.83 + 0.24 * lane(seed, 84 + i)) * (0.83 - 0.91 * crest).lerp(1., distant);
+            let base = off * (skirt - 0.19 * lane(seed, 96 + i));
             point(
                 mesh,
-                off + Vec3::Y * size.y * top,
+                off * rim + Vec3::Y * size.y * top,
                 1.11 + 0.27 * lane(seed, 105 + i),
                 Vec2::new(x, -1.),
             );
@@ -226,10 +249,23 @@ pub(super) fn lobe(
         Vec2::new(-0.06, 0.98),
     );
     for i in 0..4 {
-        let shoulder = 0.05 - 0.47 * taper + 0.35 * (lane(seed, i + 3) - 0.5);
-        let p = size * (dir * (0.96 + 0.27 * lane(seed, i + 7)) + Vec3::Y * shoulder);
+        let shoulder = match kind {
+            Cypress => 0.27,
+            Larch => -0.22,
+            _ => -0.41,
+        } + 0.46 * (lane(seed, i + 3) - 0.5);
+        let near = if kind == Cypress {
+            0.12
+        } else {
+            0.49 + 0.29 * shoulder
+        };
+        let shoulder = near.lerp(shoulder, distant);
+        let sweep = dir.cross(Vec3::Y) * (0.42 * (lane(seed, i + 62) - 0.5));
+        let p = size
+            * ((dir * (0.90 + 0.33 * lane(seed, i + 7)) + sweep) * (0.68 + 0.32 * distant)
+                + Vec3::Y * shoulder);
         let side = if i % 2 == 0 { -1. } else { 1. };
-        let uv = Vec2::new(side, -0.67 - 0.32 * lane(seed, i + 16));
+        let uv = Vec2::new(side, -0.91 - 0.09 * lane(seed, i + 16));
         point(mesh, p, 0.64 + lane(seed, 11 + i) * 0.41, uv);
         dir = Vec3::new(dir.z, 0., -dir.x);
         mesh.idx
@@ -242,13 +278,15 @@ pub(super) fn lobe(
     let mut dir = radial(phase + std::f32::consts::FRAC_PI_4);
     point(
         mesh,
-        offset * 0.3 + Vec3::Y * size.y * 0.75,
+        offset * 0.3 + Vec3::Y * size.y * (0.49 + 0.26 * distant),
         1.14,
         Vec2::new(0.06, 0.89),
     );
     for i in 0..4 {
-        let shoulder = -0.76 - 0.31 * lane(seed, i + 71);
-        let p = size * (dir * (0.95 + 0.34 * lane(seed, i + 73)) + Vec3::Y * shoulder);
+        let low = if kind == Cypress { 0.46 } else { 0.19 };
+        let shoulder = -(0.76 + 0.31 * lane(seed, i + 71)) * low.lerp(1., distant);
+        let sweep = dir.cross(Vec3::Y) * (0.39 * (lane(seed, i + 87) - 0.5));
+        let p = size * (dir * (0.90 + 0.37 * lane(seed, i + 75)) + sweep + Vec3::Y * shoulder);
         let side = if i % 2 == 0 { -1. } else { 1. };
         point(
             mesh,
@@ -475,7 +513,13 @@ struct Buttress {
 impl Buttress {
     // Each open edge is buried inside the stem or below the terrain.
     // Sample each flank when the root spans more than one ground face.
-    fn emit(self, mesh: &mut Batch, ground: &Batch, root: Vec3, bark: Vec3) {
+    fn emit(
+        self,
+        mesh: &mut Batch,
+        sample: impl Fn(Vec2, Vec2) -> Option<(f32, Option<f32>)>,
+        root: Vec3,
+        bark: Vec3,
+    ) {
         let Self {
             socket,
             side,
@@ -516,13 +560,12 @@ impl Buttress {
         .enumerate()
         {
             let arm = across * (span * radius);
-            let (floor, rise) =
-                grid::contact_slope(ground, center.xz(), arm.xz()).unwrap_or((root.y, Some(0.)));
+            let (floor, rise) = sample(center.xz(), arm.xz()).unwrap_or((root.y, Some(0.)));
             let flank = |sign: f32| {
                 let mut p = center + arm * sign;
                 let level = rise
                     .map(|r| floor + sign * r)
-                    .or_else(|| contact(ground, p.xz()))
+                    .or_else(|| sample(p.xz(), Vec2::ZERO).map(|v| v.0))
                     .unwrap_or(floor);
                 p.y = level - depth;
                 p
@@ -546,7 +589,7 @@ impl Buttress {
             }
         }
         mesh.vertex(
-            toe.with_y(contact(ground, toe.xz()).unwrap_or(root.y) - depth),
+            toe.with_y(sample(toe.xz(), Vec2::ZERO).map(|v| v.0).unwrap_or(root.y) - depth),
             (bark * 0.39).extend(0.).to_array(),
             Vec2::new(u.lerp(x, 0.50), y),
         );
@@ -559,7 +602,7 @@ impl Buttress {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Tree {
     root: Vec3,
     seed: u32,
@@ -587,7 +630,7 @@ struct CrownBounds {
     base: f32,
     // Three trunk spans, five buttresses, eleven limbs and eleven
     // secondary spans (elbows or spurs). No per-tree heap allocation.
-    wood: [[Vec2; 2]; 30],
+    wood: [[Vec2; 2]; (3 + ROOTS + 2 * bough::LIMBS) as usize],
     count: usize,
 }
 
@@ -650,6 +693,12 @@ struct Bole {
 }
 
 impl Bole {
+    fn joint(&self, height: f32, f: f32) -> Vec3 {
+        self.at(
+            ((f * height + 2. * self.radius) / (0.93 * height + 2. * self.radius)).clamp(0., 1.),
+        )
+    }
+
     fn at(&self, t: f32) -> Vec3 {
         let bend = (t / self.knot).min((1. - t) / (1. - self.knot));
         self.base.lerp(self.trunk_top, t) + self.crook * bend
@@ -847,7 +896,7 @@ impl Tree {
 
     fn forks(self) -> u32 {
         if self.lod < 63. {
-            11
+            bough::LIMBS
         } else if self.lod < 114. {
             5
         } else if self.kind.habit().taper < SPIRE && self.lod < 244. {
@@ -910,8 +959,64 @@ impl Tree {
             + self.forks().min(n) * fork_cost) as usize
     }
 
-    fn emit(self, mesh: &mut Batch, limit: f32, aerial: bool, ground: &Batch) {
-        self.build::<false>(mesh, limit, aerial, ground, &mut CrownBounds::default());
+    fn buttresses(self, bole: &Bole, height: f32, mut visit: impl FnMut(Buttress)) {
+        let Self {
+            seed, kind, lod, ..
+        } = self;
+        let Bole {
+            trunk_top,
+            base,
+            radius,
+            ..
+        } = *bole;
+        let (rise, sweep, girth) = kind.root_profile();
+        let flex = smooth((ROOT_RANGE - lod) / 14.);
+        let (u, v) = bark_axes((trunk_top - base).normalize(), Some(seed));
+        for i in 0..ROOTS {
+            let run = (2.48 + 1.90 * lane(seed, 229 + i).powi(2)) * sweep;
+            let (s, c) =
+                (i as f32 * TAU / ROOTS as f32 + (lane(seed, 214 + i) - 0.5) * 0.59).sin_cos();
+            let side = ((u * c + v * s) * Vec3::new(1., 0., 1.)).normalize();
+            let lip = (0.046 + lane(seed, 221 + i) * 0.055) * rise;
+            let socket = bole.joint(height, lip * flex) + side * (0.39 * radius * flex);
+            visit(Buttress {
+                socket,
+                side,
+                radius: radius * flex,
+                run,
+                girth,
+                seed: scramble(seed.wrapping_add(i + 420)),
+            });
+        }
+    }
+
+    pub(super) fn emit_roots(self, sample: impl Fn(Vec2) -> f32) -> Batch {
+        let mut roots = Batch::default();
+        self.buttresses(&self.bole(self.height), self.height, |buttress| {
+            // Independent readings at left, crest and right also capture
+            // a slope change across the width of a single buttress.
+            buttress.emit(
+                &mut roots,
+                |at, _| Some((sample(at), None)),
+                self.root,
+                Vec3::ONE,
+            );
+        });
+        roots
+    }
+
+    pub(super) fn emit_branches(self, mesh: &mut Batch) {
+        self.build::<false, false>(
+            mesh,
+            1.,
+            false,
+            &Batch::default(),
+            &mut CrownBounds::default(),
+        );
+    }
+
+    pub(super) fn emit(self, mesh: &mut Batch, limit: f32, aerial: bool, ground: &Batch) {
+        self.build::<false, true>(mesh, limit, aerial, ground, &mut CrownBounds::default());
     }
 
     pub(super) fn crown_bounds(self) -> (f32, f32, f32, f32) {
@@ -924,7 +1029,7 @@ impl Tree {
         // In this specialization no vertices or indices are written. These
         // empty batches own no buffers and the optimiser drops them entirely.
         let empty = Batch::default();
-        self.build::<true>(&mut Batch::default(), 1., false, &empty, &mut bounds);
+        self.build::<true, true>(&mut Batch::default(), 1., false, &empty, &mut bounds);
         // Allow for the shared wind shader at full gust strength.
         let floor = (bounds.base - 0.12).max(0.);
         (
@@ -935,7 +1040,7 @@ impl Tree {
         )
     }
 
-    fn build<const MEASURE: bool>(
+    fn build<const MEASURE: bool, const WITH_ROOTS: bool>(
         self,
         mesh: &mut Batch,
         limit: f32,
@@ -975,7 +1080,6 @@ impl Tree {
         } = self;
         let habit = kind.habit();
         let needle = kind.needle();
-        let flush = kind.flush();
         let bole = self.bole(height);
         let Bole {
             base,
@@ -1022,9 +1126,6 @@ impl Tree {
             Vec3::ONE
         };
         let stem = |t: f32| bole.at(t);
-        let joint = |f: f32| {
-            stem(((f * height + 2. * radius) / (0.93 * height + 2. * radius)).clamp(0., 1.))
-        };
         if MEASURE {
             // Same crooked stem, four ring heights and taper as nearby
             // timber. Maximum radial gains include the fluted root flare.
@@ -1128,34 +1229,19 @@ impl Tree {
                 }
             }
         }
-        if lod < ROOT_RANGE {
-            let (rise, sweep, girth) = kind.root_profile();
-            let flex = smooth((ROOT_RANGE - lod) / 14.);
-            let (u, v) = bark_axes((trunk_top - base).normalize(), Some(seed));
-            for i in 0..ROOTS {
-                let run = (2.48 + 1.90 * lane(seed, 229 + i).powi(2)) * sweep;
+        if WITH_ROOTS && lod < ROOT_RANGE {
+            self.buttresses(&bole, height, |buttress| {
                 if MEASURE {
-                    // The toe bounds every transverse section. Keep its
-                    // entire radius in the low-stem collision envelope,
-                    // independent of the rendered slope and detail level.
-                    bounds.wood(root, root, run * radius, 0.);
-                    continue;
+                    bounds.wood(root, root, buttress.run * radius, 0.);
+                } else {
+                    buttress.emit(
+                        mesh,
+                        |at, span| grid::contact_slope(ground, at, span),
+                        root,
+                        bark * stain,
+                    );
                 }
-                let (s, c) =
-                    (i as f32 * TAU / ROOTS as f32 + (lane(seed, 214 + i) - 0.5) * 0.59).sin_cos();
-                let side = ((u * c + v * s) * Vec3::new(1., 0., 1.)).normalize();
-                let lip = (0.046 + lane(seed, 221 + i) * 0.055) * rise;
-                let socket = joint(lip * flex) + side * (0.39 * radius * flex);
-                Buttress {
-                    socket,
-                    side,
-                    radius: radius * flex,
-                    run,
-                    girth,
-                    seed: scramble(seed.wrapping_add(i + 420)),
-                }
-                .emit(mesh, ground, root, bark * stain);
-            }
+            });
         }
         let warmth = lane(seed, 6) - 0.5;
         // Flushes of lighter new foliage are most conspicuous against
@@ -1170,13 +1256,19 @@ impl Tree {
             * (0.66 + lane(seed, 5) * 0.49)
             * Vec3::new(1. + warmth * 0.66, 1., 1. - warmth * 0.56);
         let half = height * span * 0.5;
-        let center = root + axis * (floor + span * 0.5);
-        let distant = smooth((lod - 22.) / 96.);
-        let fullness = if habit.taper >= SPIRE {
-            0.495 + 0.645 * distant
-        } else {
-            0.285 + 0.875 * distant
+        // Recover coverage as the small fans fold, before the last
+        // sprays leave a hollow silhouette at intermediate distances.
+        let distant = smooth((lod - 21.) / 71.);
+        let fullness = match kind {
+            Species::Spruce | Species::Larch => 0.51 + 0.65 * distant,
+            Species::Cypress => 0.94 + 0.31 * distant,
+            Species::Aspen => 0.39 + 0.79 * distant,
+            Species::Kapok | Species::StonePine | Species::Acacia => 0.39 + 0.93 * distant,
+            _ => 0.37 + 0.83 * distant,
         };
+        let core = width * fullness;
+        let shift = core * distant * (0.08 + 0.14 * lane(seed, 59));
+        let center = root + axis * (floor + span * 0.5) + bearing * shift;
         if MEASURE {
             // The largest central lobe spans 1.30 radii and 1.07 half
             // heights. Include the staggered conifer skirt and stem lean.
@@ -1184,41 +1276,39 @@ impl Tree {
             bounds.base = center.y - half * 1.07;
             bounds.radius2 = bounds
                 .radius2
-                .max((axis.xz().length() + width * (1.30 * fullness).max(0.50)).powi(2));
+                .max((axis.xz().length() + shift + width * (1.30 * fullness).max(0.50)).powi(2));
         } else {
             // The central mass and branch positions share their height and
             // crown line. At long range it fills the spaces between the limbs.
             lobe(
                 mesh,
                 center,
-                Vec3::new(width * fullness, half, width * fullness * 0.94),
+                Vec3::new(core, half, core),
                 tint * (0.57 + 0.38 * fullness),
-                habit.taper,
+                kind,
                 seed,
-                needle,
                 aerial,
+                distant,
             );
             if self.has_skirt() && !aerial {
                 // A second, staggered whorl overhangs the spire. Four
                 // drooping, ridged flanks break its outline without adding
                 // any geometry to the high-altitude proxy.
-                let scale = smooth((473. - lod) / 165.) * (0.56 + 0.44 * distant);
+                let fade = smooth((473. - lod) / 165.);
+                let scale = fade * (0.77 + 0.23 * distant);
                 let apex = mesh.positions.len() as u32;
                 let [u, v, x, y] = NEEDLES;
                 mesh.vertex(
-                    center + axis * (span * 0.41),
-                    (tint * 1.21).extend(0.65).to_array(),
+                    center + axis * (span * 0.41 * distant * fade),
+                    (tint * 1.21).extend(0.65 * fade).to_array(),
                     Vec2::new((u + x) * 0.5, y),
                 );
                 for i in 0..4 {
                     let dir = radial(phase + (i as f32 + 0.47) * TAU * 0.25);
-                    let depth = 0.09 + 0.18 * lane(seed, 47 + i);
+                    let depth = 0.09 + 0.18 * lane(seed, 47 + i) + 0.45 * (1. - distant);
                     let wide = width * (0.65 + 0.24 * lane(seed, 58 + i)) * scale;
-                    let p = center - axis * (span * depth * 0.5) + dir * wide;
-                    let uv = Vec2::new(
-                        u + (x - u) * (0.5 + 0.44 * dir.x),
-                        v + (y - v) * (0.17 - 0.11 * dir.z),
-                    );
+                    let p = center - axis * (span * depth * 0.5 * fade) + dir * wide;
+                    let uv = Vec2::new(if i % 2 == 0 { u } else { x }, v);
                     let light = 0.51 + 0.32 * lane(seed, 75 + i);
                     mesh.vertex(p, (tint * light).extend(scale).to_array(), uv);
                     mesh.idx
@@ -1226,314 +1316,17 @@ impl Tree {
                 }
             }
         }
-        let depth = if needle {
-            0.79 - 0.17 * distant
-        } else {
-            1. - 0.21 * smooth((lod - 45.) / 45.)
-        };
-        let branches = self.branch_count();
-        let forks = self.forks().min(branches);
-        // Spend the same number of three-sided cones at close range:
-        // trade the least conspicuous spurs for bends on the main limbs.
-        let elbows = if lod < 63. { forks.min(4) } else { 0 };
-        for i in 0..branches {
-            let k = scramble(seed.wrapping_add(i * 53 + 151));
-            let turn = phase + i as f32 * 2.39996 + lane(k, 1) * 0.37;
-            let dir = radial(turn);
-            let across = dir.cross(Vec3::Y);
-            // The same low discrepancy sequence spans the entire tree even
-            // when the least conspicuous secondary limbs have faded out.
-            // Using the golden angle for height as well as azimuth
-            // leaves a single corkscrew with an empty side. Distribute
-            // successive layers independently and stagger their tips.
-            let t = (0.21 + i as f32 * 0.183503 + 0.069 * lane(k, 3)).fract();
-            let (t, spread) = crown_profile(kind, t, lane(k, 51));
-            let taper = 1. - habit.taper * t * 0.94;
-            let shape = (0.70 + 0.30 * (t * std::f32::consts::PI).sin()).lerp(1., habit.taper);
-            // A dominant limb and its neighbours reach into the same
-            // canopy gap, leaving a shorter, sheltered side to this tree.
-            let exposure = dir.dot(bearing) * (0.08 + 0.14 * lane(seed, 59));
-            // An irregular gap on the lee side breaks the silhouette. The
-            // adjacent limbs share the same damage, not independent jitter.
-            let gap =
-                smooth((-dir.dot(bearing) - 0.60) * 2.5) * smooth((lane(seed, 65) - 0.31) / 0.69);
-            let reach = width
-                * shape
-                * taper
-                * spread
-                * (1. - 0.43 * gap)
-                * (0.78 + lane(k, 2) * 0.41 + exposure);
-            let strength = smooth((branch_reach(i) - lod) / (0.47 * branch_reach(i)));
-            let line = floor + span * (0.09 + 0.87 * t);
-            let lift = (0.12 + 0.18 * t) * (1. - habit.taper) - 0.03 * habit.taper;
-            let primary = i < 2 && habit.taper < SPIRE;
-            let crotch = if primary { floor * 0.31 } else { 0. };
-            let fork = joint((line - lift - crotch).max(0.065));
-            let tip = root + axis * line + dir * reach * (0.68 * strength);
-            if i < forks {
-                // Two supporting limbs remain legible below spreading
-                // crowns. Their tips taper to a point at the same
-                // distance where the other woody forks have faded.
-                let range = if primary {
-                    244.
-                } else if i < 5 {
-                    114.
-                } else {
-                    63.
-                };
-                let weight = smooth((range - lod) / (range * 0.37));
-                let thickness = stem_radius * weight;
-                // Principal limbs turn upward at a woody elbow. Its
-                // second segment folds into the end of the first as it
-                // recedes, retaining the same connection to the crown.
-                let split = smooth((63. - lod) / 28.);
-                let bend = i < elbows;
-                let elbow = if bend {
-                    let sway = (lane(k, 34) - 0.5) * 0.39;
-                    let lift = flush.elbow;
-                    let p = fork.lerp(tip, 0.42 + 0.27 * lane(k, 33));
-                    tip.lerp(p + (across * sway + Vec3::Y * lift) * reach, split)
-                } else {
-                    tip
-                };
-                let neck = thickness
-                    * (0.12 * smooth((114. - lod) / 35.) + if bend { 0.19 * split } else { 0. });
-                let girth = thickness * (if primary { 0.74 } else { 0.61 } - 0.37 * t);
-                if MEASURE {
-                    bounds.wood(fork, elbow, girth, neck);
-                    if bend {
-                        bounds.wood(elbow, tip, neck, 0.);
-                    }
-                } else {
-                    timber(
-                        mesh,
-                        [fork, elbow],
-                        girth,
-                        neck,
-                        3,
-                        bark,
-                        Bark::Limb(k),
-                        bend.then_some((tip, split)),
-                    );
-                }
-                if lod < 63. && i + elbows < forks {
-                    // The spur tapers back into the supporting limb.
-                    let join = fork.lerp(elbow, 0.46 + 0.51 * lane(k, 14));
-                    let rise = lane(k, 15) - 0.29;
-                    let side = across * if lane(k, 16) < 0.5 { -0.26 } else { 0.26 };
-                    let spur = dir * 0.23 + side + Vec3::Y * rise * 0.63;
-                    let end = join + spur * reach * split;
-                    let r = thickness * 0.21 * split;
-                    if MEASURE {
-                        bounds.wood(join, end, r, 0.);
-                    } else {
-                        timber(
-                            mesh,
-                            [join, end],
-                            r,
-                            0.,
-                            3,
-                            bark * 0.83,
-                            Bark::Limb(!k),
-                            None,
-                        );
-                    }
-                }
-            }
-            // As each branch tapers, move the leaves inwards as well.
-            // A shrinking tuft centred on the old tip would hang in air.
-            let c = root + axis * line + dir * reach * (0.49 * strength);
-            let half_height = half * (0.26 + lane(k, 4) * 0.19) * taper;
-            let r = width * (if needle { 0.36 } else { 0.45 } + 0.15 * lane(k, 5)) * taper;
-            // New growth favours the exposed side of each crown. Deep
-            // layers retain cooler pigments rather than dimming uniformly.
-            let light = smooth(0.14 + 0.68 * t + exposure + 0.24 * (lane(k, 6) - 0.5));
-            let young = if needle {
-                Vec3::new(1.18, 1.09, 0.84)
-            } else {
-                Vec3::new(1.29, 1.14, 0.72)
-            };
-            let pigment = Vec3::new(0.76, 0.94, 1.12).lerp(young, light);
-            let leaves = tint * pigment * (0.71 + 0.43 * t + 0.33 * lane(k, 6));
-            // Older sheltered boughs flex less than the sunlit tips.
-            // Carry exactly the same weight into all three shoot sockets.
-            let tip_flex = strength.sqrt() * (0.78 + light * 0.22);
-            let sockets = {
-                // Each bough has length, lateral spread and depth.
-                // Distant sprays fold into the core before culling.
-                // Only the exposed wood extends down to the low crotch.
-                // The first leaves on a leader emerge midway to its tip.
-                let node = if primary { fork.lerp(tip, 0.63) } else { fork };
-                let a = (root + axis * line).lerp(node, strength);
-                let droop = match kind {
-                    // Old lower whorls sag under their own weight. The
-                    // leader and this year's shoots turn toward the light.
-                    Species::Spruce | Species::Larch => {
-                        (0.26 * t - 0.27 + 0.36 * (lane(k, 19) - 0.5)) * reach
-                    }
-                    Species::Cypress => (0.18 + 0.20 * lane(k, 19)) * half_height,
-                    Species::Acacia | Species::StonePine => {
-                        (lane(k, 19) - 0.36) * half_height * 0.56
-                    }
-                    _ => (lane(k, 19) - 0.45) * half_height * 1.21,
-                };
-                let b = c + (dir * (reach * 0.59) + Vec3::Y * droop) * strength;
-                let side = across * r * strength * if needle { 1.50 } else { 1.19 };
-                let high = Vec3::Y * half_height * strength * depth;
-                let hub = if needle {
-                    a.lerp(b, 0.54)
-                } else {
-                    c + (b - c) * (0.08 + 0.21 * lane(k, 23)) + side * (lane(k, 21) - 0.5) * 0.47
-                };
-                let start = mesh.positions.len() as u32;
-                let [u, v, x, y] = if needle { leaf::WHORL } else { leaf::BOUGH };
-                // Keep all four edges on the transparent atlas fringe.
-                // Two raised shoulders meet at a neck on the branch.
-                // Carrying these three inner points avoids an opaque
-                // crease without duplicating a vertex at every tip.
-                let heel = if needle { a } else { a.lerp(c, 0.36) };
-                let roll = (lane(k, 28) - 0.5) * if needle { 1.26 } else { 1.48 } * flush.roll;
-                let edge = side * (0.94 - roll * roll * 0.46) + Vec3::Y * (r * strength * roll);
-                let base = edge * (0.83 + 0.18 * lane(k, 29));
-                let end = edge * (0.87 + 0.19 * lane(k, 30)) + high * (lane(k, 39) - 0.5);
-                let shoulder = hub + high * (0.44 + 0.24 * lane(k, 31));
-                let far = b + (b - c) * (0.04 + 0.36 * lane(k, 37));
-                let drop = far - high * if needle { 0.69 } else { 0.41 };
-                let neck = heel.lerp(shoulder, 0.58);
-                let ridge = shoulder.lerp(far, 0.36);
-                let mid = 0.43 + 0.14 * lane(k, 32);
-                let left = ridge - edge * 0.5 - high * 0.05;
-                let right = ridge + edge * 0.53 - high * 0.16;
-                let flex = if needle { 0. } else { 0.17 };
-                let [[ls, lt], [rs, rt]] = leaf::shoulders(needle);
-                let points = [
-                    (heel - base, 0.55, 0., 1., flex),
-                    (heel + base, 0.61, 1., 1., flex),
-                    (drop - end, 0.94, 0., 0., 0.98),
-                    (drop + end, 0.91, 1., 0., 1.),
-                    (neck, 0.93, mid, 0.68, 0.36),
-                    (left, 1.19, ls, lt, 0.77),
-                    (right, 1.15, rs, rt, 0.77),
-                ];
-                if MEASURE {
-                    for (point, ..) in points {
-                        bounds.include(point);
-                    }
-                } else {
-                    // Offset the pigments of the two shoulders, keeping
-                    // cooler sky light near the recessed branch collar.
-                    let slant = across.dot(bearing) * 0.27 + roll * 0.17;
-                    let shade = Vec3::new(0.67, 0.83, 1.01);
-                    for (p, light, s, t, flex) in points {
-                        let uv = if needle {
-                            Vec2::new(x.lerp(u, t), v.lerp(y, s))
-                        } else {
-                            Vec2::new(u.lerp(x, s), v.lerp(y, t))
-                        };
-                        let layer = shade.lerp(Vec3::ONE, 1. - t * t);
-                        let facing = 1. + (s - 0.5) * slant;
-                        mesh.vertex(
-                            p,
-                            (leaves * layer * (light * facing))
-                                .extend(flex * tip_flex)
-                                .to_array(),
-                            uv,
-                        );
-                    }
-                    mesh.idx.extend(
-                        [
-                            0, 1, 4, 0, 4, 5, 0, 5, 2, 1, 3, 6, 1, 6, 4, 2, 5, 3, 3, 5, 6, 4, 6, 5,
-                        ]
-                        .map(|i| start + i),
-                    );
-                }
-                // The middle spray shares an edge with both side shoots.
-                // A common wind weight keeps the three joints attached.
-                [left.lerp(right, 0.5), right, left]
-            };
-            for s in 0..self.tips() {
-                // Stagger the surviving side of each bifurcation.
-                if i % 2 == 0 && s == 1 + ((i >> 1) & 1) {
-                    continue;
-                }
-                let lateral = [0., 0.65, -0.65][s as usize] * flush.fan;
-                let cutoff = if s == 0 { 86. } else { 49. };
-                let taper = strength * smooth((cutoff - lod) / (cutoff * 0.36));
-                let base = sockets[s as usize];
-                let (cap, rect) = if needle {
-                    (1.29 + radius * 0.74, if s == 0 { TWIG } else { SHOOT })
-                } else {
-                    // Wide leathery terminal flushes on tropical crowns,
-                    // mixed with smaller older leaflets on side shoots.
-                    let [u, v, x, y] = match kind {
-                        Species::Oak => leaf::OAK,
-                        Species::Kapok | Species::Fig if s == 0 || lane(k, 151 + s) > 0.51 => {
-                            leaf::LAUREL
-                        }
-                        Species::Aspen if s == 0 => leaf::LAUREL,
-                        _ => leaf::SPRIG,
-                    };
-                    let rect = if s == 1 { [u, v, x, y] } else { [x, v, u, y] };
-                    ((0.64 + radius * 0.27).min(0.97), rect)
-                };
-                // Cap individual leaves independently of the crown size.
-                // Apply the distance fade after the cap so a mature tree
-                // cannot lose a metre-long shoot at the detail boundary.
-                let r = r.min(cap) * taper;
-                if MEASURE {
-                    // A tip lies within 2.21 r horizontally of its socket
-                    // (the roll axis is perpendicular to the shoot). Skip
-                    // the expensive roll if the entire fan is interior.
-                    let inside = bounds.radius2.sqrt() - 2.21 * r;
-                    if inside > 0.
-                        && base.xz().length_squared() <= inside * inside
-                        && base.y - 2.2 * r >= bounds.base
-                        && base.y + 2.0 * r <= bounds.top
-                    {
-                        continue;
-                    }
-                }
-                // New needles hang below old spruce whorls, while poplar
-                // and cypress leaders turn upwards. Keep the same range
-                // of displacement used by the interior bounds test.
-                let rise = (flush.rise + (lane(k, 11 + s) - 0.5) * 0.59 + 0.10 * (t - 0.5))
-                    .clamp(-0.61, 0.39);
-                let end = base + (dir + across * lateral + Vec3::Y * rise) * r * 1.57;
-                let roll = (lane(k, 22 + s) - 0.5) * 2.6 * flush.roll;
-                let (sin, cos) = roll.sin_cos();
-                let side =
-                    ((across - dir * lateral) * cos + Vec3::Y * sin) * (r * 0.89 * flush.fan);
-                // The two leaf fans twist around a common midrib. Outer
-                // leaflets curl down and show their shaded undersides.
-                let twist = (lane(k, 86 + s) - 0.5) * r * if needle { 0.24 } else { 0.64 };
-                let flank = side * (0.84 + 0.22 * lane(k, 90 + s)) + Vec3::Y * twist;
-                let ridge = Vec3::Y * r * (0.13 + 0.19 * lane(k, 16 + s));
-                let flush = if needle {
-                    Vec3::new(1.10, 1.18, 0.91)
-                } else {
-                    Vec3::new(1.32, 1.13, 0.78)
-                };
-                let pigment = leaves * Vec3::ONE.lerp(flush, lane(k, 95 + s).powi(2));
-                // Fold the sprig along its midrib so both parts have depth
-                // and receive sunlight from different angles.
-                let flex = tip_flex;
-                let points = [
-                    (end - flank, 0., 0., 1.08, flex),
-                    (base - side - ridge, 0., 1., 0.58, 0.77 * flex),
-                    (base, 0.5, 1., 0.62, 0.77 * flex),
-                    (end + ridge, 0.5, 0., 1.24, flex),
-                    (base + side - ridge, 1., 1., 0.58, 0.77 * flex),
-                    (end + flank, 1., 0., 1.18, flex),
-                ];
-                if MEASURE {
-                    for (point, ..) in points {
-                        bounds.include(point);
-                    }
-                } else {
-                    fold(mesh, points, pigment, rect);
-                }
-            }
-        }
+        self.boughs::<MEASURE>(
+            mesh,
+            bounds,
+            &bole,
+            height,
+            width,
+            stem_radius,
+            bark,
+            tint,
+            distant,
+        );
     }
 }
 
@@ -2166,7 +1959,11 @@ mod tests {
 
     #[test]
     fn removing_undersides_preserves_the_entire_overhead_footprint() {
-        for (needle, taper) in [(false, 0.2), (true, 0.11), (true, 0.85)] {
+        use Species::*;
+        for kind in [
+            Spruce, Larch, Cypress, Acacia, StonePine, Oak, Fig, Kapok, Aspen,
+        ] {
+            let taper = kind.habit().taper;
             for seed in 0..64 {
                 let projected = |high| {
                     let mut mesh = Batch::default();
@@ -2175,10 +1972,10 @@ mod tests {
                         Vec3::ZERO,
                         Vec3::new(3., 5., 2.),
                         Vec3::ONE,
-                        taper,
+                        kind,
                         seed,
-                        needle,
                         high,
+                        1.,
                     );
                     assert_eq!(
                         mesh.idx.len() / 3,
@@ -2234,7 +2031,7 @@ mod tests {
                 // Isolate the final seven-vertex branch and three shoots.
                 let start = mesh.positions.len() - 7 - 3 * 6;
                 let point = |i: usize| Vec3::from_array(mesh.positions[start + i]);
-                let joints = [point(5).lerp(point(6), 0.5), point(6), point(5)];
+                let joints = [point(4), point(6), point(5)];
                 for (i, joint) in joints.into_iter().enumerate() {
                     let socket = 7 + 6 * i + 2;
                     assert_eq!(point(socket), joint);
@@ -2242,6 +2039,10 @@ mod tests {
                     let reach = point(socket + 1).distance(joint);
                     if i > 0 && lod > 48. {
                         assert!(reach < 0.001);
+                        let weight = mesh.colors[start + socket][3];
+                        for j in socket - 2..socket + 4 {
+                            assert!((mesh.colors[start + j][3] - weight).abs() < 1e-5);
+                        }
                     } else {
                         assert!(reach > 0.05);
                     }

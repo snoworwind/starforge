@@ -10,6 +10,9 @@ const BOOT: f32 = 0.21;
 const SHOULDER: f32 = 0.34;
 const STEP: f32 = 0.28;
 const HEAD: f32 = 1.94;
+// One grade limit for the terrain sampler and the actual rock triangles.
+const GRADE: f32 = 1.24;
+const SKIN: f32 = 0.00005;
 
 #[derive(Default)]
 pub(in crate::voyage) struct Footpath(Option<Field>);
@@ -34,10 +37,41 @@ struct Face {
     crest: f32,
 }
 #[derive(Clone, Copy)]
-struct Contact {
+struct Contact<'a> {
+    face: &'a Face,
     point: Vec3,
     normal: Vec2,
-    steep: bool,
+    grade: f32,
+}
+
+impl Contact<'_> {
+    // A height match alone says nothing about connectivity. At a seam,
+    // the segment between the two support points must cross an actual
+    // edge shared in 3D, not just a coincident edge in the ground chart.
+    fn continues(self, old: Contact<'_>) -> bool {
+        if std::ptr::eq(self.face, old.face) {
+            return true;
+        }
+        let [a, b, c] = self.face.v;
+        let stride = self.point.xz() - old.point.xz();
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            if !old.face.v.contains(&p) || !old.face.v.contains(&q) {
+                continue;
+            }
+            let edge = q.xz() - p.xz();
+            let determinant = stride.perp_dot(edge);
+            if determinant.abs() <= 1e-12 {
+                continue;
+            }
+            let offset = p.xz() - old.point.xz();
+            let t = offset.perp_dot(edge) / determinant;
+            let u = offset.perp_dot(stride) / determinant;
+            if (-1e-5..=1.00001).contains(&t) && (-1e-5..=1.00001).contains(&u) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 impl Face {
@@ -55,21 +89,23 @@ impl Face {
     // Maximise height over the intersection of a projected triangle
     // and a round boot. The maximum is at a vertex, an edge/circle
     // crossing, or the uphill point of the circle on the triangle plane.
-    fn highest(self, q: Vec2, r: f32) -> Option<Contact> {
+    fn highest(&self, q: Vec2, r: f32) -> Option<Contact<'_>> {
         if self.low.max(q).min(self.high).distance_squared(q) > r * r {
             return None;
         }
         let [a, b, c] = self.v;
         let normal = (b - a).cross(c - a);
+        let grade = normal.xz().length() / normal.y.abs().max(1e-12);
         let mut best = None;
         let mut peak = f32::NEG_INFINITY;
         let mut push = |p: Vec3| {
             if p.y > peak {
                 peak = p.y;
                 best = Some(Contact {
+                    face: self,
                     point: p,
                     normal: (q - p.xz()).normalize_or_zero(),
-                    steep: normal.xz().length_squared() > (1.24 * normal.y).powi(2),
+                    grade,
                 });
             }
         };
@@ -105,15 +141,16 @@ impl Face {
                 push(Vec3::new(at.x, a.y + slope.dot(at - a.xz()), at.y));
             }
         }
-        // A horizontal face has infinitely many equal-height candidates.
-        // A circle/edge crossing is not its normal: using the first one
-        // injects a tangential impulse along a straight cliff. Resolve
-        // against the closest projected segment, including its endpoints.
-        if let Some(hit) = best.as_mut()
-            && normal.xz().length_squared() <= 1e-9 * normal.length_squared()
-        {
+        // Flat tops and level rims of sloping rocks can both have a whole
+        // segment of highest points. The arbitrary circle/edge crossing
+        // would inject a tangential impulse along a straight cliff.
+        if let Some(hit) = best.as_mut() {
+            let flat = normal.xz().length_squared() <= 1e-9 * normal.length_squared();
             let mut separation = f32::INFINITY;
             for (p, end) in [(a, b), (b, c), (c, a)] {
+                if !flat && (p.y != end.y || p.y != hit.point.y) {
+                    continue;
+                }
                 let axis = end.xz() - p.xz();
                 let t = (axis.dot(q - p.xz()) / axis.length_squared().max(1e-15)).clamp(0., 1.);
                 let away = q - (p.xz() + axis * t);
@@ -157,8 +194,10 @@ impl Field {
         }
     }
     fn add(&mut self, face: Face) {
-        let (x, z) = Self::index(face.low - Vec2::splat(SHOULDER));
-        let (u, v) = Self::index(face.high + Vec2::splat(SHOULDER));
+        // Station surveys include a margin outside the suit.
+        let margin = Vec2::splat(SHOULDER + 0.055);
+        let (x, z) = Self::index(face.low - margin);
+        let (u, v) = Self::index(face.high + margin);
         for row in z..=v {
             for col in x..=u {
                 self.bins[row * SIDE + col].push(self.faces.len());
@@ -203,14 +242,17 @@ impl Field {
     fn local(&self, p: Position) -> Vec3 {
         self.origin.offset(p.world()).as_vec3()
     }
-    fn contact(&self, q: Vec2, r: f32, mut floor: f32) -> Option<Contact> {
+    fn contact(&self, q: Vec2, r: f32, mut floor: f32) -> Option<Contact<'_>> {
         let (x, z) = Self::index(q);
-        let mut best = None;
+        let mut best: Option<Contact<'_>> = None;
         for &i in &self.bins[z * SIDE + x] {
-            let face = self.faces[i];
-            if face.crest > floor
+            let face = &self.faces[i];
+            // A rim can belong to both a vertical wall and its cap.
+            // Prefer the flatter support on an exact height tie.
+            if face.crest >= floor
                 && let Some(hit) = face.highest(q, r)
-                && hit.point.y > floor
+                && (hit.point.y > floor
+                    || (hit.point.y == floor && best.is_some_and(|old| hit.grade < old.grade)))
             {
                 floor = hit.point.y;
                 best = Some(hit);
@@ -219,58 +261,113 @@ impl Field {
         best
     }
 
-    fn barrier(&self, q: Vec2, feet: f32, step: Vec2, allowance: f32) -> Option<Vec2> {
+    // Determine which side of a lip the boot reaches first. Testing only
+    // the end of a falling stride mistakes a landing for a wall impact.
+    // Adding a step allowance in the air lets short jumps stick to ledges.
+    fn crosses_top(&self, q: Vec2, step: Vec2, feet: f32, dy: f32, hit: Contact<'_>) -> bool {
+        let h = hit.point.y;
+        let old = q - step;
+        if h <= feet.min(feet + dy) + SKIN {
+            return true;
+        }
+        if hit.grade <= GRADE
+            && let Some(support) = self.contact(old, BOOT, h - GRADE * step.length() - SKIN)
+            && support.point.y <= feet + SKIN
+            && support.grade <= GRADE
+            && h - support.point.y <= hit.grade.max(support.grade) * step.length() + SKIN
+            && hit.continues(support)
+        {
+            return true;
+        }
+        if h > feet + dy.max(0.) + SKIN || dy == 0. {
+            return false;
+        }
+        // At the instant the sole crosses the rim's elevation it must
+        // already cover the rim on descent, or still be clear on ascent.
+        let t = ((h - feet) / dy).clamp(0., 1.);
+        let over = hit
+            .face
+            .highest(old + t * step, BOOT)
+            .is_some_and(|contact| contact.point.y >= h - SKIN);
+        over == (dy < 0.)
+    }
+
+    fn barrier(&self, q: Vec2, feet: f32, step: Vec2, airborne: Option<f32>) -> Option<Vec2> {
+        let end = feet + airborne.unwrap_or_default();
         for trunk in &self.trunks {
-            if let Some((gap, n)) = trunk.clearance(q, feet, HEAD, SHOULDER)
+            if let Some((gap, n)) = trunk.clearance(q, end, HEAD, SHOULDER)
                 && gap < 0.
             {
                 // Permit a monotone escape from an old save inside wood.
-                let (old, _) = trunk.clearance(q - step, feet, HEAD, SHOULDER).unwrap();
+                let (old, _) = trunk.clearance(q - step, end, HEAD, SHOULDER).unwrap();
                 if gap < old {
                     return Some(n);
                 }
             }
         }
-        if let Some(hit) = self.contact(q, BOOT, feet + 1e-5) {
+        // Do not renew even a numerical skin against a steep face each
+        // frame. Repeated blocked strides must remain at the same lip.
+        if let Some(hit) = self.contact(q, BOOT, feet.min(end)) {
             // A flat lip consumes a step once. A rising face must not
             // renew a 28 cm step every render frame. Allow descending
             // or traversing a slope after landing on it from a jump.
-            if hit.point.y > feet + allowance
-                || (hit.steep
-                    && hit.normal.dot(step) < -1e-7
-                    && self
-                        .contact(q - hit.normal * BOOT, BOOT + 0.035, feet + allowance)
-                        .is_some())
-            {
+            let blocked = if let Some(dy) = airborne {
+                !self.crosses_top(q, step, feet, dy, hit)
+            } else {
+                hit.point.y > feet + STEP + SKIN
+                    || (hit.grade > GRADE
+                        && hit.normal.dot(step) < -1e-7
+                        && self
+                            .contact(q - hit.normal * BOOT, BOOT + 0.035, feet + STEP)
+                            .is_some())
+            };
+            if blocked {
                 return Some(hit.normal);
             }
         }
-        self.contact(q, SHOULDER, feet + 0.65).map(|h| h.normal)
+        let shoulder = end + 0.65;
+        let wall = self.contact(q, SHOULDER, shoulder)?;
+        // The boot radius is smaller than the pack. If the suit lands
+        // beside a ledge, allow it to withdraw or move along the wall.
+        if wall.normal.dot(step) >= -1e-7
+            && self
+                .contact(q - step, SHOULDER, shoulder)
+                .is_some_and(|old| old.normal.dot(step) >= -1e-7)
+        {
+            return None;
+        }
+        Some(wall.normal)
     }
 
     fn route(&self, start: Vec3, travel: Vec2, air: bool, dy: f32) -> Vec2 {
         let count = (travel.length() / 0.055).ceil().max(1.) as u32;
         let step = travel / count as f32;
         let mut q = start.xz();
-        for i in 1..=count {
-            let feet = if air {
-                start.y + dy * (i as f32 / count as f32)
+        let mut clipped = false;
+        let vertical = air.then_some(dy / count as f32);
+        for i in 0..count {
+            let base = start.y + dy * (i as f32 / count as f32);
+            // A previous interval of this cast may have made contact.
+            // Continue over that support instead of descending through it.
+            let feet = if air && i == 0 {
+                base
             } else {
-                self.contact(q, BOOT, start.y)
-                    .map_or(start.y, |c| c.point.y)
+                self.contact(q, BOOT, base).map_or(base, |c| c.point.y)
             };
-            let allowance = if air { 0.035 } else { STEP };
-            let Some(mut n) = self.barrier(q + step, feet, step, allowance) else {
+            let Some(mut n) = self.barrier(q + step, feet, step, vertical) else {
                 q += step;
                 continue;
             };
-            // Resolve the last clear fraction to better than 0.25 mm
-            // before spending the remaining displacement on sliding.
+            clipped = true;
+            // Use the *same* fraction for the horizontal and vertical
+            // displacement, otherwise a rising jumper can clip the rim.
             let (mut safe, mut hit) = (0., 1.);
-            for _ in 0..11 {
+            for _ in 0..12 {
                 let t = (safe + hit) * 0.5;
                 let approach = step * t;
-                if let Some(normal) = self.barrier(q + approach, feet, approach, allowance) {
+                if let Some(normal) =
+                    self.barrier(q + approach, feet, approach, vertical.map(|v| v * t))
+                {
                     n = normal;
                     hit = t;
                 } else {
@@ -280,16 +377,29 @@ impl Field {
             q += step * safe;
             let slide = (step - n * n.dot(step).min(0.)) * (1. - safe);
             if slide.length_squared() > 1e-10
-                && self.barrier(q + slide, feet, slide, allowance).is_none()
+                && self
+                    .barrier(
+                        q + slide,
+                        feet + safe * vertical.unwrap_or_default(),
+                        slide,
+                        vertical.map(|v| v * (1. - safe)),
+                    )
+                    .is_none()
             {
                 q += slide;
             }
+        }
+        if !clipped {
+            return travel;
         }
         q - start.xz()
     }
 }
 
 impl Footpath {
+    pub(in crate::voyage) const MAX_GRADE: f32 = GRADE;
+    pub(in crate::voyage) const STEP_HEIGHT: f32 = STEP;
+
     // Reuse the latest station's neighbourhood for all candidate
     // bearings. Even the longest baseline (44 m) fits this survey.
     pub(in crate::voyage) fn stations(from: Position) -> Self {
@@ -353,6 +463,27 @@ impl Footpath {
             .map_or(0., |c| c.point.y - base.y)
     }
 
+    // Gradient of the supporting triangle, expressed in the walker's
+    // transported tangent frame. Rotate the 3D normal before dividing
+    // so that survey tilt and arbitrary changes of east are both included.
+    pub(in crate::voyage) fn slope(&self, p: Position) -> Option<Vec2> {
+        let field = self.0.as_ref()?;
+        if field.origin.body != p.body {
+            return None;
+        }
+        let base = field.local(p);
+        let hit = field.contact(base.xz(), BOOT, base.y)?;
+        let [a, b, c] = hit.face.v;
+        let normal = (b - a).cross(c - a).as_dvec3();
+        let n = (p.frame().transpose() * field.origin.frame() * normal).as_vec3();
+        // A vertical rim has no finite height gradient.
+        Some(if n.y.abs() > 1e-6 * n.length() {
+            -n.xz() / n.y
+        } else {
+            Vec2::ZERO
+        })
+    }
+
     pub(in crate::voyage) fn travel(
         &self,
         p: Position,
@@ -367,10 +498,57 @@ impl Footpath {
         let basis = (field.origin.frame().transpose() * p.frame()).as_mat3();
         let track = (basis * delta).xz();
         let admitted = field.route(field.local(p) + Vec3::Y * offset, track, air, dy);
-        if (track - admitted).length_squared() < 1e-10 {
+        if track == admitted {
             return delta;
         }
         (basis.transpose() * Vec3::new(admitted.x, 0., admitted.y)).with_y(0.)
+    }
+
+    // The ship and contour solvers can redirect a perfectly legal
+    // approach into the side of a different rock. Recheck that endpoint
+    // with the same step and airborne rules as a primary cast.
+    pub(in crate::voyage) fn blocked_slide(
+        &self,
+        start: Position,
+        end: Position,
+        elevation: f32,
+        airborne: Option<f32>,
+    ) -> bool {
+        let Some(field) = &self.0 else { return false };
+        let from = field.local(start);
+        let q = field.local(end).xz();
+        field
+            .barrier(q, from.y + elevation, q - from.xz(), airborne)
+            .is_some()
+    }
+
+    // Locate loss of support within a stride. The lip may be sloping,
+    // so use its actual last supported elevation as the fall origin.
+    pub(in crate::voyage) fn departure(
+        &self,
+        start: Position,
+        end: Position,
+        offset: f32,
+    ) -> (f32, f32) {
+        let Some(field) = &self.0 else {
+            return (0., 0.);
+        };
+        let from = field.local(start);
+        let to = field.local(end);
+        let y = from.y + offset;
+        let mut last = y;
+        let (mut near, mut far) = (0., 1.);
+        for _ in 0..12 {
+            let t = (near + far) * 0.5;
+            let q = from.xz().lerp(to.xz(), t);
+            if let Some(hit) = field.contact(q, BOOT, y - STEP) {
+                last = hit.point.y;
+                near = t;
+            } else {
+                far = t;
+            }
+        }
+        (near, last - y)
     }
 
     // A slope correction, lift or deck slide can redirect an otherwise

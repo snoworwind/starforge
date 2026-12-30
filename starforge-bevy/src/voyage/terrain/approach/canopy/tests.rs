@@ -100,6 +100,13 @@ fn clearance_uses_planet_fixed_plots_not_camera_lod() {
     p.altitude += 2_500_000.;
     let b = Forest::survey(p, level, Vec3::ZERO);
     assert_eq!(a.bounds.len(), b.bounds.len());
+    assert_eq!(a.plants.len(), b.plants.len());
+    for (left, right) in a.plants.iter().zip(&b.plants) {
+        assert_eq!(left.root, right.root);
+        assert_eq!(left.bound.top, right.bound.top);
+        assert_eq!(left.bound.radius, right.bound.radius);
+        assert!(left.mesh.get().is_none() && right.mesh.get().is_none());
+    }
     for (left, right) in a.bounds.iter().zip(b.bounds) {
         assert_eq!(left.axis, right.axis);
         assert_eq!(left.bottom, right.bottom);
@@ -190,6 +197,54 @@ fn audit_forested_diversions() {
             let mut p = start;
             p.advance(offset * (k as f64 / steps as f64 * (1. + start.altitude / start.radius())));
             let grove = Forest::survey(p, p.altitude, Vec3::ZERO);
+            // Rebuild the full-size facets separately. Neither the root
+            // flare nor the envelope of the whole plant is its crown.
+            for plant in &grove.plants {
+                let tree = plant.bound;
+                let mut mesh = None;
+                let r = reach + tree.radius + 0.0001;
+                let first = boxes.partition_point(|c| c.0.x < tree.axis.x - r);
+                let end = boxes.partition_point(|c| c.0.x <= tree.axis.x + r);
+                for &(center, half, body) in &boxes[first..end] {
+                    if center.y - half.y > tree.top
+                        || center.y + half.y < tree.bottom
+                        || !pitch_hit(tree, center, rotation, body)
+                    {
+                        continue;
+                    }
+                    let mesh = mesh.get_or_insert_with(|| {
+                        let mut mesh = plant.tree.contact_mesh();
+                        let root = grove.yaw * plant.root;
+                        let roots = plant.tree.roots(|q| {
+                            let mut at = p;
+                            at.altitude += f64::from(root.y);
+                            let xz = root.xz() + q;
+                            at.advance(DVec3::new(xz.x as f64, 0., xz.y as f64));
+                            at.altitude = height(at.body, at.up);
+                            p.offset(at.world()).y as f32 - root.y
+                        });
+                        let base = mesh.positions.len() as u32;
+                        mesh.positions.extend(roots.positions);
+                        mesh.idx.extend(roots.idx.into_iter().map(|i| i + base));
+                        mesh
+                    });
+                    let local = grove.yaw * (center - plant.root);
+                    for tri in mesh.idx.as_chunks::<3>().0 {
+                        checked += 1;
+                        assert!(
+                            !oracle::overlap(
+                                tri.map(|j| Vec3::from_array(mesh.positions[j as usize])),
+                                local,
+                                grove.yaw * rotation,
+                                body,
+                                Vec3::ZERO,
+                                false
+                            ),
+                            "crown case={i} frame={k} box={center:?} tree={tree:?}"
+                        );
+                    }
+                }
+            }
             for tree in grove.bounds {
                 let r = reach + tree.radius + 0.0001;
                 let first = boxes.partition_point(|c| c.0.x < tree.axis.x - r);
@@ -336,4 +391,264 @@ fn hierarchical_headroom_agrees_with_all_independent_shell_cells() {
             );
         }
     }
+}
+
+// Evaluate actual, untessellated travel against a fresh copy of every
+// triangle. No LOD, hierarchy, wind, end-point sampling or stem proxy in
+// this reference. Wind and solid bark may still add protective contacts.
+fn compare_mature_casts(count: usize) {
+    let mut p = Position::anchor(2);
+    p.up = nav::normal(42.2969, 8.64565);
+    p.east = nav::east(p.up);
+    let forest = Forest::survey(p, height(2, p.up), Vec3::ZERO);
+    assert!(!forest.plants.is_empty());
+    let mut hits = 0;
+    let mut coarse_only = 0;
+    let mut protected = 0;
+    let mut faces = 0;
+    for i in 0..count {
+        let t = i as f32;
+        let tree = forest.plants[(i * 13) % forest.plants.len()].tree;
+        let (h, r, floor, stem) = tree.bounds();
+        let mut grove = Forest {
+            yaw: Quat::from_rotation_y(t * 0.873),
+            ..default()
+        };
+        let root = Vec3::new(-17., -5., 24.);
+        grove.plant(root, tree, h, r);
+        let mut old = Forest::default();
+        old.insert(root, h, r, floor, stem);
+        let mesh = tree.rendered(&Batch::default());
+        let mut start = Vec3::new(
+            (t * 2.31).cos() * r,
+            h * (t * 0.38).sin().abs(),
+            (t * 0.83).sin() * r,
+        );
+        let delta = match i % 4 {
+            0 => {
+                start.y = h + 1.;
+                Vec3::NEG_Y * (h + 1.)
+            }
+            1 => Vec3::ZERO,
+            2 => Vec3::new(2., -0.36, -4.),
+            _ => {
+                start.x = -75.;
+                Vec3::X * 142.
+            }
+        };
+        let rot = Quat::from_euler(EulerRot::YXZ, t, 0.27 * t.sin(), 0.29 * t.cos());
+        let col = Column {
+            center: Vec3::ZERO,
+            half: Vec3::new(0.6, 0.19, 0.41),
+        };
+        let exact = mesh.idx.as_chunks::<3>().0.iter().any(|tri| {
+            faces += 1;
+            oracle::overlap(
+                tri.map(|j| Vec3::from_array(mesh.positions[j as usize])),
+                start,
+                rot,
+                col.half,
+                delta,
+                false,
+            )
+        });
+        let frame = grove.yaw.inverse();
+        let a = root + frame * start;
+        let d = frame * delta;
+        let orientation = frame * rot;
+        let hit = grove.crosses(col, orientation, a, d, 0.);
+        let reverse = grove.crosses(col, orientation, a + d, -d, 0.);
+        assert!(
+            !exact || (hit && reverse),
+            "missing mature mesh hit {i} {start:?}"
+        );
+        let broad = old.crosses(col, orientation, a, d, 0.);
+        hits += usize::from(exact);
+        coarse_only += usize::from(broad && !hit);
+        protected += usize::from(!exact && hit);
+    }
+    eprintln!(
+        "casts={count} faces={faces} bare_mesh={hits} removed_cylinder_hits={coarse_only} added_safety_contacts={protected}"
+    );
+    assert!(hits > count / 8 && coarse_only > count / 20);
+}
+
+#[test]
+fn full_size_fans_and_forks_survive_rolled_descent_and_reverse_sweeps() {
+    compare_mature_casts(128);
+}
+
+#[test]
+#[ignore = "compare mature surfaces without any spatial culling"]
+fn audit_mature_casts() {
+    compare_mature_casts(8192);
+}
+
+#[test]
+fn tilted_lift_stops_before_the_first_mature_bough() {
+    let mut p = Position::anchor(2);
+    p.up = nav::normal(42.2969, 8.64565);
+    p.east = nav::east(p.up);
+    let trees = Forest::survey(p, height(2, p.up), Vec3::ZERO);
+    let tree = trees
+        .plants
+        .iter()
+        .max_by(|a, b| a.bound.radius.total_cmp(&b.bound.radius))
+        .unwrap()
+        .tree;
+    let (h, r, _, _) = tree.bounds();
+    let mut forest = Forest {
+        yaw: Quat::from_rotation_y(0.81),
+        ..default()
+    };
+    forest.plant(Vec3::ZERO, tree, h, r);
+    let col = Column {
+        center: Vec3::ZERO,
+        half: Vec3::new(0.48, 0.11, 0.31),
+    };
+    let mut overhead = 0;
+    for i in 0..144 {
+        let t = i as f32;
+        let rot = Quat::from_euler(EulerRot::YXZ, t, 0.17, -0.28);
+        let start = Vec3::new(
+            r * 0.74 * (t * 1.75).cos(),
+            0.78,
+            r * 0.81 * (t * 1.21).sin(),
+        );
+        let collides = |d| forest.crosses(col, rot, start, Vec3::Y * d, MARGIN + 0.011);
+        if collides(0.) {
+            continue;
+        }
+        let free = forest.lift(start, col, rot, h + 2.);
+        assert!(!collides(free), "{i} free={free}");
+        if free < h + 2. {
+            assert!(collides(free + 0.004), "{i} free={free}");
+            overhead += 1;
+        }
+    }
+    assert!(overhead > 5);
+}
+
+#[test]
+fn every_growth_habit_protects_wind_blown_vertices_in_a_rotated_survey() {
+    let mut samples = 0;
+    for (i, tree) in vegetation::MatureTree::examples().enumerate() {
+        let (height, radius, _, _) = tree.bounds();
+        let heading = Quat::from_rotation_y(0.83 * i as f32);
+        let root = Vec3::new(25., -8., -5.);
+        let mut forest = Forest {
+            yaw: heading.inverse(),
+            ..default()
+        };
+        forest.plant(root, tree, height, radius);
+        let mesh = tree.rendered(&Batch::default());
+        assert!(forest.plants[0].mesh.get().is_none());
+        let col = Column {
+            center: Vec3::ZERO,
+            half: Vec3::splat(0.0005),
+        };
+        for j in (0..mesh.positions.len()).step_by(31) {
+            let t = (i + j) as f32;
+            let gust = Vec3::new(0.255 * t.cos(), 0.09 * t.sin().signum(), 0.255 * t.sin());
+            let weight = (mesh.colors[j][3].clamp(0., 1.) * 63.).round() / 63.;
+            let point = Vec3::from_array(mesh.positions[j]) + gust * weight * weight;
+            let witness = root + heading * point;
+            let rot = Quat::from_euler(EulerRot::YXZ, t, 0.33 * t.cos(), 0.3 * t.sin());
+            let travel = Vec3::new(t.cos() * 79., -38., 58. * t.sin());
+            let start = witness - travel * 0.47;
+            assert!(
+                forest.crosses(col, rot, start, travel, 0.),
+                "tree={i} vertex={j}"
+            );
+            assert!(
+                forest.crosses(col, rot, start + travel, -travel, 0.),
+                "reverse tree={i} vertex={j}"
+            );
+            samples += 1;
+        }
+        assert!(forest.plants[0].mesh.get().is_some());
+    }
+    eprintln!("wind witnesses={samples}");
+}
+
+#[test]
+fn rendered_buttress_ridges_follow_their_own_slope_outside_the_bole() {
+    // Pick a mature kapok. Compare vertices from two actual render passes
+    // so the witnesses do not depend on collision topology or root indices.
+    let tree = vegetation::MatureTree::examples()
+        .max_by(|a, b| a.stem()[0].2.total_cmp(&b.stem()[0].2))
+        .unwrap();
+    let (h, width, _, _) = tree.bounds();
+    let radius = tree.stem()[0].2;
+    let mut terrain = grid::plane();
+    let level = tree.rendered(&terrain);
+    let root = Vec3::new(19., -4., -30.);
+    let yaw = Quat::from_rotation_y(1.13);
+    let chart = |grade: Vec2| {
+        let mut forest = Forest {
+            yaw,
+            ground: Some(Box::new(move |v| grade.dot((v - yaw * root).xz()))),
+            ..default()
+        };
+        forest.plant(root, tree, h, width);
+        forest
+    };
+    let flat = chart(Vec2::ZERO);
+    let col = Column {
+        center: Vec3::ZERO,
+        half: Vec3::splat(0.003),
+    };
+    let bank = Quat::from_euler(EulerRot::YXZ, 0.9, -0.16, 0.24);
+    let mut seen = 0;
+    for grade in [Vec2::new(0.2, 0.), Vec2::new(-0.21, 0.17)] {
+        for [x, y, z] in &mut terrain.positions {
+            *y = grade.dot(Vec2::new(*x, *z));
+        }
+        let drawn = tree.rendered(&terrain);
+        let hillside = chart(grade);
+        assert!(hillside.plants[0].roots.get().is_none());
+        let mut exposed = 0;
+        let mut ghosts = 0;
+        for (&before, &after) in level.positions.iter().zip(&drawn.positions) {
+            let q = Vec3::from_array(after);
+            if q.xz().length() <= 2.12 * radius
+                || (q.y - before[1]).abs() < 0.15
+                || q.y <= grade.dot(q.xz()) + 0.01
+            {
+                continue;
+            }
+            let point = root + yaw.inverse() * q;
+            assert!(
+                hillside.crosses(col, bank, point, Vec3::ZERO, 0.),
+                "ridge {q:?}"
+            );
+            if q.y < before[1] {
+                let old_point = root + yaw.inverse() * Vec3::from_array(before);
+                assert!(flat.crosses(col, bank, old_point, Vec3::ZERO, 0.));
+                if !hillside.crosses(col, bank, old_point, Vec3::ZERO, 0.) {
+                    ghosts += 1;
+                }
+                continue;
+            }
+            let from = point + Vec3::Y * 0.45;
+            let travel = Vec3::NEG_Y * 0.9;
+            assert!(hillside.crosses(col, bank, from, travel, 0.));
+            assert!(hillside.crosses(col, bank, from + travel, -travel, 0.));
+            if !flat.crosses(col, bank, point, Vec3::ZERO, 0.) {
+                exposed += 1;
+            }
+        }
+        assert!(exposed > 0, "missing raised witness on {grade:?}");
+        assert!(
+            ghosts > 0,
+            "downhill root retained old flat position on {grade:?}"
+        );
+        eprintln!("slope={grade:?} raised={exposed} cleared_downhill={ghosts}");
+        assert!(std::sync::Arc::ptr_eq(
+            flat.plants[0].mesh.get().unwrap(),
+            hillside.plants[0].mesh.get().unwrap()
+        ));
+        seen += exposed;
+    }
+    eprintln!("raised ridges missed by flat geometry={seen}");
 }

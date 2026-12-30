@@ -86,6 +86,13 @@ impl Deck {
     }
 }
 
+/// A hillside can share the height of the deck without entering the hull.
+/// Include the pads while the lift aligns a passenger with the passage.
+pub(in crate::voyage) fn on_lower_deck(p: Vec3) -> bool {
+    let q = p.xz();
+    (p.y - TRANSFER).abs() < 0.1 && (Deck::Passage.clear(q) || inner_pad(q) || outer_pad(q))
+}
+
 /// Circle against a rounded rectangular footprint. The articulated knee
 /// reaches further inboard at head height than its contact shoe does.
 fn rect(delta: Vec2, x: f32, z: f32, radius: f32) -> bool {

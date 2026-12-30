@@ -4,7 +4,10 @@ The splayed reveal replaces all three structures with a sealed cast collar.
 """
 import numpy as np
 
-from voyage_cabin_detail import label
+if __package__:
+    from .voyage_cabin_detail import label
+else:
+    from voyage_cabin_detail import label
 
 # Clip the hull *before* attaching the interior. Both ends of the cut lie
 # inside the overlapping lips of the new casting, never against open space.
@@ -32,6 +35,120 @@ def band(g, material, color, a, b, normal=None, inward=True):
         g.face(material,color,points,normal or g.mul(n,1 if inward else -1))
 
 
+def observation_shield(g):
+    """Three replaceable impact shields in a common octagonal rebate.
+
+    The two raked webs lie outside both dinette sight cones. Their roots
+    share the same edge coordinates as the narrow side panes. Keep the
+    structural reveal in the hull batch so it survives cruise culling.
+    """
+    for side in (0,-1,1):
+        # Local u runs from fore to aft on the centre light and outwards
+        # on the returns. The outside corners follow the existing casting.
+        def station(u,v):
+            rib = 3.085 + .235*v
+            z = side*(rib+(4.29-rib)*u) if side else rib*u
+            return z,3.50*v
+
+        def contour(margin):
+            if not side:
+                w,h = 1-margin/3.085,1-margin/3.50
+                cut = .19
+                coords = [(-w+cut,-h),(w-cut,-h),(w,-h+cut),(w,h-cut),
+                          (w-cut,h),(-w+cut,h),(-w,h-cut),(-w,-h+cut)]
+                if not margin:
+                    coords = [(-.86,-1),(.86,-1),(1,-1),(1,1),
+                              (.86,1),(-.86,1),(-1,1),(-1,-1)]
+                return [station(u,v) for u,v in coords]
+            if not margin:
+                return [station(u,v) for u,v in (
+                    (0,-1),(.897/1.44,-1),(1,-1+.543/3.50),
+                    (1,1-.543/3.50),(.427/.97,1),(0,1),(0,.96),(0,-.96))]
+            # Offset the clipped corners in metres, not in narrow-pane UV.
+            h = 3.5-margin
+            end = 4.29-margin
+            cut = .543-.57*margin
+            def root(y):
+                return 3.085+.235*y/3.5+margin
+            return [(side*z,y) for z,y in (
+                (root(-h)+.13,-h),(end-cut,-h),(end,-h+cut),
+                (end,h-cut),(end-cut,h),(root(h)+.09,h),
+                (root(h-.21),h-.21),(root(-h+.21),-h+.21))]
+
+        def depth(z,y):
+            return 14.12 - (.265*(abs(z)-3.085-.235*y/3.5) if side else 0.)
+
+        def point(z,y,d):
+            return (-d,y-1.56,z+3.86)
+
+        rim = [point(z,y,14.002) for z,y in contour(0)]
+        for margin,offset,material,tint in (
+                (.065,.147,g.HULL,g.shade),(.095,.147,g.HULL,g.skin),
+                (.124,.107,g.HULL,SLATE),(.145,.105,g.HULL,SEAL),
+                (.158,.078,g.HULL,g.STEEL),(.176,.030,g.HULL,SEAL)):
+            edge = [point(z,y,depth(z,y)+offset) for z,y in contour(margin)]
+            band(g,material,tint,rim,edge,PORT)
+            rim = edge
+
+        # An inward-facing pressure shoe, independent of the exterior
+        # paint. The split webs share a root at the casting and terminate
+        # on the very same glass edge as the weather seal. Without this
+        # return only the end bolts are visible from the mess, since all
+        # six exterior bands face away from the crew.
+        back = [point(z,y,14.002) for z,y in contour(0)]
+        for margin,offset,material,tint in (
+                (.048,-.173,g.CARBON,SEAL),(.103,-.171,g.METAL,SLATE)):
+            edge = [point(z,y,depth(z,y)+offset) for z,y in contour(margin)]
+            band(g,material,tint,back,edge,X)
+            back = edge
+        band(g,g.CARBON,g.BLACK,back,rim,X)
+
+        # A shallow bi-axial crown with continuous tangent normals. Each
+        # shield gets its own ceramic mask, heater return and tint gradient.
+        def sample(z,y,bulge):
+            v = y/3.324
+            rib = 3.085+.235*y/3.5
+            if side:
+                u = 2*(abs(z)-rib-.176)/(4.29-rib-.352)-1
+            else:
+                u = z/(rib*(1-.176/3.085))
+            d = depth(z,y)+.030+bulge
+            n = g.unit((-1.,.076*v-(.018 if side else 0.),
+                        side*.265+.072*u*(side or 1)))
+            tint = .55-.26*v-.15*abs(u) if not side else .29-.13*v
+            c = (round(162*tint),round(217*tint),round(240*tint),255)
+            return point(z,y,d),n,(.5+.5*u,.5-.5*v),c
+
+        def pane(vertices):
+            p,n,uv,col = map(list,zip(*vertices))
+            g.face(g.GLASS,col,p,PORT,uv,smooth=n)
+
+        outline = contour(.176)
+        edges = [sample(z,y,0.) for z,y in outline]
+        core = 3.687*side
+        sag = .024 if side else .125
+        middle = [sample(core+.67*(z-core),.67*y,sag*.55) for z,y in outline]
+        centre = sample(core,0.,sag)
+        for i in range(8):
+            j = (i+1)%8
+            pane([edges[i],edges[j],middle[j]])
+            pane([edges[i],middle[j],middle[i]])
+            pane([middle[i],middle[j],centre])
+
+    # Load shoes lock the inclined webs into the sill and lintel. The
+    # dark cap, nickel shear pins and amber tell-tale sit above the seam.
+    for s in (-1,1):
+        for end in (-1,1):
+            z = 3.86+s*(3.085+.235*end)
+            y = -1.56+3.384*end
+            g.box(g.HULL,g.skin,(-14.216,y,z),(.505,.208,.636),(Z,PORT,Y),.57,.043,seated=True)
+            g.box(g.CARBON,SEAL,(-14.323,y,z),(.259,.024,.341),(Z,PORT,Y),.55,seated=True)
+            for k in (-1,1):
+                pin = (-14.333,y+k*.102,z)
+                g.tube(g.METAL,g.NICKEL,pin,g.along(pin,PORT,.019),.046,count=6,seated=True)
+            g.box(g.LAMP,g.AMBER,(-14.337,y,z),(.161,.009,.027),(Z,PORT,Y),seated=True)
+
+
 def casing(g):
     # The outer jacket laps both the keel plate and the crown. Its flat
     # inner end backs the wall liner around the smaller pressure aperture.
@@ -51,11 +168,7 @@ def casing(g):
     ):
         band(g,mat,col,lip,r,PORT)
         lip=r
-    # The outboard face of the impact shield is broad and slightly convex.
-    # As on the bridge, this high-absorption face only renders from outside.
-    crown = ring(14.124,3.814,3.029,.416,-1.56)
-    band(g,g.GLASS,g.WHITE,lip,crown,PORT)
-    g.face(g.GLASS,g.WHITE,crown,PORT)
+    observation_shield(g)
     # A segmented heater bus on the perimeter and corner impact shoes.
     for side in (-1,1):
         for i in range(6):
@@ -77,8 +190,13 @@ def casing(g):
         outer = [g.mix(p,q,i/6) for p,q in zip(lip,flared)]
         seam = [g.mix(p,q,(i+.953)/6) for p,q in zip(lip,flared)]
         stop = [g.mix(p,q,(i+1)/6) for p,q in zip(lip,flared)]
-        band(g,g.CARBON,"222e38" if i%2 else "26333e",outer,seam)
-        band(g,g.METAL,SLATE,seam,stop)
+        # Recessed knife edges shade the tunnel when the sun is grazing.
+        # The small return faces catch light without spanning the view.
+        centre = g.mean(seam)
+        edge = [g.mix(p,centre,.013) for p in seam]
+        band(g,g.CARBON,"151e28" if i%2 else "1e2b34",outer,seam)
+        band(g,g.METAL,SLATE,seam,edge,PORT)
+        band(g,g.CARBON,SEAL,edge,stop)
     neck = ring(7.59,1.717,1.347,.203)
     band(g,g.CARBON,SEAL,flared,neck)
     band(g,g.METAL,SLATE,neck,inner)
@@ -91,16 +209,16 @@ def casing(g):
         for y in (-5.382,2.238):
             box(g.HULL,g.light if i in (1,5) else g.skin,
                 (-14.206,y,z),(1.221,.139,.236),(Z,PORT,Y),.43,.024)
-            box(g.CARBON,SEAL,(-14.286,y,z),(.591,.027,.112),(Z,PORT,Y),.31)
+            box(g.CARBON,SEAL,(-14.286,y,z),(.591,.027,.112),(Z,PORT,Y),.31,seated=True)
             for k in (-1,1):
-                box(g.METAL,g.STEEL,(-14.309,y,z+k*.166),(.044,.071,.15))
+                box(g.METAL,g.STEEL,(-14.309,y,z+k*.166),(.15,.071,.044),(Z,PORT,Y),seated=True)
     for s in (-1,1):
         z = 3.86+s*4.684
         for i in range(5):
             y = -4.097+1.268*i
             box(g.HULL,g.skin,(-14.22,y,z),(1.17,.15,.26),(Y,PORT,Z),.34,.022)
-            for j in range(4):
-                box(g.METAL,SLATE,(-14.301,y+.117*(j-1.5),z),(.048,.064,.216))
+            box(g.CARBON,SEAL,(-14.297,y,z),(.66,.041,.144),(Y,PORT,Z),seated=True)
+            box(g.METAL,g.STEEL,(-14.32,y,z),(.388,.038,.077),(Y,PORT,Z),seated=True)
         g.lamp((-14.31,1.728,z),PORT,.111,"e2755a")
         g.lamp((-14.31,-4.66,z),PORT,.086,g.AMBER)
 
@@ -122,7 +240,9 @@ def pressure_frame(g):
         rim=r
     # Hull glass is single-sided. Low-alpha internal coating transmits the
     # actual world rendered by the player's camera, unlit by auxiliary views.
-    g.face(g.GLASS,(246,251,255,28),ring(7.464,1.718,1.34,.192),X)
+    pane=ring(7.464,1.718,1.34,.192)
+    uv=[(.5+(z-3.86)/3.436,.5-(y+1.228)/2.68) for _,y,z in pane]
+    g.face(g.GLASS,(246,251,255,17),pane,X,uv)
     # Laminated border: frit, contrasting washer, captive hex-drive screw.
     for y,z in ([(y,3.86+i*.481) for y in (-2.606,.15) for i in range(-3,4)]
                 + [(-1.228+i*.343,z) for z in (2.08,5.64) for i in range(-3,4)]):
@@ -154,23 +274,39 @@ def verify(tri, lo, hi):
         # Reject triangles that cannot intersect the frustum at any depth.
         far = eye[0] - lo[:,0]
         mask = far > .04
+        # Each plane has an inward normal and an offset from the eye.
+        # x points into the ship, so depth to port is -x.
+        planes = [(np.array(PORT), -.04)]
         for axis, limits in ((1,el),(2,az)):
             low,high = np.tan(np.radians(limits))
             mask &= hi[:,axis] >= eye[axis]+low*far
             mask &= lo[:,axis] <= eye[axis]+high*far
-        a,b,c = (tri[mask] - eye).transpose(1,0,2)
-        ab,ac = b-a,c-a
-        q = np.cross(-a,ab)
-        depth = (q*ac).sum(1)
-        for h in np.linspace(*az,7):
-            for v in np.linspace(*el,6):
-                dy,dz = np.tan(np.radians((v,h)))
-                ray = np.array([-1.,dy,dz])
-                p = np.cross(ray,ac)
-                det = (ab*p).sum(1)
-                with np.errstate(divide="ignore",invalid="ignore"):
-                    u,w = -(a*p).sum(1)/det,(q*ray).sum(1)/det
-                    t = depth/det
-                    hit = (u>=0)&(w>=0)&(u+w<=1)&(t>.04)
-                assert not hit.any(), ("Obstructed port",eye,h,v,t[hit].min(),
-                                       a[hit][t[hit].argmin()]+eye)
+            for slope, sign in ((low, 1.), (high, -1.)):
+                normal = np.array([slope, 0., 0.])
+                normal[axis] = 1.
+                planes.append((sign*normal, 0.))
+
+        # Clip against the complete field instead of firing a sparse ray
+        # grid. A few millimetres of rib or a narrow return can easily fit
+        # between adjacent rays. Reject whole faces before clipping edges.
+        candidates = tri[mask] - eye
+        for normal, offset in planes:
+            candidates = candidates[(candidates @ normal + offset >= 0.).any(1)]
+        for face in candidates:
+            polygon = face
+            for normal, offset in planes:
+                distances = polygon @ normal + offset
+                if (distances >= 0.).all():
+                    continue
+                clipped = []
+                for i, point in enumerate(polygon):
+                    a, b = distances[i-1], distances[i]
+                    if (a < 0.) != (b < 0.):
+                        clipped.append(point + (polygon[i-1]-point)*(b/(b-a)))
+                    if b >= 0.:
+                        clipped.append(point)
+                if not clipped:
+                    break
+                polygon = np.asarray(clipped)
+            else:
+                raise AssertionError(("Obstructed port", eye, polygon + eye))

@@ -22,7 +22,7 @@ impl Model {
     }
 
     /// Collect a whole assembly before publishing a single handle. Compact
-    /// proxies have no embedded finishes. Five cabin parts have their own
+    /// proxies have no embedded finishes. Glazing and five cabin parts use an
     /// ExtendedMaterial, and the other overrides belong to the paint job.
     pub fn resolve(
         &mut self,

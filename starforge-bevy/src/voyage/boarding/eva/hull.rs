@@ -11,6 +11,7 @@ use bevy::{
 use std::sync::{Arc, OnceLock};
 
 mod fan;
+mod partition;
 mod sweep;
 use sweep::{Hit, Sweep};
 
@@ -195,12 +196,9 @@ pub(super) struct Hull {
     faces: Vec<Face>,
 }
 
-// A shaft becomes a capsule by expanding the moving shape by its
-// radius and testing the finite axis. Only the line leaving its own
-// fairlead may pass through the reel. It still has to clear the rails.
-fn fittings(sweep: &Sweep, at_reel: bool) -> impl Iterator<Item = Hit> + '_ {
+fn fitting_bounds() -> (Vec3, Vec3) {
     static BOUNDS: OnceLock<(Vec3, Vec3)> = OnceLock::new();
-    let &(lo, hi) = BOUNDS.get_or_init(|| {
+    *BOUNDS.get_or_init(|| {
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         for part in lock_fittings() {
@@ -209,7 +207,13 @@ fn fittings(sweep: &Sweep, at_reel: bool) -> impl Iterator<Item = Hit> + '_ {
             hi = hi.max(part.a.max(part.b) + radius);
         }
         (lo, hi)
-    });
+    })
+}
+
+// Only the line leaving its own fairlead may pass through the reel.
+// It still has to clear the rails.
+fn fittings(sweep: &Sweep, at_reel: bool) -> impl Iterator<Item = Hit> + '_ {
+    let (lo, hi) = fitting_bounds();
     let parts = if sweep.overlaps(lo, hi) {
         lock_fittings()
     } else {
@@ -219,7 +223,7 @@ fn fittings(sweep: &Sweep, at_reel: bool) -> impl Iterator<Item = Hit> + '_ {
         if at_reel && part.reel {
             return None;
         }
-        sweep.expanded(part.radius).hit([part.a, part.b, part.b])
+        sweep.shaft(part.a, part.b, part.radius)
     })
 }
 
@@ -327,6 +331,40 @@ impl super::Eva {
     }
 }
 
+// Closest admissible velocity in the local contact cone. Sequential
+// normal clipping depends on triangle order, and can undo a prior stop.
+// In three dimensions the closest point is either on one plane, on a
+// pair's line of intersection, or the origin. Do not add a restitution
+// kick at a bevel. The remaining displacement is separately swept.
+fn contact_velocity(v: Vec3, normals: &[Vec3]) -> Vec3 {
+    // Normals are rounded to f32 when emitted by the cast. Keep the
+    // projection and its feasibility test in double precision, otherwise
+    // even one glancing impact can be misclassified as a dead stop.
+    let v = v.as_dvec3();
+    let valid = |w: bevy::math::DVec3| normals.iter().all(|&n| n.as_dvec3().dot(w) >= -1e-10);
+    if valid(v) {
+        return v.as_vec3();
+    }
+    let mut best = bevy::math::DVec3::ZERO;
+    let mut consider = |w: bevy::math::DVec3| {
+        if valid(w) && w.distance_squared(v) < best.distance_squared(v) {
+            best = w;
+        }
+    };
+    for (i, &n) in normals.iter().enumerate() {
+        let n = n.as_dvec3();
+        consider(v - n * (v.dot(n) / n.length_squared()));
+        for &m in &normals[..i] {
+            let line = n.cross(m.as_dvec3());
+            if line.length_squared() > 1e-14 {
+                let axis = line.normalize();
+                consider(axis * v.dot(axis));
+            }
+        }
+    }
+    best.as_vec3()
+}
+
 impl Hull {
     fn build(parts: Vec<Part>) -> Option<Self> {
         let count = parts.iter().map(|p| p.indices.len() / 3).sum::<usize>();
@@ -343,16 +381,15 @@ impl Hull {
     }
 
     fn split(nodes: &mut Vec<Node>, faces: &mut [Face], first: usize) {
-        let mut lo = Vec3::splat(f32::INFINITY);
-        let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        for &p in faces.iter().flatten() {
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
+        let bounds = partition::Bounds::enclosing(faces);
+        Self::append(nodes, faces, first, bounds);
+    }
+
+    fn append(nodes: &mut Vec<Node>, faces: &mut [Face], first: usize, bounds: partition::Bounds) {
         let index = nodes.len();
         nodes.push(Node {
-            lo,
-            hi,
+            lo: bounds.lo,
+            hi: bounds.hi,
             skip: 0,
             first: first as u32,
             len: 0,
@@ -360,13 +397,10 @@ impl Hull {
         if faces.len() <= 8 {
             nodes[index].len = faces.len() as u32;
         } else {
-            let axis = (hi - lo).max_position();
-            let sum = |p: &Face| p[0][axis] + p[1][axis] + p[2][axis];
-            let mid = faces.len() / 2;
-            faces.select_nth_unstable_by(mid, |a, b| sum(a).total_cmp(&sum(b)));
+            let (mid, left, right) = partition::split(faces, bounds);
             let (a, b) = faces.split_at_mut(mid);
-            Self::split(nodes, a, first);
-            Self::split(nodes, b, first + mid);
+            Self::append(nodes, a, first, left);
+            Self::append(nodes, b, first + mid, right);
         }
         nodes[index].skip = nodes.len() as u32;
     }
@@ -405,15 +439,26 @@ impl Hull {
         let mut first = fittings(sweep, false)
             .filter(|&h| blocks(h))
             .min_by(|a, b| a.fraction.total_cmp(&b.fraction));
-        self.any(sweep, |face| {
-            if let Some(hit) = sweep.hit(face)
-                && blocks(hit)
-                && first.is_none_or(|h| hit.fraction < h.fraction)
-            {
-                first = Some(hit);
-            }
-            false
-        });
+        // As soon as the lens or probe hits a nearby panel there
+        // is no need to traverse the opposite side of the vessel.
+        // Keep the cast itself in its original parameterization.
+        let limit = std::cell::Cell::new(first.map_or(1., |h| f64::from(h.fraction)));
+        if limit.get() > 0. {
+            self.query(
+                |lo, hi| sweep.overlaps_until(lo, hi, limit.get()),
+                |face| {
+                    if let Some(hit) = sweep.hit_until(face, limit.get())
+                        && blocks(hit)
+                        && first.is_none_or(|h| hit.fraction < h.fraction)
+                    {
+                        first = Some(hit);
+                        limit.set(f64::from(hit.fraction));
+                        return hit.fraction == 0.;
+                    }
+                    false
+                },
+            );
+        }
         first
     }
 
@@ -448,14 +493,25 @@ impl Hull {
         let rim = |a, b| Sweep::wire(a, b).expanded(sag);
         let sides = [rim(guide, before), rim(guide, after), rim(before, after)];
         let outgoing = guide == super::TETHER_ANCHOR && before.x.min(after.x) >= guide.x;
-        for part in lock_fittings() {
-            if !(outgoing && part.reel)
-                && rim(part.a, part.b)
-                    .expanded(part.radius)
-                    .hit(sheet)
-                    .is_some()
-            {
-                return false;
+        // Most fans are far from the lock. Skip its entire hardware
+        // batch, or cull individual shafts before constructing casts.
+        let pad = Vec3::splat(sweep::WIRE_RADIUS as f32 + sag + 0.00002);
+        let lo = guide.min(before).min(after) - pad;
+        let hi = guide.max(before).max(after) + pad;
+        let overlaps = |a: Vec3, b: Vec3| lo.cmple(b).all() && hi.cmpge(a).all();
+        let (min, max) = fitting_bounds();
+        if overlaps(min, max) {
+            for part in lock_fittings() {
+                let r = Vec3::splat(part.radius);
+                if !(outgoing && part.reel)
+                    && overlaps(part.a.min(part.b) - r, part.a.max(part.b) + r)
+                    && rim(part.a, part.b)
+                        .expanded(part.radius)
+                        .hit(sheet)
+                        .is_some()
+                {
+                    return false;
+                }
             }
         }
         let contact = |face: Face| {
@@ -523,6 +579,7 @@ impl Hull {
     }
 
     pub fn travel(&self, from: Vec3, delta: Vec3, velocity: &mut Vec3) -> Vec3 {
+        let incident = *velocity;
         let mut planes = [Vec3::ZERO; 3];
         let mut candidate = delta;
         let mut safe = Vec3::ZERO;
@@ -536,6 +593,7 @@ impl Hull {
             // Preserve 2 mm normal separation, also at shallow incidence.
             let t = (hit.fraction - 0.002 / into).max(0.);
             safe = candidate * t;
+            planes[i] = hit.normal;
             let slide = |v: Vec3| {
                 let tangent = v - hit.normal * v.dot(hit.normal).min(0.);
                 // A second projection may push back into an earlier
@@ -545,28 +603,35 @@ impl Hull {
                 let Some(prior) = planes[..i]
                     .iter()
                     .copied()
-                    .find(|&p| p.dot(tangent) < allowed(p) - 1e-6)
+                    .find(|&p| p.dot(tangent) < allowed(p) - 4. * f32::EPSILON * v.length())
                 else {
                     return tangent;
                 };
-                let outward = prior - hit.normal * prior.dot(hit.normal);
-                if outward.length_squared() < 1e-10 {
-                    return Vec3::ZERO;
+                // Nearly opposing walls can round their f32 dot
+                // product to -1 before the gap actually closes. Solve
+                // directly on the crease in f64: (axis × n) is tangent
+                // to n and its dot with prior is |axis|².
+                let n = hit.normal.as_dvec3();
+                let m = prior.as_dvec3();
+                let axis = n.cross(m);
+                let len2 = axis.length_squared();
+                if len2 > 1e-20 {
+                    let step = v.as_dvec3();
+                    let along =
+                        (axis * axis.dot(step) + axis.cross(n) * m.dot(step).min(0.)) / len2;
+                    if planes[..i].iter().all(|&p| {
+                        let p = p.as_dvec3();
+                        p.dot(along) >= p.dot(step).min(0.) - 1e-10
+                    }) {
+                        return along.as_vec3();
+                    }
                 }
-                let along = tangent
-                    + outward * ((allowed(prior) - prior.dot(tangent)) / outward.length_squared());
-                if planes[..i]
-                    .iter()
-                    .all(|&p| p.dot(along) >= allowed(p) - 1e-6)
-                {
-                    along
-                } else {
-                    Vec3::ZERO
-                }
+                // At a third plane the pair may no longer be feasible.
+                // Preserve any free component shared by the full cone.
+                contact_velocity(v, &planes[..=i])
             };
-            *velocity = slide(*velocity);
             candidate = safe + slide(candidate - safe);
-            planes[i] = hit.normal;
+            *velocity = contact_velocity(incident, &planes[..=i]);
         }
         if self.blocking_contact(from, candidate, 0.).is_none() {
             candidate

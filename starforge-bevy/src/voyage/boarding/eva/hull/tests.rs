@@ -30,6 +30,9 @@ fn load(variant: usize) -> Hull {
             };
             let part = Part { vertices, indices };
             part.visit(|face| {
+                if shift != 0. {
+                    moving_leaf(face, shift);
+                }
                 let open = face.map(|v| v + Vec3::Z * shift);
                 assert!(
                     passage.hit(open).is_none(),
@@ -57,7 +60,7 @@ fn incomplete_shell_never_produces_a_partial_collider() {
 fn both_jambs_lead_to_the_same_open_lock_crossing() {
     for door in [
         Vec3::new(7.26, EXIT.y, -11.36),
-        Vec3::new(8.45, EXIT.y, -12.64),
+        Vec3::new(crate::voyage::boarding::SEALED, EXIT.y, -12.64),
     ] {
         assert_eq!(airlock_path(door, 0.), door);
         assert_eq!(airlock_path(door, 0.2), THRESHOLD);
@@ -200,18 +203,132 @@ fn every_full_size_shell_supports_close_inspection_and_safe_recovery() {
             });
             assert!(count < hull.faces.len() / 16, "{variant}: {count}");
         }
-        fly_to_door_and_return(hull);
+        // A straight change of length can collapse the two radial
+        // edges into a single diagonal, nearly 120 m long. Its AABB
+        // alone would include most of the ship despite a clear span.
+        let guide = Vec3::new(-15., 56., -34.);
+        let before = Vec3::new(53., -12., 34.);
+        let after = Vec3::new(54., -13., 35.);
+        let fan = fan::Fan::new([guide, before, after], 0.);
+        let mut visited = 0;
+        hull.query(
+            |lo, hi| fan.overlaps(lo, hi),
+            |_| {
+                visited += 1;
+                false
+            },
+        );
+        assert!(visited < hull.faces.len() / 128, "{variant}: {visited}");
+        assert!(hull.wire_sweep(guide, before, after, 0.));
+        inspect_port_shields(&hull);
+        fly_to_door_and_return(hull, variant);
     }
+}
+
+// The central crown sits proud of the swept-back return panes. A common
+// slab would stop the fine cable early and leave the eye or boots behind.
+fn inspect_port_shields(hull: &Hull) {
+    let mut depths = Vec::new();
+    for z in [0.26, 3.86, 7.46] {
+        let from = Vec3::new(-16., -1.56, z);
+        let arm = Vec3::X * 4.;
+        let to = from + arm;
+        let wire = hull.nearest(&Sweep::wire(from, to)).unwrap();
+        let lens = hull.camera(from, arm);
+        let (range, n) = hull.probe(from, arm, 0.).unwrap();
+        assert!(wire.normal.x < -0.8 && n.x < -0.8);
+        let impact = from + arm * wire.fraction;
+        depths.push(impact.x);
+        assert!(hull.wire_clear(from, impact - Vec3::X * 0.001));
+        assert!(!hull.wire_clear(from, impact + Vec3::X * 0.001));
+        assert!(hull.camera_path(from, from + lens));
+        assert!(range < lens.x && lens.x < wire.fraction * arm.x);
+        let mut speed = Vec3::X * 12.;
+        let stopped = from + hull.travel(from, arm, &mut speed);
+        assert!(hull.clear(from, stopped));
+        assert!(!hull.clear(from, from + Vec3::X * (range + 0.001)));
+        assert!(speed.dot(n) > -0.001);
+    }
+    assert!(depths[1] + 0.15 < depths[0].min(depths[2]));
+    assert!((depths[0] - depths[2]).abs() < 0.002);
+}
+
+// Follow a real outer service route across the spine, slide toward the
+// window and edge along the sill. A close overhang used to exhaust suit
+// waypoints with less than half a drum out. The wider detour around the
+// cargo shoulder could leave a folded cable at the lock on the way back.
+fn visit_port(ready: &Arc<OnceLock<Hull>>, x: f32, z: f32, outside: f32) {
+    use super::super::Recovery;
+    let (mut log, mut f) = late_pilot(ready, EXIT);
+    let hull = ready.get().unwrap();
+    let p = f.boarding.eva.as_mut().unwrap();
+    p.adopt_shell();
+    let dt = 1. / 120.;
+    for [u, h, v] in [
+        [x, -2., -12.],
+        [x, 18., z],
+        [outside, 18., z],
+        [outside, -2., 3.86],
+        [-14.9, -2., 3.86],
+        [-14.5, -2., 3.86],
+        [-14.9, -2., 0.5],
+        [-14.9, -2., 7.5],
+    ] {
+        let goal = Vec3::new(u, h, v);
+        let mut stopped = 0;
+        for _ in 0..680 {
+            let before = p.feet;
+            let delta = (goal - before).clamp_length_max(0.096);
+            let mut velocity = delta / dt;
+            p.maneuver(&mut velocity, delta, p.carriage(dt), dt);
+            assert!(hull.clear(before + Vec3::Y, p.feet + Vec3::Y));
+            stopped = if p.feet == before { stopped + 1 } else { 0 };
+            if p.feet.distance(goal) < 0.001 || stopped > 5 {
+                break;
+            }
+        }
+        checked_wire(p);
+        if u == -14.5 {
+            assert!(!hull.clear(p.feet + Vec3::Y, goal + Vec3::Y));
+            assert!((-14.9..-14.5).contains(&p.feet.x));
+        } else {
+            assert!(
+                p.feet.distance(goal) < 0.001,
+                "{goal} stopped at {}",
+                p.feet
+            );
+        }
+    }
+    assert!(p.cable.count > 1);
+    p.recovery = Recovery::Winding;
+    let keys = ButtonInput::default();
+    for _ in 0..(120 * 45) {
+        update(&mut log, &mut f, &keys, Vec2::ZERO, dt);
+        let Some(p) = f.boarding.eva.as_ref() else {
+            return;
+        };
+        assert!(p.returning(), "lost recovery at {}", p.feet);
+        if p.cycle == 1. {
+            checked_wire(p);
+        }
+    }
+    panic!("port inspection exceeded the recovery budget");
 }
 
 // Exercise the actual update path, including delayed publication and a
 // long frame fast enough to tunnel through both leaves of the closed door.
-fn fly_to_door_and_return(hull: Hull) {
+fn fly_to_door_and_return(hull: Hull, variant: usize) {
     let request = Request::default();
     let line = Line::new();
     assert!(request.candidate(&line, MOUTH).is_none());
     assert!(request.ready.set(hull).is_ok());
     assert!(request.candidate(&line, MOUTH.with_x(-35.)).is_none());
+    if variant == 0 {
+        visit_port(&request.ready, 18., -8., -19.);
+    } else if variant == 1 {
+        visit_port(&request.ready, 18., -12., -19.);
+        visit_port(&request.ready, 22., 7., -31.);
+    }
     late_recovery(&request.ready);
     ease_the_lock_sill(&request.ready);
     round_the_overhead_guide(&request.ready);
@@ -436,8 +553,26 @@ fn turning_suit_skin_and_thruster_pack_fit_the_full_yaw_envelope() {
     for floating in [0., 0.18, 0.36, 0.5, 0.7, 0.9, 1.] {
         for turn in [-1., 0., 1.] {
             for phase in [1.2, 3.6] {
-                skins.push(suit::eva_skin(floating, turn, phase));
+                skins.push(suit::eva_skin(floating, turn, phase, Vec3::ZERO, false, 0.));
             }
+        }
+    }
+    // Sample opposing thrust, automatic take-up and absorber loading
+    // against the same skinned vertices, including the articulated gloves.
+    for dir in [
+        Vec3::X,
+        Vec3::Y,
+        Vec3::Z,
+        Vec3::NEG_X,
+        Vec3::NEG_Y,
+        Vec3::NEG_Z,
+    ] {
+        for (turn, time, returning, tension) in [
+            (-1., 0.45, false, 0.),
+            (1., 2.15, true, 0.),
+            (0., 4.6, false, 2100.),
+        ] {
+            skins.push(suit::eva_skin(1., turn, time, dir * 8., returning, tension));
         }
     }
     let mut count = 0;
@@ -454,6 +589,14 @@ fn turning_suit_skin_and_thruster_pack_fit_the_full_yaw_envelope() {
                     if weight > 0. {
                         skinned += skin[joint as usize].transform_point3(p) * weight;
                     }
+                }
+                if matches!(indices[0], 5 | 11) {
+                    // Gloves clear the moving waist ferrule in every
+                    // direction of pull, and do not cross one another.
+                    assert!(skinned.y > 1.034, "glove near tape {skinned}");
+                    let chest = skin[1].inverse().transform_point3(skinned);
+                    let side = if indices[0] == 5 { -1. } else { 1. };
+                    assert!(side * chest.x > 0.005, "crossed gloves {chest}");
                 }
                 // The capsule is a surface of revolution, so this also
                 // tests every intermediate yaw of the whole character.
@@ -1888,4 +2031,299 @@ fn round_the_overhead_guide(ready: &Arc<OnceLock<Hull>>) {
         before = p.feet;
     }
     panic!("the carriage did not clear the overhead guide");
+}
+
+#[test]
+fn bevel_contacts_preserve_the_crease_without_an_order_dependent_kick() {
+    let v = Vec3::new(-2., -2., 1.3);
+    let normals = [Vec3::X, Vec3::Y, Vec3::new(0.8, 0.6, 0.)];
+    for i in 0..3 {
+        let mut order = normals;
+        order.rotate_left(i);
+        for _ in 0..2 {
+            let resolved = contact_velocity(v, &order);
+            assert!(resolved.distance(Vec3::Z * 1.3) < 1e-5);
+            assert_eq!(contact_velocity(-v, &order), -v);
+            assert!(contact_velocity(resolved, &order).distance(resolved) < 1e-6);
+            order.reverse();
+        }
+    }
+    assert_eq!(
+        contact_velocity(v, &[Vec3::X, Vec3::Y, Vec3::NEG_Z]),
+        Vec3::ZERO
+    );
+}
+
+#[test]
+fn traveller_arc_distinguishes_clearance_at_the_fairlead_from_contact_at_the_eye() {
+    let ready = Arc::new(OnceLock::new());
+    assert!(ready.set(panels(&[[Vec3::ZERO; 3]])).is_ok());
+    let (_, mut f) = late_pilot(&ready, EXIT);
+    let pilot = f.boarding.eva.as_mut().unwrap();
+    let a = super::super::pack_offset(-0.05);
+    let b = super::super::pack_offset(0.05);
+    pilot.socket_offset = a;
+    let center = EXIT + super::super::pack_offset(0.);
+    let guide = center - Vec3::X * 5.;
+    // The old full sag allowance at the fixed end was too large.
+    let pin = guide + Vec3::X * 0.10 + Vec3::Y * 0.01632;
+    let hull = panels(&[[pin; 3]]);
+    assert!(!hull.wire_sweep(guide, EXIT + a, EXIT + b, 0.00058));
+    assert!(pilot.clear_wire(&hull, guide, EXIT, b));
+    let pin = center + Vec3::X * 0.0158;
+    let hull = panels(&[[pin; 3]]);
+    assert!(hull.wire_clear(guide, EXIT + a) && hull.wire_clear(guide, EXIT + b));
+    assert!(!pilot.clear_wire(&hull, guide, EXIT, b));
+}
+
+#[test]
+fn rounded_contact_normal_cannot_kill_an_eleven_metre_per_second_slide() {
+    let n = Vec3::new(-0.26991323, -0.69516355, -0.6662541);
+    let v = Vec3::new(-0.7134163, 8.606339, -8.3175745);
+    let slide = contact_velocity(v, &[n]);
+    assert!(slide.dot(n).abs() < 2e-6);
+    assert!(slide.distance(Vec3::new(-0.7805261, 8.433498, -8.483228)) < 2e-6);
+}
+
+/// Two successive powered legs may leave several bends on opposite
+/// sides of a handrail. Rewind the actual accepted path, even when a
+/// requested destination was blocked, and watch the entire lock cycle.
+#[test]
+#[ignore = "mixed-rate EVA recovery on all four full-resolution hulls"]
+fn audit_eva_recovery() {
+    use super::super::Recovery;
+    let cases = std::env::var("SOL_EVA_ROUTES")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(240)
+        .clamp(1, 4096);
+    // Replay individual routes with SOL_EVA_CASES=491,587,840. The
+    // ordinary audit always includes these multi-guide lock returns,
+    // even when they lie outside the requested prefix.
+    let routes = match std::env::var("SOL_EVA_CASES") {
+        Ok(list) => list
+            .split(',')
+            .map(|v| v.trim().parse::<usize>().expect("invalid EVA route number"))
+            .collect::<Vec<_>>(),
+        Err(_) => (0..cases)
+            .chain([491, 587, 840].into_iter().filter(|&case| case >= cases))
+            .collect(),
+    };
+    for variant in 0..4 {
+        let ready = Arc::new(OnceLock::new());
+        assert!(ready.set(load(variant)).is_ok());
+        let shell = ready.get().unwrap();
+        let mut wrapped = 0;
+        for &case in &routes {
+            let (mut log, mut f) = late_pilot(&ready, EXIT);
+            let pilot = f.boarding.eva.as_mut().unwrap();
+            pilot.adopt_shell();
+            let mut seed = (case as u32).wrapping_add(5).wrapping_mul(7823);
+            let mut next = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (f64::from(seed) / 2147483648. - 1.) as f32
+            };
+            let goals = [
+                Vec3::new(12. + next() * 6., -2. + next() * 8., -12. + next() * 10.),
+                Vec3::new(12. + next() * 8., -2. + next() * 12., -12. + next() * 19.),
+            ];
+            let dt = 1. / 120.;
+            for goal in goals {
+                for _ in 0..150 {
+                    let old = pilot.feet;
+                    let offset = pilot.carriage(dt);
+                    let delta = (goal - old).clamp_length_max(0.095);
+                    let mut v = delta / dt;
+                    pilot.maneuver(&mut v, delta, offset, dt);
+                    if old == pilot.feet || pilot.feet.distance(goal) < 0.001 {
+                        break;
+                    }
+                }
+            }
+            wrapped += usize::from(pilot.cable.count > 1);
+            pilot.recovery = Recovery::Winding;
+            let hz = [10, 60, 120, 144][case % 4];
+            let keys = ButtonInput::default();
+            let mut before = pilot.feet;
+            for tick in 0..hz * 20 {
+                update(&mut log, &mut f, &keys, Vec2::ZERO, 1. / hz as f32);
+                let Some(p) = &f.boarding.eva else {
+                    break;
+                };
+                assert!(
+                    p.returning(),
+                    "stuck at ship={variant} route={case} hz={hz}"
+                );
+                if p.cycle == 1. {
+                    if tick % 4 == 0 {
+                        checked_wire(p);
+                    }
+                    // At lower rates each displayed frame combines several
+                    // simulation ticks and can turn around a waypoint.
+                    let start = if hz >= 120 { before } else { p.feet };
+                    assert!(
+                        shell.clear(start + Vec3::Y, p.feet + Vec3::Y),
+                        "contact ship={variant} route={case} tick={tick}"
+                    );
+                    before = p.feet;
+                }
+            }
+            assert!(
+                f.boarding.eva.is_none(),
+                "timeout ship={variant} route={case}"
+            );
+        }
+        eprintln!("ship={variant} returned={} wrapped={wrapped}", routes.len());
+    }
+}
+
+#[test]
+fn shaft_caps_keep_submillimetre_clearance_at_every_suit_height() {
+    // Construct known contacts from the support of the four spheroids,
+    // independently of the meridian projection and time-of-impact solver.
+    let caps = [
+        (-0.78_f32, 0.4),
+        (-0.08, 0.49),
+        (0.4, 0.415),
+        (0.715, 0.245),
+    ];
+    for step in -90..=90 {
+        let (y, x) = (step as f32 * std::f32::consts::PI / 180.).sin_cos();
+        let n = Vec3::new(x * 0.8, y, x * 0.6);
+        let scale = x.hypot(0.75 * y);
+        let support = |(h, r): (f32, f32)| h * y + r * scale;
+        let (h, r) = caps
+            .into_iter()
+            .max_by(|&a, &b| support(a).total_cmp(&support(b)))
+            .unwrap();
+        let point = Vec3::Y * h + n.with_y(y * 0.75 * 0.75) * (r / scale);
+        for part in lock_fittings() {
+            let tip = if (part.b - part.a).dot(n) < 0. {
+                part.b
+            } else {
+                part.a
+            };
+            let center = tip - n * part.radius - point;
+            let cast = |a, b| Sweep::suit(a, b).shaft(part.a, part.b, part.radius);
+            let start = center - n * 12.;
+            assert!(cast(start, center - n * 0.00002).is_none());
+            let hit = cast(start, center + n * 0.00002).unwrap();
+            assert!(hit.normal.distance(-n) < 0.00005, "{step}: {hit:?}");
+            assert!(((1. - hit.fraction) * 12. - 0.00002).abs() < 0.000005);
+        }
+    }
+}
+
+#[test]
+fn reel_clearance_includes_the_boot_plane_without_filling_the_gap() {
+    let part = lock_fittings()
+        .iter()
+        .find(|part| part.reel && part.radius == 0.218)
+        .unwrap();
+    let contact = part.a.midpoint(part.b) + Vec3::Y * (1.08 + part.radius);
+    let pass = |offset| {
+        let p = contact + Vec3::Y * offset;
+        let arm = Vec3::Z * 60.;
+        Sweep::suit(p - arm, p + arm).shaft(part.a, part.b, part.radius)
+    };
+    assert!(pass(0.00002).is_none());
+    let hit = pass(-0.00002).unwrap();
+    assert!(hit.fraction < 0.5 && hit.normal.y > 0.999);
+}
+
+#[test]
+fn converging_panels_preserve_the_free_axis_even_at_a_submillimetre_gap() {
+    // Give each wall an exactly vertical edge, independent of f32 yaw
+    // rounding. A very small tilt of the crease would otherwise alter
+    // its true direction when the two normals nearly cancel.
+    for slope in [0.00005, 0.0005, 0.001, 0.008, 0.02] {
+        for yaw in [0., 0.37, 1.21, 2.44] {
+            let turn = Quat::from_rotation_y(yaw);
+            for hz in [10., 60., 120., 144., 240., 500.] {
+                let gap = 4. * slope / hz;
+                let wall = |side: f32| {
+                    let n = Vec3::new(-side, 0., slope).normalize();
+                    let c = -n * (0.49 + gap);
+                    let t = Vec3::new(slope * side, 0., 1.) * 3.;
+                    [c + t - 3. * Vec3::Y, c + t + 3. * Vec3::Y, c - t].map(|p| turn * p)
+                };
+                let shell = panels(&[wall(-1.), wall(1.)]);
+                let mut v = turn * Vec3::new(1.2, 4.8, -10.8);
+                let delta = v / hz;
+                let p = shell.travel(Vec3::ZERO, delta, &mut v);
+                assert!(shell.clear(Vec3::ZERO, p));
+                assert!((p.y - delta.y).abs() < 1e-6, "{hz} Hz, {slope}, {yaw}: {p}");
+                assert!((v.y - 4.8).abs() < 1e-5);
+                assert!(p.length() <= delta.length() + 1e-6);
+            }
+        }
+    }
+}
+
+// The walker and leaf use the same eased time while approaching the
+// threshold. In the translating leaf frame both paths are therefore
+// exact line segments. Test their interiors, even at the ends of a
+// long rendered frame. On closure the pilot is already at the mouth.
+fn moving_leaf(face: Face, shift: f32) {
+    let offset = Vec3::Z * shift;
+    for x in [7.25, crate::voyage::boarding::SEALED + 0.001] {
+        for dz in [-0.85, 0.85] {
+            let start = Vec3::new(x, THRESHOLD.y - 0.10, EXIT.z + dz);
+            let approach = Sweep::suit(start + Vec3::Y, THRESHOLD + Vec3::Y - offset);
+            assert!(approach.hit(face).is_none(), "opening {face:?}");
+        }
+    }
+    assert!(Sweep::suit(MOUTH - offset, MOUTH).hit(face).is_none());
+    // A drawn leader exists only outboard of the fairlead. Pure Z
+    // translation must keep the whole leaf clear of that half-space.
+    let limit = super::super::TETHER_ANCHOR.x - sweep::WIRE_RADIUS as f32;
+    assert!(face.iter().all(|v| v.x < limit));
+}
+
+#[test]
+fn collinear_retrieval_preserves_tangencies_at_the_far_tip() {
+    let guide = Vec3::new(-15., 56., -34.);
+    let before = Vec3::new(53., -12., 34.);
+    let after = Vec3::new(54., -13., 35.);
+    let side = Vec3::new(1., 1., 0.).normalize();
+    for (distance, clear) in [(0.01598, false), (0.01602, true)] {
+        let pin = before.midpoint(after) + side * distance;
+        let shell = panels(&[[pin; 3]]);
+        assert!(shell.wire_clear(guide, before));
+        assert_eq!(shell.wire_sweep(guide, before, after, 0.), clear);
+        assert_eq!(shell.wire_sweep(guide, after, before, 0.), clear);
+    }
+}
+
+#[test]
+fn clipped_traversal_matches_exhaustive_caps_edges_and_panels() {
+    // Same-centroid batches force a median fallback. Mix those leaves
+    // with slanted panels and points, including a thin lip at the far end.
+    let mut faces = vec![[Vec3::ZERO; 3]; 31];
+    for i in 0..64 {
+        let t = i as f32;
+        let p = Vec3::new(t.sin(), t.cos(), (t - 32.) * 0.25);
+        let edge = Vec3::new(t.cos(), -t.sin(), (t * 0.6).sin());
+        faces.push([p, p + edge, p + Vec3::Y]);
+        faces.push([p, p - edge, p]);
+    }
+    let shell = panels(&faces);
+    for i in 0..36 {
+        let t = i as f32;
+        let start = Vec3::new(t.sin(), t.cos(), if i % 2 == 0 { 60. } else { -60. });
+        let end = start.with_z(-start.z);
+        for sweep in [
+            Sweep::suit(start, end),
+            Sweep::suit(start, end).expanded(0.06),
+            Sweep::wire(start, end),
+            Sweep::camera(start, end),
+        ] {
+            let expected = faces
+                .iter()
+                .filter_map(|&f| sweep.hit(f))
+                .map(|hit| hit.fraction)
+                .min_by(f32::total_cmp);
+            assert_eq!(shell.nearest(&sweep).map(|h| h.fraction), expected);
+        }
+    }
 }

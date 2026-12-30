@@ -131,6 +131,17 @@ pub(super) fn sample(body: usize, n: DVec3) -> Sample {
 }
 
 fn airless(body: usize, n: DVec3, p: DVec3, r: Region) -> Sample {
+    regolith::<true>(body, n, p, r)
+}
+
+// Collision queries, including old save validation, need the identical
+// crater profile without the optical rays or the fracture material.
+pub(super) fn airless_height(body: usize, n: DVec3) -> f64 {
+    regolith::<false>(body, n, n * BODIES[body].radius, map::region(body, n)).land
+}
+
+#[inline(always)]
+fn regolith<const OPTICS: bool>(body: usize, n: DVec3, p: DVec3, r: Region) -> Sample {
     let moon = body == 3;
     let rugged = rise(0.007, if moon { 0.103 } else { 0.056 }, r.grade);
     let q = turn(p);
@@ -138,19 +149,30 @@ fn airless(body: usize, n: DVec3, p: DVec3, r: Region) -> Sample {
     let field = texture(p / 117.);
     let grain = texture(q / 9.7);
     let fines = texture(turn(q) / 1.65);
-    let craters = impact::field(p, n, moon);
-    let fresh = craters.ejecta.clamp(-0.37, 1.25);
-    let (broad, strength, tint) = if moon {
+    let craters = impact::field::<OPTICS>(p, n, moon);
+    let blanket = craters.ejecta.clamp(-0.37, 1.25);
+    let rays = craters.rays;
+    let talus = craters.debris;
+    let melt = craters.melt;
+    let (broad, strength, red, blue, fresh) = if moon {
         // Smooth, dark basalt mostly flooded near-side lows. A low floor
         // inside a rugged highland crater need not be a mare.
         let plain = rise(-450., -2150., r.h) * rise(-0.33, 0.56, n.x) * (1. - rugged);
-        let highland = Vec3::new(0.97, 0.95, 0.91);
-        let basalt = Vec3::new(0.52, 0.55, 0.61);
-        let tint = highland.lerp(basalt, plain as f32)
-            * (1. + 0.58 * fresh as f32 + 0.09 * hummock as f32);
         let mass = texture((p + DVec3::new(215., -310., 103.) * hummock) / 3170.);
         let floor = (0.68 + 0.73 * rugged - 0.34 * plain) * (189. * mass + 83. * hummock);
-        (floor, 0.79 + 0.21 * rugged, tint)
+        // Re-excavated anorthosite is brighter than the weathered
+        // highlands, especially where it crosses old mare basalts.
+        let broken = rugged * rise(0.05, 0.54, 0.78 * field - 0.29 * grain + 0.15 * fines);
+        let fresh = (0.85 * talus + 0.68 * rays + 0.22 * broken).min(1.);
+        // Old lava tongues advance preferentially over low terrain.
+        // Perturb only mixed rock; keep both mineral endpoints intact.
+        let contact = 4. * plain * (1. - plain);
+        let tongue = rise(-0.26, 0.32, 0.52 * field + 0.16 * grain - 0.59 * hummock);
+        let basalt = (plain + 0.34 * contact * (tongue - 0.5)) * (1. - 0.49 * fresh);
+        let base = (0.97 - 0.45 * basalt) * (1. + 0.09 * hummock + 0.075 * mass + 0.12 * broken);
+        let red = base * (1. + 0.26 * blanket + 0.45 * rays + 0.215 * talus - 0.18 * melt);
+        let blue = red * (0.932 + 0.237 * basalt + 0.026 * fresh + 0.015 * field);
+        (floor, 0.79 + 0.21 * rugged, red, blue, fresh)
     } else {
         // Mercury's compression scarps have a short, steep thrust face and
         // a long back slope. Small impacts overprint those older structures.
@@ -159,20 +181,59 @@ fn airless(body: usize, n: DVec3, p: DVec3, r: Region) -> Sample {
         let thrust = rise(-0.159, 0.126, fault) * (1. - rise(0.08, 0.65, fault));
         let floor = 201. * (thrust - 0.31) + 123. * fault + 92. * hummock;
         let cover = rise(-0.37, 0.42, fault + 0.17 * hummock);
-        let tint = Vec3::new(0.45, 0.44, 0.46).lerp(Vec3::new(0.75, 0.67, 0.59), cover as f32)
-            * (1. + 0.29 * fresh as f32 + 0.09 * thrust as f32);
-        ((0.68 + 0.61 * rugged) * floor, 0.62 + 0.24 * rugged, tint)
+        // Smooth, warmer volcanic plains overlie dark excavated material.
+        // Blue-white hollows cluster along young rim and scarp breaks.
+        let face = rise(-0.16, -0.05, fault) * (1. - rise(0.04, 0.13, fault));
+        let fissure = rise(
+            0.038,
+            0.46,
+            0.72 * field + 0.25 * grain - 0.12 * fines - 0.39 * hummock,
+        );
+        // A weak maturity bias at the two hot longitudes of the 3:2
+        // resonance. Use the body-fixed X axis, not the current Sun.
+        let hot = n.x * n.x;
+        let hollow = (0.87 * talus + 0.28 * face).min(1.) * fissure;
+        let fresh = (0.49 * talus + 0.62 * rays + 0.36 * hollow).min(1.) * (1. - 0.12 * hot);
+        // Low-reflectance inclusions in the old crust are most evident
+        // beside fresh excavation, where a scarp breaches the cover.
+        let dark = (1. - cover)
+            * (0.38 + 0.62 * talus)
+            * rise(0.03, 0.46, -0.71 * field - 0.09 * grain - 0.53 * hummock);
+        let base = (0.45 + 0.30 * cover) * (1. + 0.09 * thrust + 0.076 * hummock - 0.23 * dark);
+        let red = base * (1. + 0.22 * blanket + 0.215 * rays + 0.32 * hollow - 0.13 * melt);
+        let blue = red
+            * (1.018 - 0.226 * cover + 0.14 * hollow + 0.047 * fresh + 0.038 * dark - 0.019 * hot);
+        (
+            (0.68 + 0.61 * rugged) * floor,
+            0.62 + 0.24 * rugged,
+            red,
+            blue,
+            fresh,
+        )
     };
 
+    // The green excess above each mineral continuum follows bright
+    // immature material. Preserve a linear mixture through the clipmap
+    // and let strata.wesl recover this signal for roughness and relief.
+    let continuum = if moon {
+        0.67 * red + 0.33 * blue
+    } else {
+        0.60 * red + 0.38 * blue
+    };
+    let tint = DVec3::new(red, continuum + 0.042 * red * fresh, blue).as_vec3();
     let cover = (8.1 * field + 0.63 * grain + 0.094 * fines) * (0.74 + 0.41 * rugged);
+    // Keep the measured surface and existing landing contacts unchanged.
+    // Warp only the microtexture, soft inside melt ponds and coarser on
+    // steep aprons of recently fractured rock.
+    let fragments = (talus + 0.36 * rays).min(1.);
     Sample {
         land: r.h + broad + strength * craters.level + cover,
         ice: 0.,
         sand: 0.,
         tint,
         field: field as f32,
-        grain: grain as f32,
-        fines: fines as f32,
+        grain: (grain * (1. + 0.09 * fragments - 0.23 * melt)) as f32,
+        fines: (fines * (1. + 0.22 * fragments - 0.43 * melt)) as f32,
     }
 }
 
@@ -225,7 +286,24 @@ fn drift(phase: f64) -> f64 {
     ease((t / 0.69).min((1. - t) / 0.31)) - 0.5
 }
 
+mod mars;
+
+pub(super) fn frost_cover(pigment: Vec3) -> f32 {
+    mars::cover(pigment).y.clamp(0., 1.)
+}
+
 fn mars(n: DVec3, p: DVec3, r: Region) -> Sample {
+    martian_profile::<true>(n, p, r)
+}
+
+// Match survey() bit for bit when tracing gear and boots. Only the
+// colour is optional, never the dune geometry or the height chart.
+pub(super) fn mars_height(n: DVec3) -> f64 {
+    martian_profile::<false>(n, n * BODIES[4].radius, map::region(4, n)).land
+}
+
+#[inline(always)]
+fn martian_profile<const OPTICS: bool>(n: DVec3, p: DVec3, r: Region) -> Sample {
     let q = turn(p);
     let warp = texture(p / 870.);
     let sill = detail((q + DVec3::new(580., -270., 237.) * warp) / 9190.);
@@ -239,7 +317,8 @@ fn mars(n: DVec3, p: DVec3, r: Region) -> Sample {
     let grain = texture(turn(q) / 8.3);
     let fines = texture(q / 1.35);
     let wind = p.dot(DVec3::new(0.49, -0.23, 0.841));
-    let dune = drift(wind / 74. + 0.59 * field + 0.44 * warp);
+    let dune_phase = wind / 74. + 0.59 * field + 0.44 * warp;
+    let dune = drift(dune_phase);
     let ripple = drift(wind / 7.3 + 1.38 * field + 0.22 * grain);
     let dust = rise(-0.47, 0.24, -warp + 0.21 * field - 0.19 * sill)
         * (1. - 0.79 * wall)
@@ -265,18 +344,17 @@ fn mars(n: DVec3, p: DVec3, r: Region) -> Sample {
         + (1. - 0.51 * dust) * rubble
         + dust * (6.4 * dune + 0.50 * ripple)
         + 3.8 * windward;
-    let tint = Vec3::new(0.83, 0.34, 0.21).lerp(
-        Vec3::new(1.36, 0.67, 0.37),
-        ((0.36 + 0.51 * dust - 0.31 * wall + 0.13 * block - 0.24 * windward + dust * dune * 0.18)
-            .clamp(0., 1.)) as f32,
-    );
-    let ice = n.y.abs() + 0.0014 * sill + 0.00062 * field;
-    let frost = if n.y > 0. {
-        rise(0.983, 0.996, ice)
+    // These are the same fields as the physical surface above, evaluated
+    // before triangulation. Do not infer sand from the camera-space slope.
+    let tint = if OPTICS {
+        let strata = mars::Scarp::from_profile(wall, block, terrace, seam, crest);
+        let mantle = strata.deposition(dust, shield, dune_phase, ripple, field);
+        let frost = strata.frost(n.y, sill, field, warp, grain);
+        let red = strata.reflectance(mantle, shield, dune, flutes, warp, grain);
+        mars::mixture(red, mantle, frost)
     } else {
-        rise(0.994, 0.999, ice)
+        Vec3::ZERO
     };
-    let tint = tint.lerp(Vec3::new(1.54, 1.75, 2.1), frost as f32);
     Sample {
         land,
         ice: 0.,

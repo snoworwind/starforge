@@ -1,6 +1,8 @@
 //! One continuous sewn jacket. The metre scale starts at the simulated
 //! socket, independently of the shorter articulated connector to the pack.
 use super::*;
+mod bends;
+pub(super) use bends::Frame;
 use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler},
@@ -17,67 +19,8 @@ const LONG_SPAN: f32 = 10.;
 const RINGS: usize = PATH + 2 * (super::super::boarding::TETHER_LENGTH / LONG_SPAN) as usize;
 const VERTICES: usize = STRIDE * RINGS;
 
-#[derive(Clone, Copy)]
-pub(super) enum Weave {
-    Colour,
-    Relief,
-    Tracer,
-}
-
-pub(super) fn jacket(map: Weave) -> Image {
-    // One metre along U, one turn around V. Pair the crossing strands
-    // with a shallow relief normal and a reflective tracer in every braid.
-    let mut pixels = Vec::with_capacity(512 * 64 * 4);
-    for y in 0..64 {
-        for x in 0..512 {
-            let u = (x as f32 + 0.5) / 512.;
-            let v = (y as f32 + 0.5) / 64.;
-            let a = 8. * v + 72. * u;
-            let b = 8. * v - 72. * u;
-            let over = (a.floor() as i32 + b.floor() as i32).rem_euclid(2) == 0;
-            let yarn = if over { a } else { b };
-            let (crest, slope) = (std::f32::consts::PI * yarn.rem_euclid(1.)).sin_cos();
-            let tracer = yarn.floor() as i32 % 8 == 0;
-            let tint = match x {
-                0..=8 | 25..=32 => Vec3::new(43., 35., 29.),
-                9..=24 => Vec3::new(249., 247., 227.),
-                _ if tracer => Vec3::new(204., 78., 29.),
-                _ => Vec3::new(252., 172., 46.),
-            };
-            let dye = match map {
-                Weave::Colour => tint * (0.73 + 0.32 * crest),
-                Weave::Tracer => tint * if tracer || x <= 32 { 1. } else { 0.43 },
-                Weave::Relief => {
-                    let slope = if x <= 32 { slope * 0.15 } else { slope };
-                    let normal =
-                        Vec3::new(if over { -0.28 } else { 0.28 } * slope, -0.31 * slope, 1.);
-                    (normal.normalize() + Vec3::ONE) * 127.5
-                }
-            };
-            pixels.extend(dye.to_array().map(|c| c as u8));
-            pixels.push(255);
-        }
-    }
-    let linear = matches!(map, Weave::Relief);
-    let mut image = Image::new(
-        Extent3d {
-            width: 512,
-            height: 64,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        pixels,
-        if linear {
-            TextureFormat::Rgba8Unorm
-        } else {
-            TextureFormat::Rgba8UnormSrgb
-        },
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.sampler = ImageSampler::linear();
-    image.sampler.get_or_init_descriptor().address_mode_v = ImageAddressMode::Repeat;
-    super::super::planets::mips(image, !linear, true)
-}
+mod weave;
+pub(super) use weave::jacket;
 
 // Radius of one pixel at unit camera depth, in ship coordinates.
 #[derive(Clone, Copy)]
@@ -192,7 +135,7 @@ impl Route {
         }
     }
 
-    pub fn write(&self, mesh: &mut Mesh, radial: &mut Vec3, paid_out: f32) {
+    pub fn write(&self, mesh: &mut Mesh, radial: &mut Frame, paid_out: f32) {
         let path = &self.points[..self.count];
         let mut lengths = [0.; RINGS];
         for i in (1..=self.socket).rev() {
@@ -209,8 +152,7 @@ impl Route {
             (std::f32::consts::TAU * (j % SIDES) as f32 / SIDES as f32).sin_cos()
         });
         let mut incoming = (path[1] - path[0]).normalize_or(Vec3::X);
-        let mut last = incoming;
-        let mut side = *radial;
+        let mut frame = *radial;
         for (i, &p) in path.iter().enumerate() {
             let next = path
                 .get(i + 1)
@@ -220,19 +162,11 @@ impl Route {
             } else {
                 (incoming + next).normalize_or(next)
             };
-            // Parallel transport prevents a quarter-turn seam at a bend.
-            let divisor = 1. + last.dot(tangent);
-            if i > 0 && divisor > 1e-4 {
-                side -= (last + tangent) * (side.dot(tangent) / divisor);
-            }
-            side = tangent
-                .cross(side)
-                .cross(tangent)
-                .try_normalize()
-                .unwrap_or_else(|| tangent.any_orthonormal_vector());
+            frame.follow(tangent);
             if i == 0 {
-                *radial = side;
+                *radial = frame;
             }
+            let side = frame.side;
             let binormal = tangent.cross(side);
             for (j, &(s, c)) in circle.iter().enumerate() {
                 let index = i * STRIDE + j;
@@ -243,7 +177,6 @@ impl Route {
                 uv[index] = [lengths[i] * stretch, j as f32 / SIDES as f32];
             }
             incoming = next;
-            last = tangent;
         }
         // Unused rings coincide with the last ring, collapsing their triangles.
         let last = (path.len() - 1) * STRIDE;
@@ -279,7 +212,7 @@ mod tests {
     #[test]
     fn metre_marks_retract_from_the_fairlead_and_survive_bends() {
         let mut mesh = tube();
-        let mut radial = Vec3::ZERO;
+        let mut radial = Frame::default();
         let p = [Vec3::ZERO, Vec3::X * 3., Vec3::new(3., 4., 0.)];
         Route::new(&p, None, |_, _, _| false).write(&mut mesh, &mut radial, 7.);
         let Some(VertexAttributeValues::Float32x2(uv)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)
@@ -310,11 +243,11 @@ mod tests {
 
     #[test]
     fn jacket_repeats_and_has_filtered_tracers() {
-        let image = jacket(Weave::Colour);
-        assert_eq!(image.texture_descriptor.mip_level_count, 10);
+        let [image, _, _, _] = jacket();
+        assert_eq!(image.texture_descriptor.mip_level_count, 11);
         let bytes = image.data.unwrap();
         assert!(bytes.chunks_exact(4).all(|px| px[3] == 255));
-        assert!(bytes[4 * 16 + 2] > bytes[4 * 32 + 2] + 100);
+        assert!(bytes[4 * 32 + 2] > bytes[4 * 64 + 2] + 100);
     }
 
     #[test]
@@ -356,7 +289,7 @@ mod tests {
     #[test]
     fn articulation_and_optical_rings_do_not_slide_the_metre_marks() {
         let mut mesh = tube();
-        let mut radial = Vec3::ZERO;
+        let mut radial = Frame::default();
         let path = [Vec3::X * 104., Vec3::X * 4.];
         let view = View {
             eye: Vec3::ZERO,
@@ -393,12 +326,19 @@ mod tests {
 
     #[test]
     fn woven_normals_and_reflective_tracers_survive_mip_filtering() {
-        let map = jacket(Weave::Relief);
+        let [_, map, glow, finish] = jacket();
         assert_eq!(map.texture_descriptor.format, TextureFormat::Rgba8Unorm);
         let pixels = map.data.unwrap();
         assert!(pixels.chunks_exact(4).all(|p| p[2] > 235 && p[3] == 255));
         assert!(pixels.chunks_exact(4).any(|p| p[0] < 106 && p[1] > 148));
-        let tracer = jacket(Weave::Tracer).data.unwrap();
+        let tracer = glow.data.unwrap();
+        let finish = finish.data.unwrap();
+        assert_eq!(finish.len(), tracer.len());
+        assert!(
+            finish
+                .chunks_exact(4)
+                .all(|p| p[1] >= 95 && p[1] < 230 && p[2] == 0)
+        );
         let last = &tracer[tracer.len() - 4..];
         assert!(last[0] > 100 && last[0] > last[1] && last[1] > last[2]);
     }
@@ -424,7 +364,7 @@ mod tests {
         assert_eq!(line.points[RINGS - 1], tip);
         assert!(path.iter().all(|p| line.points.contains(p)));
         let mut mesh = tube();
-        let mut radial = Vec3::X;
+        let mut radial = Frame::default();
         line.write(&mut mesh, &mut radial, 120.);
         let Some(VertexAttributeValues::Float32x3(vertices)) =
             mesh.attribute(Mesh::ATTRIBUTE_POSITION)

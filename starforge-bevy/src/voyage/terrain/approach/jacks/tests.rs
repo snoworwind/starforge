@@ -269,9 +269,9 @@ fn raised_ridge_under_the_starboard_car_is_a_separate_contact() {
 #[test]
 fn fine_strut_map_respects_retraction_and_the_coarse_test_at_every_stroke() {
     let bytes = include_bytes!("../strut.bin");
-    assert_eq!(bytes.len() % 10, 0);
+    assert_eq!(bytes.len() % STRUT_RECORD, 0);
     for q in FEET {
-        let mut previous = vec![f32::NEG_INFINITY; bytes.len() / 10];
+        let mut previous = vec![f32::NEG_INFINITY; bytes.len() / STRUT_RECORD];
         for step in -32..=32 {
             let jack = Jack::build(q, step as f32 * MAX_STROKE / 32.);
             for (i, (col, stop)) in jack.sections().enumerate() {

@@ -35,7 +35,7 @@ pub(in crate::voyage) struct ReelStatus {
     pub paid_out: f32,
     /// Metres per second, positive for payout and negative for take-up.
     pub rate: f32,
-    /// Tension at the backpack in newtons.
+    /// Backpack tension in newtons. Impacts use the substep average.
     pub tension: f32,
     /// Largest load this frame. Overloads latch briefly for the HUD.
     pub peak: f32,
@@ -63,9 +63,11 @@ pub(super) struct FrameLoad {
 }
 
 impl FrameLoad {
-    pub fn sample(&mut self, reel: Reel, dt: f32) {
+    pub fn sample(&mut self, reel: Reel) {
         self.peak = self.peak.max(reel.peak).max(reel.tension);
-        self.impulse += reel.tension * dt;
+        // The clutch may engage or release within this tick. A live
+        // tension sample alone cannot recover its momentum transfer.
+        self.impulse += reel.impulse;
     }
 }
 
@@ -141,10 +143,13 @@ impl Reel {
     }
 
     pub(super) fn follow(&mut self, length: f32, dt: f32) {
-        // Take up the service loop before reaching the terminal brake.
+        // Stow the service loop over two metres before reaching the
+        // terminal brake. Match drum and suit speed at both boundaries
+        // and keep the take-up gradient at most 0.18 m per metre.
         let stopping = SUIT_SPEED * SUIT_SPEED / (2. * DECEL);
-        let reserve = ReelStatus::SLACK * (TETHER_LENGTH - length - stopping - 1.).clamp(0., 1.);
-        self.wind(length + reserve, dt);
+        let remaining = TETHER_LENGTH - length - stopping - 1.;
+        let reserve = ReelStatus::SLACK * super::smooth(remaining / 2.);
+        self.wind_to(f64::from(length) + f64::from(reserve), dt);
     }
 
     // A constrained turn needs less cable than its unconstrained trial.
@@ -152,13 +157,15 @@ impl Reel {
     // report residual tension if real slack remains after the correction.
     pub(super) fn settle(&mut self, before: Self, length: f32, dt: f32) {
         if length < self.deployed() && self.tension > 0. {
-            let force = self.tension;
-            let peak = self.peak;
+            let pull = *self;
             *self = before;
             self.wind(length, dt);
+            // Restoring slack ends the pull, but does not refund an
+            // impulse that already changed the pilot's momentum.
+            self.impulse = pull.impulse;
+            self.peak = pull.peak.max(pull.tension);
             if self.deployed() <= length {
-                self.tension = force;
-                self.peak = peak;
+                self.tension = pull.tension;
             }
         }
     }
@@ -185,8 +192,21 @@ impl Reel {
             return false;
         }
         let tangent = v - a * radial;
-        let next = tangent - (a + b) * (tangent.dot(b) / (1. + a.dot(b)));
-        self.tension = MASS * (next - v).length() as f32 / dt;
+        let along = tangent.dot(b);
+        let next = tangent - (a + b) * (along / (1. + a.dot(b)));
+        // Integrate the magnitude of the pull, including the initial
+        // radial catch. A vector difference measures the chord and
+        // undercounts the load during a tight turn around a short leg.
+        // The component normal to the sweep plane is unchanged.
+        // Here along = in-plane tangent speed times sin(angle).
+        let sine = a.cross(b).length();
+        let turn = if sine > 0. {
+            along.abs() * sine.atan2(a.dot(b)) / sine
+        } else {
+            0.
+        };
+        self.impulse = MASS * (radial.max(0.) + turn) as f32;
+        self.tension = self.impulse / dt;
         *velocity = next.as_vec3();
         true
     }
@@ -217,14 +237,33 @@ impl Reel {
             // curve, absorb that rounding in position rather than
             // reporting a spurious impulse as speed approaches zero.
             let room = (TETHER_LENGTH - old - swing.min(0.)).max(0.);
-            let mut limit = (2. * DECEL * room).sqrt();
-            if outward * outward <= 2. * DECEL * (room + POSITION_EPSILON) {
-                limit = limit.max(outward);
-            }
-            let brake = (outward - (limit - DECEL * dt).max(0.)).max(0.);
+            let stopping = outward * outward / (2. * DECEL);
+            // Coast to the switching point before applying the brake.
+            // A half-step catch spends only a quarter of a full step's
+            // correction. A stop early in this tick leaves zero travel
+            // for its remainder. Only a pre-existing overspeed (e.g.
+            // thrust against the brake) requires an additional impulse.
+            let limit = if stopping > room + POSITION_EPSILON {
+                (2. * DECEL * room).sqrt()
+            } else {
+                outward
+            };
+            // Within a position ULP the remaining coast can round
+            // to zero on every tick. Finish this low-speed stop.
+            let coast = if room <= POSITION_EPSILON && outward * dt <= POSITION_EPSILON {
+                0.
+            } else {
+                (room - stopping).max(0.) / outward
+            };
+            let active = (dt - coast).max(0.);
+            let time = active.min(limit / DECEL);
+            let brake = outward - limit + DECEL * time;
             if brake > impulse {
                 impulse = brake;
-                correction = brake * dt * 0.5;
+                correction = (outward - limit) * dt * 0.5 + DECEL * time * (active - time * 0.5);
+                if time > 0. {
+                    self.peak = self.peak.max(MASS * DECEL);
+                }
             }
         }
         // A turn about the backpack fitting can consume free travel
@@ -245,7 +284,8 @@ impl Reel {
             };
             impulse = impulse.max(outward - limit);
         }
-        self.tension = MASS * impulse / dt;
+        self.impulse = MASS * impulse;
+        self.tension = self.impulse / dt;
         (correction.max(excess), impulse)
     }
 
@@ -254,14 +294,29 @@ impl Reel {
     // motor target in double precision: at 120 m a few microns of drum
     // roundoff would turn into a noisy force after division by dt.
     pub(super) fn recover(&mut self, old: f32, length: f32, assist: f32, dt: f32) -> bool {
-        let previous = (f64::from(old) - self.paid_out).max(0.);
         let (k, c, t) = (f64::from(SPRING), f64::from(DAMPER), f64::from(dt));
+        let gap = self.paid_out - f64::from(old);
+        let previous = (-gap).max(0.);
         let pull = if length > old {
             0.
         } else {
-            0.5 * assist.clamp(0., DECEL)
+            0.5 * f64::from(assist.clamp(0., DECEL))
         };
-        let preload = (c * previous + f64::from(pull) * t) / (c + k * t);
+        // A shortcut can leave metres of slack. Run at full take-up
+        // until the first contact with the moving suit. Only the rest
+        // of the tick is available to accelerate it through the cable.
+        let closing = f64::from(ReelStatus::MAX_TAKE_UP) + f64::from(length - old) / t;
+        let active = if gap <= 0. {
+            t
+        } else if closing > 0. {
+            (t - gap / closing).max(0.)
+        } else {
+            0.
+        };
+        // Exact constant-force command for k x + c x' = pull. At zero
+        // command this unloads the spring without pushing back.
+        let blend = -(-k * active / c).exp_m1();
+        let preload = previous + (pull / k - previous) * blend;
         self.wind_to(f64::from(length) - preload, dt);
         let stretch = f64::from(length) - self.paid_out;
         if length > self.reach() || (length > old && stretch > previous + 1e-7) {
@@ -270,9 +325,28 @@ impl Reel {
             self.waiting = true;
             return false;
         }
-        if stretch > 0. {
-            let rate = (stretch - previous) / t;
-            self.tension = MASS * (k * stretch + c * rate).max(0.) as f32;
+        if stretch > 0. && active > 0. {
+            if (stretch - preload).abs() <= 1e-12 {
+                self.tension = MASS * pull as f32;
+                self.impulse = self.tension * active as f32;
+            } else {
+                // Saturated drive or reserved cable. With constant drum
+                // speed, force is linear in time. Integrate only its
+                // positive part if the clutch opens partway through.
+                let damping = c * (stretch - previous) / active;
+                let start = k * previous + damping;
+                let end = k * stretch + damping;
+                let peak = start.max(end).max(0.);
+                let low = start.min(end);
+                let loaded = if low < 0. {
+                    active * peak / (peak - low)
+                } else {
+                    active
+                };
+                self.tension = MASS * end.max(0.) as f32;
+                self.peak = MASS * peak as f32;
+                self.impulse = MASS * (0.5 * (peak + low.max(0.)) * loaded) as f32;
+            }
         }
         true
     }
@@ -338,9 +412,30 @@ fn absorb(start: f32, stretch: f32, relative: f32, outward: f32, dt: f32) -> (f3
     }
     let active = f64::from(dt) * f64::from(stretch) / f64::from(stretch - start.min(0.));
     let b = u + w * x;
-    let t = active.min(initial / (w * b));
+    let mut t = active.min(initial / (w * b));
+    let transfer = |time: f64| u - (u - w * b * time) * (-w * time).exp();
+    let mut impulse = transfer(t).max(0.);
+    if impulse > f64::from(outward) {
+        // The pilot stops before the spring unloads. Freeze radial
+        // travel there. Clipping only velocity would let the spring pull
+        // the pilot backwards for the rest of this tick. Transfer is
+        // monotone up to the first zero of the tensile force.
+        impulse = f64::from(outward);
+        if relative == outward {
+            t = u / (w * b);
+        } else {
+            let mut low = 0.;
+            for _ in 0..16 {
+                let mid = (low + t) * 0.5;
+                if transfer(mid) < impulse {
+                    low = mid;
+                } else {
+                    t = mid;
+                }
+            }
+        }
+    }
     let decay = (-w * t).exp();
-    let impulse = (u - (u - w * b * t) * decay).clamp(0., f64::from(outward));
     let displacement = x + u * t - (x + b * t) * decay + impulse * (active - t);
     let peak = f64::from(MASS) * w * initial;
     (

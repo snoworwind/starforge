@@ -309,6 +309,6 @@ fn unresolved_relief_broadens_only_the_matching_mip_highlight() {
         .iter()
         .zip([225, 226, 252, 255, 238])
     {
-        assert_eq!(pixel, [39, target, 107, 255]);
+        assert_eq!(*pixel, [39, target, 107, 255]);
     }
 }

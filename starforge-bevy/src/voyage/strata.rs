@@ -610,7 +610,7 @@ mod tests {
             let end = start + 4 * count;
             let mut sum = 0.;
             let mut squares = 0.;
-            for pixel in pixels[start..end].chunks_exact(4) {
+            for pixel in pixels[start..end].as_chunks::<4>().0 {
                 let grain = response[usize::from(pixel[1])];
                 sum += grain;
                 squares += grain * grain;
@@ -727,7 +727,9 @@ mod tests {
                     let start = layer * stride;
                     let mut energy = [0i64; 2];
                     for px in pixels[start..start + 1024 * 1024 * 4]
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .step_by(31)
                     {
                         for axis in 0..2 {

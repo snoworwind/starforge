@@ -246,7 +246,7 @@ mod tests {
         let [image, _, _, _] = jacket();
         assert_eq!(image.texture_descriptor.mip_level_count, 11);
         let bytes = image.data.unwrap();
-        assert!(bytes.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(bytes.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         assert!(bytes[4 * 32 + 2] > bytes[4 * 64 + 2] + 100);
     }
 
@@ -329,14 +329,28 @@ mod tests {
         let [_, map, glow, finish] = jacket();
         assert_eq!(map.texture_descriptor.format, TextureFormat::Rgba8Unorm);
         let pixels = map.data.unwrap();
-        assert!(pixels.chunks_exact(4).all(|p| p[2] > 235 && p[3] == 255));
-        assert!(pixels.chunks_exact(4).any(|p| p[0] < 106 && p[1] > 148));
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[2] > 235 && p[3] == 255)
+        );
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] < 106 && p[1] > 148)
+        );
         let tracer = glow.data.unwrap();
         let finish = finish.data.unwrap();
         assert_eq!(finish.len(), tracer.len());
         assert!(
             finish
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[1] >= 95 && p[1] < 230 && p[2] == 0)
         );
         let last = &tracer[tracer.len() - 4..];
@@ -371,7 +385,7 @@ mod tests {
         else {
             panic!()
         };
-        for (i, ring) in vertices.chunks_exact(STRIDE).enumerate() {
+        for (i, ring) in vertices.as_chunks::<STRIDE>().0.iter().enumerate() {
             for v in ring {
                 let point = Vec3::from_array(*v);
                 assert!((point.distance(line.points[i]) - line.radius[i]).abs() < 0.00002);

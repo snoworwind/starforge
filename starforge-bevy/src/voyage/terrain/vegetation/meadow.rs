@@ -721,7 +721,10 @@ impl Tuft {
                 }
                 mesh.idx.extend([u, u + 1, end]);
             }
-            if fern && FROND_PAIRS[blade] > 0 {
+            if fern
+                && let Some(&pairs) = FROND_PAIRS.get(blade)
+                && pairs > 0
+            {
                 // Reuse the generated joint positions and their exact flex.
                 // The second bend, if present, subdivides only the distal half.
                 Frond {
@@ -732,7 +735,7 @@ impl Tuft {
                     phase,
                     size: len * outer,
                 }
-                .leaflets(mesh, FROND_PAIRS[blade]);
+                .leaflets(mesh, pairs);
             }
             if grain {
                 culm = Some(Culm {

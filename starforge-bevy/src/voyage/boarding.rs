@@ -1230,7 +1230,7 @@ fn walk_interval(
             };
             let redirected = actual.distance_squared(delta) > 1e-8;
             let high = next > 0. && rise > allowance + 0.0001;
-            if f.boarding.path.into_wood(start, *p, above)
+            if f.boarding.path.enters_wood(start, *p, above)
                 || ((redirected || high)
                     && f.boarding.path.blocked_slide(
                         start,

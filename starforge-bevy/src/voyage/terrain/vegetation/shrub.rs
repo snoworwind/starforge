@@ -326,8 +326,8 @@ impl Grove {
             // Exchange the twelve triangles of the woody core for three
             // arched fronds with a shared, buried socket. Each midrib
             // climbs steeply from the foot then tips over under gravity.
-            for k in 0..3 {
-                let dir = radial(heading[k]);
+            for (k, &angle) in heading.iter().take(3).enumerate() {
+                let dir = radial(angle);
                 let scale = size * (0.86 + 0.25 * rnd());
                 let roll = rnd() - 0.5;
                 let across = dir.cross(Vec3::Y);

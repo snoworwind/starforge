@@ -206,9 +206,11 @@ mod tests {
         p.altitude = terrain::height(p.body, p.up);
         log.mode = Mode::Walk;
         for grade in [-1., -0.5, 0.5, 1.] {
-            let mut b = Boarding::default();
-            b.path = terrain::Footpath::ramp_for_test(p, 3., grade);
-            b.gaze = Vec2::new(-1.26, 0.45);
+            let mut b = Boarding {
+                path: terrain::Footpath::ramp_for_test(p, 3., grade),
+                gaze: Vec2::new(-1.26, 0.45),
+                ..Default::default()
+            };
             for i in 0..32 {
                 p.yaw = TAU * i as f32 / 32.;
                 log.walker = Some(p);

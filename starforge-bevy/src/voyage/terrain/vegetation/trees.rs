@@ -1696,7 +1696,7 @@ mod tests {
                 }
                 // A root can bridge a hollow even when its endpoints are
                 // seated. Check both buried edges between every section.
-                for root in seated.positions[start..end].chunks_exact(ROOT_VERTICES) {
+                for root in seated.positions[start..end].as_chunks::<ROOT_VERTICES>().0 {
                     for side in [0, 2] {
                         for row in 0..4 {
                             let i = 3 * row + side;
@@ -1762,7 +1762,9 @@ mod tests {
             tree.emit(&mut mesh, 1., false, &Batch::default());
             let start = ((tree.trunk_sides() + 1) * (tree.trunk_sections() + 1)) as usize;
             for root in mesh.positions[start..]
-                .chunks_exact(ROOT_VERTICES)
+                .as_chunks::<ROOT_VERTICES>()
+                .0
+                .iter()
                 .take(ROOTS as usize)
             {
                 for (i, &p) in root.iter().enumerate() {

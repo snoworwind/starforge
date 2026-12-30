@@ -442,7 +442,7 @@ fn coverage_filter_keeps_wood_opaque_and_stops_leaf_silhouettes_expanding() {
             let mut kept = 0;
             for y in t..b {
                 let row = &new[(start + y * side + l) * 4..(start + y * side + r) * 4];
-                kept += row.chunks_exact(4).filter(|p| p[3] >= 80).count();
+                kept += row.as_chunks::<4>().0.iter().filter(|p| p[3] >= 80).count();
             }
             let area = kept as f32 / ((r - l) * (b - t)) as f32;
             if level == 0 {
@@ -655,7 +655,7 @@ fn bark_seams_match_after_filtering_through_the_last_visible_mip() {
         }
         if level == 6 {
             for y in 0..=12 {
-                for c in 0..3 {
+                for c in [0, 1, 2] {
                     let sample = |u| {
                         let q = canopy_uv([u, 0.], 0.)[0] & !7;
                         let x = (f32::from(q) + 3.5) / 65535. * side as f32 - 0.5;

@@ -1099,9 +1099,9 @@ mod tests {
             while let Some(i) = stack.pop() {
                 connected += 1;
                 for row in [i - stride, i, i + stride] {
-                    for j in row - 1..=row + 1 {
-                        if std::mem::take(&mut unseen[j]) {
-                            stack.push(j);
+                    for (offset, cell) in unseen[row - 1..=row + 1].iter_mut().enumerate() {
+                        if std::mem::take(cell) {
+                            stack.push(row - 1 + offset);
                         }
                     }
                 }

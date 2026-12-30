@@ -413,10 +413,10 @@ fn polar_rows(width: usize, pixels: &mut [u8]) {
         let weight = weight * weight * (3. - 2. * weight);
         for line in [y, height - 1 - y] {
             let row = &mut pixels[4 * line * width..4 * (line + 1) * width];
-            for (x, p) in row.chunks_exact(4).enumerate() {
+            for (x, p) in row.as_chunks::<4>().0.iter().enumerate() {
                 sum[x + 1] = std::array::from_fn(|k| sum[x][k] + u32::from(p[k]).pow(2));
             }
-            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+            for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let lo = (x + width - half) % width;
                 let hi = (x + half + 1) % width;
                 for k in 0..3 {
@@ -455,7 +455,7 @@ fn survey_tail(source: &[u8], tail: &mut [u8]) {
     const W: usize = 90;
     const H: usize = 45;
     const AREA: usize = W * H;
-    let mut output = tail.chunks_exact_mut(4);
+    let mut output = tail.as_chunks_mut::<4>().0.iter_mut();
     let covers = |i: usize, n: usize, m: usize| {
         let left = i * n;
         let right = left + n;
@@ -1116,7 +1116,9 @@ mod tests {
             (include_bytes!("dem/mars.bin"), 21150),
         ] {
             let peak = survey
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| i16::from_le_bytes([p[0], p[1]]))
                 .max()
                 .unwrap();
@@ -1130,7 +1132,7 @@ mod tests {
     #[test]
     fn survey_mips_keep_both_edges_and_round_neutral_slopes_without_bias() {
         let mut source = vec![128; 90 * 45 * 4];
-        for (i, p) in source.chunks_exact_mut(4).enumerate() {
+        for (i, p) in source.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             p[0] = if i % 90 == 89 { 255 } else { 0 };
             p[1] = if i / 90 == 44 { 255 } else { 0 };
             p[2] = if i % 2 == 0 { 127 } else { 128 };
@@ -1139,14 +1141,14 @@ mod tests {
         survey_tail(&source, &mut tail);
         assert_eq!(&tail[tail.len() - 4..], &[3, 6, 128, 128]);
         assert_eq!(&tail[4 * (45 * 22 - 1)..4 * 45 * 22], &[128, 125, 128, 128]);
-        assert!(tail.chunks_exact(4).all(|p| p[3] == 128));
+        assert!(tail.as_chunks::<4>().0.iter().all(|p| p[3] == 128));
     }
 
     #[test]
     fn polar_integration_converges_without_moving_the_equator_or_coverage() {
         const W: usize = 128;
         let mut data = vec![0; W * W / 2 * 4];
-        for (i, p) in data.chunks_exact_mut(4).enumerate() {
+        for (i, p) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = (i % W) as u8;
             p.copy_from_slice(&[x, 255 - x, 97, x]);
         }
@@ -1155,10 +1157,12 @@ mod tests {
         let lines = 4 * W;
         for y in [0, W / 2 - 1] {
             let row = &data[y * lines..(y + 1) * lines];
-            assert!(row.chunks_exact(4).all(|p| p[..3] == row[..3]));
+            assert!(row.as_chunks::<4>().0.iter().all(|p| p[..3] == row[..3]));
         }
         assert!(
-            data.chunks_exact(4)
+            data.as_chunks::<4>()
+                .0
+                .iter()
                 .enumerate()
                 .all(|(i, p)| p[2] == 97 && p[3] == (i % W) as u8)
         );

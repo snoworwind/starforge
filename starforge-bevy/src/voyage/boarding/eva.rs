@@ -985,8 +985,10 @@ mod tests {
         log.walker = Some(walker);
         let feet = EXIT.with_x(x);
         let offset = harness::eye(feet, TETHER_ANCHOR);
-        let mut f = Flight::default();
-        f.cockpit = false;
+        let mut f = Flight {
+            cockpit: false,
+            ..Default::default()
+        };
         f.boarding.eva = Some(Eva {
             feet,
             door: THRESHOLD,

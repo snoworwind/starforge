@@ -261,7 +261,7 @@ fn fine_growth_has_finite_texture_footprints_and_welded_branch_wind() {
                 .enumerate()
                 .filter(|&(j, p)| *p == node && power(j) == power(i))
                 .count();
-            assert!(sockets >= 1 + (k..7).step_by(3).count());
+            assert!(sockets > (k..7).step_by(3).count());
         }
     }
 }
@@ -396,20 +396,20 @@ fn curled_stems_and_terminal_buds_face_out_and_keep_separate_leaf_normals() {
             assert!((b - a).cross(c - a).dot(a - inside) > 0.);
         };
         if rect == leaf::FERN {
-            for (i, tube) in faces.chunks_exact(6).enumerate() {
+            for (i, tube) in faces.as_chunks::<6>().0.iter().enumerate() {
                 let centre = (0..6).map(|j| p(3 * i + j)).sum::<Vec3>() / 6.;
                 for &face in tube {
                     outward(face, centre);
                 }
             }
         } else {
-            for bud in faces.chunks_exact(16) {
+            for bud in faces.as_chunks::<16>().0 {
                 let base = bud[0][0] as usize;
                 let centre = (p(base + 1) + p(base + 2) + p(base + 3)) / 3.;
                 for &face in &bud[..6] {
                     outward(face, centre);
                 }
-                for leaf in bud[6..].chunks_exact(2) {
+                for leaf in bud[6..].as_chunks::<2>().0 {
                     let j = leaf[0][0] as usize;
                     assert!(j > base + 4 && j <= base + 7);
                     assert_eq!(p(j), p(j - 4));

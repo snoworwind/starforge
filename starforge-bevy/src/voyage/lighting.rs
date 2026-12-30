@@ -308,8 +308,10 @@ mod tests {
         log.walker.as_mut().unwrap().altitude += delta;
         let deck = rooms::position(&log);
         assert!(deck.is_some());
-        let mut f = Flight::default();
-        f.velocity = Vec3::NEG_Z * 8400.;
+        let mut f = Flight {
+            velocity: Vec3::NEG_Z * 8400.,
+            ..Default::default()
+        };
         let lights = |f: &Flight| {
             let spill = Spill::sample(&log, f, Quat::IDENTITY);
             cabin::windows(deck, f.warp(), || spill.port).map(|w| w.flux)

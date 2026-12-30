@@ -312,7 +312,7 @@ mod tests {
                     // Independent witness: reconstruct geometric normals
                     // from indexed, displaced triangles, with no rig derivative.
                     let mut checked = 0;
-                    for face in indices.chunks_exact(3) {
+                    for face in indices.as_chunks::<3>().0 {
                         let ids = [face[0], face[1], face[2]].map(|i| i as usize);
                         if rig[ids[0]][1] == 0. {
                             continue;

@@ -225,7 +225,7 @@ mod tests {
                 }
             }
             let bytes = &DATA[model * STRIDE..(model + 1) * STRIDE];
-            for (raw, found) in bytes.chunks_exact(4).zip(visited) {
+            for (raw, found) in bytes.as_chunks::<4>().0.iter().zip(visited) {
                 let low = i16::from_le_bytes([raw[0], raw[1]]);
                 let high = i16::from_le_bytes([raw[2], raw[3]]);
                 assert_eq!(low <= high, found);

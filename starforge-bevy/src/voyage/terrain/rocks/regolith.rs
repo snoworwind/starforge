@@ -435,11 +435,13 @@ mod tests {
             // boulders use exactly the same radial sample and fracture mesh.
             let mut drawn = Batch::default();
             populate(p, &Batch::default(), &mut drawn, 1);
-            for boulder in physical.positions.chunks_exact(43) {
+            for boulder in physical.positions.as_chunks::<43>().0 {
                 assert!(
                     drawn
                         .positions
-                        .chunks_exact(43)
+                        .as_chunks::<43>()
+                        .0
+                        .iter()
                         .any(|group| group == boulder)
                 );
             }

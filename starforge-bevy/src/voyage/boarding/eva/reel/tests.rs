@@ -80,7 +80,7 @@ fn boosted_payout_damps_before_the_end_stop_at_different_frame_rates() {
             prior = status;
         }
         assert!((TETHER_LENGTH - f.boarding.eva_distance().unwrap()).abs() < 0.001);
-        assert!(peak >= ReelStatus::WARNING && peak < 6000., "peak {peak}");
+        assert!((ReelStatus::WARNING..6000.).contains(&peak), "peak {peak}");
         snapshots
     };
     let reference = run(120);

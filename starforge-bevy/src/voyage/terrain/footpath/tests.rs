@@ -259,10 +259,10 @@ fn terrain_slide_does_not_push_the_shoulders_inside_a_trunk() {
     inside.advance(DVec3::X * 0.63);
     let mut outside = origin;
     outside.advance(DVec3::X * 0.68);
-    assert!(path.into_wood(outside, inside, 0.));
-    assert!(!path.into_wood(inside, outside, 0.));
-    assert!(!path.into_wood(origin, inside, 0.));
-    assert!(!path.into_wood(outside, inside, 4.));
+    assert!(path.enters_wood(outside, inside, 0.));
+    assert!(!path.enters_wood(inside, outside, 0.));
+    assert!(!path.enters_wood(origin, inside, 0.));
+    assert!(!path.enters_wood(outside, inside, 4.));
 }
 
 #[test]

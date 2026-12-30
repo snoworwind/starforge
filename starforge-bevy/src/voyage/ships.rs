@@ -1628,7 +1628,7 @@ mod tests {
             let tint = stream(&pane["attributes"]["COLOR_0"], 5121);
             let index = stream(&pane["indices"], 5123);
             let mut sides = [0; 2];
-            for tri in index.chunks_exact(6) {
+            for tri in index.as_chunks::<6>().0 {
                 let inner = [0, 2, 4].map(|i| {
                     let v = u16::from_le_bytes([tri[i], tri[i + 1]]) as usize;
                     tint[4 * v + 3] < 128

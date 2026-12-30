@@ -129,8 +129,11 @@ pub(super) fn release(a: Vec3, b: Vec3, c: Vec3, feet: Vec3) -> bool {
     // A zero projected area is already covered by the clipped edges.
     let [u, v, w] = weights;
     let area = u + v + w;
-    let axis = (area != 0. && weights.iter().all(|&t| t * area >= 0.))
-        .then(|| ((x.y * u + y.y * v + z.y * w) / area) as f32);
+    let axis = if area != 0. && weights.iter().all(|&t| t * area >= 0.) {
+        Some(((x.y * u + y.y * v + z.y * w) / area) as f32)
+    } else {
+        None
+    };
     for (lo, hi, radius) in GUARD {
         let (lo, hi, radius) = (lo - r, hi + r, radius + r);
         if axis.is_some_and(|height| (lo..=hi).contains(&height))
@@ -139,10 +142,10 @@ pub(super) fn release(a: Vec3, b: Vec3, c: Vec3, feet: Vec3) -> bool {
             return false;
         }
         for cap in [lo, hi] {
-            let mut cut = edges.into_iter().filter_map(|(p, q)| {
-                ((p.y < cap) != (q.y < cap))
-                    .then(|| p.lerp(q, (cap - p.y) / (q.y - p.y)).with_y(0.))
-            });
+            let mut cut = edges
+                .into_iter()
+                .filter(|(p, q)| (p.y < cap) != (q.y < cap))
+                .map(|(p, q)| p.lerp(q, (cap - p.y) / (q.y - p.y)).with_y(0.));
             if let (Some(p), Some(q)) = (cut.next(), cut.next())
                 && !clears(p, q, 0., 0., radius)
             {

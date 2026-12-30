@@ -554,7 +554,12 @@ impl Footpath {
     // A slope correction, lift or deck slide can redirect an otherwise
     // legal tangent into a trunk. Verify the resulting clearance using
     // the new support height, allowing only a retreat from an overlap.
-    pub(in crate::voyage) fn into_wood(&self, start: Position, end: Position, height: f32) -> bool {
+    pub(in crate::voyage) fn enters_wood(
+        &self,
+        start: Position,
+        end: Position,
+        height: f32,
+    ) -> bool {
         let Some(field) = &self.0 else { return false };
         let from = field.local(start);
         let to = field.local(end) + Vec3::Y * height;

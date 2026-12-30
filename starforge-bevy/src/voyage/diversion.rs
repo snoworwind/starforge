@@ -513,7 +513,7 @@ mod tests {
             landing: true,
             ..default()
         });
-        drop(f);
+
         app
     }
 

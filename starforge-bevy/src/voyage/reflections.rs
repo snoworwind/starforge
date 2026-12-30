@@ -636,9 +636,10 @@ impl Probe {
             };
             if self.air > 0. {
                 let grazing = (1. + ray.dot(n)).clamp(0., 1.).powi(6);
-                let haze = |rgb: Vec3| rgb.lerp(self.haze(cos), self.air * grazing);
-                light = haze(light);
-                distant = distant.map(haze);
+                let haze = self.haze(cos);
+                let amount = self.air * grazing;
+                light = light.lerp(haze, amount);
+                distant = distant.map(|rgb| rgb.lerp(haze, amount));
             }
         } else {
             // Low-order approximation of the same moving Milky Way as the
@@ -1063,7 +1064,7 @@ mod tests {
     #[test]
     fn port_samples_clear_the_raked_webs_and_conserve_left_right_balance() {
         let mut flux = 0.;
-        for row in port_samples().chunks_exact(8) {
+        for row in port_samples().as_chunks::<8>().0 {
             for (i, &(ray, weight)) in row.iter().enumerate() {
                 let (other, w) = row[7 - i];
                 assert!(weight > 0. && ray.is_normalized());

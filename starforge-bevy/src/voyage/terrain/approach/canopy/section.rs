@@ -195,12 +195,12 @@ mod tests {
             let half = Vec3::new(random(), random(), random()) * 3. + Vec3::splat(0.01);
             let rot = Quat::from_euler(
                 EulerRot::YXZ,
-                random() * 6.28,
+                random() * std::f32::consts::TAU,
                 random() * 3.,
-                random() * 6.28,
+                random() * std::f32::consts::TAU,
             );
             let d = (Vec3::new(random(), random(), random()) - Vec3::splat(0.5)) * 230.;
-            let axis = Vec2::from_angle(random() * 6.28);
+            let axis = Vec2::from_angle(random() * std::f32::consts::TAU);
             let r = 0.03 + random() * 4.;
             let h = 0.01 + random() * 12.;
             let tree = Cylinder {

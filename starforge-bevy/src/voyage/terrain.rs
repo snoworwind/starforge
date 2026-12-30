@@ -1343,7 +1343,7 @@ mod tests {
         let grade = Vec2::new(0.14, -0.08);
         let normal = Vec3::new(-grade.x, 1., -grade.y).normalize();
         let h = ships::GROUND_CLEARANCE;
-        for relief in [0., 1.8, -2.4, 3.14] {
+        for relief in [0., 1.8, -2.4, 3.125] {
             // Paired offsets cancel both slope moments. The complete
             // tilted footprint of each pad stays on its own terrace.
             let mid = relief * FEET[0].x / FEET[2].x;

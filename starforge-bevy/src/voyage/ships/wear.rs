@@ -219,7 +219,7 @@ fn flat_normal_fields_do_not_accumulate_a_highlight_bias() {
             let count = side * side;
             let end = offset + count * 4;
             let mut sum = [0; 2];
-            for p in pixels[offset..end].chunks_exact(4) {
+            for p in pixels[offset..end].as_chunks::<4>().0 {
                 for c in 0..2 {
                     assert!((127..=128).contains(&p[c]));
                     sum[c] += i32::from(p[c]) * 2 - 255;
@@ -250,7 +250,12 @@ fn filter_glints(orm: &mut Image) {
 
 fn broaden(data: &mut [u8], texels: usize) {
     let (base, mips) = data.split_at_mut(texels * 4);
-    for (pixel, mask) in mips.chunks_exact_mut(4).zip(base.chunks_exact(4)) {
+    for (pixel, mask) in mips
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(base.as_chunks::<4>().0.iter())
+    {
         pixel[1] = pixel[1].saturating_add(255 - mask[3]);
     }
 }
@@ -298,7 +303,12 @@ fn unresolved_relief_broadens_only_the_matching_mip_highlight() {
     let before = data.clone();
     broaden(&mut data, 16);
     assert_eq!(data[..64], before[..64]);
-    for (pixel, target) in data[64..].chunks_exact(4).zip([225, 226, 252, 255, 238]) {
+    for (pixel, target) in data[64..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip([225, 226, 252, 255, 238])
+    {
         assert_eq!(pixel, [39, target, 107, 255]);
     }
 }

@@ -10,6 +10,16 @@ pub(super) fn order(b: usize) -> [usize; ITEMS] {
 pub(in crate::voyage::missions) fn rows(log: &Journal) -> Vec<Row> {
     let b = log.ship.body;
     let m = &log.ops.market;
+    if b >= PORTS {
+        return BODIES[..PORTS]
+            .iter()
+            .map(|body| Row {
+                title: format!("{}港", body.name),
+                tag: "远程查看".into(),
+                tracked: false,
+            })
+            .collect();
+    }
     let mut out = Vec::with_capacity(20);
     let mut add = |title: String, tag: String, tracked| {
         out.push(Row {
@@ -51,7 +61,7 @@ pub(in crate::voyage::missions) fn rows(log: &Journal) -> Vec<Row> {
         false,
     );
     add("商贸账簿".into(), format!("累计跨星 {} 次", m.legs), false);
-    for (p, body) in BODIES.iter().enumerate() {
+    for (p, body) in BODIES.iter().take(PORTS).enumerate() {
         add(
             format!("{}港   /   {} 级", body.name, m.stages[p]),
             format!("产{}   ·   缺{}", GOODS[EXPORT[p]], GOODS[NEED[p]]),
@@ -491,6 +501,9 @@ fn workshop(log: &Journal, index: usize) -> Sheet {
 }
 
 pub(in crate::voyage::missions) fn sheet(log: &Journal, f: &Flight, index: usize) -> Option<Sheet> {
+    if log.ship.body >= PORTS {
+        return (index < PORTS).then(|| port(log, index));
+    }
     Some(match index {
         0..=4 => commodity(log, order(log.ship.body)[index], f.desk.lot),
         5..=9 | 19 => workshop(log, index),
@@ -511,6 +524,9 @@ fn proceeds(o: &Operations, m: &Market, b: usize) -> (u8, u32) {
 }
 pub(in crate::voyage::missions) fn along(log: &Journal, b: usize) -> String {
     let here = log.ship.body;
+    if here >= PORTS || b >= PORTS {
+        return "远征区 · 无贸易港".into();
+    }
     let o = &log.ops;
     let m = &o.market;
     let mut next = m.clone();

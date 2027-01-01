@@ -189,6 +189,7 @@ pub(super) fn count(body: usize) -> usize {
     match body {
         2 => CORSICA + EARTH.len(),
         0..5 => 3,
+        9.. if body < BODIES.len() => 1,
         _ => 0,
     }
 }
@@ -197,6 +198,10 @@ pub(super) fn count(body: usize) -> usize {
 /// Additional Earth destinations follow it without shifting other worlds.
 pub(super) fn flag(body: usize, index: usize) -> u32 {
     debug_assert!(index < count(body));
+    // Journal flags remain the legacy 31-site achievement mask.
+    if body >= 9 {
+        return 0;
+    }
     let bit = if body == 2 && index >= CORSICA {
         15 + index - CORSICA
     } else {
@@ -237,12 +242,28 @@ pub(super) fn orbit(id: usize, index: usize) -> Position {
     }
 }
 pub(super) fn near(p: Position) -> Option<usize> {
-    (0..count(p.body)).find(|&index| orbit(p.body, index).up.distance(p.up) * p.radius() < 35_000.)
+    (0..count(p.body)).find(|&index| {
+        orbit(p.body, index).up.distance(p.up) * p.radius() < 35_000_f64.min(0.08 * p.radius())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_sites_fit_landing_gear_and_allow_boarding() {
+        for body in 9..BODIES.len() {
+            assert_eq!(count(body), 1);
+            let mut log = Journal::new(body);
+            log.ship = orbit(body, 0);
+            assert_eq!(near(log.ship), Some(0));
+            assert_eq!(terrain::landing_hazard(log.ship), None, "body {body}");
+            land(&mut log);
+            assert!(disembark(&mut log), "body {body}");
+            log.record();
+            assert!(log.valid(), "body {body}");
+        }
+    }
     #[test]
     fn all_reference_points_allow_exit_and_reboarding() {
         let mut seen = 0_u32;

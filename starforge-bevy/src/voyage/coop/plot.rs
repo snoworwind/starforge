@@ -20,7 +20,10 @@ fn planet(p: &Painter, at: Pos2, i: usize) {
         (10., [223, 198, 144]),
         (8., [119, 212, 216]),
         (8., [99, 137, 232]),
-    ][i];
+    ]
+    .get(i)
+    .copied()
+    .unwrap_or((7., [155, 191, 211]));
     let color = C::from_rgb(red, green, blue);
     p.circle_filled(at, r, color);
     match i {
@@ -129,12 +132,25 @@ pub(super) fn draw(ui: &mut Ui, w: &World, l: &Live, id: Id, tab: usize) {
     let left = Align2::LEFT_CENTER;
     let right = Align2::RIGHT_CENTER;
     let center = Align2::CENTER_CENTER;
-    let step = (width - 8.) / BODIES.len() as f32;
+    // Only occupied destinations need markers on a remote expedition.
+    let fleet = crew
+        .iter()
+        .any(|(_, r, ..)| r.body >= super::super::PORT_COUNT);
+    let visible: Vec<_> = (0..BODIES.len())
+        .filter(|&i| {
+            if fleet {
+                crew.iter().any(|(_, r, ..)| r.body == i)
+            } else {
+                i < super::super::PORT_COUNT
+            }
+        })
+        .collect();
+    let step = (width - 8.) / visible.len() as f32;
     let hover = response
         .hover_pos()
         .map(|pos| pos - rect.min)
         .filter(|v| (26. ..=102.).contains(&v.y) && v.x >= 4. && v.x < width - 4.)
-        .map(|v| ((v.x - 4.) / step) as usize);
+        .and_then(|v| visible.get(((v.x - 4.) / step) as usize).copied());
     p.rect_filled(rect, 5, PANEL);
     label(
         12.,
@@ -153,8 +169,9 @@ pub(super) fn draw(ui: &mut Ui, w: &World, l: &Live, id: Id, tab: usize) {
         Stroke::new(1., RULE),
     );
 
-    for (i, body) in BODIES.iter().enumerate() {
-        let x = 4. + (i as f32 + 0.5) * step;
+    for (slot, &i) in visible.iter().enumerate() {
+        let body = &BODIES[i];
+        let x = 4. + (slot as f32 + 0.5) * step;
         let mut ships = crew.iter().filter(|(_, r, ..)| r.body == i);
         let mine = me.is_some_and(|r| r.body == i);
         let color = if mine { GOLD } else { CYAN };

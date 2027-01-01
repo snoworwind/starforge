@@ -1,6 +1,9 @@
 //! Detached bow shock in the local hull frame. The pressure front wraps the
 //! windward silhouette; the cooling sheet convects along the relative wind.
 use super::*;
+#[path = "vehicle/effects.rs"]
+mod effects;
+mod wake;
 use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::NoFrustumCulling,
@@ -21,6 +24,7 @@ struct PlasmaUniform {
     ions: Vec4,  // atmospheric emission and line strength
     axis: Vec4,  // downstream unit vector
     cross: Vec4, // parallel-transported radial reference
+    field: Vec4, // plasma guard, condensation, jet power, plume clock
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
@@ -54,6 +58,7 @@ impl Material for Plasma {
 }
 
 pub(super) fn install(app: &mut App) {
+    effects::install(app);
     app.add_plugins(MaterialPlugin::<Plasma>::default())
         .add_systems(OnEnter(GameState::Voyage), spawn)
         .add_systems(
@@ -72,6 +77,11 @@ pub(super) fn wind(log: &Journal, f: &Flight) -> Vec3 {
     if log.ground() || f.boarding.eva_position().is_some() {
         return Vec3::ZERO;
     }
+    if log.sim.state.r != DVec3::ZERO && f.course.is_none() && !f.crew.aboard() {
+        let p = log.ship;
+        let gust = vehicle::wind(p.body, p.altitude, p.up, nav::east(p.up));
+        return f.velocity - (p.frame().transpose() * gust).as_vec3();
+    }
     match f.course {
         // Automatic landing follows the radial axis, regardless of pitch.
         Some(Course::Descent { .. }) if f.progress > 0. && f.progress < 1. => {
@@ -88,35 +98,8 @@ pub(super) fn wind(log: &Journal, f: &Flight) -> Vec3 {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Atmosphere {
-    sea_level: f32,
-    scale: f32,
-    luminous_top: f32,
-}
-
-impl Atmosphere {
-    fn at(body: usize) -> Option<Self> {
-        let (sea_level, scale, luminous_top) = match body {
-            1 => (53., 14_500., 160_000.),
-            2 => (1., 8_400., 121_000.),
-            4 => (0.016, 11_100., 111_000.),
-            _ => return None,
-        };
-        Some(Self {
-            sea_level,
-            scale,
-            luminous_top,
-        })
-    }
-
-    fn relative_density(self, height: f32) -> f32 {
-        self.sea_level * (-height.max(0.) / self.scale).exp()
-    }
-}
-
 fn density(p: Position) -> f32 {
-    Atmosphere::at(p.body).map_or(0., |air| 1.225 * air.relative_density(p.altitude as f32))
+    vehicle::gas(p.body, p.altitude).density as f32
 }
 
 /// Dynamic pressure in kPa. Unlike the visual response this reading
@@ -126,10 +109,9 @@ pub(super) fn dynamic_kpa(p: Position, speed: f32) -> f32 {
 }
 
 /// Indicative convective heating in MW/m² for a four metre reference
-/// nose radius. Earth Sutton–Graves coefficient throughout; planetary
-/// differences enter through the bulk density, not a chemistry solver.
+/// nose radius. Match the chemistry group used by the thermal solver.
 pub(super) fn flux_mw(p: Position, speed: f32) -> f32 {
-    1.83e-10 * (density(p) / 4.).sqrt() * speed.max(0.).powi(3)
+    vehicle::gas(p.body, p.altitude).flux_mw(f64::from(speed)) as f32
 }
 
 fn ramp(lo: f32, hi: f32, x: f32) -> f32 {
@@ -142,7 +124,9 @@ fn ramp(lo: f32, hi: f32, x: f32) -> f32 {
 fn ion_band(body: usize) -> Vec3 {
     match body {
         1 => Vec3::new(0.25, 0.93, 0.81),
-        4 => Vec3::new(0.21, 0.71, 1.),
+        4 | 35 => Vec3::new(0.21, 0.71, 1.),
+        10 | 23 | 30 => Vec3::new(0.82, 0.35, 0.96),
+        32 | 37 => Vec3::new(0.48, 0.63, 0.92),
         _ => Vec3::new(0.34, 0.39, 1.),
     }
 }
@@ -158,20 +142,23 @@ pub(super) fn heat_tint(body: usize, load: f32) -> Vec3 {
 }
 
 pub(super) fn heat(p: Position, speed: f32) -> f32 {
-    let Some(air) = Atmosphere::at(p.body) else {
+    let air = vehicle::gas(p.body, p.altitude);
+    if !nav::landable(p.body) || air.density <= 0. {
         return 0.;
-    };
+    }
     let h = p.altitude.max(0.) as f32;
-    if speed <= 2050. || h >= air.luminous_top {
+    if speed <= 2050. || h >= air.top as f32 {
         return 0.;
     }
     let smooth = |x: f32| ease(f64::from(x.clamp(0., 1.))) as f32;
     // A compressed relative flux drives the animation, buffet and HUD.
     // Keep the unsaturated physical estimates separate from this signal.
-    let flux = air.relative_density(h).sqrt() * (speed.min(24_000.) / 10_000.).powi(3);
-    -(-16. * flux).exp_m1()
+    // At one MW/m² the cooling plasma is already bright. Keep the
+    // physical flux (including atmospheric composition) as the driver.
+    let flux = air.flux_mw(f64::from(speed.min(24_000.))) as f32;
+    -(-0.58 * flux).exp_m1()
         * smooth((speed - 2050.) / 3200.)
-        * smooth((air.luminous_top - h) / 36_000.)
+        * smooth((air.top as f32 - h) / 36_000.)
 }
 
 /// Atmospheric heating load regardless of camera view, used for cockpit
@@ -431,14 +418,21 @@ fn spawn(
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<Plasma>>,
 ) {
-    let indices = shock_indices();
+    let mut indices = shock_indices();
+    wake::indices(&mut indices);
     let mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::default(),
     )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0_f32; 3]; TOTAL])
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0_f32, 1., 0.]; TOTAL])
-    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0_f32; 4]; TOTAL])
+    .with_inserted_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![[0_f32; 3]; TOTAL + wake::SIZE],
+    )
+    .with_inserted_attribute(
+        Mesh::ATTRIBUTE_NORMAL,
+        vec![[0_f32, 1., 0.]; TOTAL + wake::SIZE],
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0_f32; 4]; TOTAL + wake::SIZE])
     .with_inserted_indices(Indices::U16(indices));
     commands.spawn((
         Shock {
@@ -509,7 +503,14 @@ fn update(
             ..default()
         };
     }
-    state.advance(heat(p, v.length()), dt);
+    let vehicle = pass.log.sim.vehicle;
+    let transonic = if matches!(p.body, 2 | 23 | 36) {
+        let cloud = 1. - ramp(0.01, 0.18, (vehicle.mach as f32 - 1.).abs());
+        cloud * ramp(1200., 23000., vehicle.pressure as f32)
+    } else {
+        0.
+    };
+    state.advance(heat(p, v.length()).max(transonic * 0.27), dt);
     if state.heat < 0.002 {
         // Specialize once behind the arrival screen. A second arrival
         // can reuse a previously hot mesh, so clear its radiance too.
@@ -550,6 +551,7 @@ fn update(
             ions: ion_band(p.body).extend(if p.body == 2 { 1. } else { 0.89 }),
             axis: (transform.rotation * -forward).extend(0.),
             cross: (transform.rotation * state.cross).extend(0.),
+            field: Vec4::new(vehicle.field_strength() as f32, transonic, 0., 0.),
         };
     }
     let (mut positions, mut normals, mut colors) = (None, None, None);
@@ -571,6 +573,7 @@ fn update(
     if let (Some(positions), Some(normals), Some(colors)) = (positions, normals, colors) {
         fill(&hull, state, up, t, positions, normals, colors);
         front_layer(state, positions, normals, colors);
+        wake::fill(state, t, positions, normals, colors);
     }
 }
 
@@ -828,7 +831,10 @@ mod tests {
             let mut p = Position::anchor(body);
             p.altitude = 52_000.;
             assert_eq!(heat(p, 1800.), 0.);
-            assert_eq!(heat(p, 9900.) > 0., matches!(body, 1 | 2 | 4));
+            assert_eq!(
+                heat(p, 9900.) > 0.,
+                nav::landable(body) && vehicle::gas(body, 52000.).density > 0.
+            );
             p.altitude = 220_000.;
             assert_eq!(heat(p, 90_000.), 0.);
         }

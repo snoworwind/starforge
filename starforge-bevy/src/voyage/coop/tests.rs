@@ -78,7 +78,10 @@ fn distress_has_bilateral_consent_distance_and_free_recovery() {
 #[test]
 fn navigation_suggestions_are_voluntary_and_ephemeral() {
     let (mut w, l) = crew();
-    assert!(w.apply(2, &l, Order::Bridge(Share(9, 0))).is_err());
+    assert!(
+        w.apply(2, &l, Order::Bridge(Share(BODIES.len(), 0)))
+            .is_err()
+    );
     w.apply(1, &l, Order::Bridge(Open(true))).unwrap();
     w.apply(2, &l, Order::Bridge(Board(1))).unwrap();
     assert!(w.fleet.parked(2));
@@ -148,7 +151,10 @@ fn every_screen_renders_offline_and_in_a_two_member_room() {
                 paint: [0; 3],
                 trim: [0; 3],
                 bank: 0.,
+                utc: 1_767_225_600.,
+                velocity: bevy::math::DVec3::ZERO,
                 capture_nav: None,
+                clock: 0,
                 thrust: 0.,
             };
             squad

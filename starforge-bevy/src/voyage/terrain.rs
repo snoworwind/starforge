@@ -11,6 +11,7 @@ mod footpath;
 pub(super) use footpath::Footpath;
 mod geology;
 pub(super) use geology::install_surveys;
+pub(super) use geology::orbital_sample;
 mod grid;
 pub(super) mod legacy;
 mod samples;
@@ -39,6 +40,9 @@ const DEM: [&[u8; 1440 * 720 * 2]; 5] = [
     include_bytes!("dem/mars.bin"),
 ];
 pub(super) fn elevation(body: usize, n: DVec3) -> f64 {
+    if body >= DEM.len() {
+        return height(body, n);
+    }
     let (lat, lon) = lat_lon(n);
     let x = lon * 4. + 719.5;
     let y = 359.5 - lat * 4.;
@@ -107,7 +111,11 @@ fn survey(body: usize, n: DVec3) -> (f64, [f32; 4], Vec2) {
 }
 
 pub(super) fn height(body: usize, n: DVec3) -> f64 {
-    if body >= 5 { 0. } else { surface(body, n).0 }
+    if !nav::landable(body) {
+        0.
+    } else {
+        surface(body, n).0
+    }
 }
 
 /// One geology query supplies the physical horizon and the colour of
@@ -130,6 +138,7 @@ pub(super) fn ground_light(p: Position) -> GroundLight {
             1 => Vec3::new(0.78, 0.70, 0.48),
             3 => Vec3::new(0.19, 0.188, 0.18),
             4 => Vec3::new(0.446, 0.344, 0.219),
+            9.. => Vec3::ONE,
             _ => unreachable!(),
         };
         let mut albedo = multiplier * scale;
@@ -332,7 +341,7 @@ pub(super) fn support_loads(p: Position) -> [f32; 6] {
 /// metres. Report the measured demand before clamping the render mesh.
 /// An unresolved contact has no meaningful reserve.
 pub(super) fn support_limit(p: Position) -> Option<(usize, f32)> {
-    if p.body >= 5 {
+    if !crate::voyage::nav::landable(p.body) {
         return None;
     }
     support_at(p).limit()
@@ -458,7 +467,7 @@ fn fit_feet(probe: impl Fn(Vec3, Option<&mut bool>) -> f32) -> Support {
 }
 
 fn support_at(p: Position) -> Support {
-    if p.body >= 5 {
+    if !crate::voyage::nav::landable(p.body) {
         return Support {
             lift: Some(0.),
             exit_safe: true,
@@ -512,7 +521,6 @@ pub(super) fn footing(p: Position) -> [f32; 6] {
     support_at(p).stroke
 }
 
-#[cfg(test)]
 pub(super) fn approach_hazard(p: Position, variant: usize) -> Option<&'static str> {
     landing_from(p, variant, 0.)
 }
@@ -1014,7 +1022,7 @@ macro_rules! maps {
 fn material(server: &AssetServer, body: usize) -> StandardMaterial {
     // Airless bodies blend their two scan pairs in the extension.
     // Keep the vertex pigment free of the old axis-aligned 9 m tile.
-    if matches!(body, 0 | 3) {
+    if matches!(body, 0 | 3 | 9..) {
         return StandardMaterial {
             perceptual_roughness: 0.91,
             reflectance: 0.33,
@@ -1203,11 +1211,21 @@ impl Plan {
             && (self.p.up - active.p.up).dot(goal.p.up - active.p.up) < 0.
     }
 }
+// At the handover the tangent patch must reach beyond the horizon,
+// including on the 6 km Deimos where an Earth-scale fade clips the disc.
+pub(super) fn transition_start(p: Position) -> f64 {
+    match p.body {
+        2 => 100_000.,
+        9.. => (0.03 * p.radius()).min(64_000.),
+        _ => 64_000.,
+    }
+}
 fn transition(p: Position) -> f32 {
-    let (start, width) = if p.body == 2 {
-        (100_000., 55_000.)
+    let start = transition_start(p);
+    let width = if p.body == 2 {
+        55_000.
     } else {
-        (64_000., 26_000.)
+        start * (26. / 64.)
     };
     ease(((start - p.altitude) / width).clamp(0., 1.)) as f32
 }

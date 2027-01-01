@@ -4,6 +4,7 @@ import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 
 struct LocalExposure {
     strength: f32,
+    voyage: u32,
 }
 @group(0) @binding(0) var scene: texture_2d<f32>;
 @group(0) @binding(1) var scene_sampler: sampler;
@@ -43,6 +44,20 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // and apply one RGB gain to preserve chromaticity.
     let shadow = (1.0 - smoothstep(-6.8, -2.4, base)) * smoothstep(-12.0, -7.8, ev);
     let highlight = smoothstep(-1.7, 1.8, base) * (1.0 - smoothstep(2.0, 6.0, ev));
-    let gain = exp2(settings.strength * (1.45 * shadow - 0.48 * highlight));
+    var adjustment = 1.45 * shadow - 0.48 * highlight;
+    if settings.voyage != 0u {
+        // Recover local contrast inside bright cloud banks and shaded
+        // ridges. Suppress the residual across high-contrast silhouettes
+        // and keep stars and unlit space out of the detail pass.
+        let delta = ev - base;
+        let range = smoothstep(-8.0,-4.0,ev)*(1.0-smoothstep(1.5,4.0,ev));
+        let detail = delta/(1.0+1.6*delta*delta);
+        // Mild optical falloff, measured in stops. Protect the central
+        // flight instruments and let emissive peaks retain their energy.
+        let offset = in.uv*2.0-1.0;
+        let edge = smoothstep(0.32,2.0,dot(offset,offset));
+        adjustment += range*(0.34*detail-0.26*edge);
+    }
+    let gain = exp2(settings.strength * adjustment);
     return vec4<f32>(pixel.rgb * gain, pixel.a);
 }

@@ -412,7 +412,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             // without multiplying the directional shadow a second time.
             @if(VERTEX_COLORS) {
                 let exposed = smoothstep(0.14, 1.07, in.color.g);
-                pbr.diffuse_occlusion *= 1.0 - 0.28*green*(1.0-exposed);
+                pbr.diffuse_occlusion *= 1.0 - 0.49*green*(1.0-exposed);
+                // Cooler shaded leaves and brighter terminal shoots.
+                let canopy_tint = mix(vec3f(0.64,0.83,0.86),vec3f(1.14,1.18,0.83),exposed);
+                pbr.material.base_color *= vec4f(mix(vec3f(1.0),canopy_tint,green),1.0);
             }
             // At grazing angles a projected leaf spans many texels per
             // pixel. Average the lighting lobe toward the sky and soften
@@ -451,7 +454,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let forward = max(dot(-pbr.V, sun.xyz), 0.0);
         let back = forward * forward;
         let grazing = 1.0 - abs(dot(pbr.N, pbr.V));
-        let scatter = (back * back) * (0.28 + 0.72 * grazing * grazing);
+        let scatter = (0.29*back+0.91*back*back) * (0.46 + 0.68 * grazing * grazing);
         // Sunlit spring growth transmits more yellow-green than dense
         // inner foliage. The daylight response still vanishes in eclipse.
         let tender = smoothstep(0.025, 0.22, pbr.material.base_color.g);

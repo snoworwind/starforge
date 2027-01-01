@@ -10,8 +10,8 @@ use crew::{Survey, visiting};
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Manifest {
-    pub observations: u16,
-    pub specimens: u16,
+    pub observations: u64,
+    pub specimens: u64,
     probe: Option<Probe>,
     drive: Drive,
     pub auxiliary: bool,
@@ -55,6 +55,10 @@ pub(super) struct Systems {
     in_berth: bool,
     remote: Option<Snapshot>,
 }
+
+const WORLD_COUNT: usize = BODIES.len();
+const SURFACE_COUNT: usize = WORLD_COUNT - 4; // Four giant planets have no landing sites.
+const FILE_COUNT: u32 = (WORLD_COUNT + SURFACE_COUNT) as u32;
 
 const SURVEY: f32 = 12.;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -362,6 +366,12 @@ fn rest(log: &mut Journal, f: &mut Flight, key: Option<usize>) {
         _ => 3.,
     };
     let elapsed = hours * 3600.;
+    if !f.online {
+        log.sim.stop_at = Some(log.utc + elapsed);
+        log.sim.warp = 9;
+        f.notify("休整中 · 飞控自动推进至指定时间");
+        return;
+    }
     log.elapsed += elapsed;
     tick(log, f, elapsed as f32);
     f.notify(format!("休整结束   ·   任务计时推进 {hours:.1} 小时"));
@@ -403,7 +413,7 @@ pub(super) fn activate(pass: &mut Passport, f: &mut Flight, station: Station, ke
             }
             (Archive, 3) => {
                 f.notify(format!(
-                    "已归档轨道观测 {} / 9   ·   地表样本 {} / 5",
+                    "已归档轨道观测 {} / {WORLD_COUNT}   ·   地表样本 {} / {SURFACE_COUNT}",
                     c.observations.count_ones(),
                     c.specimens.count_ones()
                 ));
@@ -639,9 +649,9 @@ pub(super) fn readings(log: &Journal, f: &Flight) -> [Reading; 6] {
         Reading {
             keys: Archive.indicators(c, f),
             title: "03 / VAULT",
-            value: format!("{files:02} / 14"),
+            value: format!("{files:02} / {FILE_COUNT}"),
             detail: format!("{} PENDING", c.pending),
-            level: files * 100 / 14,
+            level: files * 100 / FILE_COUNT,
         },
         Reading {
             keys: ProbeBay.indicators(c, f),

@@ -16,7 +16,7 @@ mod sync;
 pub(super) use cabin::Cabin;
 
 const PORT: u16 = 17890;
-const VERSION: u8 = 4;
+const VERSION: u8 = 6;
 const LIMIT: usize = 8;
 const MAX_PACKET: usize = 1200;
 const STEP: Duration = Duration::from_millis(66);
@@ -28,6 +28,15 @@ const MAX_REQUEST: usize = 460;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(super) struct Pose {
     pub ship: Position,
+    /// The reference ID is ship.body. Never send velocity independently
+    /// of its epoch and origin, even on the frame containing an SOI change.
+    #[serde(rename = "u")]
+    pub utc: f64,
+    // 0 = normal, 1 = requested, 2 = authority running at five times.
+    #[serde(default, rename = "q", skip_serializing_if = "no_vote")]
+    pub clock: u8,
+    #[serde(rename = "v")]
+    pub velocity: DVec3,
     pub walker: Option<Position>,
     pub landed: bool,
     pub variant: usize,
@@ -41,6 +50,18 @@ pub(super) struct Pose {
     pub thrust: f32,
 }
 
+fn no_vote(v: &u8) -> bool {
+    *v == 0
+}
+pub(super) fn can_accelerate(l: &Journal, f: &Flight) -> bool {
+    (l.ground() || l.sim.stage == dynamics::Stage::Docked)
+        && l.walker.is_none()
+        && f.station.is_none()
+        && !f.crew.aboard()
+        && !f.boarding.busy()
+        && f.course.is_none()
+        && f.crew.manifest.is_empty()
+}
 impl Pose {
     fn local(pass: &Passport, f: &Flight) -> Self {
         let log = &pass.log;
@@ -63,8 +84,22 @@ impl Pose {
         } else {
             None
         };
+        let state = log.sim.state;
+        let velocity = if state.body == ship.body && state.r.length_squared() > 1. && !log.ground()
+        {
+            state.v
+        } else {
+            orbital::surface(ship, log.utc).v
+        };
         Self {
             ship,
+            utc: log.utc,
+            clock: if f.fast_vote && can_accelerate(log, f) {
+                1 + u8::from(f.room_fast)
+            } else {
+                0
+            },
+            velocity,
             walker: log
                 .walker
                 .filter(|_| log.ground() && !boarding::inside(log) && !f.boarding.busy())
@@ -82,6 +117,14 @@ impl Pose {
             thrust: f.engine_power(log),
         }
     }
+    pub(super) fn motion(&self) -> orbital::State {
+        orbital::State {
+            body: self.ship.body,
+            r: nav::body_to_inertial(self.ship.body, self.utc) * self.ship.world(),
+            v: self.velocity,
+        }
+    }
+
     pub(super) fn deck_frame(&self) -> (Position, Option<Quat>) {
         let mut ship = self.ship;
         let rotation = self.capture_nav.map(|[yaw, pitch]| {
@@ -96,14 +139,19 @@ impl Pose {
     fn valid(&self) -> bool {
         let ship = self.ship;
         ship.valid()
+            && self.clock <= 2
+            && self.utc.abs() < 1e12
+            && self.velocity.length_squared() <= 3.01e8_f64.powi(2)
             && self.capture_nav.is_none_or(|[yaw, pitch]| {
-                !self.landed && ship.body < 5 && Position { yaw, pitch, ..ship }.valid()
+                !self.landed
+                    && crate::voyage::nav::landable(ship.body)
+                    && Position { yaw, pitch, ..ship }.valid()
             })
             && self.variant < crate::data::SHIP_MODEL_NAMES.len()
-            && self.bank.abs() <= 1.6
+            && self.bank.abs() <= std::f32::consts::PI
             && (0.0..=2.).contains(&self.thrust)
-            && (!self.landed || ship.body < 5)
-            && (ship.body < 5 || ship.altitude >= ship.radius() * 0.08)
+            && (!self.landed || crate::voyage::nav::landable(ship.body))
+            && (crate::voyage::nav::landable(ship.body) || ship.altitude >= ship.radius() * 0.08)
             && self
                 .walker
                 .is_none_or(|p| self.landed && p.valid() && p.body == ship.body)
@@ -362,6 +410,91 @@ impl Squad {
             .is_some_and(|l| !matches!(l.role, Role::Joining { .. }))
     }
 
+    /// Find a real hull, excluding the duplicate poses sent by visitors.
+    /// An engaged formation loses lock rather than silently switching to
+    /// another ship crossing our flight path.
+    fn formation_leader(
+        &self,
+        log: &Journal,
+        f: &Flight,
+        now: Instant,
+    ) -> Option<(u32, orbital::State)> {
+        if !self.connected() || f.crew.aboard() {
+            return None;
+        }
+        let locked = log.sim.following;
+        let own = nav::body_to_inertial(log.ship.body, log.utc) * log.ship.world();
+        self.peers
+            .iter()
+            .filter_map(|(&id, peer)| {
+                let p = peer.pose;
+                if locked.is_some_and(|n| n != id || f.leader.map(|(prior, _)| prior) != Some(id))
+                    || self.peer_id() == Some(id)
+                    || p.landed
+                    || p.ship.body != log.ship.body
+                    || now.saturating_duration_since(peer.received) > Duration::from_millis(500)
+                    || self.cabins.get(&id).is_some_and(|(c, _)| c.aboard != 0)
+                {
+                    return None;
+                }
+                let mut state = p.motion();
+                // A 66 ms sample interval is already half a kilometre at LEO
+                // speed. Extrapolate to this tick, rejecting an unsynced clock.
+                let dt = log.utc - p.utc;
+                if dt.abs() > 2. {
+                    return None;
+                }
+                state.r += state.v * dt.clamp(-0.5, 0.5);
+                let range2 = state.r.distance_squared(own);
+                (range2 <= 100_000_f64.powi(2)).then_some((id, state, range2))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(id, state, _)| (id, state))
+    }
+
+    // Only the authenticated room host (pilot 1) sets the ephemeris epoch.
+    // Packet timestamps are monotonic locally, not host wall-clock samples.
+    fn sync_clock(&self, f: &mut Flight, now: Instant) {
+        f.online = self.online();
+        f.clock_sync = None;
+        let fresh =
+            |p: &Peer| now.saturating_duration_since(p.received) < Duration::from_millis(450);
+        // Guests follow only the host. A host must hear from every admitted
+        // member, including clients whose first pose has not arrived yet.
+        f.room_fast = f.fast_vote
+            && match self.link.as_ref().map(|l| &l.role) {
+                Some(Role::Host { members, .. }) => {
+                    !members.is_empty()
+                        && members.keys().all(|id| {
+                            self.peers
+                                .get(id)
+                                .is_some_and(|p| fresh(p) && p.pose.clock != 0)
+                        })
+                }
+                Some(Role::Guest { .. }) => self
+                    .peers
+                    .get(&1)
+                    .is_some_and(|p| fresh(p) && p.pose.clock == 2),
+                _ => false,
+            };
+        if self.connected()
+            && !self.is_host()
+            && let Some(host) = self.peers.get(&1)
+        {
+            let age = now.saturating_duration_since(host.received);
+            if age < Duration::from_secs(2) {
+                f.clock_sync = Some(
+                    host.pose.utc
+                        + age.as_secs_f64()
+                            * if host.pose.clock == 2 && fresh(host) {
+                                5.
+                            } else {
+                                1.
+                            },
+                );
+            }
+        }
+    }
     fn notice(&mut self, text: String) {
         if self.chat.len() >= 64 {
             self.chat.pop_front();
@@ -987,6 +1120,24 @@ pub(super) fn exchange(
         s.drain(now);
     }
     coop::update_at(&mut s, &mut pass, &mut f, now);
+    if !s.connected() || !can_accelerate(&pass.log, &f) {
+        f.fast_vote = false;
+    }
+    if !s.online() && f.online {
+        pass.log.sim.warp = 0;
+    }
+    s.sync_clock(&mut f, now);
+    if f.crew.aboard() {
+        // A passenger does not integrate the borrowed hull. A host who
+        // boards a guest's ship must still remain the sole time authority.
+        let log = &mut pass.log;
+        let epoch = f
+            .clock_sync
+            .take()
+            .unwrap_or(log.utc + time.delta_secs_f64());
+        log.sim.state.retime(log.utc, epoch);
+        log.utc = epoch;
+    }
     if !s.online() {
         f.rendezvous = None;
         if online {
@@ -1003,6 +1154,7 @@ pub(super) fn exchange(
             f.notify("友舰已离开");
         }
     }
+    f.leader = s.formation_leader(&pass.log, &f, now);
 }
 
 fn meet(pass: &mut Passport, f: &mut Flight, squad: &Squad, peer: &Peer) {
@@ -1023,10 +1175,6 @@ fn meet(pass: &mut Passport, f: &mut Flight, squad: &Squad, peer: &Peer) {
     // A requested rendezvous never puts the visitor inside the host or
     // lands them automatically. Keep a clear view of the wing leader.
     let leader = peer.pose.ship;
-    if leader.altitude > leader.radius() * 12. {
-        f.notify("友舰正在转移，请在抵达后会合");
-        return;
-    }
     // Preserve free crew rendezvous, but a loaded freighter must actually
     // cross the distance. An empty rendezvous never replenishes the market.
     if squad.office.waiting() {
@@ -1089,6 +1237,19 @@ fn meet(pass: &mut Passport, f: &mut Flight, squad: &Squad, peer: &Peer) {
     }
     log.visits |= 1 << p.body;
     log.ship = p;
+    // This explicit LAN fast rendezvous inherits the leader's velocity.
+    // It is separate from AFCS powered rendezvous.
+    log.sim.reset_after_jump();
+    dynamics::initialize(log, f);
+    if !peer.pose.landed {
+        let mut motion = peer.pose.motion();
+        motion.retime(peer.pose.utc, log.utc);
+        log.sim.state.v = motion.v;
+        f.velocity = (p.frame().transpose()
+            * (nav::body_to_inertial(p.body, log.utc).inverse()
+                * log.sim.state.surface_velocity(log.utc)))
+        .as_vec3();
+    }
     f.notify(format!("已抵达 {} 附近   ·   手动飞行", peer.name));
 }
 
@@ -1134,6 +1295,144 @@ mod tests {
             }
             host.poll(local, *time);
         }
+    }
+
+    #[test]
+    fn formation_locks_one_fresh_flying_captain_and_never_switches_on_loss() {
+        let mut s = host();
+        let mut f = Flight::default();
+        let mut log = Journal::new(2);
+        let now = Instant::now();
+        let mut p = pose();
+        p.ship = log.ship;
+        p.utc = log.utc;
+        p.velocity = DVec3::X * 7_500.;
+        p.ship.altitude += 2_000.;
+        s.pose(2, "lead".into(), p, 1, now);
+        f.leader = s.formation_leader(&log, &f, now);
+        assert_eq!(f.leader.unwrap().0, 2);
+        p.ship.altitude -= 1_000.;
+        s.pose(3, "crossing".into(), p, 1, now);
+        assert_eq!(s.formation_leader(&log, &f, now).unwrap().0, 3);
+        log.sim.following = Some(2);
+        log.utc += 0.125;
+        let (id, predicted) = s.formation_leader(&log, &f, now).unwrap();
+        assert_eq!(id, 2);
+        assert_eq!(predicted.r, f.leader.unwrap().1.r + p.velocity * 0.125);
+        s.peers.get_mut(&2).unwrap().pose.landed = true;
+        assert!(s.formation_leader(&log, &f, now).is_none());
+        log.sim.following = None;
+        assert!(
+            s.formation_leader(&log, &f, now + Duration::from_secs(1))
+                .is_none()
+        );
+        s.cabins.insert(
+            3,
+            (
+                Cabin {
+                    aboard: 2,
+                    ..default()
+                },
+                now,
+            ),
+        );
+        assert!(s.formation_leader(&log, &f, now).is_none());
+        s.cabins.clear();
+        s.peers.get_mut(&3).unwrap().pose.ship.altitude += 110_000.;
+        assert!(s.formation_leader(&log, &f, now).is_none());
+        s.peers.get_mut(&3).unwrap().pose.ship = Position::anchor(32);
+        assert!(s.formation_leader(&log, &f, now).is_none());
+    }
+
+    #[test]
+    fn port_clock_requires_unanimous_fresh_votes_over_udp() {
+        let mut h = host();
+        let mut g = client(&h);
+        g.join();
+        let mut t = Instant::now();
+        let mut local = pose();
+        let mut remote = pose();
+        local.clock = 1;
+        let mut captain = Flight {
+            fast_vote: true,
+            ..default()
+        };
+        let mut visitor = Flight {
+            fast_vote: true,
+            ..default()
+        };
+        ticks(&mut h, std::slice::from_mut(&mut g), local, remote, &mut t);
+        h.sync_clock(&mut captain, t);
+        assert!(!captain.room_fast);
+        remote.clock = 1;
+        ticks(&mut h, std::slice::from_mut(&mut g), local, remote, &mut t);
+        h.sync_clock(&mut captain, t);
+        assert!(captain.room_fast);
+        g.sync_clock(&mut visitor, t);
+        assert!(!visitor.room_fast);
+        local.clock = 2;
+        ticks(&mut h, std::slice::from_mut(&mut g), local, remote, &mut t);
+        g.sync_clock(&mut visitor, t);
+        assert!(visitor.room_fast);
+        h.sync_clock(&mut captain, t + Duration::from_secs(1));
+        assert!(!captain.room_fast);
+        remote.clock = 0;
+        ticks(&mut h, std::slice::from_mut(&mut g), local, remote, &mut t);
+        h.sync_clock(&mut captain, t);
+        assert!(!captain.room_fast);
+    }
+
+    #[test]
+    fn room_epoch_and_soi_velocity_are_one_ordered_snapshot() {
+        let mut h = host();
+        let mut g = client(&h);
+        g.join();
+        let mut t = Instant::now();
+        let mut captain = pose();
+        captain.utc = 1_770_100_000.;
+        captain.velocity = DVec3::new(134., -23., 7560.);
+        let mut visitor = pose();
+        visitor.utc = captain.utc + 20_000.;
+        ticks(
+            &mut h,
+            std::slice::from_mut(&mut g),
+            captain,
+            visitor,
+            &mut t,
+        );
+        let mut f = Flight::default();
+        h.sync_clock(&mut f, t);
+        assert!(f.online && f.clock_sync.is_none());
+        g.sync_clock(&mut f, t);
+        assert!(f.online && (f.clock_sync.unwrap() - captain.utc).abs() < 0.15);
+        let old = g.peers[&1].seq;
+        captain.ship = Position::anchor(15);
+        captain.utc += 0.8;
+        captain.velocity = DVec3::new(17.125, 26., -1210.);
+        ticks(
+            &mut h,
+            std::slice::from_mut(&mut g),
+            captain,
+            visitor,
+            &mut t,
+        );
+        g.pose(1, "late".into(), visitor, old, t);
+        let frame = g.peers[&1].pose;
+        assert_eq!(frame.utc, captain.utc);
+        assert_eq!(frame.motion().body, 15);
+        assert_eq!(frame.motion().v, captain.velocity);
+        assert!((frame.motion().r.length() - captain.ship.world().length()).abs() < 1e-6);
+        let mut invalid = captain;
+        invalid.velocity.x = f64::INFINITY;
+        assert!(!invalid.valid());
+        invalid = captain;
+        invalid.utc = f64::NAN;
+        assert!(!invalid.valid());
+        g.sync_clock(&mut f, t + Duration::from_secs(3));
+        assert!(f.clock_sync.is_none());
+        g.leave();
+        g.sync_clock(&mut f, t);
+        assert!(!f.online && f.clock_sync.is_none());
     }
 
     #[test]

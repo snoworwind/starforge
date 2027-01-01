@@ -24,7 +24,7 @@ impl Pads {
         ships: impl Iterator<Item = (Position, bool)>,
     ) -> Self {
         let mut next = Self::from(home);
-        if eye.body >= 5 || eye.altitude > 40_000. {
+        if !crate::voyage::nav::landable(eye.body) || eye.altitude > 40_000. {
             return next;
         }
         let mut used = 0;

@@ -141,7 +141,7 @@ impl Scanner {
                 changed = true;
             }
         }
-        if p.body < 5
+        if crate::voyage::nav::landable(p.body)
             && self.job.is_none()
             && (now >= self.next || self.last_scale != Some(scale))
             && self.ready.as_ref().is_none_or(|tile| tile.scan.stale(scan))

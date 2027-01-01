@@ -11,6 +11,8 @@ mod coop;
 mod crew;
 pub(crate) mod crew_check;
 mod diversion;
+mod dock;
+mod dynamics;
 mod entry;
 mod eva_kit;
 mod formation;
@@ -22,6 +24,8 @@ mod inspection;
 mod instruments;
 mod journal;
 mod jump;
+mod orbital;
+mod vehicle;
 use jump::initiate as begin_trip;
 use nav::solar_position;
 mod lighting;
@@ -55,8 +59,35 @@ pub(crate) use gate::{Crossing, WindowLens};
 use journal::{Journal, Passport};
 use nav::{BODIES, Mode, Position, lat_lon};
 
+// The original expedition, economy and contract tables describe nine ports.
+const PORT_COUNT: usize = 9;
+
+// Effective distance in solar radii, expressed as the equivalent Sun distance in AU.
+fn stellar_distance_au(body: usize, utc: f64) -> f64 {
+    solar_position(body, utc).length() / nav::AU * (695_700_000. / nav::star_radius(body))
+}
+
+fn star_tint(body: usize) -> Vec3 {
+    // Late M dwarfs, partly white-balanced for the pilot's dark adaptation.
+    match nav::system(body) {
+        1 => Vec3::new(1., 0.61, 0.37),
+        2 => Vec3::new(1., 0.47, 0.23),
+        _ => Vec3::new(1., 0.966, 0.921),
+    }
+}
+
+// Resolve a disc as soon as its angular radius reaches roughly one pixel.
+fn resolvable(body: usize, id: usize, eye: DVec3, t: f64) -> bool {
+    id != body
+        && nav::system(id) == nav::system(body)
+        && eye.distance(solar_position(id, t)) < BODIES[id].radius * 1100.
+}
+fn resolved_pair(body: usize, id: usize) -> bool {
+    nav::parent(body) == Some(id) || nav::parent(id) == Some(body)
+}
+
 fn solar_flux(body: usize, utc: f64) -> f32 {
-    (nav::AU * nav::AU / solar_position(body, utc).length_squared()) as f32
+    nav::irradiance(body, utc) as f32
 }
 
 pub(crate) fn has_record(name: &str) -> bool {
@@ -87,7 +118,18 @@ pub(crate) fn start(
 pub(crate) fn preview(app: &mut App, name: &str, walk: bool) {
     // Initial state transitions run before Startup creates the camera. Request
     // a normal transition only once all startup commands have been applied.
-    app.insert_resource(Passport::preview(name, walk))
+    let mut pass = Passport::preview(name, walk);
+    // Render checkpoints recorded by the real AFCS integration tests with
+    // the same camera, streaming terrain and instruments as ordinary flight.
+    if let Some(path) = std::env::var_os("STARFORGE_FLIGHT_REPLAY") {
+        pass.log = journal::read(std::path::Path::new(&path))
+            .expect("invalid flight recording")
+            .expect("missing flight recording");
+        pass.variant = pass.log.sim.vehicle.variant;
+        pass.log.sim.warp = 0;
+        pass.log.sim.auto_warp = false;
+    }
+    app.insert_resource(pass)
         .add_systems(PostStartup, |mut next: ResMut<NextState<GameState>>| {
             next.set(GameState::Voyage);
         });
@@ -152,6 +194,10 @@ pub(crate) fn install(app: &mut App) {
     entry::install(app);
     ships::install_remote(app);
     ships::cabin::install(app);
+    app.add_systems(
+        Update,
+        dock::sync.after(fly).run_if(in_state(GameState::Voyage)),
+    );
     app.init_resource::<squad::Squad>()
         .add_systems(OnExit(GameState::Voyage), squad::close);
     reflections::install(app);
@@ -188,15 +234,18 @@ pub(crate) fn install(app: &mut App) {
 
 #[derive(PartialEq, Eq, Clone, Copy, Default)]
 enum Panel {
+    Afcs,
     #[default]
     None,
     Chart,
+    Planet,
     Radio,
     Missions,
     Pause,
 }
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Action {
+    Afcs,
     Travel,
     Resume,
     Save,
@@ -317,6 +366,15 @@ impl CameraFeel {
 
 #[derive(Resource, Default)]
 struct Flight {
+    station: Option<dock::Visit>,
+    auto_vertical: bool,
+    leader: Option<(u32, orbital::State)>,
+    afcs_ui: hud::AfcsUi,
+    command: Option<dynamics::Command>,
+    online: bool,
+    fast_vote: bool,
+    room_fast: bool,
+    clock_sync: Option<f64>,
     arrival: Option<scene::Arrival>,
     target: usize,
     guidance: bool,
@@ -325,6 +383,7 @@ struct Flight {
     panel: Panel,
     // An archive screen may inspect the local planet without replacing a route.
     chart_preview: Option<usize>,
+    globe: hud::atlas::Globe,
     desk: hud::Desk,
     bridge: coop::Bridge,
     crew: crew::Watch,
@@ -538,7 +597,7 @@ impl Flight {
         self.pending_checkpoint = None;
         if manual {
             self.notify(if pass.home.is_some() {
-                "已保存太阳系航行记录"
+                "已保存写实宇宙航行记录"
             } else {
                 "试航模式不写入存档"
             });
@@ -612,6 +671,11 @@ fn trajectory(course: Course, log: &mut Journal, t: f64) {
                 }
             }
         }
+        // Old pose fixtures remain useful for swept-volume and rig tests.
+        // Only the fictional jump corridor prescribes a path in the game.
+        #[cfg(not(test))]
+        _ => unreachable!("local flight goes through the AFCS"),
+        #[cfg(test)]
         Course::Descent { from } => {
             log.ship = handling::descend(from, t);
             if t >= 1. {
@@ -620,6 +684,7 @@ fn trajectory(course: Course, log: &mut Journal, t: f64) {
         }
         // L always lands. A separate, deliberate takeoff settles into a
         // low hover, where the pilot decides whether to climb or fly level.
+        #[cfg(test)]
         Course::Ascent { from } => {
             let climb = t.powi(3) * (10. + t * (6. * t - 15.));
             let floor = if from.pitch == 0. {
@@ -635,158 +700,7 @@ fn axis(keys: &ButtonInput<KeyCode>, a: KeyCode, b: KeyCode) -> f32 {
     keys.pressed(a) as u8 as f32 - keys.pressed(b) as u8 as f32
 }
 fn steer(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse: Vec2, dt: f32) {
-    use KeyCode::*;
-    // A stopped survey owns the sampled orientation. The normal input
-    // veto runs before steer, so a deliberate control input still wins.
-    if f.survey.is_some() {
-        return;
-    }
-    let thrust = rooms::thrust(log, f);
-    let initial = log.ship;
-    let initial_bank = f.bank;
-    let p = &mut log.ship;
-    if f.avionics.level && mouse.y != 0. {
-        f.avionics.level = false;
-        f.attitude.cancel_level();
-    }
-    if f.avionics.level {
-        f.attitude.level(p.pitch);
-    }
-    // The low-speed detent also gives finer control when lining up the
-    // bow. Keep the pilot's head and the inspection camera at full speed.
-    let sensitivity = if f.avionics.limit <= 0.1 + f32::EPSILON {
-        0.4
-    } else {
-        1.
-    };
-    let turn = f
-        .attitude
-        .advance(p, mouse * sensitivity, f.velocity.length(), dt);
-    if keys.pressed(KeyX) || keys.just_pressed(KeyX) {
-        f.interlock.brake(keys);
-        f.avionics.braking = true;
-        f.avionics.hold = None;
-        f.cruise = 0.;
-    }
-    let [ahead, reverse, right, left, up, down] = f.interlock.read(keys);
-    if reverse {
-        f.cruise = 0.;
-    }
-    if up || down {
-        f.avionics.hold = None;
-    }
-    let axis = |pos: bool, neg: bool| pos as u8 as f32 - neg as u8 as f32;
-    let forward = if ahead || reverse {
-        axis(ahead, reverse)
-    } else {
-        f.cruise
-    };
-    let strafe = axis(right, left);
-    let vertical = axis(up, down);
-    if forward != 0. || strafe != 0. || vertical != 0. || f.velocity.length_squared() < 0.0001 {
-        f.avionics.braking = false;
-    }
-    let boost = keys.any_pressed([ShiftLeft, ShiftRight]);
-    let yaw = Quat::from_rotation_y(p.yaw);
-    let pitch = p.pitch;
-    let dir = yaw * Quat::from_rotation_x(pitch) * Vec3::new(strafe, 0., -forward);
-    let radius = p.radius();
-    f.clear_distant_apron(*p);
-    let envelope = handling::Envelope::at(*p, f.bank, f.apron);
-    let speed = if f.gate.is_some() {
-        if boost { 176. } else { 82. }
-    } else {
-        envelope.speed(thrust, boost)
-    };
-    let demand = (dir + Vec3::Y * vertical).clamp_length_max(1.);
-    let cap = speed * f.avionics.limit;
-    let mut target = demand * cap;
-    // Budget vertical correction first, then spend the remaining speed on
-    // lateral travel. The terrain sweep retains final authority.
-    if let Some(altitude) = f.avionics.hold {
-        target = envelope.hold_target(target, (altitude - p.altitude) as f32, cap);
-    }
-    let alert = envelope.protect(*p, f, &mut target);
-    if alert && !f.terrain_alert && f.notice_time <= 0. {
-        f.notify(if p.body >= 5 {
-            "接近安全高度下限   ·   自动减速"
-        } else if terrain::is_water(*p) {
-            "接近水面   ·   自动减速   ·   请移向陆地后降落"
-        } else {
-            "地形接近   ·   自动减速   ·   L 执行降落"
-        });
-    }
-    f.terrain_alert = alert;
-    let prev_v = f.velocity;
-    let delta = envelope.integrate(f, target, dt);
-    let speed = f.velocity.length();
-    let entry_buffet = entry::heat(*p, speed);
-    let turb = if entry_buffet > 0. {
-        let pressure = entry::dynamic_kpa(*p, speed);
-        let response = aero::buffet(entry_buffet, pressure);
-        (f.feel.sway(9.3) * 0.6 + f.feel.heave(17.1) * 0.4) * 0.032 * response
-    } else {
-        0.
-    };
-    let roll = (-strafe * 0.13 + turn * 0.17) * (f.velocity.length() / 32.).clamp(0., 1.) + turb;
-    f.bank = f.bank.lerp(roll, 1. - (-3.7 * dt).exp());
-    // Side and belly jets don't fire the main exhaust.
-    f.thrust = forward.max(0.) * if boost { 2. } else { 1. };
-    if dt > 1e-5 {
-        let rot = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, f.bank);
-        let raw_accel = (rot.inverse() * ((f.velocity - prev_v) / dt))
-            .clamp(Vec3::splat(-45.), Vec3::splat(45.));
-        f.feel.accel = f.feel.accel.lerp(raw_accel, 1. - (-6.5 * dt).exp());
-        let target_look = (-turn * 0.048).clamp(-0.08, 0.08);
-        f.feel.look_yaw = f.feel.look_yaw.lerp(target_look, 1. - (-5.5 * dt).exp());
-        let target_fov = (if boost && demand.length_squared() > 0.01 {
-            4.8
-        } else {
-            0.
-        } + (f.thrust - 1.0).max(0.) * 2.2)
-            .clamp(0., 7.5);
-        f.feel.fov_delta = f.feel.fov_delta.lerp(target_fov, 1. - (-3.2 * dt).exp());
-    }
-    let before = *p;
-    p.advance(delta);
-    let floor = handling::floor(*p, f.bank, f.apron);
-    let clearance = p.altitude - floor;
-    if f.guard
-        .limit(initial, initial_bank, delta, p, &mut f.bank, clearance)
-    {
-        f.velocity = if delta.y > 0. && p.altitude >= initial.altitude + delta.y {
-            Vec3::Y * f.velocity.y.max(0.)
-        } else {
-            Vec3::ZERO
-        };
-        f.attitude = default();
-        f.avionics.hold = None;
-        f.cruise = 0.;
-        f.thrust = 0.;
-        if !f.terrain_alert || f.notice_time <= 0. {
-            f.notify("船体接近障碍物   ·   已制动   ·   空格垂直爬升");
-        }
-        f.terrain_alert = true;
-        log.kilometres += initial.world().distance(p.world()) / 1000.;
-        return;
-    }
-    // The approximate wing and keel probes extend beyond the physical
-    // hull. Snapping to one after a clear sweep can lift a ship through a
-    // canopy. Only the giant planets have a hard atmospheric lower limit.
-    let floor = if p.body >= 5 {
-        floor
-    } else {
-        f64::NEG_INFINITY
-    };
-    let ceiling = radius * 12.;
-    if p.altitude < floor || p.altitude > ceiling {
-        f.velocity.y = 0.;
-        if f.avionics.hold.is_some() {
-            f.avionics.hold = Some(p.altitude.clamp(floor, ceiling));
-        }
-    }
-    p.altitude = p.altitude.clamp(floor, ceiling);
-    log.kilometres += before.world().distance(p.world()) / 1000.;
+    dynamics::frame(log, f, keys, mouse, dt)
 }
 
 fn fly(
@@ -805,10 +719,9 @@ fn fly(
     reel: Option<Res<capture::Reel>>,
     scene: Option<Res<scene::Scene>>,
 ) {
-    if reel.is_none() {
-        pass.log.utc = journal::utc_now();
-    } else {
-        pass.log.utc += time.delta_secs_f64();
+    f.guard.variant = pass.variant;
+    if !f.crew.aboard() {
+        dynamics::initialize(&mut pass.log, &mut f);
     }
     use KeyCode::*;
     let dt = time.delta_secs().min(0.16);
@@ -818,6 +731,72 @@ fn fly(
     f.crew.clear_input();
     let mut action = f.action.take();
     let focused = windows.iter().any(|(w, _)| w.focused && w.visible);
+    if f.station.is_some() && f.panel == Panel::None {
+        f.command = None;
+        if focused && press(Escape) {
+            f.panel = Panel::Pause;
+        }
+        let active = focused && f.panel == Panel::None;
+        for (_, mut cursor) in &mut windows {
+            cursor.visible = !active;
+            cursor.grab_mode = if active {
+                CursorGrabMode::Locked
+            } else {
+                CursorGrabMode::None
+            };
+        }
+        if active {
+            if press(F5) {
+                f.save(&mut pass, true);
+            }
+            let motion = if f.pointer_guard > 0 {
+                f.pointer_guard -= 1;
+                Vec2::ZERO
+            } else {
+                pointer.delta
+            };
+            dock::update(&mut pass, &mut f, &keys, motion, dt);
+        } else if f.online {
+            dock::update(&mut pass, &mut f, &ButtonInput::default(), Vec2::ZERO, dt);
+        }
+        return;
+    }
+    if focused && !f.crew.aboard() && f.arrival.is_none() {
+        if f.panel == Panel::None && press(KeyB) && dock::enter(&pass.log, &mut f) {
+            f.pointer_guard = 3;
+            return;
+        }
+        if press(KeyY)
+            && matches!(
+                f.panel,
+                Panel::None | Panel::Afcs | Panel::Chart | Panel::Planet
+            )
+        {
+            action = Some(if f.panel == Panel::Afcs {
+                Action::Resume
+            } else {
+                Action::Afcs
+            });
+        }
+        if f.panel == Panel::None && pass.log.walker.is_none() {
+            hud::afcs::shortcuts(&keys, &mut f, &pass.log);
+            if press(F6) {
+                f.command = Some(dynamics::Command::Power(!pass.log.sim.vehicle.powered));
+            }
+            if press(F7) {
+                f.command = Some(dynamics::Command::Mode(
+                    if pass.log.sim.mode == dynamics::Mode::Manual {
+                        dynamics::Mode::Assist
+                    } else {
+                        dynamics::Mode::Manual
+                    },
+                ));
+            }
+        }
+        if let Some(cmd) = f.command.take() {
+            dynamics::command(&mut pass.log, &mut f, cmd);
+        }
+    }
     if f.crew.delegated && (!focused || f.panel != Panel::None) {
         f.crew.require_release = true;
     }
@@ -892,6 +871,15 @@ fn fly(
     // Keep a click on a contract or a route out of the cockpit, even on
     // the frame that closes the desk. Local flight time stays frozen.
     if f.panel == Panel::Missions {
+        if f.online && f.course.is_none() {
+            dynamics::frame(
+                &mut pass.log,
+                &mut f,
+                &ButtonInput::default(),
+                Vec2::ZERO,
+                dt,
+            );
+        }
         f.pause_controls(&keys);
         f.helm.reset();
         f.hand.cancel(keys.pressed(AltLeft));
@@ -930,7 +918,7 @@ fn fly(
         || f.panel != Panel::None
         || f.arrival.is_some()
         || close_console
-        || keys.any_just_pressed([KeyF, KeyM, KeyP])
+        || keys.any_just_pressed([KeyF, KeyM, KeyT, KeyP])
     {
         f.hand.cancel(alt);
     } else if let Some((window, _)) = windows.iter().find(|(w, _)| w.focused && w.visible) {
@@ -977,7 +965,7 @@ fn fly(
         || f.panel != Panel::None
         || f.arrival.is_some()
         || close_console
-        || keys.any_just_pressed([KeyF, KeyP, KeyM])
+        || keys.any_just_pressed([KeyF, KeyP, KeyM, KeyT])
     {
         f.helm.reset();
     } else if let Some((window, _)) = windows.iter().find(|(w, _)| w.focused && w.visible)
@@ -998,6 +986,7 @@ fn fly(
             Some(if (6..12).contains(&id) { 1.28 } else { 0.91 }),
         );
         action = match command {
+            Some(Control::Afcs) => Some(Action::Afcs),
             Some(Control::Chart) => Some(Action::Chart),
             Some(Control::Transfer) => Some(Action::Travel),
             Some(Control::Save) => Some(Action::Save),
@@ -1018,6 +1007,15 @@ fn fly(
     }
     // Do not route chat, address or room-code keystrokes to flight controls.
     if f.panel == Panel::Radio {
+        if f.online && f.course.is_none() {
+            dynamics::frame(
+                &mut pass.log,
+                &mut f,
+                &ButtonInput::default(),
+                Vec2::ZERO,
+                dt,
+            );
+        }
         f.pause_controls(&keys);
         f.helm.reset();
         f.hand.cancel(alt);
@@ -1038,6 +1036,21 @@ fn fly(
             f.panel = Panel::Pause;
             action = None;
         }
+    } else if press(KeyT)
+        && focused
+        && f.arrival.is_none()
+        && matches!(
+            f.panel,
+            Panel::None | Panel::Chart | Panel::Planet | Panel::Afcs
+        )
+    {
+        if f.panel == Panel::Planet {
+            action = Some(Action::Resume);
+        } else {
+            f.panel = Panel::Planet;
+            f.globe = default();
+            action = None;
+        }
     } else if press(KeyM) && f.panel != Panel::Pause && f.arrival.is_none() {
         action = Some(if f.panel == Panel::Chart {
             Action::Resume
@@ -1045,7 +1058,7 @@ fn fly(
             Action::Chart
         });
     }
-    if f.panel != Panel::Pause && f.arrival.is_none() {
+    if !matches!(f.panel, Panel::Pause | Panel::Planet) && f.arrival.is_none() {
         for (i, key) in [
             Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
         ]
@@ -1082,6 +1095,7 @@ fn fly(
             f.chart_preview = None;
             f.panel = Panel::None;
         }
+        Some(Action::Afcs) => f.panel = Panel::Afcs,
         Some(Action::Chart) => f.panel = Panel::Chart,
         Some(Action::Save) => {
             if f.crew.aboard() || (f.course.is_none() && !f.boarding.busy()) {
@@ -1098,11 +1112,20 @@ fn fly(
             return;
         }
         Some(Action::Travel)
-            if !brake && focused && f.course.is_none() && begin_trip(&mut f, &pass.log) =>
+            if pass.log.sim.stage != dynamics::Stage::Docked
+                && !brake
+                && focused
+                && f.course.is_none()
+                && begin_trip(&mut f, &pass.log) =>
         {
             crate::audio::play(&mut commands, sfx.warp.clone(), 0.45, None);
         }
         _ => {}
+    }
+    // Resuming a station visit must not also pass that keypress to the helm.
+    if f.station.is_some() && f.panel == Panel::None {
+        f.pointer_guard = 3;
+        return;
     }
     let playing = f.panel == Panel::None && focused;
     if !playing {
@@ -1125,6 +1148,18 @@ fn fly(
     }
     if (!playing && reel.is_none()) || f.arrival.is_some() {
         f.pause_controls(&keys);
+        if (f.online || focused && f.panel == Panel::Afcs)
+            && f.course.is_none()
+            && f.arrival.is_none()
+        {
+            dynamics::frame(
+                &mut pass.log,
+                &mut f,
+                &ButtonInput::default(),
+                Vec2::ZERO,
+                dt,
+            )
+        }
         return;
     }
     f.release_scan &= keys.pressed(KeyR);
@@ -1294,6 +1329,13 @@ fn fly(
         clicked,
     );
     if f.boarding.eva_position().is_some() {
+        dynamics::frame(
+            &mut pass.log,
+            &mut f,
+            &ButtonInput::default(),
+            Vec2::ZERO,
+            dt,
+        );
         f.crew.clear_input();
         f.scan = 0.;
         f.instruments = default();
@@ -1323,8 +1365,21 @@ fn fly(
     }
     // A cockpit brake, or an abort from an automatic approach, must
     // suppress the same held inputs as X in manual flight.
+    if !walking
+        && !occupied
+        && brake
+        && f.course.is_none()
+        && matches!(
+            pass.log.sim.stage,
+            dynamics::Stage::Descent | dynamics::Stage::Approach
+        )
+    {
+        dynamics::abort(&mut pass.log, &mut f, &keys);
+        return;
+    }
     if !walking && !occupied && f.course.is_none() && command == Some(Control::Brake) {
         f.interlock.brake(&keys);
+        f.avionics.braking = true;
     }
     if let Some(course) = f.course {
         if matches!(course, Course::Passage { .. })
@@ -1341,78 +1396,28 @@ fn fly(
             f.notify("跃迁充能已取消");
             return;
         }
-        let abort = ((!walking && !occupied) || !f.crew.manifest.is_empty())
-            && matches!(course, Course::Descent { .. })
-            && (press(KeyX) || command == Some(Control::Brake));
-        if f.align_for_descent(abort, &keys, dt) {
-            return;
-        }
-        if f.retracing {
-            // The predicted go-around crosses an obstruction. Follow
-            // the already checked poses backward up to safe manual
-            // clearance, or to the original capture pose on a low start.
-            let before = pass.log.ship;
-            f.progress = (f.progress - dt / course.duration()).max(0.);
-            trajectory(course, &mut pass.log, f.progress as f64);
-            boarding::carry(&mut pass.log, &mut f, before);
-            let ship = pass.log.ship;
-            f.auto_rates = avionics::rates(before, ship, dt);
-            let agl = ship.altitude - terrain::height(ship.body, ship.up);
-            if f.progress == 0. || agl >= 80. {
-                f.retracing = false;
-                f.apron = Some(terrain::Landing::at(ship));
-                if f.progress == 0. {
-                    let bank = f.approach_bank;
-                    f.alignment = handling::Alignment::reverse(ship, bank);
-                    if f.alignment.is_some() {
-                        f.operation = "撤销调平";
-                        return;
-                    }
-                    f.bank = bank;
-                }
-                f.course = None;
-                f.operation = "";
-                f.progress = 0.;
-                f.auto_rates = Vec2::ZERO;
-                f.notify("已沿进近路线退出   ·   手动飞行");
-            }
-            return;
-        }
-        if abort {
-            let from = pass.log.ship;
-            let agl = from.altitude - terrain::height(from.body, from.up);
-            if f.diversion.is_none()
-                && (agl < 26. || from.altitude < handling::floor(from, 0., None) + 1.)
-            {
-                // Unfitting the uphill gear here can put it through the
-                // ground. Keep the identical supported pose and climb
-                // vertically before releasing the lateral thrusters.
-                if terrain::go_around_blocked(from, pass.variant) {
-                    f.retracing = true;
-                    f.interlock.brake(&keys);
-                    f.operation = "沿原航线复飞";
-                    f.notify("垂直复飞受阻   ·   沿原进近路线退出");
-                    return;
-                }
-                f.set_course(Course::Ascent { from });
-                f.interlock.brake(&keys);
-                f.operation = "垂直复飞";
-                f.notify("已中止降落   ·   正在垂直复飞至安全高度");
-                return;
-            }
-            f.interlock.brake(&keys);
+        if let Course::Descent { from } | Course::Ascent { from } = course {
             f.course = None;
+            f.retracing = false;
+            f.alignment = None;
+            f.diversion = None;
             f.operation = "";
             f.progress = 0.;
-            f.auto_rates = Vec2::ZERO;
-            f.diversion = None;
-            f.apron = Some(terrain::Landing::at(pass.log.ship));
-            f.notify("已中止降落   ·   手动飞行");
+            if brake {
+                dynamics::abort(&mut pass.log, &mut f, &keys);
+                return;
+            }
+            let cmd = if matches!(course, Course::Descent { .. }) {
+                dynamics::site(from, true)
+            } else {
+                pass.log.mode = Mode::Landed;
+                f.interlock.brake(&keys);
+                dynamics::Command::Hover
+            };
+            dynamics::command(&mut pass.log, &mut f, cmd);
             return;
         }
-        if f.transfer(&mut pass.log, dt) {
-            return;
-        }
+        pass.log.utc += dt as f64;
         let mut step = dt * rooms::course_rate(&pass.log, &f) / course.duration();
         if matches!(course, Course::Passage { .. }) {
             step = step.min(0.055);
@@ -1433,25 +1438,11 @@ fn fly(
             f.course = None;
             f.operation = "";
             f.progress = 0.;
-            if pass.log.ground() {
-                // A climb input from final approach is not consent to
-                // take off. Require a fresh press after weight-on-wheels.
-                f.interlock.brake(&keys);
-                f.feel.touchdown(pass.log.ship.body);
-                crate::audio::play(&mut commands, sfx.land_ship.clone(), 0.45, None);
-                f.notify(if pass.log.walker.is_some() {
-                    "已着陆   ·   右舷气闸解锁"
-                } else {
-                    "起落架已锁定   ·   长按 E 离座"
-                });
-            } else if matches!(course, Course::Ascent { .. }) {
-                f.apron = Some(terrain::Landing::at(pass.log.ship));
-                f.notify(if pass.log.walker.is_some() {
-                    "起飞完成   ·   自动悬停"
-                } else {
-                    "低空悬停   ·   空格爬升   ·   L 降落"
-                });
-            } else {
+            {
+                pass.log.sim.reset_after_jump();
+                f.velocity = Vec3::ZERO;
+                f.bank = 0.;
+                dynamics::initialize(&mut pass.log, &mut f);
                 let b = &BODIES[pass.log.ship.body];
                 let landmark =
                     sites::get(pass.log.ship.body, sites::near(pass.log.ship).unwrap_or(0));
@@ -1490,8 +1481,16 @@ fn fly(
     let veto = brake
         || f.crew.remote.is_some_and(|c| c.brake)
         || (f.survey.is_some() && (manual_override || pilot_override));
-    if (local_land || delegated.is_some()) && !veto && pass.log.mode == Mode::Flight {
-        if p.body >= 5 {
+    if pass.log.sim.stage != dynamics::Stage::Docked
+        && (local_land || delegated.is_some())
+        && !veto
+        && pass.log.mode == Mode::Flight
+        && !matches!(
+            pass.log.sim.stage,
+            dynamics::Stage::Approach | dynamics::Stage::Descent
+        )
+    {
+        if !crate::voyage::nav::landable(p.body) {
             f.notify("无固体表面   ·   保持安全轨道");
         } else if terrain::is_water(p) {
             f.notify("着陆点位于水面，请移向陆地或在星图标记参考点");
@@ -1526,11 +1525,9 @@ fn fly(
         let velocity = f.velocity;
         f.guard.prepare(pass.log.ship, velocity);
     }
-    if !pass.log.ground() && (walking || occupied) && (f.cruise > 0. || f.crew.remote.is_some()) {
-        let before = pass.log.ship;
+    if pass.log.ground() || walking || occupied {
         let (crew_keys, turn) = crew::combine(&f, &ButtonInput::default(), Vec2::ZERO, dt);
         steer(&mut pass.log, &mut f, &crew_keys, turn, dt);
-        boarding::carry(&mut pass.log, &mut f, before);
     }
     if occupied {
         return;
@@ -1566,9 +1563,21 @@ fn fly(
             }
         }
         if !brake && (f.liftoff >= 0.65 || (!crewed && command == Some(Control::Landing))) {
-            pass.log.mode = Mode::Flight;
-            f.set_course(Course::Ascent { from: p });
+            f.interlock.brake(&keys);
+            dynamics::command(&mut pass.log, &mut f, dynamics::Command::Hover);
             crate::audio::play(&mut commands, sfx.takeoff.clone(), 0.5, None);
+        }
+        return;
+    }
+    if pass.log.sim.stage == dynamics::Stage::Docked {
+        if !walking {
+            steer(
+                &mut pass.log,
+                &mut f,
+                &ButtonInput::default(),
+                Vec2::ZERO,
+                dt,
+            );
         }
         return;
     }
@@ -1588,7 +1597,7 @@ fn fly(
             crate::audio::play(&mut commands, sfx.pulse.clone(), 0.4, None);
         }
     }
-    if !walking {
+    if !walking && !pass.log.ground() {
         if f.crew.remote.is_some() {
             let (combined, turn) = crew::combine(&f, &keys, intent, dt);
             steer(&mut pass.log, &mut f, &combined, turn, dt);

@@ -182,7 +182,10 @@ fn swells(p: vec3f) -> vec2f {
 fn density(p: vec3f, height: f32, wet: f32, swell: vec2f, blur: f32, resolved: f32) -> f32 {
     if height <= 0.0 || height >= 1.0 { return 0.0; }
     // Keep the bottom coherent. Humid columns grow into taller towers.
-    let build = wet - height*height * 0.66 + 0.009;
+    // Broader banks below, distinct convective heads above. The
+    // large-scale swell sets a coherent top instead of pixel-sized tufts.
+    let lift = w.circulation.w*(0.32*(swell.g-0.5)+0.19*smoothstep(0.015,0.19,wet));
+    let build = wet-height*height*(0.66-lift)+0.009;
     // Only soften the fine erosion octave on distant, poorly resolved
     // edges. Keep the medium billows and the density transfer unchanged.
     let fine_blur = max(blur,smoothstep(0.51,0.96,w.sampling.w)*smoothstep(0.02,0.24,blur));
@@ -196,7 +199,7 @@ fn density(p: vec3f, height: f32, wet: f32, swell: vec2f, blur: f32, resolved: f
     let earth = w.circulation.w;
     let head = earth*smoothstep(0.09,0.43,height);
     let cutoff = lower - 0.000005;
-    let mass_bound = (0.23+0.07*earth)*resolved;
+    let mass_bound = (0.23+0.16*earth)*resolved;
     let rough_bound = (0.12+0.035*earth)*(1.0-fine_blur);
     if build + 0.15 + 0.048*head + mass_bound + rough_bound < cutoff { return 0.0; }
 
@@ -221,7 +224,16 @@ fn density(p: vec3f, height: f32, wet: f32, swell: vec2f, blur: f32, resolved: f
     var mass_shape = 0.0;
     if resolved>0.0 {
         let mass = textureSampleLevel(billows,turbulence,uvw,0.0).rg - 0.5;
-        mass_shape = resolved*((0.46-0.08*earth)*mass.r+earth*0.22*mass.g);
+        // Group the small billows into contiguous rising cells. A second,
+        // slower field deforms the sides of towers as the wind shears them.
+        var tower = 0.0;
+        if earth>0.0 {
+            let core_uv = uvw.zxy*0.47+0.16*mass.rgg+vec3f(0.0,0.0,0.21)*height;
+            let core = textureSampleLevel(billows,turbulence,core_uv,0.0).rg-0.5;
+            let wall = 0.64*core.r+0.36*core.g;
+            tower = 0.28*wall-0.045*(1.0-convection);
+        }
+        mass_shape = resolved*((0.46-0.16*earth)*mass.r+earth*(0.20*mass.g+tower));
     }
     if build + swell_shape + mass_shape + rough_bound < cutoff { return 0.0; }
 
@@ -232,7 +244,7 @@ fn density(p: vec3f, height: f32, wet: f32, swell: vec2f, blur: f32, resolved: f
         rough = scallops * (1.0-fine_blur) * (1.0-smoothstep(0.23,0.55,build));
     }
     let shape = build + mass_shape + rough + swell_shape;
-    let ceiling = 1.0 - smoothstep(0.68,1.0,height);
+    let ceiling = 1.0 - smoothstep(0.74,1.0,height);
     return smoothstep(lower,0.142 + blur*0.060+soft,shape) * floor_fade * ceiling;
 }
 
@@ -433,6 +445,7 @@ fn march(eye: vec3f, dir: vec3f, sun: vec3f, altitude: f32, b: f32,
     var start = 0.0;
     let cosine = clamp(dot(dir,sun),-1.0,1.0);
     let forward = deck_lobe(cosine,0.59);
+    let edge_phase = deck_lobe(cosine,0.79)*0.048;
     let phase = 0.68 + 0.19*forward + 0.13*deck_lobe(cosine,-0.28);
     // Use the actual projected pixel footprint, including zoom and
     // oblique viewing distance. Never sample 210 m weather at 20 km/pixel.
@@ -442,9 +455,15 @@ fn march(eye: vec3f, dir: vec3f, sun: vec3f, altitude: f32, b: f32,
     let slant_depth = thickness/max(0.1,abs(b+start_ref)*w.sun.w);
     let middle = start_ref + min(0.38*min(roots.y-start_ref,slant_depth),0.2*w.ambient.w);
     let pixel = max(1.0,middle*pixel_angle);
-    let lod = log2(max(1.0,pixel*w.sampling.z));
+    // Oblique pixels intersect a larger horizontal area than their
+    // width at the ray midpoint. Filter humidity and small erosion
+    // independently, retaining the broad, planet-fixed storm fronts.
+    let aspect = inverseSqrt(clamp(abs(b+middle)*w.sun.w,0.16,1.0));
+    let footprint = pixel*mix(1.0,aspect,w.circulation.w);
+    let lod = log2(max(1.0,footprint*w.sampling.z));
     let resolved = 1.0-smoothstep(0.8,4.0,lod);
-    let erosion = smoothstep(0.0,2.2,lod);
+    let erosion = max(smoothstep(0.0,2.2,lod),
+        w.circulation.w*smoothstep(18.0,125.0,footprint));
 
     // Light follows the planet-fixed column throughout the flight. A
     // five-kilometre cloud can see the Sun after it sets at sea level.
@@ -461,7 +480,7 @@ fn march(eye: vec3f, dir: vec3f, sun: vec3f, altitude: f32, b: f32,
     let twilight = exp(-abs(mu+0.01)*11.0)*smoothstep(0.76,1.0,cosine);
     let tint = mix(w.ambient.rgb*vec3f(0.80,1.26,1.72),w.dusk.rgb,twilight);
     let haze = mix(w.horizon.rgb,tint*(0.005+daylight*(0.39+0.58*max(mu,0.0))),upper);
-    let air = w.sampling.y * (1.9 / w.ambient.w);
+    let air = w.sampling.y * ((1.9-0.53*w.circulation.w) / w.ambient.w);
     // When an entire cloud column is subpixel, integrate the projected
     // fractional coverage instead of marching through unresolved billows.
     let distant = outer*smoothstep(0.19,0.85,pixel/w.shape.w);
@@ -491,7 +510,18 @@ fn march(eye: vec3f, dir: vec3f, sun: vec3f, altitude: f32, b: f32,
         let opacity = coverage*(1.0-exp(-optical));
         var lit = skylight*0.68 + exposure*daylight*phase*(0.36+0.46*coverage);
         if w.circulation.w>0.0 {
-            lit = deck_scatter(coverage,unresolved,mu,phase,skylight,exposure*daylight);
+            // A neighbouring sunward column screens the side of a
+            // tower. Compare at the same mip and let the relief vanish
+            // together with the synoptic field at interplanetary range.
+            let lateral_sun = sun-column*mu;
+            let offset = clamp(pixel*1.45,5900.0,23000.0);
+            let sunward = moisture(eye+dir*middle+lateral_sun*offset,lod);
+            let flank = deck_cover(sunward,unresolved);
+            let relief = clamp(1.0+0.79*(coverage-flank),0.54,1.28);
+            let lee = moisture(eye+dir*middle-lateral_sun*offset,lod);
+            let rim_light = deck_cover(lee,unresolved)-flank;
+            let shade = mix(1.0,clamp(relief+0.65*rim_light,0.41,1.43),1.0-unresolved);
+            lit = deck_scatter(coverage,unresolved,mu,phase,skylight,exposure*daylight*shade);
         }
         let colour = mix(lit,haze,1.0-exp(-middle*air));
         far_light = vec4f(colour*opacity,opacity);
@@ -500,6 +530,10 @@ fn march(eye: vec3f, dir: vec3f, sun: vec3f, altitude: f32, b: f32,
         }
     }
 
+    // A long third light step reaches behind a nearby break in the
+    // cloud. Retire it under load without moving the view samples.
+    let long_ray = w.circulation.w*(1.0-smoothstep(0.38,0.93,w.sampling.w))
+        *(1.0-smoothstep(1.25,4.0,lod));
     var transmittance = 1.0;
     var light = vec3f(0.0);
     for (var i = 0u; i<44u; i+=1u) {
@@ -581,6 +615,7 @@ fn march(eye: vec3f, dir: vec3f, sun: vec3f, altitude: f32, b: f32,
             sky_day = open*smoothstep(-0.049,0.063,incidence+0.76*dip);
             solar = open*smoothstep(-0.008,0.047,incidence+dip);
         }
+        var overhead = 0.0;
         var beam = 0.0;
         if solar>0.0001 {
             let ahead = scattering + sun*(0.046*thickness);
@@ -593,21 +628,48 @@ fn march(eye: vec3f, dir: vec3f, sun: vec3f, altitude: f32, b: f32,
             let bank = density(further,level(further),far_wet,swells(further),1.0,detail);
             // Include density at the scattering point so a distant void
             // behind a thick wall cannot produce a fully lit rim.
-            let optical = 0.027*amount+slant*(0.106*shoulder+0.204*bank);
-            beam = exp(-w.optics.z*optical);
+            var optical = 0.027*amount+slant*(0.106*shoulder+0.204*bank);
+            if long_ray>0.0 && optical<0.46 {
+                let far_point = scattering+sun*(0.43*slant*thickness);
+                let height_far = level(far_point);
+                if height_far<1.0 {
+                    let mass = density(far_point,height_far,far_wet,swells(far_point),1.0,detail);
+                    optical += 0.205*slant*mass*long_ray*(1.0-smoothstep(0.29,0.46,optical));
+                }
+            }
+            // A nearby roof suppresses skylight even when a low sun
+            // slips through a lateral gap. Use a separate radial ray.
+            if w.circulation.w>0.0 && detail>0.0 && height<0.88 {
+                let roof = scattering+normalize(scattering)*(0.12*thickness);
+                overhead = density(roof,level(roof),wet,swells(roof),1.0,detail)
+                    *detail*(1.0-smoothstep(0.74,0.88,height));
+            }
+            beam = exp(-w.optics.z*optical*(1.0+0.32*w.circulation.w));
         }
         let edge = (1.0-amount)*(1.0-amount);
         let top = smoothstep(0.055,0.52,height);
         let bounced = sqrt(beam);
         let diffuse = w.ambient.rgb*(0.013+0.987*sky_day);
-        let fill = diffuse * (0.22+0.58*top+0.12*bounced*solar);
+        let fill = diffuse * (0.22+0.58*top+0.12*bounced*solar)
+            *mix(1.0,0.71+0.42*top,w.circulation.w*detail);
         let multiple = 0.20*(bounced-beam)+0.12*sqrt(bounced);
         let silver = edge*beam*(0.035+0.16*forward);
         let powder = 0.51+0.65*(1.0-exp(-4.8*amount));
-        let shadow_fill = 0.17+0.83*top;
-        let scatter = fill + exposure*solar*((beam*phase*powder+multiple)*shadow_fill+silver);
+        let crown_gain = 1.0+w.circulation.w*detail*0.53*top;
+        let shadow_fill = (0.17+0.83*top)*(1.0-0.35*overhead);
+        // Blue skylight reaches exposed crowns. The diffuse component
+        // penetrates deeper than the direct beam and warms the underside
+        // at sunrise. Keep the narrow forward peak on translucent edges.
+        let resolved_earth = w.circulation.w*detail;
+        let occluded = amount*(1.0-bounced);
+        let sky_tint = mix(vec3f(1.0),vec3f(0.59,0.76,1.04),resolved_earth*occluded)
+            *mix(vec3f(1.0),vec3f(0.51,0.63,0.81),overhead);
+        let rim = edge*beam*edge_phase;
+        let bounce = 0.27*occluded*sqrt(bounced)*(1.0-0.53*top);
+        let scatter = fill*sky_tint + exposure*solar*((beam*phase*powder*crown_gain+multiple)*shadow_fill
+            +silver+resolved_earth*(rim+bounce));
         let lit = mix(scatter,haze,1.0-exp(-(d+shift_d)*air));
-        let extinction = exp(-w.shape.y*amount*min(width,0.24*thickness));
+        let extinction = exp(-w.shape.y*(1.0+0.38*resolved_earth)*amount*min(width,0.24*thickness));
         // Approach the running mean before early termination. A small
         // change of opacity must not pop a bright cell into the tail.
         var source = lit;
@@ -624,6 +686,61 @@ fn march(eye: vec3f, dir: vec3f, sun: vec3f, altitude: f32, b: f32,
     light += light * (tail/max(0.001,1.0-transmittance));
     let near_light = vec4f(light,1.0-(transmittance-tail));
     return mix(near_light,far_light,distant);
+}
+
+// Clip the boundary layer below the cloud base so it can be composed
+// in front of the deck without a second pass.
+fn boundary_layer(eye: vec3f, dir: vec3f, sun: vec3f, altitude: f32,
+                  b: f32, limit: f32) -> vec4f {
+    let mu = w.sun.y;
+    let day = smoothstep(-0.085,0.065,mu);
+    if altitude>=w.shell.z || limit<=32.0 || day<=0.0 { return vec4f(0.0); }
+    let reach = min(min(limit,12000.0),chord(b,altitude,w.shell.z).y);
+    if reach<=32.0 { return vec4f(0.0); }
+    let low_sun = 1.0-smoothstep(0.04,0.52,mu);
+    let cosine = clamp(dot(dir,sun),-1.0,1.0);
+    let phase = 0.12+0.067*deck_lobe(cosine,0.71);
+    let open = disc_light(eye*w.sun.w,w.occultor,w.solar_disc);
+    let beam = mix(w.dusk.rgb,w.direct.rgb,smoothstep(0.0,0.34,mu))
+        * (phase*open*smoothstep(0.0,0.105,mu));
+    let fill = w.ambient.rgb*(0.42+0.38*open);
+    // One synoptic column shared across the short view path. Resolve
+    // individual shafts by moving the sunward sample through the billows.
+    let middle = eye+dir*(0.5*reach);
+    let layer = w.shell.z+0.18*(w.shell.w-w.shell.z);
+    let target_height = length(middle)-w.shell.x;
+    // As the disc sets, return to local humidity. A ray towards a
+    // Sun below the horizon would otherwise sample beyond the planet.
+    let solar_path = chord(dot(middle,sun),target_height,layer).y;
+    let centre = middle+sun*(solar_path*smoothstep(0.0,0.043,mu));
+    let wet = moisture(centre,2.0);
+    let swell = swells(centre);
+    let humidity = smoothstep(-0.24,0.16,wet);
+    let quality = 1.0-smoothstep(0.25,0.86,w.sampling.w);
+    let amount = day*(1.0-smoothstep(1250.0,w.shell.z,altitude))
+        *smoothstep(32.0,155.0,reach)*(0.26+humidity);
+    let drift = vec3f(w.wind.zw,0.0);
+    var result = vec4f(0.0);
+    for (var i=0u; i<5u; i+=1u) {
+        let t = f32(i)*0.2;
+        let width = reach*(0.4*t+0.04);
+        let d = reach*t*t+0.5*width;
+        let p = eye+dir*d;
+        let h = max(0.0,altitude+d*(b+0.5*d)*w.sun.w);
+        let eddy = textureSampleLevel(billows,turbulence,p/3900.0+drift,0.0).r;
+        let pool = exp(-h/185.0)*smoothstep(0.25,0.74,eddy);
+        let extinction = 0.000014*exp(-h/840.0)+0.000108*pool*low_sun;
+        let tau = extinction*width*amount;
+        var visibility = 1.0-0.78*humidity;
+        if quality>0.0 && mu>0.0 {
+            let q = p+sun*chord(dot(p,sun),h,layer).y;
+            let mass = density(q,0.18,wet,swell,1.0,1.0);
+            visibility = mix(visibility,exp(-3.6*mass),quality);
+        }
+        let source = fill+beam*visibility;
+        result += vec4f(source,1.0)*((1.0-result.a)*(1.0-exp(-tau)));
+    }
+    return result;
 }
 
 @fragment
@@ -721,7 +838,11 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
             shade *= lit*disc_light(hit*w.sun.w,w.occultor,w.solar_disc);
         }
     }
-    let colour = vec4f(bank.rgb,bank.a+(1.0-bank.a)*shade);
+    var colour = vec4f(bank.rgb,bank.a+(1.0-bank.a)*shade);
+    if w.circulation.w>0.0 && altitude<w.shell.z {
+        let mist = boundary_layer(eye,dir,sun,altitude,b,min(ground,limit));
+        colour = mist+colour*(1.0-mist.a);
+    }
     out.color = tunnel+colour*w.horizon.w*(1.0-tunnel.a);
     return out;
 }

@@ -14,6 +14,7 @@ pub(super) enum Lamp {
     Strobe,
     Window(usize),
     Reentry,
+    Sheath(usize),
     Work(usize),
 }
 
@@ -56,6 +57,30 @@ pub(super) fn install(
             ..default()
         },
     ));
+    // Keep these hull-local. The pressure front is brightest over the
+    // bridge shoulders. Cooling filaments illuminate the aft hardpoints.
+    for (index, point) in [
+        Vec3::new(-11.8, 11.8, -11.),
+        Vec3::new(11.8, 11.8, -11.),
+        Vec3::new(-26.7, 9.4, 23.),
+        Vec3::new(26.7, 9.4, 23.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        commands.spawn((
+            ChildOf(root),
+            Lamp::Sheath(index),
+            Visibility::Hidden,
+            Transform::from_translation(point),
+            PointLight {
+                radius: 3.1,
+                range: 21.,
+                intensity: 0.,
+                ..default()
+            },
+        ));
+    }
     let lens = meshes.add(Sphere::new(1.).mesh().uv(16, 10));
     let mut mount = |lamp: Lamp, at: Vec3, normal: Vec3, size: Vec3, lit: LinearRgba| {
         let dye = lit.to_vec3();
@@ -213,11 +238,7 @@ pub(super) fn animate(
         super::rooms::position(&pass.log)
     };
     let hull = super::scene::hull_rotation(p, pass.log.mode, &flight);
-    let spill = if flight.cockpit || deck.is_some() {
-        super::aero::Spill::sample(&pass.log, &flight, hull)
-    } else {
-        super::aero::Spill::default()
-    };
+    let spill = super::aero::Spill::sample(&pass.log, &flight, hull);
     let windows = cabin::windows(deck, warp, || {
         let sky = reflections
             .as_ref()
@@ -235,6 +256,7 @@ pub(super) fn animate(
         let active = match lamp {
             Lamp::Window(_) | Lamp::Work(_) => interior.is_some_and(|output| output.flux > 0.),
             Lamp::Reentry => reentry > 0.0001,
+            Lamp::Sheath(i) => spill.skin[*i].max_element() > 0.0001,
             Lamp::Forward => a.search,
             Lamp::Approach => flood,
             Lamp::Port | Lamp::Starboard => a.beacon,
@@ -282,7 +304,13 @@ pub(super) fn animate(
             } else if *lamp == Lamp::Reentry {
                 let colour = spill.canopy / reentry;
                 light.color = Color::linear_rgb(colour.x, colour.y, colour.z);
-                640_000. * reentry * cabin_gain
+                1_020_000. * reentry * cabin_gain
+            } else if let Lamp::Sheath(i) = *lamp {
+                let peak = spill.skin[i].max_element();
+                let tint = spill.skin[i] / peak;
+                light.color = Color::linear_rgb(tint.x, tint.y, tint.z);
+                let flux = if i < 2 { 13_000_000. } else { 21_000_000. };
+                peak * flux * cabin_gain
             } else {
                 185_000. * gain
             };

@@ -1266,7 +1266,10 @@ impl Tree {
             Species::Kapok | Species::StonePine | Species::Acacia => 0.39 + 0.93 * distant,
             _ => 0.37 + 0.83 * distant,
         };
-        let core = width * fullness;
+        // Widen the distant foliage proxy horizontally without extending
+        // branch lengths or changing the elevation of terminal shoots.
+        let cover = 1. + distant * self.grouping.sqrt() * if needle { 0.24 } else { 0.34 };
+        let core = width * fullness * cover;
         let shift = core * distant * (0.08 + 0.14 * lane(seed, 59));
         let center = root + axis * (floor + span * 0.5) + bearing * shift;
         if MEASURE {
@@ -1276,7 +1279,7 @@ impl Tree {
             bounds.base = center.y - half * 1.07;
             bounds.radius2 = bounds
                 .radius2
-                .max((axis.xz().length() + shift + width * (1.30 * fullness).max(0.50)).powi(2));
+                .max((axis.xz().length() + shift + (1.30 * core).max(0.50 * width)).powi(2));
         } else {
             // The central mass and branch positions share their height and
             // crown line. At long range it fills the spaces between the limbs.

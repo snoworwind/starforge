@@ -168,7 +168,7 @@ fn emblem(p: &egui::Painter, centre: Pos2, radius: f32, option: Universe) {
 }
 
 pub(super) fn departure(ui: &mut Ui, draft: &mut WorldRequest, initial_ship: &mut usize) {
-    super::heading(ui, "太阳系航行", "新建写实航程");
+    super::heading(ui, "恒星际航行", "新建写实航程");
     if ui.available_height() >= 340. {
         orbit(ui);
     } else {

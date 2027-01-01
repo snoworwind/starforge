@@ -257,7 +257,7 @@ pub(in crate::voyage::terrain) fn populate(p: Position, ground: &Batch, out: &mu
 // Flight queries visit only the two coarsest shells. A metre-scale
 // fracture has the same radial anchor whether or not a patch is resident.
 pub(super) fn obstacles(p: Position, reach: f32, out: &mut Batch) {
-    if p.body < 5 && reach.is_finite() && reach > 0. {
+    if crate::voyage::nav::landable(p.body) && reach.is_finite() && reach > 0. {
         deposits(p, &Batch::default(), out, 1, Some(reach));
     }
 }
@@ -293,6 +293,10 @@ fn deposits(p: Position, ground: &Batch, out: &mut Batch, band: u8, scan: Option
         scatter(p, shell, |n, mut rng| {
             if scan.is_none() && out.idx.len() / 3 + 30 > MAX_TRIANGLES {
                 return false;
+            }
+            // The published survey coordinates are small clear terraces.
+            if p.body >= 9 && n.distance(Position::anchor(p.body).up) * radius < 60. {
+                return true;
             }
             if p.body == 2 && rng.unit() < shelf(n.y) {
                 return true;
@@ -377,7 +381,7 @@ fn deposits(p: Position, ground: &Batch, out: &mut Batch, band: u8, scan: Option
                 3 => Vec3::new(0.84, 0.85, 0.93),
                 4 => Vec3::new(1.12, 0.55, 0.32)
                     .lerp(Vec3::new(0.29, 0.23, 0.23), rng.unit().powi(2)),
-                _ => Vec3::new(0.70, 0.65, 0.61),
+                _ => Vec3::splat(0.32) + geology::orbital_sample(p.body, n).1 * 1.7,
             } * (0.63 + 0.24 * rock)
                 * rng.range(0.59, 1.28);
             let east = (frame * nav::east(n)).as_vec3().xz();

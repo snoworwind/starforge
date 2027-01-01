@@ -7,6 +7,10 @@ use std::task::Poll;
 // Keep all original 30° bearings. Interleave two more headings in
 // each gap so an otherwise usable clearing can avoid an exit ledge.
 const SPOKES: usize = 36;
+// Powered stationkeeping has bounded residual motion. Compare against the
+// original sample, never the previous frame, so drift cannot accumulate.
+const MAX_SURVEY_DRIFT: f64 = 0.05;
+const MAX_SURVEY_TURN: f32 = 0.01;
 const RINGS: [f64; 6] = [18., 36., 60., 96., 144., 216.];
 
 // Alternate sides of north within a ring, never skipping to a more
@@ -90,6 +94,7 @@ impl Leg {
 pub(super) struct Survey {
     reason: String,
     origin: Position,
+    bank: f32,
     owner: Option<(u64, u64)>,
     variant: usize,
     direct: Option<Task<Option<&'static str>>>,
@@ -134,15 +139,15 @@ impl Survey {
         }
     }
 
-    fn current(&self, p: Position, variant: usize) -> bool {
+    fn current(&self, p: Position, bank: f32, variant: usize) -> bool {
         let old = self.origin;
         self.variant == variant
             && old.body == p.body
-            && old.up == p.up
-            && old.east == p.east
-            && old.altitude == p.altitude
-            && old.yaw == p.yaw
-            && old.pitch == p.pitch
+            && old.world().distance(p.world()) <= MAX_SURVEY_DRIFT
+            && old.east.distance(p.east) <= 1e-5
+            && (old.yaw - p.yaw).cos() >= MAX_SURVEY_TURN.cos()
+            && (old.pitch - p.pitch).abs() <= MAX_SURVEY_TURN
+            && (self.bank - bank).cos() >= MAX_SURVEY_TURN.cos()
     }
 }
 
@@ -179,7 +184,7 @@ impl Flight {
         if let Some(scan) = self
             .survey
             .as_ref()
-            .filter(|scan| scan.owner == owner && scan.current(p, variant))
+            .filter(|scan| scan.owner == owner && scan.current(p, self.bank, variant))
         {
             if let Some(leg) = scan.proposal
                 && self.notice_time > 0.
@@ -218,11 +223,11 @@ impl Flight {
             && self.cruise == 0.
             && self.avionics.hold.is_none()
         {
-            self.velocity = Vec3::ZERO;
             self.notify("测量支点与下降净空   ·   X 取消");
             self.survey = Some(Survey {
                 reason: String::new(),
                 origin: p,
+                bank: self.bank,
                 variant,
                 owner,
                 next: 0,
@@ -273,14 +278,13 @@ impl Flight {
         {
             self.notify(format!("{reason}   ·   X 停稳后按 L 搜索"));
         } else {
-            // Capture the last few cm/s left by exponential braking.
-            self.velocity = Vec3::ZERO;
             self.notify(format!("{reason}   ·   搜索附近空地中"));
             self.survey = Some(Survey {
                 // Keep the failure visible after this frame. Omit the
                 // generic suggestion once there is a specific alternative.
                 reason: reason.split('，').next().unwrap_or(reason).to_owned(),
                 origin: p,
+                bank: self.bank,
                 owner,
                 variant,
                 direct: None,
@@ -314,7 +318,7 @@ impl Flight {
             || self.course.is_some()
             || unavailable
             || log.ground()
-            || !scan.current(log.ship, variant)
+            || !scan.current(log.ship, self.bank, variant)
             || self.notice_time <= 0.
         {
             if self.notice_time > 0. {
@@ -372,25 +376,6 @@ impl Flight {
                 self.notice_time = 10.;
             }
         }
-    }
-
-    pub(super) fn transfer(&mut self, log: &mut Journal, dt: f32) -> bool {
-        let Some(mut leg) = self.diversion else {
-            return false;
-        };
-        let before = log.ship;
-        leg.elapsed = (leg.elapsed + dt * rooms::course_rate(log, self)).min(leg.duration);
-        log.ship = leg.at(f64::from(leg.elapsed / leg.duration));
-        log.kilometres += before.world().distance(log.ship.world()) / 1000.;
-        boarding::carry(log, self, before);
-        self.auto_rates = avionics::rates(before, log.ship, dt);
-        if leg.elapsed >= leg.duration {
-            self.diversion = None;
-            self.operation = "自动降落";
-        } else {
-            self.diversion = Some(leg);
-        }
-        true
     }
 }
 
@@ -457,6 +442,22 @@ mod tests {
     }
 
     #[test]
+    fn survey_tolerates_hover_residuals_but_never_rebases() {
+        let app = blocked_coast();
+        let origin = log(&app).ship;
+        let mut flight = Flight::default();
+        flight.find_clearing(origin, 0, None, "test");
+        let survey = flight.survey.as_ref().unwrap();
+        let mut current = origin;
+        current.yaw += 0.002;
+        current.advance(DVec3::X * 0.018);
+        assert!(survey.current(current, 0.002, 0));
+        assert!(!survey.current(current, 0.1, 0));
+        current.advance(DVec3::X * 0.04);
+        assert!(!survey.current(current, 0., 0));
+    }
+
+    #[test]
     fn background_survey_picks_the_same_first_leg_and_never_reuses_a_stale_offer() {
         let app = blocked_coast();
         let p = log(&app).ship;
@@ -465,6 +466,7 @@ mod tests {
             let mut scan = Survey {
                 reason: String::new(),
                 origin: p,
+                bank: 0.,
                 owner: None,
                 variant: 0,
                 direct: None,
@@ -524,7 +526,7 @@ mod tests {
         input(&mut app, None, 29);
         let f = app.world().resource::<Flight>();
         assert!(f.course.is_none() && f.survey.as_ref().unwrap().proposal.is_some());
-        assert_eq!(log(&app).ship.world(), start.world());
+        assert!(log(&app).ship.world().distance(start.world()) <= MAX_SURVEY_DRIFT);
         app.world_mut()
             .resource_mut::<Flight>()
             .crew
@@ -542,7 +544,8 @@ mod tests {
             .unwrap()
             .landing = true;
         input(&mut app, None, 2);
-        assert!(app.world().resource::<Flight>().diversion.is_some());
+        assert_eq!(log(&app).sim.mode, dynamics::Mode::Autopilot);
+        assert_eq!(log(&app).sim.stage, dynamics::Stage::Approach);
     }
 
     #[test]
@@ -684,7 +687,7 @@ mod tests {
         for key in [None, Some(KeyF), None, Some(KeyP), None, Some(KeyP)] {
             input(&mut app, key, 1);
             assert!(pending(&app));
-            assert_eq!(log(&app).ship.world(), ship.world());
+            assert!(log(&app).ship.world().distance(ship.world()) <= MAX_SURVEY_DRIFT);
         }
         app.insert_resource(ButtonInput::<MouseButton>::default());
         input(&mut app, None, 1);
@@ -755,22 +758,36 @@ mod tests {
         input(&mut app, None, 26);
         let f = app.world().resource::<Flight>();
         assert!(f.course.is_none());
-        assert_eq!(log(&app).ship.world(), start.world());
+        assert!(log(&app).ship.world().distance(start.world()) <= MAX_SURVEY_DRIFT);
         let leg = f.survey.as_ref().unwrap().proposal.unwrap();
         assert!(terrain::landing_hazard(leg.at(1.)).is_none());
         input(&mut app, Some(KeyL), 1);
+        input(&mut app, None, 1);
+        // Test the interruption during the first second, independent of automatic time acceleration.
+        app.world_mut().resource_mut::<Flight>().command = Some(dynamics::Command::Warp(0));
         input(&mut app, None, 12);
         let here = log(&app).ship;
-        assert_eq!(here.altitude, start.altitude);
-        assert_ne!(here.world(), start.world());
+        let to = leg.at(1.);
+        let progress = start.up.distance(to.up) - here.up.distance(to.up);
+        assert!(progress * here.radius() > 0.05, "no lateral progress");
+        assert!(here.altitude > terrain::height(here.body, here.up));
+        assert!(matches!(
+            log(&app).sim.stage,
+            dynamics::Stage::Approach | dynamics::Stage::Descent
+        ));
         let flight = app.world().resource::<Flight>();
         let pass = app.world().resource::<Passport>();
-        assert!(flight.diversion.is_some());
+        assert!(flight.diversion.is_none() && flight.course.is_none());
         assert_eq!(crew::advertise(flight, pass).transit, 0);
         input(&mut app, Some(KeyX), 1);
         let f = app.world().resource::<Flight>();
         assert!(f.course.is_none() && f.diversion.is_none());
-        assert_eq!(log(&app).ship.world(), here.world());
+        assert_eq!(log(&app).sim.stage, dynamics::Stage::Idle);
+        assert_eq!(log(&app).sim.mode, dynamics::Mode::Assist);
+        // Braking takes thrust and time. Neither freeze nor teleport to the site.
+        input(&mut app, None, 1);
+        let delta = log(&app).ship.world().distance(here.world());
+        assert!(delta > 0. && delta < 2., "{delta} m after abort");
     }
 
     #[test]
@@ -791,18 +808,26 @@ mod tests {
             app.world().resource::<Flight>().landing_status(),
             Some(("改降", "转移至备降点"))
         );
-        for _ in 0..600 {
-            if app.world().resource::<Flight>().diversion.is_none() {
+        input(&mut app, None, 1);
+        assert_eq!(log(&app).sim.stage, dynamics::Stage::Approach);
+        let endpoint = leg.at(1.);
+        assert!(app.world().resource::<Flight>().course.is_none());
+        let mut descended = false;
+        for _ in 0..1200 {
+            input(&mut app, None, 1);
+            descended |= log(&app).sim.stage == dynamics::Stage::Descent;
+            if log(&app).ground() {
                 break;
             }
-            input(&mut app, None, 1);
         }
-        let f = app.world().resource::<Flight>();
-        assert!(matches!(f.course, Some(Course::Descent { .. })));
-        assert_eq!(f.landing_status(), None);
-        input(&mut app, None, 600);
-        assert!(log(&app).ground() && log(&app).valid());
-        assert_eq!(log(&app).ship.up, leg.at(1.).up);
+        let journal = log(&app);
+        let miss = journal.ship.up.distance(endpoint.up) * endpoint.radius();
+        assert!(
+            descended && journal.ground() && journal.valid(),
+            "{} (miss {miss} m)",
+            journal.sim.status
+        );
+        assert!(miss < 1., "missed surveyed landing by {miss} m");
         assert!(terrain::landing_hazard(start).is_some());
     }
 }

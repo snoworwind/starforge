@@ -30,7 +30,10 @@ fn twilight(base: Vec3, elevation: f32, mu: f32, cosine: f32, density: f32, ligh
         let path = 1. / (0.041 + 0.56 * (elevation + mu.max(0.)));
         let amber = Vec3::new(1., (-0.084 * path).exp(), (-0.22 * path).exp());
         sky *= Vec3::ONE.lerp(amber, 0.68 * weight);
-        sky += amber * ((-6.4 * elevation).exp() * 1.36 * weight * light);
+        let z = (elevation - 0.21 + 0.48 * mu) / 0.135;
+        let violet = (-z * z).exp() * (1. - ramp(0., 0.14, mu));
+        let secondary = Vec3::new(0.142, 0.042, 0.198) * violet;
+        sky += (amber * ((-6.4 * elevation).exp() * 1.36) + secondary) * (weight * light);
     }
     sky
 }

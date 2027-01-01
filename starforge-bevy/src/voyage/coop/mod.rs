@@ -51,7 +51,9 @@ impl Track {
     pub fn valid(&self) -> bool {
         (self.last.is_some() == (self.scans > 0))
             && (self.via.is_some() == (self.legs > 0))
-            && self.via.is_none_or(|(a, b)| a < 9 && b < 9 && a != b)
+            && self
+                .via
+                .is_none_or(|(a, b)| a < BODIES.len() && b < BODIES.len() && a != b)
             && self
                 .last
                 .is_none_or(|(b, i)| b < 9 && i.is_none_or(|s| s < sites::count(b)))
@@ -153,11 +155,12 @@ impl Report {
             flight,
             landed: log.ground(),
             eva,
-            port: flight
+            port: p.body < super::PORT_COUNT
+                && flight
                 && p.altitude >= 1000.
                 && p.altitude - terrain::height(p.body, p.up) >= 1000.,
-            orbital: log.orbital,
-            samples: log.samples,
+            orbital: (log.orbital & 511) as u16,
+            samples: (log.samples & 31) as u16,
             sites: log.sites,
             pulse,
             spectrum,
@@ -203,7 +206,7 @@ impl Report {
         self.near(target) || self.at_ramp(target)
     }
     fn valid(self) -> bool {
-        self.body < 9
+        self.body < BODIES.len()
             && self.site.is_none_or(|i| i < sites::count(self.body))
             && self.samples < 32
             && self.pulse < 512
@@ -213,9 +216,11 @@ impl Report {
             && self
                 .scan_site
                 .is_none_or(|i| self.scan_body.is_some_and(|b| i < sites::count(b)))
-            && self.via.is_none_or(|(a, b)| a < 9 && b < 9 && a != b)
+            && self
+                .via
+                .is_none_or(|(a, b)| a < BODIES.len() && b < BODIES.len() && a != b)
             && !(self.flight && (self.landed || self.eva || self.busy))
-            && (!self.port || self.flight)
+            && (!self.port || (self.flight && self.body < super::PORT_COUNT))
             && self.xyz.iter().all(|x| x.unsigned_abs() <= 2_000_000_000)
     }
     fn near(self, other: Self) -> bool {

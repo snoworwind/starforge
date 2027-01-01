@@ -30,7 +30,7 @@ pub(super) struct Body(pub(super) usize);
 pub(super) struct Atlas(pub [Handle<Image>; 3]);
 
 pub(super) fn spawn(commands: &mut Commands, index: usize) -> Entity {
-    assert!(index < MAPS.len());
+    assert!(index < super::nav::BODIES.len());
     commands
         .spawn((
             Body(index),
@@ -84,20 +84,45 @@ const MAPS: [&[u8]; 9] = [
 
 // Polar/equatorial ratio. Landable surfaces stay spherical to agree with
 // the geodetic flight frame all the way to the last metre of the descent.
-pub(super) const POLAR: [f32; 9] = [1., 1., 1., 1., 1., 0.93513, 0.90204, 0.97707, 0.98292];
+const COUNT: usize = super::nav::BODIES.len();
+pub(super) const POLAR: [f32; COUNT] = {
+    let mut p = [1.; COUNT];
+    p[5] = 0.93513;
+    p[6] = 0.90204;
+    p[7] = 0.97707;
+    p[8] = 0.98292;
+    p
+};
 
 // Linear scattered light and exterior shell thickness in equatorial radii.
-pub(super) const AIR: [[f32; 4]; 9] = [
-    [0.; 4],
-    [0.83, 0.51, 0.22, 0.021],
-    [0.09, 0.33, 0.95, 0.021],
-    [0.; 4],
-    [0.72, 0.24, 0.088, 0.019],
-    [0.34, 0.37, 0.43, 0.009],
-    [0.54, 0.43, 0.26, 0.011],
-    [0.15, 0.49, 0.57, 0.014],
-    [0.09, 0.25, 0.79, 0.016],
-];
+pub(super) const AIR: [[f32; 4]; COUNT] = {
+    let mut a = [[0.; 4]; COUNT];
+    let base = [
+        [0.; 4],
+        [0.83, 0.51, 0.22, 0.021],
+        [0.09, 0.33, 0.95, 0.021],
+        [0.; 4],
+        [0.72, 0.24, 0.088, 0.019],
+        [0.34, 0.37, 0.43, 0.009],
+        [0.54, 0.43, 0.26, 0.011],
+        [0.15, 0.49, 0.57, 0.014],
+        [0.09, 0.25, 0.79, 0.016],
+    ];
+    let mut i = 0;
+    while i < base.len() {
+        a[i] = base[i];
+        i += 1;
+    }
+    a[10] = [0.03, 0.095, 0.21, 0.085];
+    a[23] = [0.96, 0.41, 0.095, 0.12];
+    a[30] = [0.02, 0.055, 0.092, 0.041];
+    // Red dwarf planet atmospheres are illustrative scenarios.
+    a[32] = [0.19, 0.16, 0.34, 0.013];
+    a[35] = [0.39, 0.19, 0.13, 0.017];
+    a[36] = [0.14, 0.33, 0.66, 0.021];
+    a[37] = [0.18, 0.29, 0.38, 0.012];
+    a
+};
 
 #[derive(Clone, Copy, ShaderType, Default, Debug)]
 struct Parameters {
@@ -775,11 +800,76 @@ pub(super) fn ring_fields(transmission: bool) -> Result<Image, TextureError> {
     Ok(mips(image, true, false))
 }
 
+// Build albedo and signed east/north slopes together, only when a globe
+// becomes visible. Do not bake an arbitrary sun direction into the atlas.
+fn generated_atlas(index: usize) -> [Image; 2] {
+    const W: usize = 1024;
+    const H: usize = W / 2;
+    let radius = super::nav::BODIES[index].radius;
+    let pitch = std::f64::consts::TAU / W as f64;
+    let mut rgb = Vec::with_capacity(W * H * 4);
+    let mut dem = Vec::with_capacity(W * H);
+    let mut slopes = Vec::with_capacity(W * H * 4);
+    let latitude = |y: usize| 90. - (y as f64 + 0.5) * 180. / H as f64;
+    for y in 0..H {
+        for x in 0..W {
+            let n = super::nav::normal(latitude(y), (x as f64 + 0.5) * 360. / W as f64 - 180.);
+            let (height, colour) = super::terrain::orbital_sample(index, n);
+            dem.push(height);
+            rgb.extend(colour.to_array().map(|c| (c.sqrt() * 255.).round() as u8));
+            rgb.push(255);
+        }
+    }
+    let pack = |g: f64| (128. + 240. * g).round().clamp(0., 255.) as u8;
+    for y in 0..H {
+        let cos = latitude(y).to_radians().cos();
+        for x in 0..W {
+            let ew = dem[y * W + (x + 1) % W] - dem[y * W + (x + W - 1) % W];
+            let ns = dem[y.saturating_sub(1) * W + x] - dem[(y + 1).min(H - 1) * W + x];
+            let step = 2. * radius * pitch;
+            slopes.extend([pack(ew / (step * cos)), pack(ns / step), 0, 255]);
+        }
+    }
+    let image = |pixels, format| {
+        let mut atlas = Image::new(
+            Extent3d {
+                width: W as u32,
+                height: H as u32,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            pixels,
+            format,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        atlas.sampler = ImageSampler::linear();
+        atlas
+    };
+    [
+        mips(image(rgb, TextureFormat::Rgba8UnormSrgb), true, true),
+        signed_mips(image(slopes, TextureFormat::Rgba8Unorm)),
+    ]
+}
+
 fn maps(
     server: &AssetServer,
     index: usize,
     reflect: super::reflections::Globe,
 ) -> (Handle<Image>, Handle<Image>) {
+    if index >= MAPS.len() {
+        use std::sync::{Arc, OnceLock};
+        let images = Arc::new(OnceLock::new());
+        let shared = images.clone();
+        let base = server.add_async(async move {
+            let image = &shared.get_or_init(|| generated_atlas(index))[0];
+            reflect.publish(image);
+            Ok::<_, TextureError>(image.clone())
+        });
+        let slope = server.add_async(async move {
+            Ok::<_, TextureError>(images.get_or_init(|| generated_atlas(index))[1].clone())
+        });
+        return (base, slope);
+    }
     let field_probe = reflect.clone();
     let base = server.add_async(async move {
         let mut image = unfiltered(MAPS[index], "jpg", true)?;

@@ -314,6 +314,29 @@ fn earth_dem_sample(uv:vec2f,size:vec2f,slopes:bool) -> vec3f {
     return vec3f(h,0.5*dx,0.5*dy);
 }
 
+// Four bilinear samples towards the Sun across the orbital relief grid.
+// Compare slopes in the tangent plane, with the drop due to curvature.
+// Geographic projection at each step keeps the trace continuous at 180°.
+fn ridge_visibility(n: vec3f, sun: vec3f, mu: f32, h: f32, size: vec2f,
+                    metres: f32) -> f32 {
+    let weight = smoothstep(0.0,0.025,mu)*(1.0-smoothstep(0.11,0.29,mu));
+    if weight<=0.0 { return 1.0; }
+    let tangent = normalize(sun-n*mu);
+    let slope = mu*inverseSqrt(1.0-mu*mu);
+    var horizon = -1.0;
+    var d = 12500.0;
+    for (var i=0u; i<4u; i+=1u) {
+        let uv = geographic(n+tangent*(d/6371000.0));
+        let ridge = earth_dem_sample(uv,size,false).x;
+        let rise = ridge-max(h,0.0)-d*d/12742000.0;
+        // Account for the solar disc and the filtered height footprint.
+        let blur = 0.009+0.038*min(1.0,metres/d);
+        horizon = max(horizon,(rise/d-slope)/blur);
+        d *= 1.87;
+    }
+    return 1.0-0.83*weight*smoothstep(-1.0,1.0,horizon);
+}
+
 // Use the same base snowline as the landing survey. Lower it along
 // the short maritime spines which are narrower than a DEM cell.
 fn snow_line(uv:vec2f,n:vec3f) -> f32 {
@@ -407,7 +430,14 @@ fn regional(uv:vec2f,n:vec3f,source:vec3f,water:vec3f,ocean:f32,h:f32,
     let stream=mix(mineral,vec3f(0.033,0.062,0.047),watercourse*0.37);
     let land=mix(stream,ice_colour,pack)*(variation*relief_light);
     let shallow=coastal*(1.-smoothstep(4.,95.,-min(h,relief)));
-    let offshore=mix(water,vec3f(0.026,0.145,0.163),shallow);
+    // Pale carbonate sand on warm shelves, darker sediment in cold
+    // water. A submerged continuation of the drainage field breaks up
+    // the depth contours without moving the land/water boundary.
+    let tropical=1.0-smoothstep(0.27,0.61,abs(n.y));
+    let bar=smoothstep(-0.31,0.32,fold.w+0.56*basin.w-0.53*channel);
+    let lagoon=mix(vec3f(0.011,0.125,0.155),vec3f(0.059,0.293,0.245),bar);
+    let shoal=mix(vec3f(0.029,0.117,0.135),lagoon,tropical);
+    let offshore=mix(water,shoal,shallow);
     return vec4f(mix(land,offshore,local_sea),local_sea);
 }
 
@@ -639,7 +669,11 @@ fn earth(
         land_n=normalize(n-relief*(coverage*(1.-0.68*ice)));
     }
 
-    let sun_cos=max(0.,dot(mix(land_n,n,sea),l));
+    var sun_cos=max(0.,dot(mix(land_n,n,sea),l));
+    if slopes && sun_cos>0.0 {
+        let visible=ridge_visibility(n,l,mu,h,dem_size,metres);
+        sun_cos*=mix(1.0,visible,coverage*slope_weight);
+    }
     let sharpened=ground*(1.+clamp(micro_val,-0.18,0.22)*coverage*(1.-approach*0.7));
     // Split mixed atlas pixels before restoring subpixel land cover.
     let dune=mix(vec3f(0.162,0.133,0.068),vec3f(0.067,0.111,0.041),
@@ -1132,6 +1166,17 @@ fn surface(
     let l=body.sun.xyz;
     let mu=dot(normal,l);
     let cos_eye=max(dot(normal,v),0.0);
+    if index>=9 {
+        let colour=textureSampleGrad(albedo,surface_filter,coords,dx,dy).rgb;
+        let samples=textureSampleGrad(fields,field_filter,coords,dx,dy).rg;
+        let gradient=(samples*255.-128.)/240.;
+        let east=vec3f(n.z,0.,-n.x)/max(length(n.xz),1.e-6);
+        let slope=(east*gradient.x+cross(n,east)*gradient.y)*smoothstep(0.,0.035,length(n.xz));
+        let incidence=max(0.,dot(normalize(n-1.65*slope),l));
+        let haze=body.air.rgb*pow(1.-clamp(cos_eye,0.,1.),3.2)*0.28;
+        let horizon=smoothstep(-0.055,0.047,mu);
+        return colour*0.0022+horizon*exposure()*(colour*(1.35*incidence+0.022)+haze);
+    }
     var uv=coords;
     if index>=5 || index==1 {
         // Small latitude-dependent shears preserve the measured storm belts.

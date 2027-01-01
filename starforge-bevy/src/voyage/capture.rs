@@ -148,8 +148,10 @@ fn record(
 
 #[derive(Resource)]
 struct Shot {
+    next: std::collections::VecDeque<(PathBuf, String)>,
     path: PathBuf,
     cockpit: bool,
+    planet_map: bool,
     wait: u32,
     taken: bool,
     done: bool,
@@ -157,9 +159,36 @@ struct Shot {
 }
 
 pub(super) fn snapshot(app: &mut App, path: PathBuf, cockpit: bool) {
+    // Optional flight-test roll. Reuse a single renderer and asset cache.
+    // The input directory contains real journals from dynamics::tests.
+    let mut next = std::collections::VecDeque::new();
+    if let Some(folder) = std::env::var_os("STARFORGE_FLIGHT_SERIES") {
+        let list: &[&str] = if std::env::var_os("STARFORGE_STATION_SERIES").is_some() {
+            &[
+                "computer", "planner", "entry", "approach", "docked", "airlock", "gallery",
+            ]
+        } else {
+            &[
+                "computer", "cockpit", "ascent", "transfer", "entry", "landing",
+            ]
+        };
+        for &name in list {
+            let recording = match name {
+                "computer" | "cockpit" | "planner" => "orbit",
+                "airlock" | "gallery" => "docked",
+                _ => name,
+            };
+            next.push_back((
+                PathBuf::from(&folder).join(format!("{recording}.json")),
+                name.to_owned(),
+            ));
+        }
+    }
     app.insert_resource(Shot {
+        next,
         path,
         cockpit,
+        planet_map: std::env::var("STARFORGE_VOYAGE_MAP").is_ok_and(|v| v == "1"),
         wait: 0,
         taken: false,
         done: false,
@@ -172,6 +201,8 @@ fn take_shot(
     mut commands: Commands,
     mut f: ResMut<Flight>,
     mut shot: ResMut<Shot>,
+    windows: Query<&Window>,
+    mut pass: ResMut<Passport>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if shot.cockpit && !f.cockpit {
@@ -182,6 +213,64 @@ fn take_shot(
     }
     if shot.done {
         println!("SHOT_OK {}", shot.path.display());
+        if let Some((file, name)) = shot.next.pop_front() {
+            let entry = name == "entry";
+            let log = if entry {
+                Passport::preview("entry", false).log
+            } else {
+                let Ok(Some(log)) = journal::read(&file) else {
+                    eprintln!("Invalid checkpoint {}", file.display());
+                    exit.write(AppExit::error());
+                    return;
+                };
+                log
+            };
+            if log.sim.vehicle.variant != pass.variant {
+                exit.write(AppExit::error());
+                return;
+            }
+            let reload = pass.log.ship.body != log.ship.body;
+            pass.log = log;
+            pass.log.sim.warp = 0;
+            pass.log.sim.auto_warp = false;
+            *f = Flight {
+                target: if name == "landing" { 2 } else { 3 },
+                boom: Vec2::new(0., if name == "ascent" { 0.54 } else { 0.235 }),
+                arrival: reload.then(scene::Arrival::default),
+                ..default()
+            };
+            if entry {
+                aero::set_cruise(&pass.log, &mut f)
+            }
+            dynamics::restore_readings(&pass.log, &mut f);
+            f.afcs_ui.pro = true;
+            match name.as_str() {
+                "computer" => f.panel = Panel::Afcs,
+                "planner" => {
+                    f.panel = Panel::Afcs;
+                    f.afcs_ui.tab = 2;
+                    f.target = 5;
+                    hud::assist_preview(&mut f);
+                }
+                "approach" => {
+                    f.boom = Vec2::new(0.18, 0.21);
+                    f.zoom = 0.56;
+                }
+                "airlock" => {
+                    dock::enter(&pass.log, &mut f);
+                }
+                "gallery" => dock::tour(&mut pass.log, &mut f),
+                _ => (),
+            }
+            shot.cockpit = name == "cockpit";
+            f.cockpit = shot.cockpit;
+            shot.path.set_file_name(format!("{name}.png"));
+            shot.wait = 1;
+            shot.drain = 0;
+            shot.done = false;
+            shot.taken = false;
+            return;
+        }
         exit.write(AppExit::Success);
         return;
     }
@@ -192,6 +281,34 @@ fn take_shot(
             exit.write(AppExit::error());
         }
         return;
+    }
+    if shot.wait == 0
+        && let Ok(page) = std::env::var("STARFORGE_AFCS_TAB")
+    {
+        f.afcs_ui.pro = true;
+        f.target = 3;
+        if let Ok(index) = page.parse::<usize>()
+            && index < 5
+        {
+            f.panel = Panel::Afcs;
+            f.afcs_ui.tab = index;
+        }
+    }
+    if shot.planet_map && shot.wait == 0 {
+        f.panel = Panel::Planet;
+    }
+    // Headless X servers may never focus the disposable preview. Run the
+    // same physics clock with neutral controls while the live pilot is paused.
+    if f.afcs_ui.pro && !windows.iter().any(|w| w.focused && w.visible) {
+        let dt = 1. / 12.;
+        pass.log.elapsed += f64::from(dt);
+        dynamics::frame(
+            &mut pass.log,
+            &mut f,
+            &ButtonInput::default(),
+            Vec2::ZERO,
+            dt,
+        );
     }
     shot.wait += 1;
     // Wait a few frames after arrival reveal so IBL reflections and clouds settle.

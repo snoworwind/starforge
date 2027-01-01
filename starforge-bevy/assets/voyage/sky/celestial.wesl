@@ -20,6 +20,7 @@ struct SkyUniform {
     sidereal: vec4f,
     occultor: vec4f,
     solar_disc: vec4f,
+    star: vec4f,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var stars: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var celestial_filter: sampler;
@@ -248,7 +249,7 @@ fn sunlight(ray: vec3f, gap: f32, footprint: f32, dx: vec3f, dy: vec3f) -> vec3f
     // The occulting body covers the photosphere by depth. Only the
     // camera veil uses the visible fraction of the solar disc.
     let glare = sky.zenith.w*sky.optical.w*(1.92*glint+4.2*halo*halo);
-    return vec3f(1.0,0.946,0.825)*(21.0*radiance+glare);
+    return sky.star.rgb*vec3f(1.0,0.9793,0.8958)*(21.0*radiance+glare);
 }
 
 struct Air {

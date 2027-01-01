@@ -39,5 +39,11 @@ fn solar_scatter(colour: vec3f, elevation: f32, mu: f32, cosine: f32,
     let amber = exp(-vec3f(0.0,0.084,0.22)*path);
     let source = amber*exp(-6.4*elevation);
     let sky = colour*mix(vec3f(1.0),amber,0.68*weight);
-    return sky+source*(1.36*weight*light);
+    // Above the amber aerosol layer the longer, ozone-filtered path
+    // mixes red sunlight with blue skylight. Fade the broad violet band
+    // away from the solar vertical and as the Sun climbs.
+    let z = (elevation-0.21+0.48*mu)/0.135;
+    let violet = exp(-z*z)*(1.0-smoothstep(0.0,0.14,mu));
+    let secondary = vec3f(0.142,0.042,0.198)*violet;
+    return sky+(source*1.36+secondary)*(weight*light);
 }

@@ -17,6 +17,7 @@ pub(super) enum Control {
     Guide,
     Landing,
     Chart,
+    Afcs,
     Scan,
     Lights,
     Throttle,
@@ -152,7 +153,15 @@ impl Control {
                 Some("自动航行中，暂不可用")
             }
             Landing if log.ground() => None,
-            Landing if log.ship.body >= 5 => Some("无固体表面，无法降落"),
+            Landing
+                if matches!(
+                    log.sim.stage,
+                    super::dynamics::Stage::Approach | super::dynamics::Stage::Descent
+                ) =>
+            {
+                Some("正在自动降落，按 X 中止")
+            }
+            Landing if !crate::voyage::nav::landable(log.ship.body) => Some("无固体表面，无法降落"),
             Landing if terrain::is_water(log.ship) => Some("水面无法降落，请移向陆地"),
             Brake if matches!(f.course, Some(Course::Descent { .. })) => None,
             Brake
@@ -182,7 +191,8 @@ impl Control {
             Guide => format!("飞行指引  ·  {}", state(a.guide)),
             Landing if log.ground() => "按住起飞至低空悬停".into(),
             Landing => "按住启动自动降落".into(),
-            Chart => "打开星图".into(),
+            Chart => "左键星图  ·  右键飞控计算机".into(),
+            Afcs => "飞控计算机".into(),
             Scan => "按住观测当前天体".into(),
             Lights => format!("舱内照明  ·  {}", state(a.lights)),
             Throttle => format!("巡航油门  ·  {}%", pct(f.cruise)),
@@ -298,7 +308,8 @@ pub(super) fn actuate(f: &mut Flight, log: &Journal, id: usize, steps: i32) -> O
                 f.notify("此天体仅有轨道观测点");
             }
         }
-        Chart | Landing | Transfer | Wormhole | Save | Scan => return Some(key),
+        Chart if steps < 0 => return Some(Afcs),
+        Chart | Afcs | Landing | Transfer | Wormhole | Save | Scan => return Some(key),
     }
     None
 }
@@ -380,6 +391,10 @@ fn indicators(f: &mut Flight, log: &Journal) {
             Landing => {
                 log.ground()
                     || matches!(
+                        log.sim.stage,
+                        super::dynamics::Stage::Approach | super::dynamics::Stage::Descent
+                    )
+                    || matches!(
                         f.course,
                         Some(Course::Descent { .. } | Course::Ascent { .. })
                     )
@@ -419,6 +434,9 @@ pub(super) fn rates(old: Position, new: Position, dt: f32) -> Vec2 {
 /// Time along the actual planned path, including its terminal flare. The
 /// crew can change the simulation rate by leaving the seat or resting.
 pub(super) fn touchdown_seconds(f: &Flight, log: &Journal) -> Option<u32> {
+    if log.sim.stage == super::dynamics::Stage::Descent && log.sim.eta > 0. {
+        return Some(log.sim.eta.ceil() as u32);
+    }
     let course @ Course::Descent { .. } = f.course? else {
         return None;
     };
@@ -445,7 +463,7 @@ fn readout(f: &Flight, log: &Journal, drive: &ships::Drive) -> instruments::Read
         None if log.ground() => ("PARK", 0., 0.),
         None => ("FLIGHT", f.velocity.length(), f.velocity.y),
     };
-    let altitude = if p.body < 5 {
+    let altitude = if crate::voyage::nav::landable(p.body) {
         p.altitude - terrain::height(p.body, p.up)
     } else {
         p.altitude
@@ -453,13 +471,32 @@ fn readout(f: &Flight, log: &Journal, drive: &ships::Drive) -> instruments::Read
     let lift = super::wash::lift(f, log, altitude).filter(|_| f.course.is_some() || f.thrust == 0.);
     // The rendered hull leans onto its struts during the final flare.
     // Derive the horizon from that same pose, including while parked.
-    let (yaw, pitch, roll) = if p.body < 5 && terrain::tilt_weight(altitude as f32) > 0. {
-        super::scene::hull_rotation(p, log.mode, f).to_euler(EulerRot::YXZ)
-    } else {
-        (p.yaw, p.pitch, f.bank)
-    };
+    let (yaw, pitch, roll) =
+        if crate::voyage::nav::landable(p.body) && terrain::tilt_weight(altitude as f32) > 0. {
+            super::scene::hull_rotation(p, log.mode, f).to_euler(EulerRot::YXZ)
+        } else {
+            (p.yaw, p.pitch, f.bank)
+        };
     let a = &f.avionics;
+    let ball = super::hud::navball::vectors(log, f);
+    let v = log.sim.vehicle;
+    let el = log.sim.state.elements();
     instruments::Readout {
+        reference: f.afcs_ui.reference.label(),
+        afcs: super::hud::afcs::mode(log.sim.mode),
+        powered: v.powered,
+        fuel: (v.fuel / v.capacity()) as f32,
+        power: v.power as f32,
+        protection: v.shield,
+        apsides: [el.apo - body.radius, el.peri - body.radius],
+        node: log
+            .sim
+            .nodes
+            .first()
+            .map(|node| (node.time - log.utc).max(0.).ceil()),
+        eta: log.sim.eta,
+        warning: log.sim.stage == super::dynamics::Stage::Emergency || v.heat > 0.9,
+        ball,
         vertical: lift.is_some(),
         speed,
         climb,
@@ -467,13 +504,24 @@ fn readout(f: &Flight, log: &Journal, drive: &ships::Drive) -> instruments::Read
         heading: Position { yaw, ..p }.heading() as f32,
         pitch: pitch.to_degrees(),
         roll: roll.to_degrees(),
-        throttle: lift.unwrap_or_else(|| drive.thrust.clamp(0., 1.)),
+        throttle: if f.course.is_none() {
+            v.burn as f32
+        } else {
+            lift.unwrap_or_else(|| drive.thrust.clamp(0., 1.))
+        },
         cruise: f.cruise,
         gear: drive.extension,
         touchdown: touchdown_seconds(f, log),
         body: body.code,
-        target: BODIES[f.target].code,
-        site: if f.target < 5 { f.site() + 1 } else { 0 },
+        target: BODIES[super::hud::navball::destination(log, f)].code,
+        site: if log.sim.site.is_none()
+            && super::hud::navball::destination(log, f) == f.target
+            && crate::voyage::nav::landable(f.target)
+        {
+            f.site() + 1
+        } else {
+            0
+        },
         latitude,
         longitude,
         gravity: (body.gravity * (body.radius / (body.radius + p.altitude)).powi(2)) as f32,
@@ -487,7 +535,7 @@ fn readout(f: &Flight, log: &Journal, drive: &ships::Drive) -> instruments::Read
         lights: a.lights,
         guide: a.guide,
         brightness: a.screen_gain(),
-        heat: (super::entry::thermal_load(log, f) * 50.).round() / 50.,
+        heat: v.heat as f32,
         systems: [
             a.search,
             a.active(25),

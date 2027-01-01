@@ -48,7 +48,9 @@ pub(super) fn lift(f: &Flight, log: &Journal, agl: f64) -> Option<f32> {
             agl - f64::from(ships::GROUND_CLEARANCE),
             f64::from(f.progress),
         ),
-        None if !log.ground() && log.ship.body < 5 && agl < 190. => f.feel.accel.y,
+        None if !log.ground() && crate::voyage::nav::landable(log.ship.body) && agl < 190. => {
+            f.feel.accel.y
+        }
         None => return None,
     };
     let body = &BODIES[log.ship.body];
@@ -166,7 +168,7 @@ impl Wash {
         let log = &pass.log;
         let load = lift(f, log, f64::from(frame.agl));
         let external = !f.cockpit && log.walker.is_none() && !f.boarding.busy();
-        let near = external && frame.agl < 190. && log.ship.body < 5;
+        let near = external && frame.agl < 190. && crate::voyage::nav::landable(log.ship.body);
         if near && load.is_some() {
             self.last_burn = Some(log.elapsed);
         } else if !near

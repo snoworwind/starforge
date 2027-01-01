@@ -357,7 +357,7 @@ fn project_sheet(log: &Journal, g: usize) -> Sheet {
             true,
             format!(
                 "尚可放探针   /   {} 个天体   ·   已有观测的不能重复投放",
-                9 - log.orbital.count_ones()
+                BODIES.len() as u32 - log.orbital.count_ones()
             ),
         )),
         _ => {}
@@ -949,6 +949,9 @@ fn field_sheet(log: &Journal, f: &Flight, index: usize) -> Option<Sheet> {
 
 pub(in crate::voyage) fn local_observation(log: &Journal) -> usize {
     let b = log.ship.body;
+    if b >= PORT_COUNT {
+        return 0;
+    }
     if let Some(i) = sites::near(log.eye())
         && let Some(slot) = (expeditions::OBS..expeditions::SLOTS)
             .find(|&n| expeditions::objective(n) == Some(Array(b, i)))

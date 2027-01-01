@@ -7,6 +7,7 @@ use std::f32::consts::{PI, TAU};
 
 pub(super) mod deck;
 mod eva;
+mod free;
 mod helmet;
 pub(super) use helmet::on_foot;
 mod posture;
@@ -196,6 +197,8 @@ impl Transit {
 pub(super) struct Boarding {
     pub(super) velocity: Vec3,
     eva: Option<eva::Eva>,
+    eva_spin: DVec3,
+    eva_alpha: DVec3,
     pub(super) jump_height: f32,
     // Camera-only angles. Never transmitted or folded into the walker's attitude.
     gaze: Vec2,
@@ -460,7 +463,11 @@ pub(super) fn stable(log: &Journal) -> bool {
         return log.mode != Mode::Walk;
     };
     let ship = log.ship;
-    if (log.ground() && ship.body >= 5) || p.body != ship.body || !p.valid() || !ship.valid() {
+    if (log.ground() && !crate::voyage::nav::landable(ship.body))
+        || p.body != ship.body
+        || !p.valid()
+        || !ship.valid()
+    {
         return false;
     }
     let q = local(ship, p);
@@ -550,6 +557,12 @@ pub(super) fn hints(log: &Journal, f: &Flight) -> (&'static str, &'static str) {
             }
         }
         return posture.hints();
+    }
+    if inside(log) && !free::gravity(log) && !log.sim.boots {
+        return (
+            "失重   ·   WASD 推进    空格 / Ctrl 升降",
+            "X 制动    ·    落回甲板后可操作舱门",
+        );
     }
     if let Some(place) = posture::aim_offset(log, f.boarding.gaze) {
         return (
@@ -770,9 +783,8 @@ pub(super) fn interact(
             f.scan = 0.;
             if f.boarding.held >= HOLD {
                 if action == Maneuver::Stand {
-                    // A plotted journey or a latched cruise throttle keeps
-                    // running. With neither selected, hold this position.
-                    if f.course.is_none() && f.cruise == 0. {
+                    // Keep the live inertial velocity when leaving the seat.
+                    if pass.log.sim.state.r == DVec3::ZERO && f.course.is_none() && f.cruise == 0. {
                         f.reset();
                     }
                     f.helm.reset();
@@ -1014,6 +1026,7 @@ pub(super) fn walk(
     dt: f32,
 ) {
     use KeyCode::*;
+    let floating = !free::gravity(log) && !log.sim.boots;
     let Some(p) = log.walker.as_mut() else { return };
     if dt <= 0. || f.boarding.busy() || f.boarding.place().is_some() {
         return;
@@ -1031,6 +1044,10 @@ pub(super) fn walk(
     } else {
         0.
     };
+    if deck != Deck::Ground && (f.boarding.jump_height > 0. || floating) {
+        free::drift(log, f, keys, deck, point, dt);
+        return;
+    }
     let boost = keys.any_pressed([ShiftLeft, ShiftRight]);
     let speed = match deck {
         Deck::Ground => {
@@ -1437,7 +1454,11 @@ pub(super) fn carry(log: &mut Journal, f: &mut Flight, before: Position) {
     if let Some(motion) = &mut f.boarding.motion {
         motion.yaw += turn;
     }
-    f.boarding.velocity = Quat::from_rotation_y(turn) * f.boarding.velocity;
+    // EVA velocity is in actual hull axes. Only cabin stride velocities
+    // are carried in the navigation chart and need the heading correction.
+    if f.boarding.eva.is_none() {
+        f.boarding.velocity = Quat::from_rotation_y(turn) * f.boarding.velocity;
+    }
     place(log.ship, p, q.xz(), q.y);
 }
 
@@ -1504,7 +1525,8 @@ pub(super) fn camera(log: &Journal, f: &Flight, cam: Transform, fov: f32) -> (Tr
         let hull = spin * scene::hull_rotation(ship, log.mode, f);
         let head = Quat::from_euler(EulerRot::YXZ, p.yaw - ship.yaw, p.pitch, step_roll);
         let facing = Quat::from_rotation_y(body_yaw - ship.yaw);
-        let offset = rigid(ship, p) + facing * Vec3::new(lateral, eye + bob, 0.);
+        let offset =
+            rigid(ship, p) + facing * Vec3::new(lateral, eye + bob + f.boarding.jump_height, 0.);
         return (
             Transform::from_translation(origin.offset(ship.world()).as_vec3() + hull * offset)
                 .with_rotation(hull * head),

@@ -17,7 +17,10 @@ fn board(app: &mut App, landed: bool) {
         paint: [120, 170, 220],
         trim: [32, 64, 96],
         bank: 0.,
+        utc: 1_767_225_600.,
+        velocity: bevy::math::DVec3::ZERO,
         capture_nav: None,
+        clock: 0,
         thrust: 0.,
     };
     app.world_mut().resource_scope(|world, mut f: Mut<Flight>| {
@@ -184,9 +187,9 @@ fn visiting_a_landed_ship_preserves_the_owners_deck_and_chart_on_disk() {
     app.world_mut().resource_mut::<Passport>().home = Some(name.into());
     input(&mut app, Some(Digit5), 1);
     input(&mut app, Some(F5), 1);
-    let home = log(&app).clone();
-    assert_eq!(home.plotted, Some((4, 0)));
+    assert_eq!(log(&app).plotted, Some((4, 0)));
     input(&mut app, Some(Digit4), 1);
+    let home = log(&app).clone();
     let latest = app.world().resource::<Flight>().plotted();
     assert_eq!(latest, Some((3, 0)));
     board(&mut app, true);
@@ -203,6 +206,7 @@ fn visiting_a_landed_ship_preserves_the_owners_deck_and_chart_on_disk() {
     assert!((saved.elapsed - elapsed).abs() < 1e-6);
     assert!(saved.berth.is_none());
     assert_eq!(saved.plotted, latest);
+    assert_eq!(saved.sim.state.body, home.ship.body);
     assert!(saved.ship.world().distance(home.ship.world()) < 0.001);
     assert!(
         saved
@@ -239,14 +243,12 @@ fn captain_brake_requires_remote_release_before_landing() {
     send(&mut app, true);
     input(&mut app, None, 3);
     assert!(app.world().resource::<Flight>().course.is_none());
+    assert_eq!(log(&app).sim.stage, dynamics::Stage::Idle);
     send(&mut app, false);
     input(&mut app, None, 1);
     send(&mut app, true);
-    input(&mut app, None, 1);
-    assert!(matches!(
-        app.world().resource::<Flight>().course,
-        Some(Course::Descent { .. })
-    ));
+    input(&mut app, None, 2);
+    assert_eq!(log(&app).sim.stage, dynamics::Stage::Approach);
 }
 
 #[test]
@@ -261,16 +263,14 @@ fn remote_can_land_while_the_captain_walks() {
         ..default()
     });
     input(&mut app, None, 2);
-    assert!(matches!(
-        app.world().resource::<Flight>().course,
-        Some(Course::Descent { .. })
-    ));
+    assert_eq!(log(&app).sim.stage, dynamics::Stage::Approach);
     assert!(before.distance(feet(&app)) < 0.01);
 }
 
 #[test]
 fn copilot_can_steer_boost_and_brake_but_captain_has_priority() {
     let mut app = simulation();
+    app.world_mut().resource_mut::<Passport>().log.ship.pitch = 0.;
     let start = log(&app).ship;
     let thrust = squad::Cabin {
         controls: [100, 100, 100, -100, -100],
@@ -286,6 +286,7 @@ fn copilot_can_steer_boost_and_brake_but_captain_has_priority() {
     let speed = |app: &App| app.world().resource::<Flight>().velocity.length();
 
     let mut normal = simulation();
+    normal.world_mut().resource_mut::<Passport>().log.ship.pitch = 0.;
     send(&mut normal, thrust);
     input(&mut normal, None, 5);
     send(&mut app, boosted);
@@ -304,7 +305,7 @@ fn copilot_can_steer_boost_and_brake_but_captain_has_priority() {
             ..boosted
         },
     );
-    input(&mut app, None, 5);
+    input(&mut app, None, 45);
     assert!(speed(&app) < v.length() * 0.2);
 
     // The captain can reverse against both the visitor's thrust and brake.
@@ -327,7 +328,7 @@ fn copilot_can_steer_boost_and_brake_but_captain_has_priority() {
     assert_eq!(f.thrust, 0.);
     let reverse_speed = f.velocity.length();
     send(&mut app, forward);
-    input(&mut app, Some(KeyX), 5);
+    input(&mut app, Some(KeyX), 45);
     assert!(speed(&app) < reverse_speed * 0.2);
     assert!(app.world().resource::<Flight>().crew.braking);
 }
@@ -335,6 +336,11 @@ fn copilot_can_steer_boost_and_brake_but_captain_has_priority() {
 #[test]
 fn copilot_lands_and_can_only_take_off_after_everyone_is_inside_and_acknowledges() {
     let mut app = simulation();
+    {
+        let p = &mut app.world_mut().resource_mut::<Passport>().log.ship;
+        p.pitch = 0.;
+        p.altitude = terrain::height(p.body, p.up) + 160.;
+    }
     app.world_mut().resource_mut::<Flight>().crew.remote = Some(squad::Cabin {
         landing: true,
         ..default()
@@ -345,8 +351,14 @@ fn copilot_lands_and_can_only_take_off_after_everyone_is_inside_and_acknowledges
         Some(Course::Descent { .. })
     ));
     app.world_mut().resource_mut::<Flight>().crew.remote = None;
-    let seconds = app.world().resource::<Flight>().course.unwrap().duration();
-    input(&mut app, None, (seconds * 10.).ceil() as usize + 2);
+    input(&mut app, None, 1);
+    assert_eq!(log(&app).sim.stage, dynamics::Stage::Approach);
+    for _ in 0..1000 {
+        input(&mut app, None, 1);
+        if log(&app).ground() {
+            break;
+        }
+    }
     assert_eq!(log(&app).mode, Mode::Landed);
     let site = log(&app).ship;
 
@@ -376,15 +388,12 @@ fn copilot_lands_and_can_only_take_off_after_everyone_is_inside_and_acknowledges
 
     app.world_mut().resource_mut::<Flight>().crew.ready = true;
     input(&mut app, None, 1);
-    assert!(matches!(
-        app.world().resource::<Flight>().course,
-        Some(Course::Ascent { .. })
-    ));
+    assert_eq!(log(&app).sim.stage, dynamics::Stage::Atmosphere);
     app.world_mut().resource_mut::<Flight>().crew.remote = None;
-    input(&mut app, None, 86);
+    input(&mut app, None, 300);
     assert_eq!(log(&app).mode, Mode::Flight);
     assert!(app.world().resource::<Flight>().course.is_none());
-    assert!((log(&app).ship.altitude - site.altitude - 80.).abs() < 1e-4);
+    assert!((log(&app).ship.altitude - site.altitude - 80.).abs() < 1.);
     assert!(log(&app).valid());
 }
 

@@ -1104,7 +1104,10 @@ mod tests {
             paint: [120, 170, 220],
             trim: [32, 64, 96],
             bank: 0.,
+            utc: 1_767_225_600.,
+            velocity: bevy::math::DVec3::ZERO,
             capture_nav: None,
+            clock: 0,
             thrust: 0.,
         };
         crew::join(&mut pass, &mut flight, 7, &pose, 0);

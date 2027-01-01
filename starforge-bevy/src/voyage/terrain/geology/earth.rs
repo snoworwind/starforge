@@ -32,14 +32,14 @@ pub(super) fn current(n: DVec3, p: DVec3, mut r: Region) -> Sample {
 // there, joining the original heights with unit slope at 128 metres.
 // The geographic falloffs stay inside the surrounding watershed.
 fn dry_depressions(r: &mut Region) {
-    if r.h >= 128. || !(-51. ..=45.).contains(&r.lat) {
+    if r.h >= 128. || !(-51.0..=45.).contains(&r.lat) {
         return;
     }
     let (lat, lon, dy, dx) = match (r.lat, r.lon) {
         (34.9..=37.7, -118.2..=-115.5) => (36.3, -116.85, 1.36, 1.32), // Death Valley
-        (41.2..=44.4, 86. ..=93.) => (42.8, 89.5, 1.57, 3.4),          // Turpan
-        (27. ..=31., 25. ..=31.) => (29.1, 28., 1.75, 2.9),            // Qattara
-        (-50.6..=-48.7, -70. ..=-67.4) => (-49.65, -68.7, 0.9, 1.25),  // Laguna del Carbón
+        (41.2..=44.4, 86.0..=93.) => (42.8, 89.5, 1.57, 3.4),          // Turpan
+        (27.0..=31., 25.0..=31.) => (29.1, 28., 1.75, 2.9),            // Qattara
+        (-50.6..=-48.7, -70.0..=-67.4) => (-49.65, -68.7, 0.9, 1.25),  // Laguna del Carbón
         _ => return,
     };
     let d2 = ((r.lat - lat) / dy).powi(2) + ((r.lon - lon) / dx).powi(2);
@@ -316,6 +316,17 @@ pub(super) fn sample<const PREVIOUS: bool>(n: DVec3, p: DVec3, r: Region) -> Sam
         let ledge = 2.5 * (0.34 - (bend + 0.16 * grain).abs());
         let skin = ledge * grade + (0.42 + grade) * grain + 0.13 * pebble;
         relief = relief.lerp(skin + 0.035 * relief, r.survey);
+    }
+    if !PREVIOUS && h > 50. && r.grade > 0.045 {
+        // Fluted bedrock exposed on scarps between survey posts.
+        // Anchor the creases to the same field as the drainage network.
+        let bedrock = rise(0.045, 0.32, r.grade)
+            * rise(50., 350., h)
+            * (1. - f64::from(surface.sand.max(surface.ice)).clamp(0., 1.));
+        let fracture = (bend + 0.26 * fold + 0.12 * grain).abs();
+        let crest = 0.36 - (0.85 * field + 0.30 * bend).abs();
+        let ribs = (0.31 - fracture) * 17. + crest * 39. + 1.8 * grain;
+        relief += bedrock * ribs.clamp(-28., 21.) * (1. - 0.68 * r.survey);
     }
     let delta = relief.max(-0.87 * h.max(80.));
     surface.land = if PREVIOUS {

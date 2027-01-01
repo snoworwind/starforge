@@ -198,7 +198,7 @@ pub(super) fn axes(ship: Position) -> DMat3 {
 
 fn parked_hull(ship: Position) -> bool {
     ship.pitch == 0.
-        && ship.body < 5
+        && crate::voyage::nav::landable(ship.body)
         && ship.altitude < 40_000.
         && (ship.altitude
             - terrain::height(ship.body, ship.up)

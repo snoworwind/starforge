@@ -5,6 +5,8 @@
 use super::*;
 use map::Region;
 mod earth;
+mod outer;
+pub(in crate::voyage) use outer::orbital_sample;
 mod impact;
 mod map;
 mod world;
@@ -115,6 +117,9 @@ pub(super) fn outcrop(body: usize, p: DVec3) -> f32 {
 }
 
 pub(super) fn sample(body: usize, n: DVec3) -> Sample {
+    if body >= 9 {
+        return outer::sample(body, n);
+    }
     let region = if body == 2 {
         world::region(n)
     } else {

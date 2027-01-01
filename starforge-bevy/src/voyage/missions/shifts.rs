@@ -7,7 +7,7 @@ pub(super) fn size(g: usize) -> u32 {
     if g == 1 {
         sites::TOTAL as u32
     } else {
-        BODIES.len() as u32
+        crate::voyage::PORT_COUNT as u32
     }
 }
 fn low(n: u32) -> u32 {

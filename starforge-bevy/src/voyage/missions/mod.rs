@@ -263,8 +263,8 @@ struct Batch {
 impl Batch {
     fn valid(self, log: &Journal) -> bool {
         self.sites & !log.sites == 0
-            && self.measured & !log.orbital == 0
-            && self.filed & !(self.measured & log.cabin.observations) == 0
+            && self.measured & !(log.orbital as u16) == 0
+            && self.filed & !(self.measured & log.cabin.observations as u16) == 0
     }
 }
 
@@ -387,8 +387,8 @@ impl Operations {
                     !g.met(
                         log,
                         Batch {
-                            measured: log.orbital,
-                            filed: log.cabin.observations,
+                            measured: log.orbital as u16,
+                            filed: log.cabin.observations as u16,
                             sites: log.sites,
                         },
                     )
@@ -456,7 +456,9 @@ impl Operations {
         self.credits = self.credits.saturating_add(pay);
     }
     fn baseline(&self, b: usize, i: usize, p: Position) -> Option<f64> {
-        let first = self.bases[sites::flag(b, i).trailing_zeros() as usize]?;
+        let first = (*self
+            .bases
+            .get(sites::flag(b, i).trailing_zeros() as usize)?)?;
         // Ground track, independent of slopes, pad levelling or suit height.
         Some(first.up.distance(p.up) * first.radius())
     }
@@ -512,7 +514,9 @@ fn current(log: &Journal, focus: Focus) -> Option<Goal> {
         ),
         Focus::Book(i) => ops.books.get(i)?.goal(log, i),
         Focus::Field(n) => expeditions::objective(n).filter(|g| !g.met(log, default())),
-        Focus::Port(b) if b < BODIES.len() && !market::at_port(log, b) => Some(Port(b)),
+        Focus::Port(b) if b < crate::voyage::PORT_COUNT && !market::at_port(log, b) => {
+            Some(Port(b))
+        }
         Focus::Contract(g) => {
             let order = ops.orders.get(g)?;
             order.quote?;
@@ -525,7 +529,7 @@ fn current(log: &Journal, focus: Focus) -> Option<Goal> {
 /// VAULT counts pending field locations, including a second sample taken
 /// after the first was sealed. An off-site sample still gets a body entry.
 pub(super) fn pending_files(log: &Journal) -> u32 {
-    let readings = (log.orbital & !log.cabin.observations) | log.ops.pending_readings();
+    let readings = (log.orbital & !log.cabin.observations) | u64::from(log.ops.pending_readings());
     let sites = log.ops.pending_sites(log.sites);
     let mut other = log.samples & !log.cabin.specimens;
     for b in 0..5 {
@@ -537,7 +541,7 @@ pub(super) fn pending_files(log: &Journal) -> u32 {
 }
 
 pub(super) fn chart_observation(log: &Journal, b: usize) -> &'static str {
-    if log.ops.pending_readings() & (1 << b) != 0 {
+    if u64::from(log.ops.pending_readings()) & (1 << b) != 0 {
         "复测待封"
     } else if log.cabin.observations & (1 << b) != 0 {
         "已归档"
@@ -547,6 +551,15 @@ pub(super) fn chart_observation(log: &Journal, b: usize) -> &'static str {
 }
 pub(super) fn chart_sample(log: &Journal, b: usize, i: usize) -> &'static str {
     let bit = sites::flag(b, i);
+    if bit == 0 {
+        return if log.cabin.specimens & (1 << b) != 0 {
+            "已归档"
+        } else if log.samples & (1 << b) != 0 {
+            "样本待封"
+        } else {
+            "未收录"
+        };
+    }
     if log.sites & bit == 0 {
         "未收录"
     } else if log.ops.pending_sites(log.sites) & bit == 0 {
@@ -561,6 +574,9 @@ pub(super) fn chart_sample(log: &Journal, b: usize, i: usize) -> &'static str {
 /// The chart and the flight strip refer to the same measured baseline.
 pub(super) fn field_log(log: &Journal, b: usize, i: usize) -> &'static str {
     let bit = sites::flag(b, i);
+    if bit == 0 {
+        return "自由考察";
+    }
     if log.ops.profiles & bit != 0 {
         "剖面 2/2"
     } else if log.ops.bases[bit.trailing_zeros() as usize].is_some() {
@@ -601,7 +617,7 @@ pub(super) fn field_marker(log: &Journal) -> Option<(Position, bool)> {
     if log.ops.profiles & flag != 0 {
         return None;
     }
-    let first = log.ops.bases[flag.trailing_zeros() as usize]?;
+    let first = (*log.ops.bases.get(flag.trailing_zeros() as usize)?)?;
     Some((
         first,
         current(log, log.ops.focus) == Some(Transect(p.body, i)),
@@ -612,6 +628,18 @@ pub(super) fn field_marker(log: &Journal) -> Option<(Position, bool)> {
 /// rendezvous, or time skip. Fresh data can serve all *already signed* orders.
 pub(super) fn scan(log: &mut Journal) -> String {
     let new = log.record();
+    if log.ship.body >= PORT_COUNT {
+        let what = if log.mode == Mode::Walk {
+            "地表样本"
+        } else {
+            "轨道观测"
+        };
+        return format!(
+            "{} · {what}{}",
+            BODIES[log.ship.body].name,
+            if new { "已记录" } else { "已复核" }
+        );
+    }
     let site = if log.mode == Mode::Walk {
         sites::near(log.eye())
     } else {
@@ -931,3 +959,6 @@ pub(super) fn execute(pass: &mut Passport, f: &mut Flight, cmd: Command) -> bool
 
 #[cfg(test)]
 mod tests;
+pub(super) fn cargo_kg(log: &Journal) -> f64 {
+    log.ops.market.used() as f64 * 1000.
+}

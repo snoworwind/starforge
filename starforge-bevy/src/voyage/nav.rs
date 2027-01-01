@@ -16,7 +16,28 @@ pub(super) struct Body {
     pub note: &'static str,
 }
 
-pub(super) const BODIES: [Body; 9] = [
+// Tabulated mean radii below are in km, gravity in m/s² and sidereal
+// rotation in signed Earth days. Source and model limits in nav/SOURCES.md.
+macro_rules! body {
+    ($name:literal, $code:literal, $km:literal, $gravity:literal, $day:expr,
+     $site:literal, $lat:expr, $lon:expr, $note:literal) => {
+        Body {
+            name: $name,
+            code: $code,
+            radius: $km * 1000.,
+            gravity: $gravity,
+            day: $day,
+            site: $site,
+            lat: $lat,
+            lon: $lon,
+            note: $note,
+        }
+    };
+}
+
+// Indices are stored in saves and on the wire. Append new entries only.
+#[rustfmt::skip]
+pub(super) const BODIES: [Body; 42] = [
     Body {
         name: "水星",
         code: "MERCURY",
@@ -117,7 +138,123 @@ pub(super) const BODIES: [Body; 9] = [
         lon: 61.,
         note: "甲烷吸收了部分红光。遥远的冰巨星上，极强的高空风驱动白色卷云。",
     },
+    body!("谷神星", "CERES", 469.7, 0.284, 0.37809, "奥卡托陨石坑", 19.82, -120.68,
+          "坑底的明亮盐斑可能来自地下卤水，水分逸散后留下碳酸盐。"),
+    body!("冥王星", "PLUTO", 1188.3, 0.617, 6.387223, "斯普特尼克平原", 24., 176.,
+          "汤博区西侧的氮冰缓慢对流，巨大的多边形冰胞与水冰山地相接。"),
+    body!("冥卫一", "CHARON", 606., 0.289, 6.387223, "宁静峡谷", 13., 18.,
+          "裂谷带横贯冥卫一。冥王星与这颗卫星彼此潮汐锁定。"),
+    body!("火卫一", "PHOBOS", 11.08, 0.00577, 0.318910104, "斯蒂克尼坑", 1., -49.,
+          "撞击坑直径接近星体短轴的一半。火卫一公转一周只需约七个半小时。"),
+    body!("火卫二", "DEIMOS", 6.2, 0.00250, 1.26244079, "伏尔泰坑", 22., -4.,
+          "松散的表土覆盖着古老撞击坑的边缘。重力极弱，起飞时请小心控制推力。"),
+    body!("木卫一", "IO", 1821.49, 1.796, 1.7691378, "佩莱火山", -18.7, 104.7,
+          "潮汐形变持续为火山供热，喷流在熔岩湖周边留下含硫沉积物。"),
+    body!("木卫二", "EUROPA", 1560.8, 1.315, 3.55118108, "科纳马拉混沌区", 9.7, 86.1,
+          "破碎的冰壳块体发生位移与旋转。冰面下可能存在全球性的咸水海洋。"),
+    body!("木卫三", "GANYMEDE", 2631.2, 1.428, 7.15455312, "乌鲁克沟槽", 0., -160.,
+          "明亮的沟槽带穿过古老暗区。木卫三拥有自身的内禀磁场。"),
+    body!("木卫四", "CALLISTO", 2410.3, 1.236, 16.689018, "瓦尔哈拉盆地", 15., -56.,
+          "古老的多环撞击构造。围绕亮色核心的弧形断层绵延上千公里。"),
+    body!("土卫一", "MIMAS", 198.2, 0.0637, 0.94242181, "赫歇尔坑", -1.4, -111.8,
+          "巨大的撞击盆地内耸立着中央峰，陡峭坑壁切入水冰外壳。"),
+    body!("土卫二", "ENCELADUS", 252.1, 0.1135, 1.37021808, "南极虎纹", -85., -45.,
+          "平行的裂隙向太空喷射水汽与冰粒，为土星的 E 环补充物质。"),
+    body!("土卫三", "TETHYS", 531.1, 0.146, 1.88780256, "奥德修斯坑", 32.8, -128.9,
+          "冰壳的缓慢松弛使这座巨大的撞击盆地逐渐变浅。"),
+    body!("土卫四", "DIONE", 561.4, 0.232, 2.73691555, "冰崖断裂带", -15., 100.,
+          "背向公转方向的半球布满丝状亮纹，断裂处露出明亮冰崖。"),
+    body!("土卫五", "RHEA", 763.5, 0.264, 4.51750262, "提拉瓦盆地", 34.2, -151.7,
+          "古老盆地上叠加着众多小撞击坑，表面主要由水冰构成。"),
+    body!("土卫六", "TITAN", 2574.76, 1.354, 15.94544758, "丽姬亚海岸", 78., -112.,
+          "浓厚的富氮大气笼罩北极湖区。极低的温度使甲烷和乙烷能以液态存在。"),
+    body!("土卫八", "IAPETUS", 734.3, 0.224, 79.33085, "赤道山脊", 0., -20.,
+          "狭长的山脊沿赤道延伸。前导半球上的深色物质与亮冰形成强烈反差。"),
+    body!("天卫五", "MIRANDA", 235.8, 0.0773, -1.41347923, "维罗纳断崖", -18.3, -12.,
+          "断层陡崖与破碎冰原相接，复杂的构造带记录了过去的地质活动。"),
+    body!("天卫一", "ARIEL", 578.9, 0.249, -2.52037887, "卡奇纳峡谷群", -33., -20.,
+          "长条峡谷切入冰面，平坦谷底可能记录了冰壳内部物质的回填。"),
+    body!("天卫二", "UMBRIEL", 584.7, 0.249, -4.14417625, "温达坑", -7.9, 86.4,
+          "暗色冰原中，一圈明亮物质勾勒出撞击坑的轮廓。"),
+    body!("天卫三", "TITANIA", 788.9, 0.365, -8.70586546, "墨西拿峡谷", -33., -33.,
+          "冰壳扩张留下长达上千公里的断裂带，穿过布满撞击坑的高地。"),
+    body!("天卫四", "OBERON", 761.4, 0.354, -13.463232, "哈姆雷特坑", -46., -44.,
+          "射纹环绕撞击坑，坑底可见暗色沉积。"),
+    body!("海卫一", "TRITON", 1352.6, 0.781, -5.87685408, "南极霜原", -50., 30.,
+          "逆行的海卫一拥有极稀薄的氮气大气。暗色喷流在明亮冰面上留下长痕。"),
+    body!("海卫二", "NEREID", 170., 0.071, 0.483, "模拟撞击盆地", 12., 63.,
+          "轨道极为狭长。表面缺少近距离测绘，撞击地貌和重力为估算。"),
+    body!("比邻星 b", "PROXIMA-B", 6498., 9.95, 11.18465, "晨昏岩原", 9., 80.,
+          "径向速度测量给出了质量下限。假设岩质、同步自转，晨昏带地貌为推演。"),
+    body!("TRAPPIST-1 b", "TRAPPIST-1B", 7110., 10.82, 1.510826, "炽热熔岩原", 0., 12.,
+          "推演地貌。最内侧行星辐照强烈，热辐射观测不支持厚重大气。"),
+    body!("TRAPPIST-1 c", "TRAPPIST-1C", 6989., 10.66, 2.421937, "玄武岩台地", -12., 29.,
+          "推演地貌。日面高温，假设火山活动塑造了暗色岩原。"),
+    body!("TRAPPIST-1 d", "TRAPPIST-1D", 5020., 6.13, 4.049219, "赭色盆地", 17., 42.,
+          "推演地貌。密度较低的岩质行星，假设含铁岩层构成了盆地。"),
+    body!("TRAPPIST-1 e", "TRAPPIST-1E", 5861., 8.02, 6.101013, "温带高地", 7., 34.,
+          "推演地貌。辐照强度允许探讨温和气候，尚未证实存在地表液态水。"),
+    body!("TRAPPIST-1 f", "TRAPPIST-1F", 6658., 9.33, 9.20754, "大陆冰川", -18., 10.,
+          "推演地貌。假设低温使水冰沿山谷向下流动。"),
+    body!("TRAPPIST-1 g", "TRAPPIST-1G", 7193., 10.17, 12.352446, "碎冰山脊", 30., -30.,
+          "推演地貌。假设外壳冻结，冰脊沿构造裂隙展开。"),
+    body!("TRAPPIST-1 h", "TRAPPIST-1H", 4810., 5.61, 18.772866, "晨昏霜地", -22., 86.,
+          "推演地貌。假设稀薄大气在背光面形成氮霜，尚无直接测绘资料。"),
+    body!("土卫七", "HYPERION", 135., 0.0203, 13., "蜂窝状坑群", -30., -11.,
+          "低密度冰体布满深坑，坑底积聚暗色物质。混沌翻滚用变轴旋转近似。"),
+    body!("海卫八", "PROTEUS", 208., 0.0597, 1.12231548, "法罗斯坑", -44., 46.,
+          "深色的海卫八靠近海王星运行，巨大的法罗斯坑直径超过两百公里。"),
 ];
+
+pub(super) const fn landable(body: usize) -> bool {
+    body < BODIES.len() && !matches!(body, 5..=8)
+}
+
+pub(super) const fn system(body: usize) -> usize {
+    match body {
+        32 => 1,
+        33..=39 => 2,
+        _ => 0,
+    }
+}
+
+pub(super) fn system_name(body: usize) -> &'static str {
+    ["太阳系", "比邻星系", "TRAPPIST-1"][system(body)]
+}
+
+pub(super) const fn parent(body: usize) -> Option<usize> {
+    Some(match body {
+        3 => 2,
+        11 => 10,
+        12 | 13 => 4,
+        14..=17 => 5,
+        18..=24 | 40 => 6,
+        25..=29 => 7,
+        30 | 31 | 41 => 8,
+        _ => return None,
+    })
+}
+
+/// Sidereal period about the immediate parent, in Earth days.
+pub(super) fn period_days(body: usize) -> f64 {
+    match body {
+        0 => 87.969,
+        1 => 224.701,
+        2 => 365.256,
+        3 => 27.32166,
+        4 => 686.98,
+        5 => 4332.59,
+        6 => 10759.22,
+        7 => 30688.5,
+        8 => 60182.,
+        9 => 1679.85312,
+        10 => 90560.,
+        31 => 360.133039,
+        40 => 21.276658,
+        // Tidal lock (assumed for the exoplanets).
+        _ => BODIES[body].day.abs(),
+    }
+}
 
 pub(super) fn normal(lat: f64, lon: f64) -> DVec3 {
     let (s, c) = lat.to_radians().sin_cos();
@@ -169,10 +306,11 @@ impl Position {
     }
     pub fn valid(self) -> bool {
         self.body < BODIES.len()
+            && self.altitude > -self.radius()
             && self.up.is_normalized()
             && self.east.is_normalized()
             && self.up.dot(self.east).abs() < 1e-8
-            && (-15000.0..=1.0e10).contains(&self.altitude)
+            && (-15000.0..=1.0e20).contains(&self.altitude)
             && self.yaw.is_finite()
             && self.pitch.abs() <= 1.571
     }
@@ -212,14 +350,37 @@ impl Position {
 }
 
 mod ephemeris;
-pub(super) use ephemeris::{AU, body_to_inertial, eclipse, solar_position, sun};
+pub(super) use ephemeris::{
+    AU, body_to_inertial, eclipse, irradiance, solar_position, star_radius, stellar_origin, sun,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn catalogue_anchors_and_landing_rules_are_valid_even_for_tiny_moons() {
+        for (id, body) in BODIES.iter().enumerate() {
+            let anchor = Position::anchor(id);
+            assert!(anchor.valid());
+            assert!(anchor.altitude > 1000.);
+            assert!(body.radius > 0. && body.gravity > 0.);
+            assert!(!BODIES[..id].iter().any(|b| b.code == body.code));
+            assert_eq!(landable(id), !matches!(id, 5..=8));
+            if let Some(primary) = parent(id) {
+                assert!(primary < id);
+                assert_eq!(system(primary), system(id));
+            }
+        }
+        let mut tiny = Position::anchor(13);
+        tiny.altitude = -tiny.radius();
+        assert!(!tiny.valid());
+        tiny.body = usize::MAX;
+        assert!(!tiny.valid() && !landable(tiny.body));
+    }
+
+    #[test]
     fn meridians_and_poles_are_continuous() {
-        for body in 0..5 {
+        for body in 0..BODIES.len() {
             let mut p = Position::anchor(body);
             p.up = DVec3::X;
             p.east = DVec3::NEG_Z;

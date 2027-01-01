@@ -73,7 +73,11 @@ impl Track {
 }
 
 pub(in crate::voyage) fn transfer_blocked(start: Position, offset: DVec3, variant: usize) -> bool {
-    if start.body >= 5 || !offset.is_finite() || offset.y != 0. || offset.length() > 216.001 {
+    if !crate::voyage::nav::landable(start.body)
+        || !offset.is_finite()
+        || offset.y != 0.
+        || offset.length() > 216.001
+    {
         return true;
     }
     if start.altitude > 40_000. {

@@ -321,7 +321,26 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let lens = vec3f(2.58,2.71,2.93)*cabin.x+vec3f(2.82,0.084,0.026)*cabin.y;
     let glint = lens*(light.rgb+landing(p,r,rough,pixel))+strip.rgb*(light.w*0.22+bulkhead)+
         vec3f(0.14,0.37,0.51)*lcd;
-    let local_light = strip.rgb*diffuse*(bounce+textile*rim*rim*0.38)+spec_ao*fresnel*glint;
+    // Project reflected rays onto the luminous floor guides and the
+    // vertical pressure frames. Blur their footprints with roughness.
+    let gate = smoothstep(-10.6,-9.9,p.z)*(1.0-smoothstep(5.91,6.59,p.z))
+        *(1.0-smoothstep(1.2,1.55,abs(p.x)))*(1.0-smoothstep(-0.8,-0.4,p.y));
+    let range_floor = max(0.0,p.y-4.718)/max(0.045,-r.y);
+    let foot_hit = p.xz+r.xz*range_floor;
+    let foot_width = footprint(range_floor,-r.y,r.xz,rough,pixel);
+    let guides = stripe(abs(foot_hit.x)-0.703,0.0145,foot_width.x)
+        *(1.0-smoothstep(1.6,1.84,abs(foot_hit.y+16.88)))
+        *smoothstep(0.05,0.24,-r.y)*bridge;
+    let wall_range = max(0.0,1.216-p.x*sign(r.x))/max(0.05,abs(r.x));
+    let wall_hit = p.yz+r.yz*wall_range;
+    let wall_width = footprint(wall_range,abs(r.x),r.yz,rough,pixel);
+    let rows_a = bands(vec4f(wall_hit.y)-vec4f(-9.9,-7.64,-5.38,-0.54),vec4f(0.028),wall_width.y);
+    let rows_b = bands(vec4f(wall_hit.y)-vec4f(1.61,3.76,5.91,25.),vec4f(0.028),wall_width.y);
+    let guide_wall = dot(rows_a+rows_b,vec4f(1.0))*stripe(wall_hit.x+1.65,0.66,wall_width.x)
+        *smoothstep(0.08,0.37,abs(r.x))*gate;
+    let guide_light = vec3f(0.19,0.74,1.0)*cabin.x*(diffuse*(0.13*gate+0.055*bridge)
+        +spec_ao*fresnel*(guides+guide_wall)*2.8);
+    let local_light = guide_light+strip.rgb*diffuse*(bounce+textile*rim*rim*0.38)+spec_ao*fresnel*glint;
     var color = apply_pbr_lighting(pbr);
     let floor = bridge*(1.0-smoothstep(0.025,0.087,abs(p.y-4.70)));
     let contact = mix(1.0,deck_contact(p.xz),floor);

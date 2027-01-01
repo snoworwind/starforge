@@ -64,12 +64,13 @@ pub(super) fn preview_position(log: &mut Journal) {
     ship.pitch = -2.7_f32.to_radians();
 }
 
-fn set_cruise(log: &Journal, flight: &mut Flight) {
+pub(super) fn set_cruise(log: &Journal, flight: &mut Flight) {
     let p = log.ship;
     flight.cruise = 0.6;
-    let speed = handling::Envelope::at(p, 0., None).speed(rooms::thrust(log, flight), false);
+    // Seed an Earth-return trajectory in m/s. Cruise now commands thrust,
+    // independent of airspeed, and X requires a finite retro-burn.
     let forward = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, 0.) * Vec3::NEG_Z;
-    flight.velocity = forward * (flight.cruise * speed);
+    flight.velocity = forward * 8_900.;
     flight.notify("再入试航   ·   F 切换视角   ·   X 制动");
 }
 
@@ -145,8 +146,11 @@ mod tests {
                 steer(&mut log, &mut f, &input, Vec2::ZERO, dt);
                 input.reset_all();
             }
-            assert!(f.velocity.length() < 5. && f.cruise == 0.);
-            assert!(Reading::sample(&log, &f).is_none());
+            // Braking from orbital velocity for two seconds must leave
+            // substantial kinetic energy and a visible shock.
+            assert!((8000.0..8890.).contains(&f.velocity.length()) && f.cruise == 0.);
+            assert!(log.sim.vehicle.fuel < log.sim.vehicle.capacity());
+            assert!(Reading::sample(&log, &f).is_some());
             let reference = *final_height.get_or_insert(log.ship.altitude);
             assert!((log.ship.altitude - reference).abs() < 5.);
         }
@@ -188,6 +192,7 @@ mod tests {
 pub(super) struct Spill {
     pub canopy: Vec3,
     pub port: [Vec3; 2],
+    pub skin: [Vec3; 4],
 }
 
 impl Spill {
@@ -197,7 +202,36 @@ impl Spill {
         };
         let face = hull.inverse() * entry::wind(log, f).normalize_or_zero();
         let colour = entry::heat_tint(log.ship.body, a.load);
-        Self::from_wind(face, a, colour, log.elapsed)
+        let mut spill = Self::from_wind(face, a, colour, log.elapsed);
+        let v = log.sim.vehicle;
+        let field = v.field_strength() as f32;
+        let cold = Vec3::new(0.18, 0.39, 1.0) * field * a.load.powi(2);
+        let flicker = |delay: f64| {
+            let time = log.elapsed - delay;
+            1. + a.buffet() * ((time * 13.2).sin() * 0.13 + (time * 26.8).sin() * 0.09) as f32
+        };
+        // The limiters on the pilot's visor only affect transmitted
+        // light. The rails and glareshield still catch a cool return
+        // from the upstream ion sheet, offset from the red wake.
+        let front = (-face.z).max(0.);
+        spill.canopy += cold * (0.09 + 0.33 * front) * flicker(0.);
+        spill.port[0] += cold * (0.15 + 0.22 * front) * flicker(0.16);
+        spill.port[1] += cold * 0.08 * flicker(0.22);
+        for (i, sample) in spill.skin.iter_mut().enumerate() {
+            let side = if i % 2 == 0 { -1. } else { 1. };
+            let fore = i < 2;
+            let component = if fore { front } else { face.z.max(0.) };
+            let angle = (side * face.x + 0.6 * component).clamp(-1., 1.);
+            let gain = (0.70 + 0.52 * angle) * (0.82 + 0.33 * a.buffet());
+            let warm = colour * Vec3::new(1., 0.56, 0.11) * a.load.powf(1.52);
+            let pulse = flicker((i as f64) * 0.069);
+            *sample = if fore {
+                (0.42 * warm + 1.12 * cold) * gain * pulse
+            } else {
+                (warm + 0.12 * cold) * gain * pulse
+            };
+        }
+        spill
     }
 
     fn from_wind(face: Vec3, a: Reading, colour: Vec3, time: f64) -> Self {
@@ -213,6 +247,7 @@ impl Spill {
         };
         let radiance = colour * a.load.powi(2);
         Self {
+            skin: [Vec3::ZERO; 4],
             canopy: radiance * exposure(face.dot(Vec3::new(0., 0.28, -0.96))) * pulse(0.),
             port: [1., -1.].map(|side| {
                 let outward = Vec3::new(-0.96, 0., -side * 0.28);
@@ -246,4 +281,28 @@ mod spill_tests {
         assert_eq!(dark.port, [Vec3::ZERO; 2]);
         assert_eq!(dark.canopy, Vec3::ZERO);
     }
+}
+
+#[test]
+fn forward_shield_cools_the_rim_colour_and_side_slip_illuminates_the_windward_side() {
+    let mut log = Journal::new(2);
+    log.ship.altitude = 58000.;
+    let mut f = Flight {
+        velocity: Vec3::NEG_Z * 8900.,
+        ..default()
+    };
+    let hot = Spill::sample(&log, &f, Quat::IDENTITY);
+    assert!(hot.canopy.x > 0.1 && hot.skin[2].x > hot.skin[2].z);
+    assert!(hot.skin[0].z > 0.2 && hot.skin[0].z > hot.skin[2].z);
+    log.sim.vehicle.shield = false;
+    let bare = Spill::sample(&log, &f, Quat::IDENTITY);
+    assert!(bare.skin[0].z < 0.2 * hot.skin[0].z && bare.canopy.z < hot.canopy.z);
+    f.velocity = Vec3::X * 8900.;
+    let right = Spill::sample(&log, &f, Quat::IDENTITY);
+    assert!(right.skin[3].x > 3. * right.skin[2].x);
+    log.ship.body = 3;
+    assert_eq!(
+        Spill::sample(&log, &f, Quat::IDENTITY).skin,
+        [Vec3::ZERO; 4]
+    );
 }

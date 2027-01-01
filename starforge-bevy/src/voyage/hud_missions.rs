@@ -158,7 +158,7 @@ fn header(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
 // Orthographic relief inset. Read the same global survey grids as the
 // descent computer, without computing local rocks or decoding an atlas.
 fn globe(p: &Painter, c: Pos2, r: f32, id: usize) {
-    if id >= 5 {
+    if !nav::landable(id) {
         sphere(p, c, r * 0.83, id);
         return;
     }
@@ -263,10 +263,15 @@ fn story(d: &Deck, log: &Journal, target: Option<usize>) {
             b.name
         ),
     );
-    d.mono(246., 359., RIGHT, 13., tint, b.code);
-    let lt = solar_position(id, log.utc).distance(solar_position(2, log.utc)) / 299_792_458.;
+    let lt = jump::separation(2, id, log.utc).length() / 299_792_458.;
+    let travel = if nav::system(id) == 0 {
+        d.mono(246., 359., RIGHT, 13., tint, b.code);
+        format!("{lt:.2} s")
+    } else {
+        format!("{:.2} yr", lt / 31_557_600.)
+    };
     d.text(26., 387., LEFT, 13., SOFT, "当前对地单程光时估算");
-    d.mono(246., 387., RIGHT, 13., TEXT, format!("{lt:.2} s"));
+    d.mono(246., 387., RIGHT, 13., TEXT, travel);
 }
 
 fn list(ui: &mut Ui, d: &Deck, desk: &mut Desk, rows: &[missions::Row]) {
@@ -388,14 +393,14 @@ fn position_line(d: &Deck, log: &Journal, target: Option<usize>) {
         format!("{}   /   {mode}", BODIES[id].name),
     );
     if let Some(to) = target.filter(|&to| to != id) {
-        let km = solar_position(id, log.utc).distance(solar_position(to, log.utc)) / 1000.;
+        let range = jump::range(jump::separation(id, to, log.utc).length() / 1000.);
         d.text(
             X + W - 18.,
             443.,
             RIGHT,
             14.,
             SOFT,
-            format!("距{}   /   天体中心间距约 {km:.0} km", BODIES[to].name),
+            format!("距{}   /   天体中心间距约 {range}", BODIES[to].name),
         );
     } else {
         let (lat, lon) = lat_lon(log.eye().up);
@@ -947,7 +952,7 @@ mod tests {
                     events,
                     ..default()
                 },
-                |_| console(&ctx, viewport, pass, f),
+                |_| console(&ctx, viewport, pass, f, None),
             );
             out.textures_delta.clear();
         };

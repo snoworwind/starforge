@@ -6,7 +6,7 @@ import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
 };
 import package::voyage::sky::scattering::{chapman, twilight_arc, solar_scatter};
-import package::voyage::surface::swell::{SWELL_E, SWELL_S, SWELL_SLOPE, SWELL_T, swell_angle,
+import package::voyage::surface::swell::{SWELL_E, SWELL_S, SWELL_SLOPE, SWELL_T, SWELL_OFFSET,
     shore_cycle, bore_time, wave_set, foam_rim};
 @if(VISIBILITY_RANGE_DITHER)
 import bevy_pbr::render::pbr_functions::visibility_range_dither;
@@ -60,23 +60,41 @@ fn reflected_air(ray: vec3f, radial: vec3f, spread: f32) -> vec3f {
     return sky+tint*((0.34*exp(-4.6*gap)+0.76*exp(-10.8*gap)+0.64*exp(-39.0*gap))*day*eclipse);
 }
 
-// Four dispersive swell trains. Integer turns over 2304 metres and
-// 3600 seconds keep the surface continuous through either rebase.
-// Frequencies follow sqrt(g/(2*pi*wavelength)), rounded to cycles/h.
-// Remove an unresolved train from the normal, but retain its energy
-// for the unresolved part of the specular lobe.
-fn gravity_waves(chart: vec2f, hour: f32) -> vec4f {
-    let east = SWELL_E;
-    let south = SWELL_S;
+// Filter each travelling wave along its own projected frequency.
+// Return chart slope, crest height and unresolved slope variance.
+fn wind_band(chart: vec2f, east: vec4f, south: vec4f, offset: vec4f, steep: vec4f) -> vec4f {
     let phase = east*chart.x+south*chart.y;
     let w = abs(dpdx(phase))+abs(dpdy(phase));
-    let resolved = vec4f(1.0)-smoothstep(vec4f(0.16),vec4f(0.53),w);
-    let angle = swell_angle(chart,hour);
-    let steep = SWELL_SLOPE;
+    let resolved = vec4f(1.0)-smoothstep(vec4f(0.12),vec4f(0.46),w);
+    let angle = 6.28318531*fract(phase+offset);
     let along = -steep*resolved*cos(angle)*inverseSqrt(east*east+south*south);
-    let ridge = dot(resolved*sin(angle),vec4f(0.52,0.28,0.13,0.07));
+    let ridge = dot(resolved*sin(angle),vec4f(0.42,0.28,0.20,0.10));
     let variance = 0.5*dot(steep*steep,vec4f(1.0)-resolved*resolved);
     return vec4f(dot(along,east),dot(along,south),ridge,variance);
+}
+
+// Keep the displaced near field in phase with the depth pass. Beyond
+// the displacement mesh spread the energy over crossing wind seas.
+// Integer chart and clock windings close both seams. Each frequency is
+// round(3600 * sqrt(g * length(winding) / (2*pi*2304))).
+fn gravity_waves(chart: vec2f, hour: f32, dist: f32) -> vec4f {
+    let offshore = smoothstep(95.0,490.0,dist);
+    let drift = sin(6.28318531*fract(chart.x*vec4f(3,-5,9,13)+chart.y*vec4f(4,2,5,-11)
+        +fract(hour*vec4f(6,4,-11,17))));
+    let sea = chart+(drift.xy*vec2f(19,14)+drift.zw*vec2f(5,4))/2304.0;
+    let main = wind_band(chart,SWELL_E,SWELL_S,fract(SWELL_T*hour)+SWELL_OFFSET,
+        SWELL_SLOPE*(1.0-0.91*offshore));
+    let band0 = wind_band(sea,vec4f(18.0,37.0,43.0,65.0),vec4f(-21.0,11.0,34.0,-13.0),
+        fract(hour*vec4f(493.0,582.0,694.0,763.0))+vec4f(0.1,0.8,0.5,0.3),
+        vec4f(0.026,0.023,0.022,0.021)*(0.54+0.46*offshore));
+    let band1 = wind_band(sea,vec4f(81.0,47.0,102.0,118.0),vec4f(33.0,-75.0,-7.0,63.0),
+        fract(hour*vec4f(876.0,882.0,948.0,1084.0))+vec4f(0.3,0.8,0.5,0.3),
+        vec4f(0.026,0.023,0.022,0.021)*(0.54+0.46*offshore));
+    let band2 = wind_band(sea,vec4f(53.0,152.0,164.0,247.0),vec4f(137.0,-48.0,114.0,35.0),
+        fract(hour*vec4f(1136.0,1183.0,1324.0,1480.0))+vec4f(0.6,0.8,0.5,0.3),
+        vec4f(0.026,0.023,0.022,0.021)*(0.54+0.46*offshore));
+    let wind = band0+band1+band2;
+    return vec4f(main.xy+wind.xy,main.z*(1.0-0.91*offshore)+0.54*wind.z,main.w+wind.w);
 }
 
 // A shallow bed receives more light where adjacent refracted rays
@@ -173,8 +191,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let n_c = (packet_c.xy * turn_c) / length(turn_c[0]);
         let gains = vec3f(0.68, 0.44, 0.28);
         var slope = n_a * gains.x + n_b * gains.y + n_c * gains.z;
-        let micro_variance = dot(vec3f(packet_a.z, packet_b.z, packet_c.z), gains * gains);
-        let swell = gravity_waves(chart,hour);
+        // A larger patch keeps irregular chop visible after centimetre
+        // ripples have filtered out in a grazing view.
+        let turn_d = mat2x2f(11.0,7.0,-7.0,11.0);
+        let chop = ripple_packet(turn_d*local_chart+fract(vec2f(62,17)*hour),
+            turn_d*dx,turn_d*dy,1.0);
+        let chop_gain = 0.32+0.31*(1.0-close);
+        slope += (chop.xy*turn_d)*(chop_gain/length(turn_d[0]));
+        // At grazing incidence a single wave can survive directional
+        // filtering long after its neighbours disappear. Let broad,
+        // irregular patches carry the last visible slopes there.
+        let step_m = 18.0*max(length(dpdx(in.uv)),length(dpdy(in.uv)));
+        let grazing_sea = smoothstep(1.6,16.0,step_m);
+        let turn_e = mat2x2f(2.0,-3.0,3.0,2.0);
+        let gust = ripple_packet(turn_e*local_chart+fract(vec2f(19,-7)*hour),
+            turn_e*dx,turn_e*dy,grazing_sea);
+        slope += (gust.xy*turn_e)*(0.38/length(turn_e[0]));
+        let micro_variance = gust.z*0.38*0.38+chop.z*chop_gain*chop_gain
+            +dot(vec3f(packet_a.z, packet_b.z, packet_c.z), gains * gains);
+        let swell = gravity_waves(chart,hour,dist);
         var swell_depth = 8.0;
         @if(VERTEX_UVS_B) {
             swell_depth = max(0.0,in.uv_b.x);
@@ -182,7 +217,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         // The water film tapers to wet mineral colour. As the camera
         // moves away, retire subpixel bathymetric tint long before the
         // coarsest mesh can interpolate a dark wedge across a bay.
-        let step_m = 18.0*max(length(dpdx(in.uv)),length(dpdy(in.uv)));
         let shallow = (1.0-smoothstep(0.015,0.39,swell_depth))
             *(1.0-smoothstep(34.0,114.0,dist));
         let wet_sand = vec3f(0.085,0.070,0.052)*(1.0+0.31*(n_a.x+n_b.y));
@@ -305,7 +339,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let wave_strength = mix(1.0,0.28,foam)*(1.0-0.88*film);
         let deep = smoothstep(0.0,5.4,swell_depth);
         let swell_gain = (0.28+0.72*deep)*(1.0-smoothstep(8200.0,50000.0,dist));
-        let field = slope+swell.xy*swell_gain;
+        // Intersecting crests break in small patches. Filter out the
+        // caps before they become isolated bright pixels at the horizon.
+        let cap = smoothstep(0.87,1.34,swell.z+2.2*length(chop.xy))
+            *deep*(1.0-smoothstep(0.8,4.2,step_m))*0.56;
+        froth = mix(froth,vec3f(0.62,0.79,0.80),cap/max(0.001,foam+cap));
+        foam = min(1.0,foam+cap);
+        let visible_swell = (1.0-grazing_sea)*(1.0-grazing_sea);
+        let field = slope+swell.xy*(swell_gain*visible_swell);
         let delta = 18.0*vec2f(dot(dpdx(in.uv),field),dot(dpdy(in.uv),field));
         let normal_shift = wave_gradient(dpdx(in.world_position.xyz),dpdy(in.world_position.xyz),geometric,delta);
         let bounded = normal_shift*inverseSqrt(max(1.0,3.24*dot(normal_shift,normal_shift)));
@@ -320,7 +361,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let open_rough = mix(0.104,0.061,angle.x);
         let sx = dpdx(bounded);
         let sy = dpdy(bounded);
-        let unresolved = micro_variance+swell.w*swell_gain*swell_gain;
+        let lost_swell = dot(swell.xy,swell.xy)*(1.0-visible_swell*visible_swell);
+        let unresolved = micro_variance+(swell.w+lost_swell)*swell_gain*swell_gain;
         let variance = min(0.008,(0.04*(dot(sx,sx)+dot(sy,sy))+0.13*unresolved)*wave_strength*wave_strength);
         let alpha = open_rough*open_rough;
         let filtered = sqrt(sqrt(alpha*alpha+variance));
@@ -333,11 +375,21 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         // attenuation is already present in the bathymetric colours.
         let extra = min(swell_depth,8.0)*(1.0/angle.y-1.0);
         let attenuation = exp(-extra*vec3f(0.41,0.107,0.056));
-        let crest_gain = 1.0+0.145*swell.z*swell_gain;
+        let crest_gain = 1.0+0.145*swell.z*swell_gain*visible_swell;
         let transmission = attenuation*((1.0-angle.x)*crest_gain);
         // The foam sits above the water column. Apply the longer
         // submerged optical path only to the exposed portion of bed.
-        pbr.material.base_color = vec4f(mix(bed*caustics*transmission,froth,foam),1.0);
+        // Sunlight transmitted through steep wave faces reveals a
+        // turquoise crest just before it breaks. Water depth limits
+        // the path, and foam and mirror reflection mask the volume.
+        let against = smoothstep(0.23,0.97,-dot(view_dir,params.yzw));
+        let lit_face = smoothstep(0.015,0.24,dot(normal_shift,params.yzw));
+        let crest = smoothstep(-0.12,0.74,swell.z)*swell_gain*visible_swell;
+        let scatter = vec3f(0.009,0.138,0.119)*against*lit_face*crest
+            *smoothstep(0.08,0.9,swell_depth)*(1.0-angle.x)
+            *smoothstep(0.0,0.18,dot(radial,params.yzw));
+        let water_light = bed*caustics*transmission*mix(vec3f(1.0),vec3f(0.67,0.89,0.96),deep)+scatter;
+        pbr.material.base_color = vec4f(mix(water_light,froth,foam),1.0);
         // Where a local environment map exists, keep its clouds,
         // landscape and vessel lighting. Replace only a fraction of
         // the indirect reflection with the sharper sea-level horizon.

@@ -112,6 +112,14 @@ fn measured(p: DVec3, lat: f64, lon: f64, post: Post) -> Sample {
             1.
         };
         cover = cold * flat * (0.45 + 0.55 * ablation) * glaciated * rise(25., 220., h);
+        // Break long interpolated rock faces into buttresses. Keep
+        // valley floors, glacial tongues and survey summits pinned.
+        let buttress = (0.32 - (fold + 0.27 * ledge).abs()) * 27. + 6. * spur + 2.5 * grain;
+        skin += buttress.clamp(-15., 12.)
+            * scarp
+            * rise(120., 620., h)
+            * (1. - cover)
+            * rise(7800., 7100., h);
         skin *= 1. - 0.74 * cover;
     }
     Sample {

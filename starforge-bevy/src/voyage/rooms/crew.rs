@@ -67,8 +67,8 @@ impl Snapshot {
             && (5..=100).contains(&self.limit)
             && self.observed <= BODIES.len() as u8
             && self.observations <= self.observed
-            && self.specimens <= 5
-            && self.pending as usize <= BODIES.len() + sites::TOTAL + 5
+            && self.specimens as usize <= SURFACE_COUNT
+            && self.pending as usize <= BODIES.len() + sites::TOTAL + SURFACE_COUNT
             && self.course.is_none_or(|(_, progress, rate)| {
                 progress <= 100 && matches!(rate, 0 | 1 | 2 | 3 | 6 | 12)
             })
@@ -224,7 +224,7 @@ pub(super) fn operate(log: &Journal, f: &mut Flight, station: Station, key: Opti
             }
         }
         (Archive, Some(3)) => f.notify(format!(
-            "舰上档案   ·   轨道观测 {} / 9   ·   地表样本 {} / 5   ·   待封存 {}",
+            "舰上档案   ·   轨道观测 {} / {WORLD_COUNT}   ·   地表样本 {} / {SURFACE_COUNT}   ·   待封存 {}",
             s.observations, s.specimens, s.pending
         )),
         (Archive, Some(4)) | (ProbeBay, Some(2)) => f.notify(format!(
@@ -262,9 +262,9 @@ fn maximum_readout_fits_the_wire_budget_and_invalid_values_stay_off_the_lcd() {
     let snap = Snapshot {
         drive: Drive::Precision,
         lights: false,
-        observed: 9,
-        observations: 9,
-        specimens: 5,
+        observed: WORLD_COUNT as u8,
+        observations: WORLD_COUNT as u8,
+        specimens: SURFACE_COUNT as u8,
         pending: 30,
         probe: Survey::Measuring(8, 12, 100),
         course: Some((u16::MAX, 100, 12)),
@@ -285,7 +285,7 @@ fn maximum_readout_fits_the_wire_budget_and_invalid_values_stay_off_the_lcd() {
             ..snap
         },
         Snapshot {
-            probe: Survey::Measuring(9, 2, 75),
+            probe: Survey::Measuring(WORLD_COUNT as u8, 2, 75),
             ..snap
         },
         Snapshot {
@@ -315,8 +315,11 @@ mod runtime {
             paint: [1; 3],
             trim: [2; 3],
             bank: 0.,
+            utc: 1_767_225_600.,
+            velocity: bevy::math::DVec3::ZERO,
             capture_nav: None,
             thrust: 0.,
+            clock: 0,
         };
         boarding_crew::join(&mut pass, &mut f, 2, &pose, 0);
         let (glass, normal) = station.face();

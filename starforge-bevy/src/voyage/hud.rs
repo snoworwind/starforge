@@ -1,13 +1,24 @@
 //! Sol instrument glass, the seated pilot overlay and the chart and pause menus.
 use super::*;
+pub(super) mod afcs;
+pub(super) mod atlas;
+mod chart;
+mod clocks;
+pub(super) use afcs::AfcsUi;
 mod drift;
 #[path = "hud_jump.rs"]
 mod jump_glass;
 #[path = "hud_missions.rs"]
 mod mission_desk;
+pub(super) mod navball;
+mod orbit_map;
 mod thermal;
 #[path = "hud_transect.rs"]
 mod transect;
+mod transfer_planner;
+pub(super) fn assist_preview(f: &mut Flight) {
+    f.afcs_ui.route.assist = true;
+}
 use bevy_egui::{
     EguiContexts,
     egui::{self, Align2, Color32 as Ink, FontId, Painter, Pos2, Rect as Box2, Stroke, Ui, vec2},
@@ -24,7 +35,7 @@ const DARK: Ink = Ink::from_rgb(8, 18, 29);
 const LEFT: Align2 = Align2::LEFT_CENTER;
 const RIGHT: Align2 = Align2::RIGHT_CENTER;
 const CENTER: Align2 = Align2::CENTER_CENTER;
-const PLANETS: [Ink; 9] = [
+const PLANETS: [Ink; BODIES.len()] = [
     Ink::from_rgb(202, 190, 175),
     Ink::from_rgb(254, 201, 121),
     Ink::from_rgb(85, 177, 250),
@@ -34,6 +45,45 @@ const PLANETS: [Ink; 9] = [
     Ink::from_rgb(252, 219, 163),
     Ink::from_rgb(139, 231, 235),
     Ink::from_rgb(102, 155, 255),
+    // Ceres, Pluto, Charon and the satellites of Mars.
+    Ink::from_rgb(179, 177, 167),
+    Ink::from_rgb(240, 185, 151),
+    Ink::from_rgb(186, 180, 178),
+    Ink::from_rgb(166, 143, 125),
+    Ink::from_rgb(194, 173, 150),
+    // Galilean moons.
+    Ink::from_rgb(244, 193, 93),
+    Ink::from_rgb(224, 207, 177),
+    Ink::from_rgb(164, 157, 148),
+    Ink::from_rgb(145, 132, 127),
+    // Saturn.
+    Ink::from_rgb(198, 204, 216),
+    Ink::from_rgb(210, 241, 255),
+    Ink::from_rgb(221, 222, 237),
+    Ink::from_rgb(181, 191, 198),
+    Ink::from_rgb(179, 183, 186),
+    Ink::from_rgb(255, 180, 78),
+    Ink::from_rgb(188, 171, 148),
+    // Uranus, Neptune.
+    Ink::from_rgb(195, 199, 214),
+    Ink::from_rgb(184, 194, 197),
+    Ink::from_rgb(138, 136, 143),
+    Ink::from_rgb(191, 172, 169),
+    Ink::from_rgb(165, 151, 146),
+    Ink::from_rgb(233, 204, 195),
+    Ink::from_rgb(158, 163, 173),
+    // Proxima b and TRAPPIST-1 b–h (illustrative).
+    Ink::from_rgb(206, 158, 137),
+    Ink::from_rgb(248, 127, 89),
+    Ink::from_rgb(229, 167, 107),
+    Ink::from_rgb(217, 177, 143),
+    Ink::from_rgb(133, 196, 218),
+    Ink::from_rgb(141, 176, 189),
+    Ink::from_rgb(184, 207, 227),
+    Ink::from_rgb(209, 218, 234),
+    // Hyperion and Proteus.
+    Ink::from_rgb(185, 157, 134),
+    Ink::from_rgb(134, 139, 144),
 ];
 
 fn pane(alpha: u8) -> Ink {
@@ -42,11 +92,25 @@ fn pane(alpha: u8) -> Ink {
 
 pub(super) fn draw(
     mut contexts: EguiContexts,
+    atlases: Query<(&planets::Body, &planets::Atlas)>,
     passport: Res<Passport>,
     mut flight: ResMut<Flight>,
     mut squad: ResMut<squad::Squad>,
     camera: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
 ) {
+    let world = match flight.panel {
+        Panel::Planet => Some(
+            flight
+                .globe
+                .remote
+                .unwrap_or_else(|| passport.log.eye().body),
+        ),
+        Panel::Afcs if flight.afcs_ui.tab == 1 => Some(passport.log.sim.state.body),
+        _ => None,
+    };
+    let map = world
+        .and_then(|id| atlases.iter().find(|(body, _)| body.0 == id))
+        .map(|(_, a)| contexts.add_image(bevy_egui::EguiTextureHandle::Weak(a.0[0].id())));
     let Ok(ctx) = contexts.ctx_mut() else { return };
     if !crate::ui::egui_fonts_ready(ctx) {
         return;
@@ -54,6 +118,67 @@ pub(super) fn draw(
     let viewport = ctx.content_rect();
     if viewport.width() < 100. || viewport.height() < 100. {
         return;
+    }
+    if flight.panel == Panel::None
+        && flight.arrival.is_none()
+        && passport.log.sim.stage == dynamics::Stage::Docked
+    {
+        let p = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            "sol.meridian".into(),
+        ));
+        if let Some(v) = &flight.station {
+            let scale = (viewport.width() / 820.).min(1.);
+            let deck = Deck {
+                p: p.clone(),
+                origin: viewport.min,
+                s: scale,
+            };
+            clocks::glass(&deck, viewport.width() / scale - 240., 24., &passport.log);
+            let at = viewport.center_bottom() - vec2(0., 52.);
+            let width = viewport.width().min(630.) - 24.;
+            p.rect_filled(Box2::from_center_size(at, vec2(width, 71.)), 6, pane(228));
+            p.text(
+                at - vec2(0., 13.),
+                CENTER,
+                v.hint(),
+                FontId::proportional(16.),
+                TEXT,
+            );
+            p.text(
+                at + vec2(0., 14.),
+                CENTER,
+                dock::status(v, &passport.log),
+                FontId::proportional(14.),
+                SKY,
+            );
+            let at = viewport.left_top() + vec2(24., 24.);
+            p.rect_filled(Box2::from_min_size(at, vec2(273., 62.)), 4, pane(228));
+            p.text(
+                at + vec2(14., 18.),
+                LEFT,
+                format!("子午线轨道站   /   {}", BODIES[passport.log.ship.body].name),
+                FontId::proportional(18.),
+                SKY,
+            );
+            p.text(
+                at + vec2(14., 43.),
+                LEFT,
+                "WASD 移动　 Shift 快走　 F5 保存",
+                FontId::proportional(14.),
+                TEXT,
+            );
+            return;
+        }
+        let at = viewport.center_top() + vec2(0., 95.);
+        p.rect_filled(Box2::from_center_size(at, vec2(353., 35.)), 5, pane(224));
+        p.text(
+            at,
+            CENTER,
+            "对接锁定　 ·　 B 进入子午线轨道站",
+            FontId::proportional(16.),
+            SKY,
+        );
     }
     if flight.panel == Panel::Radio && flight.bridge.desk {
         coop::panel(ctx, viewport, &mut squad, &mut flight);
@@ -115,13 +240,20 @@ pub(super) fn draw(
                 instruments(ctx, viewport, &passport, &flight);
             }
         }
-        _ => console(ctx, viewport, &passport, &mut flight),
+        _ => console(ctx, viewport, &passport, &mut flight, map),
     }
 }
 
-fn console(ctx: &egui::Context, viewport: Box2, passport: &Passport, flight: &mut Flight) {
+fn console(
+    ctx: &egui::Context,
+    viewport: Box2,
+    passport: &Passport,
+    flight: &mut Flight,
+    map: Option<egui::TextureId>,
+) {
     let (w, h) = match flight.panel {
-        Panel::Chart => (1056., 572.),
+        Panel::Chart | Panel::Planet => (1056., 572.),
+        Panel::Afcs => (1184., 680.),
         Panel::Missions => mission_desk::SIZE,
         Panel::Pause => (744., 472.),
         _ => return,
@@ -154,7 +286,11 @@ fn console(ctx: &egui::Context, viewport: Box2, passport: &Passport, flight: &mu
             );
             deck.fill([26., 0., 68., 3.], SKY);
             match flight.panel {
-                Panel::Chart => chart(ui, &deck, &passport.log, flight),
+                Panel::Planet => {
+                    atlas::draw(ui, &deck, &passport.log, flight, map, passport.variant)
+                }
+                Panel::Afcs => afcs::draw(ui, &deck, &passport.log, flight, map),
+                Panel::Chart => chart::draw(ui, &deck, &passport.log, flight),
                 Panel::Missions => mission_desk::panel(ui, &deck, passport, flight),
                 Panel::Pause => pause(ui, &deck, passport, flight),
                 Panel::None | Panel::Radio => {}
@@ -351,7 +487,7 @@ fn arrival(ctx: &egui::Context, view: Box2, id: usize, a: &scene::Arrival) {
     p.text(
         c + vec2(0., 164.) * s,
         CENTER,
-        format!("SOL    /    {}", BODIES[id].code),
+        format!("{}    /    {}", nav::system_name(id), BODIES[id].code),
         FontId::monospace(19. * s),
         TEXT,
     );
@@ -1184,14 +1320,18 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
     };
     d.glass([x, y, 235., 73.], PLANETS[eye.body]);
     sphere(&d.p, d.pos(x + 30., y + 21.), 11. * d.s, eye.body);
-    d.text(x + 55., y + 21., LEFT, 19., TEXT, body.name);
+    d.text(x + 51., y + 21., LEFT, 17., TEXT, body.name);
     d.mono(
         x + 221.,
         y + 21.,
         RIGHT,
         14.,
         PLANETS[eye.body],
-        format!("SOL  /  {}", body.code),
+        if nav::system(eye.body) == 0 {
+            body.code
+        } else {
+            "EXO"
+        },
     );
     d.rule(x + 14., y + 38., 207.);
     // A millidegree spans 111 m on Earth, larger than the entire ship.
@@ -1208,8 +1348,15 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
     );
     let rx = width - inset;
     d.glass([rx - 219., y, 219., 73.], SKY);
-    d.text(rx - 205., y + 20., LEFT, 15., SKY, status);
-    d.text(rx - 14., y + 20., RIGHT, 14., TEXT, "M   星图");
+    d.text(rx - 205., y + 20., LEFT, 13., SKY, status);
+    d.text(
+        rx - 14.,
+        y + 20.,
+        RIGHT,
+        13.,
+        TEXT,
+        "Y 飞控  T 地图  M 星图",
+    );
     d.rule(rx - 205., y + 38., 191.);
     if let Some(gate) = &flight.gate {
         d.text(rx - 205., y + 55., LEFT, 14., AMBER, "虫洞  /  GATE");
@@ -1253,7 +1400,11 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
             RIGHT,
             14.,
             TEXT,
-            format!("{}   {}", target.name, target.code),
+            if nav::system(flight.target) == 0 {
+                format!("{}   {}", target.name, target.code)
+            } else {
+                target.name.to_string()
+            },
         );
     }
 
@@ -1302,7 +1453,7 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
         ("舷梯   LIFT", distance(ship_delta.length()))
     } else if touchdown.is_some() {
         ("距接地   PAD", distance(gap))
-    } else if eye.body < 5 {
+    } else if nav::landable(eye.body) {
         ("离地   AGL", distance(agl.max(0.)))
     } else {
         ("高度   ALT", distance(eye.altitude))
@@ -1395,7 +1546,7 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
             Mode::Landed | Mode::Walk => boarding::hints(log, flight),
             Mode::Flight => (
                 "按住 R   轨道观测",
-                if eye.body >= 5 {
+                if !nav::landable(eye.body) {
                     "无固体表面   仅限飞行"
                 } else if terrain::is_water(eye) {
                     "水面   移向陆地后降落"
@@ -1441,6 +1592,11 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
         };
         d.fill([width * 0.5 - 156., bottom - 29., 312., 29.], pane(176));
         d.text(width * 0.5, bottom - 15., CENTER, 13.5, SOFT, hints);
+    }
+    if !walk && !underway {
+        afcs::overlay(&d, width, height, log, flight);
+    } else {
+        clocks::glass(&d, width - 240., 109., log);
     }
     let (notice, progress) = if underway {
         ("", None)
@@ -1690,6 +1846,15 @@ fn pilot(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
             );
         }
     }
+    if !f.helm.active() && f.course.is_none() {
+        let s = scale.min(view.width() / 820.).min(view.height() / 475.);
+        let deck = Deck {
+            p: p.clone(),
+            origin: view.min,
+            s,
+        };
+        afcs::overlay(&deck, view.width() / s, view.height() / s, log, f);
+    }
     let y = if f.helm.active() { 78. } else { 32. };
     if f.boarding.progress() > 0. {
         line(y, "长按 E 离座", SKY, f.boarding.progress());
@@ -1733,7 +1898,7 @@ fn pilot(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) {
         line(y, "轨道观测", SKY, f.scan);
     } else if f.course.is_none()
         && log.mode == Mode::Flight
-        && log.ship.body < 5
+        && nav::landable(log.ship.body)
         && f.velocity.y < -3.
     {
         let p = log.ship;
@@ -1873,346 +2038,11 @@ fn sphere(p: &Painter, c: Pos2, r: f32, id: usize) {
     }
 }
 
-// Project current heliocentric bearings onto a compressed radial scale.
-// A separate index keeps every destination clickable during conjunctions.
-fn orbits(ui: &mut Ui, d: &Deck, log: &Journal, selected: &mut usize) {
-    let chart = d.area([24., 86., 616., 386.]);
-    let p = d.p.with_clip_rect(chart);
-    p.rect_filled(chart, 3, Ink::from_rgb(5, 13, 23));
-    let sun = d.pos(222., 281.);
-    // Ecliptic bearing ticks sit outside Neptune's compressed path.
-    for tick in 0..72 {
-        let v = egui::Vec2::angled(TAU * tick as f32 / 72.) * d.s;
-        let major = tick % 6 == 0;
-        p.line_segment(
-            [sun + v * 178., sun + v * if major { 186. } else { 181. }],
-            Stroke::new(1., if major { SOFT } else { RULE }),
-        );
-    }
-    let bodies = std::array::from_fn::<_, 9, _>(|id| solar_position(id, log.utc));
-    let mut dots = [sun; 9];
-    for (id, r) in bodies.iter().enumerate() {
-        let parent = if id == 3 { 2 } else { id };
-        let centre = if id == 3 { dots[parent] } else { sun };
-        let v = if id == 3 { *r - bodies[2] } else { *r };
-        let radius = if id == 3 {
-            16.
-        } else {
-            (35. + 31. * (v.length() / nav::AU / 0.30).ln()) as f32
-        };
-        let offset = vec2(v.x as f32, v.z as f32).normalized() * radius * d.s;
-        dots[id] = centre + offset;
-        p.circle_stroke(
-            centre,
-            radius * d.s,
-            Stroke::new(
-                1.,
-                if id == *selected {
-                    SKY.gamma_multiply(0.53)
-                } else {
-                    RULE.gamma_multiply(0.62)
-                },
-            ),
-        );
-    }
-    if log.ship.body != *selected {
-        p.extend(egui::Shape::dashed_line(
-            &[dots[log.ship.body], dots[*selected]],
-            Stroke::new(1.3 * d.s, SKY.gamma_multiply(0.8)),
-            5. * d.s,
-            4. * d.s,
-        ));
-    }
-    for (radius, strength) in [(29., 0.05), (20., 0.10), (13., 0.18), (9., 0.34), (7., 1.)] {
-        p.circle_filled(sun, radius * d.s, AMBER.gamma_multiply(strength));
-    }
-    p.circle_filled(sun, 5. * d.s, Ink::from_rgb(255, 244, 206));
-    let cursor = ui.input(|i| i.pointer.hover_pos());
-    let nearest = cursor.and_then(|mouse| {
-        (0..9)
-            .filter(|&i| dots[i].distance(mouse) < 13. * d.s)
-            .min_by(|&i, &j| dots[i].distance(mouse).total_cmp(&dots[j].distance(mouse)))
-    });
-    if let Some(id) = nearest
-        && ui.input(|i| i.pointer.primary_clicked())
-    {
-        *selected = id;
-    }
-    if nearest.is_some() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    for id in 0..9 {
-        let y = 109. + id as f32 * 42.;
-        let rect = d.area([421., y - 18., 210., 36.]);
-        let response = ui
-            .interact(
-                rect,
-                ui.make_persistent_id(("sol_body", id)),
-                egui::Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if response.clicked() {
-            *selected = id;
-        }
-        let hot = response.hovered() || nearest == Some(id) || *selected == id;
-        let color = if hot { SKY } else { SOFT };
-        if hot {
-            p.rect_filled(rect, 2, SKY.gamma_multiply(0.10));
-        }
-        let here = id == log.ship.body;
-        if here || hot {
-            p.circle_stroke(
-                dots[id],
-                11. * d.s,
-                Stroke::new(1.4, if here { AMBER } else { SKY }),
-            );
-        }
-        if *selected == id {
-            d.fill([421., y - 18., 2., 36.], SKY);
-        }
-        if here {
-            d.text(539., y, LEFT, 12., AMBER, "当前");
-        }
-        sphere(&p, dots[id], if id == 3 { 3. * d.s } else { 6. * d.s }, id);
-        sphere(&p, d.pos(442., y), 8. * d.s, id);
-        d.text(
-            463.,
-            y,
-            LEFT,
-            15.,
-            if here { AMBER } else { color },
-            format!("{}  {}", id + 1, BODIES[id].name),
-        );
-        d.mono(622., y, RIGHT, 12., color, BODIES[id].code);
-    }
-    let utc = log.utc as u64;
-    d.mono(
-        36.,
-        103.,
-        LEFT,
-        13.,
-        SKY,
-        format!(
-            "UTC   {:02}:{:02}:{:02}",
-            utc / 3600 % 24,
-            utc / 60 % 60,
-            utc % 60
-        ),
-    );
-    d.text(
-        36.,
-        455.,
-        LEFT,
-        12.,
-        SOFT,
-        "黄道俯视   /   距离压缩   ·   地月间距放大",
-    );
-}
-fn chart(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
-    d.text(26., 40., LEFT, 24., TEXT, "太阳系星图");
-    d.mono(169., 41., LEFT, 15., SKY, "SOL   /   ATLAS");
-    for (x, label, n, total) in [
-        (375., "到访   VISITS", u32::from(log.visits), 9),
-        (550., "观测   ORBIT", u32::from(log.orbital), 9),
-        (725., "地标   EVA", log.sites, sites::TOTAL),
-    ] {
-        d.text(x, 40., LEFT, 13., SOFT, label);
-        d.mono(
-            x + 134.,
-            40.,
-            RIGHT,
-            16.,
-            TEXT,
-            format!("{} / {total}", n.count_ones()),
-        );
-    }
-    if d.button(ui, [923., 21., 108., 37.], "关闭   Esc", false, true) {
-        f.action = Some(Action::Resume);
-    }
-    d.rule(25., 70., 1006.);
-    let initial = f.chart_preview.unwrap_or(f.target);
-    let mut selected = initial;
-    orbits(ui, d, log, &mut selected);
-    if f.course.is_none() && selected != initial {
-        f.chart_preview = None;
-        f.target = selected;
-        f.guidance = true;
-    }
-    let id = f.chart_preview.unwrap_or(f.target);
-    let mut site = f.waypoint.get(id).copied().unwrap_or(0);
-    let b = &BODIES[id];
-    let bit = 1 << id;
-    d.text(670., 110., LEFT, 28., TEXT, b.name);
-    d.mono(
-        1029.,
-        110.,
-        RIGHT,
-        17.,
-        PLANETS[id],
-        format!("0{}  /  {}", id + 1, b.code),
-    );
-    if id < 5
-        && f.course.is_none()
-        && d.button(
-            ui,
-            [670., 134., 169., 30.],
-            &format!("{}   ›", sites::get(id, site).label),
-            false,
-            true,
-        )
-    {
-        f.guidance = true;
-        f.cycle(ui.input(|i| i.modifiers.shift));
-        site = f.site();
-    } else if id >= 5 {
-        d.text(670., 150., LEFT, 17., SKY, b.site);
-    }
-    let waypoint = sites::get(id, site);
-    d.mono(
-        1029.,
-        150.,
-        RIGHT,
-        13.5,
-        SOFT,
-        coordinates(waypoint.lat, waypoint.lon),
-    );
-    d.paragraph(670., 173., 356., 15., waypoint.field);
-    d.rule(670., 238., 360.);
-    let km = jump::solve_to(log, id, site).km;
-    for (i, (key, value)) in [
-        ("航程   RANGE", format!("{km:.0} km")),
-        ("半径   RADIUS", format!("{:.0} km", b.radius / 1000.)),
-        ("重力   GRAVITY", format!("{:.2} m/s²", b.gravity)),
-        (
-            "日距   SOL",
-            format!("{:.3} AU", solar_position(id, log.utc).length() / nav::AU),
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let y = 260. + i as f32 * 27.;
-        d.text(670., y, LEFT, 14., SOFT, key);
-        d.mono(1029., y, RIGHT, 15., TEXT, value);
-    }
-    d.rule(670., 365., 360.);
-    d.text(670., 388., LEFT, 14., SOFT, "探索记录");
-    if id < 5 {
-        d.text(
-            787.,
-            388.,
-            LEFT,
-            13.,
-            SKY,
-            missions::field_log(log, id, site),
-        );
-    }
-    let c = &log.cabin;
-    d.text(
-        1029.,
-        388.,
-        RIGHT,
-        13.,
-        SKY,
-        format!(
-            "货舱归档   {} / 14",
-            c.observations.count_ones() + c.specimens.count_ones()
-        ),
-    );
-    for (i, (label, record)) in [
-        ("到访", log.visits),
-        ("轨道观测", log.orbital),
-        (
-            "地表采样",
-            if id < 5 && log.sites & sites::flag(id, site) != 0 {
-                bit
-            } else {
-                0
-            },
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let x = 670. + 125. * i as f32;
-        let enabled = id < 5 || i != 2;
-        let done = record & bit != 0;
-        let accent = if done { SKY } else { RULE };
-        d.fill([x, 411., 104., 2.], accent);
-        d.text(x, 431., LEFT, 14., TEXT, label);
-        d.text(
-            x,
-            454.,
-            LEFT,
-            12.5,
-            if done { SKY } else { SOFT },
-            if !enabled {
-                "无固体表面"
-            } else if done && i == 1 {
-                missions::chart_observation(log, id)
-            } else if done && i == 2 {
-                missions::chart_sample(log, id, site)
-            } else if done {
-                "已收录"
-            } else {
-                "未收录"
-            },
-        );
-    }
-    d.text(
-        670.,
-        475.,
-        LEFT,
-        12.5,
-        SKY,
-        missions::instruments::chart(log, id, site),
-    );
-    d.rule(25., 489., 1006.);
-    d.text(
-        26.,
-        516.,
-        LEFT,
-        14.,
-        TEXT,
-        "1 – 9   选星     Tab   下一处     Shift + Tab   上一处     J   标记航点     G   收起引导",
-    );
-    if f.notice.is_empty() {
-        d.mono(
-            26.,
-            543.,
-            LEFT,
-            13.,
-            SOFT,
-            format!(
-                "MISSION   {:02}:{:02}   /   {:.0} km",
-                log.elapsed as u64 / 3600,
-                log.elapsed as u64 / 60 % 60,
-                log.kilometres
-            ),
-        );
-    } else {
-        d.text(26., 543., LEFT, 14., AMBER, &f.notice);
-    }
-    let available = log.walker.is_none() && !log.ground() && f.operation.is_empty();
-    let label = if !f.operation.is_empty() {
-        "自动航行中"
-    } else if log.walker.is_some() {
-        "返回驾驶座后可设定航线"
-    } else if log.ground() {
-        "就座并按住空格起飞后可航行"
-    } else {
-        "标记跃迁目标     J"
-    };
-    if d.button(ui, [670., 507., 360., 46.], label, true, available) {
-        f.action = Some(Action::Travel);
-    }
-}
-
 fn pause(ui: &mut Ui, d: &Deck, pass: &Passport, f: &mut Flight) {
     let trial = pass.home.is_none();
     let transit = f.course.is_some() || f.boarding.busy();
     d.text(26., 40., LEFT, 24., TEXT, "暂停探索");
-    d.mono(147., 41., LEFT, 15., SKY, "SOL   /   PAUSE");
+    d.mono(147., 41., LEFT, 15., SKY, "PAUSE");
     d.text(
         715.,
         41.,
@@ -2263,7 +2093,7 @@ fn pause(ui: &mut Ui, d: &Deck, pass: &Passport, f: &mut Flight) {
         ("P   /   X", "环绕镜头   /   巡航制动"),
         ("F / 右键 / H", "切换视角 / 按住环视 / 隐藏界面"),
         ("Alt   /   C", "按住操作座舱   /   切换操作模式"),
-        ("M  /  1–9  /  G", "星图   /   选星   /   收起航点"),
+        ("T  /  M  /  1–9", "星球地图   /   星图   /   选星"),
         ("J   /   L", "对准后跃迁   /   自动降落"),
         ("长按 E", "离座、乘梯、就座或气闸出舱"),
         ("R  /  V  /  K", "按住采样  /  科研仪器  /  任务终端"),

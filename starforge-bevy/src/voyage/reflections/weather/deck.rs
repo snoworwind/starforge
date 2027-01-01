@@ -139,9 +139,9 @@ impl Weather {
             return 0.;
         }
         let wet = self.local_moisture(point / radius, layer);
-        let build = wet - 0.66 * level * level + 0.009;
+        let potential = wet - 0.31 * level * level + 0.009;
         let head = smooth(0.09, 0.43, level);
-        if build < -0.47001 - 0.048 * head {
+        if potential < -0.54001 - 0.048 * head {
             return 0.;
         }
         // Match swells() in low_clouds.wesl, before applying periodic drift.
@@ -150,11 +150,13 @@ impl Weather {
             q + 0.22 * (2.19 * q.yzx() + 1.4 * q.zxy()).map(f32::sin) + layer.flow.xy().extend(0.);
         let swell = self.noise(uv);
         let convection = smooth(-0.075, 0.205, wet + 0.28 * swell);
+        let cell = Self::volume_sample(&self.cells, uv);
+        let lift = 0.32 * cell + 0.19 * smooth(0.015, 0.19, wet);
+        let build = wet - (0.66 - lift) * level * level + 0.009;
         let column = build + 0.30 * swell + (-0.081 + 0.129 * convection) * head;
-        if column < -0.32001 {
+        if column < -0.41001 {
             return 0.;
         }
-        let cell = Self::volume_sample(&self.cells, uv);
         let base = 0.095 - 0.092 * convection - 0.045 * cell;
         let floor = smooth(base.max(0.), base + 0.085, level);
         if floor <= 0. {
@@ -167,9 +169,15 @@ impl Weather {
             + Vec3::new(0.075, 0., -0.043) * level
             + jet * (0.15 * head * level)
             + Vec3::new(-0.59, 0.53, 0.47) * cell;
-        let shape =
-            column + 0.38 * self.noise(mass) + 0.22 * Self::volume_sample(&self.cells, mass);
-        smooth(-0.02, 0.22, shape) * floor * (1. - smooth(0.68, 1., level))
+        // Mirror the large convective cells of low_clouds.wesl. The
+        // small erosion octave is below a probe texel and stays filtered.
+        let red = self.noise(mass);
+        let green = Self::volume_sample(&self.cells, mass);
+        let core =
+            mass.zxy() * 0.47 + Vec3::new(red, green, green) * 0.16 + Vec3::Z * (0.21 * level);
+        let wall = 0.64 * self.noise(core) + 0.36 * Self::volume_sample(&self.cells, core);
+        let shape = column + 0.30 * red + 0.20 * green + 0.28 * wall - 0.045 * (1. - convection);
+        smooth(-0.02, 0.22, shape) * floor * (1. - smooth(0.74, 1., level))
     }
 
     // Return premultiplied distance and elevation of the first
@@ -216,7 +224,7 @@ impl Weather {
             let p = origin + dir * distance;
             let amount = self.density(p, layer);
             if amount > 0. {
-                let alpha = 1. - (-0.00106 * amount * (end - start)).exp();
+                let alpha = 1. - (-0.00106 * 1.38 * amount * (end - start)).exp();
                 let level = ((p.length() - (RADIUS + BASE)) / (TOP - BASE)).clamp(0., 1.);
                 moments += Vec3::new(1., distance, level) * ((1. - moments.x) * alpha);
                 if moments.x > 0.998 {
@@ -604,4 +612,19 @@ mod tests {
             assert!((0.0..=hit.x).contains(&hit.z));
         }
     }
+}
+
+#[test]
+fn cumulus_preview_starts_in_the_cloud_and_faces_a_break() {
+    let src = crate::voyage::clouds::probe_sample();
+    let weather = src.get().unwrap();
+    let ship = crate::voyage::Passport::preview("cumulus", false).log.ship;
+    let layer = Layer::new(ship.altitude as f32, 1_798_793_100.);
+    let p = ship.up.as_vec3() * (RADIUS + ship.altitude as f32);
+    let dir = (ship.frame()
+        * bevy::math::DVec3::new(-f64::from(ship.yaw.sin()), 0., -f64::from(ship.yaw.cos())))
+    .as_vec3();
+    assert!(weather.density(p, layer) > 0.4);
+    assert!(weather.density(p + dir * 1300., layer) < 0.2);
+    assert!(weather.density(p + dir * 4800., layer) > 0.7);
 }

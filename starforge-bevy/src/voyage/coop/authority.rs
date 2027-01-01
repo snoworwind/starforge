@@ -493,7 +493,8 @@ impl Office {
         }
         p.position(pose.ship, pose.walker);
         p.site = sites::near(pose.walker.unwrap_or(pose.ship));
-        p.port &= pose.ship.altitude >= 1000.
+        p.port &= p.body < crate::voyage::PORT_COUNT
+            && pose.ship.altitude >= 1000.
             && pose.ship.altitude - terrain::height(p.body, pose.ship.up) >= 1000.;
         if !self.activate() {
             return;

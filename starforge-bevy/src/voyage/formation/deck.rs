@@ -381,7 +381,10 @@ mod tests {
             paint: [0; 3],
             trim: [0; 3],
             bank: 0.,
+            utc: 1_767_225_600.,
+            velocity: bevy::math::DVec3::ZERO,
             capture_nav: None,
+            clock: 0,
             thrust: 0.,
         };
         let mut guest = coop::Office::default();

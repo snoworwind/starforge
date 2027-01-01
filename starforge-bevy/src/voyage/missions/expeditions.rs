@@ -80,7 +80,7 @@ pub(super) fn read(log: &mut Journal, line: usize, step: usize) -> Option<String
 }
 
 // Stable catalogue slots. The site flag for Corsica predates this list.
-pub(super) const OBS: usize = 2 * BODIES.len();
+pub(super) const OBS: usize = 2 * crate::voyage::PORT_COUNT;
 pub(super) const SLOTS: usize = OBS + sites::TOTAL;
 pub(super) fn objective(n: usize) -> Option<Goal> {
     if n < OBS {
@@ -102,7 +102,7 @@ impl Focus {
                 .books
                 .get(i)
                 .is_some_and(|b| b.step < cycles::LEN || b.receipt),
-            Self::Port(b) => b < BODIES.len(),
+            Self::Port(b) => b < crate::voyage::PORT_COUNT,
             Self::Field(n) => n < SLOTS,
             Self::Contract(g) => ops.orders.get(g).is_some_and(|o| o.quote.is_some()),
             Self::Freight => ops.unlocked(),

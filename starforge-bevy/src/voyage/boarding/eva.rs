@@ -280,10 +280,15 @@ impl Boarding {
 pub(super) fn denied(log: &Journal, f: &Flight) -> Option<&'static str> {
     if f.crew.aboard() || f.crew.open || !f.crew.manifest.is_empty() || f.crew.remote.is_some() {
         Some("请先结束同舰航行并关闭登舰")
-    } else if f.course.is_some() || f.cruise > 0. || f.velocity.length() > 0.1 || f.gate.is_some() {
-        Some("请先结束自动航行，按 X 制动")
-    } else if log.ship.altitude < 100_000. {
-        Some("舱外活动需升至 100 km 以上")
+    } else if f.course.is_some() || f.cruise > 0. || f.gate.is_some() || log.sim.warp != 0 {
+        Some("请先结束跃迁、巡航与时间加速")
+    } else if log.sim.acceleration.length() > 2.
+        || log.sim.vehicle.omega.length() > 0.08
+        || log.sim.vehicle.pressure > 50.
+    {
+        Some("请减小过载与角速度，在稀薄大气之外出舱")
+    } else if log.ship.altitude < (0.2 * log.ship.radius()).min(100_000.) {
+        Some("请先升至安全轨道，保持自由滑行")
     } else {
         None
     }
@@ -295,6 +300,8 @@ pub(super) fn start(log: &mut Journal, f: &mut Flight, variant: usize, commands:
     f.mouse = Vec2::ZERO;
     p.yaw = log.ship.yaw - PI * 0.5;
     p.pitch = 0.;
+    f.boarding.eva_spin = log.sim.vehicle.omega;
+    f.boarding.eva_alpha = DVec3::ZERO;
     f.boarding.eva = Some(Eva {
         feet: door,
         door,
@@ -550,6 +557,8 @@ pub(super) fn update(
     }
     // Spread the measured rotation over the frame. Applying it all on
     // the first tick creates low-frequency torque pulses at low FPS.
+    f.boarding.eva_alpha = (log.sim.vehicle.omega - f.boarding.eva_spin) / f64::from(dt);
+    f.boarding.eva_spin = log.sim.vehicle.omega;
     let prior = f.boarding.eva.as_ref().unwrap().reel;
     let steps = (dt * 120.).ceil() as usize;
     let step = dt / steps as f32;
@@ -779,7 +788,8 @@ fn advance(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse
         s.trim(v, drive, dt)
     } else {
         let boost = keys.any_pressed([ShiftLeft, ShiftRight]);
-        control::thrust(v, drive * if boost { reel::DECEL } else { 3. }, dt)
+        let drift = free::relative(&log.sim, s.feet, *v, b.eva_alpha);
+        control::thrust(v, drift + drive * if boost { reel::DECEL } else { 3. }, dt)
     };
     // Compensated displacement keeps even a millimetre-per-second
     // coast moving at long payout. Carry only representation error on
@@ -950,7 +960,7 @@ pub(super) fn camera(log: &Journal, f: &Flight) -> Option<(Transform, f32, bool)
     let s = f.boarding.eva.as_ref()?;
     let p = f.boarding.view(log.walker?);
     let ship = log.ship;
-    let hull = Quat::from_euler(EulerRot::YXZ, ship.yaw, ship.pitch, f.bank);
+    let hull = scene::hull_rotation(ship, log.mode, f);
     let head = Quat::from_euler(EulerRot::YXZ, p.yaw - ship.yaw, p.pitch, 0.);
     let eye = s.feet + Vec3::Y * EYE;
     let pos = if !f.cockpit && s.cycle == 1. {

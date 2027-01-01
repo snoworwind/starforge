@@ -49,7 +49,7 @@ fn trade_card(w: &World, id: Id, b: usize, i: usize, h: Hold, local: bool) -> Ca
         && !h.relief
         && !s.offers.iter().any(|o| o.seller == id);
     let supply = if i < 3 {
-        let ports = BODIES
+        let ports = BODIES[..PORTS]
             .iter()
             .enumerate()
             .filter_map(|(b, body)| (EXPORT[b] == i).then_some(body.name))

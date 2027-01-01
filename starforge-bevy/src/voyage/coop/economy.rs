@@ -5,7 +5,7 @@ use missions::{EXPORT, GOODS, NEED, REFINERY};
 mod panel;
 pub(in crate::voyage) use panel::cards;
 
-const PORTS: usize = BODIES.len();
+const PORTS: usize = crate::voyage::PORT_COUNT;
 const ITEMS: usize = GOODS.len();
 const UPGRADE: [u32; 3] = [160, 350, 620];
 const STAKE: [u32; 3] = [35, 85, 160];

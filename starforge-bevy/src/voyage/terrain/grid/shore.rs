@@ -1,9 +1,10 @@
 //! The depth test intersects the sea with actual land triangles. Split
-//! their long waterline edges before deriving surf, normals and contacts.
+//! long waterline and steep upland edges before deriving surf, normals and contacts.
 use super::*;
 use std::collections::{HashMap, HashSet};
 
-const BUDGET: usize = 1800;
+const COAST_BUDGET: usize = 1800;
+const BUDGET: usize = COAST_BUDGET + 3200;
 
 struct Shore<'a> {
     ground: &'a mut Batch,
@@ -11,19 +12,24 @@ struct Shore<'a> {
     grain: &'a mut Vec<Vec2>,
     blends: &'a mut Vec<Blend>,
     plan: Plan,
+    uplands: bool,
     midpoints: HashMap<[u32; 2], u32>,
     // Remember rejected shoal probes across the two incident triangles.
     checked: HashSet<[u32; 2]>,
 }
 
 impl Shore<'_> {
+    fn limit(&self) -> usize {
+        if self.uplands { BUDGET } else { COAST_BUDGET }
+    }
+
     fn midpoint(&mut self, a: u32, b: u32, reach: f32, crossing: bool) -> Option<u32> {
         let key = [a.min(b), a.max(b)];
         // A neighbour must still get this split if it exhausted the budget.
         if let Some(&id) = self.midpoints.get(&key) {
             return Some(id);
         }
-        if self.midpoints.len() >= BUDGET {
+        if self.midpoints.len() >= self.limit() {
             return None;
         }
         let [a, b] = key.map(|i| i as usize);
@@ -36,19 +42,29 @@ impl Shore<'_> {
         if d <= 420. || d >= reach || ratio <= 1. {
             return None;
         }
-        // A low saddle can contain a channel or a skerry even when
-        // both posts are on the same side of the waterline. Look only
-        // near the datum and use a separate CPU sampling budget.
-        if !crossing {
+        // Use only the endpoints to select ridge edges. The neighbouring
+        // triangle must arrive at the same decision across grid rings.
+        let mut cliff = 1.;
+        if self.uplands {
+            let low = self.levels[a].min(self.levels[b]);
+            let grade = (self.levels[a] - self.levels[b]).abs() as f32 / length;
+            if low <= 24. || grade <= 0.16 {
+                return None;
+            }
+            cliff = ((grade - 0.16) / 0.21).min(1.) * ((low as f32 - 24.) / 35.).min(1.);
+        } else if !crossing {
+            // A low saddle can contain a channel or a skerry even when
+            // both posts are on the same side of the waterline. Look only
+            // near the datum and use a separate CPU sampling budget.
             let h = self.levels[a].abs().max(self.levels[b].abs());
             if h > 0.095 * f64::from(length) + 0.5
-                || self.checked.len() >= BUDGET / 5
+                || self.checked.len() >= COAST_BUDGET / 5
                 || !self.checked.insert(key)
             {
                 return None;
             }
         }
-        // The two passes start on cells at least 8 m wide. Their midpoints
+        // The passes start on cells at least 8 m wide. Their midpoints
         // still lie on whole metres. Recover the fixed chart coordinate so
         // rebasing the eye cannot resample a slightly different coastline.
         let q = (chart.center + mid.as_dvec2()).round();
@@ -56,7 +72,7 @@ impl Shore<'_> {
         let radius = p.radius();
         let n = (chart.axes * DVec3::new(q.x, radius, q.y)).normalize();
         let (land, color, grain) = survey(2, n);
-        // Only near-shore cells are split. Use the fine-grid separation.
+        // Use the fine-grid separation, including for exposed ridges.
         let actual = render_bed(2, land, 0);
         // Fade to the parent edge at the distance and spacing cutoffs.
         let weight = ((ratio - 1.) * 3.)
@@ -64,9 +80,9 @@ impl Shore<'_> {
             .min((reach - d) / (reach * 0.15))
             .min(1.);
         let coarse = (self.levels[a] + self.levels[b]) * 0.5;
-        let fade = ease(f64::from(weight));
+        let fade = ease(f64::from(weight * cliff));
         let h = coarse.lerp(actual, fade);
-        if !crossing && (h < 0.) == (coarse < 0.) {
+        if self.uplands && actual <= 0. || !self.uplands && !crossing && (h < 0.) == (coarse < 0.) {
             return None;
         }
         let pos = p.frame().transpose() * (n * (radius + h) - p.up * radius);
@@ -97,7 +113,17 @@ impl Shore<'_> {
         // elevated inland and deep ocean cells without touching the
         // midpoint cache or projecting every edge into the chart.
         let band = 0.5 + 0.16 * f64::from(pitch);
-        if !mixed && (!probe || tri.iter().all(|&i| self.levels[i as usize].abs() > band)) {
+        if self.uplands {
+            if tri
+                .iter()
+                .filter(|&&i| self.levels[i as usize] > 24.)
+                .count()
+                < 2
+            {
+                self.ground.idx.extend(tri);
+                return;
+            }
+        } else if !mixed && (!probe || tri.iter().all(|&i| self.levels[i as usize].abs() > band)) {
             self.ground.idx.extend(tri);
             return;
         }
@@ -148,19 +174,17 @@ pub(in crate::voyage::terrain) fn refine(
     plan: Plan,
 ) {
     // A layer spans roughly 15–30 cells per axis. Include a guard layer
-    // on both sides of the 420 m to 10 km interval for shared edge splits.
+    // on both sides of the 420 m to 13 km interval for shared edge splits.
     let eligible = |layer: &Layer| (8.0..=1024.).contains(&layer.pitch);
     let wet = |i: u32| levels[i as usize] < 0.;
-    if !ground.layers.iter().filter(|l| eligible(l)).any(|l| {
+    let coastline = ground.layers.iter().filter(|l| eligible(l)).any(|l| {
         let span = l.indices[0] as usize..l.indices[SIDE as usize * SIDE as usize] as usize;
         ground.idx[span]
             .as_chunks::<3>()
             .0
             .iter()
             .any(|&[a, b, c]| wet(a) != wet(b) || wet(a) != wet(c))
-    }) {
-        return;
-    }
+    });
     let mut layers = std::mem::take(&mut ground.layers);
     let mut shore = Shore {
         ground,
@@ -168,12 +192,21 @@ pub(in crate::voyage::terrain) fn refine(
         grain,
         blends,
         plan,
+        uplands: false,
         midpoints: HashMap::new(),
         checked: HashSet::new(),
     };
     // Resolve the main waterline first. Then spend the remaining
     // budget on smaller embayments and hidden crossings.
-    for (reach, probe) in [(10_000., false), (8900., true)] {
+    for (reach, probe, uplands) in [
+        (10_000., false, false),
+        (8900., true, false),
+        (13_000., true, true),
+    ] {
+        shore.uplands = uplands;
+        if !uplands && (!coastline || shore.midpoints.len() >= COAST_BUDGET) {
+            continue;
+        }
         let original = std::mem::take(&mut shore.ground.idx);
         shore.ground.idx =
             Vec::with_capacity(original.len() + 6 * (BUDGET - shore.midpoints.len()));
@@ -246,6 +279,7 @@ mod tests {
             grain: &mut grain,
             blends: &mut blends,
             plan,
+            uplands: false,
             midpoints: HashMap::new(),
             checked: HashSet::new(),
         };
@@ -304,6 +338,8 @@ mod tests {
         let new = median_edge(&g, &levels);
         eprintln!("Corsica: {extra} new vertices; median shore edge {old:.2} -> {new:.2} m");
         assert!((1..=BUDGET).contains(&extra) && new <= old * 0.65);
+        // This view contains both a coastline and steep inland ridges.
+        assert!(levels[before..].iter().any(|&h| h > 60.));
         assert_eq!(grain.len(), levels.len());
         assert!(grain[before..].iter().all(|uv| (0. ..=1.).contains(&uv.x)));
         assert_eq!(g.idx.len(), indices + 6 * extra);

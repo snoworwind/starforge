@@ -18,6 +18,7 @@ from struct import pack
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+import voyage_bastion
 import voyage_armour
 import voyage_boarding
 import voyage_bow
@@ -49,10 +50,10 @@ NEG_X, NEG_Y, NEG_Z = (-1,0,0),(0,-1,0),(0,0,-1)
 # On board these trims are reserved for operational markings. The pilot's
 # paint only appears on narrow ID stripes, never across a full armour panel.
 SKINS = [
-    ("e1d9c7","fff7e4","545657","a33f2b"),
-    ("c5c0b3","fcf3dd","474c52","406675"),
-    ("868881","d8d8d0","36393b","bf4d34"),
-    ("c5b597","f2e9d4","554d45","bb6b2e"),
+    ("98a4b1","e4e7e5","354050","a33f2b"),
+    ("73848c","d9d5c5","474c52","406675"),
+    ("404956","969fa9","36393b","bf4d34"),
+    ("a28a60","f2e9d4","3b3735","bb6b2e"),
 ]
 TILE = 2048
 # Tile span in metres on each local projection. Smaller fittings use a
@@ -969,11 +970,11 @@ def drive_block(s,x,z,r,y):
 def tender_module(s,x,z,y):
     # Standard 6.1 m pressurised coffins with corner lift points, diagonal
     # bracing, thermal shutters and a stamped unit number.
-    box(CARBON,DARK,(s*x,y,z),(5.015,4.783,6.252),cut=.185,bevel=.14)
-    box(HULL,light,(s*x,y+.191,z),(5.173,4.443,5.813),cut=.157,bevel=.122)
+    box(CARBON,DARK,(s*x,y,z),(5.015,4.783,6.252),cut=.185)
+    box(HULL,light,(s*x,y+.191,z),(5.173,4.443,5.813),cut=.157)
     for a in [-1,1]:
         for b in [-1,1]:
-            box(METAL,GRAPHITE,(s*x+a*2.365,y+.152,z+b*2.729),(.522,5.17,.561),cut=.383,bevel=.067)
+            box(METAL,GRAPHITE,(s*x+a*2.365,y+.152,z+b*2.729),(.522,5.17,.561),cut=.383)
             box(METAL,STEEL,(s*x+a*2.365,y+2.752,z+b*2.729),(.366,.068,.416))
     for i in range(6):
         box(METAL,shade,(s*(x+2.609),y+.141,z-2.191+i*.883),(.144,3.846,.239))
@@ -982,7 +983,7 @@ def tender_module(s,x,z,y):
     if y < 0:
         return
     box(HULL,shade,(s*x,y+2.43,z),(3.585,.324,5.574),cut=.312,bevel=.081)
-    grill((s*x,y+2.632,z-.582),Y,X,2.874,2.975,12)
+    grill((s*x,y+2.632,z-.582),Y,X,2.874,2.975,9)
     sticker((s*x,y+2.602,z+1.701),X,Z,2.042,.514,4+variant,Y)
 
 
@@ -1655,6 +1656,7 @@ def vehicle():
         bow_fittings(s)
         shoulder(s)
         voyage_drive.motor_armour(sys.modules[__name__],s)
+        voyage_bastion.mantle(sys.modules[__name__],s)
         voyage_stern.shoulder(sys.modules[__name__],s)
     voyage_stern.transom(sys.modules[__name__])
     # The utility spine houses the insertion stage or a high-impulse engine.
@@ -2140,6 +2142,7 @@ if __name__=="__main__":
         interior()
         bridge_consoles()
         voyage_cabin_detail.decorate(variant,sys.modules[__name__])
+        voyage_bastion.bridge(sys.modules[__name__])
         voyage_rooms.decorate(sys.modules[__name__])
         armour=batches[HULL]
         points=np.asarray([p[0] for p in armour.verts],dtype=np.float32)

@@ -15,6 +15,8 @@ impl Shadow {
         let other = match body {
             2 => 3,
             3 => 2,
+            10 => 11,
+            _ if nav::parent(body).is_some() => nav::parent(body).unwrap(),
             _ => return Self::default(),
         };
         let radius = BODIES[body].radius;

@@ -21,12 +21,16 @@ pub(super) fn draw(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) -
         p.galley(rect.min, galley, ink);
         frame
     };
-    if let Some(Course::Passage { to, .. }) = f.course {
+    if let Some(Course::Passage { from, to, .. }) = f.course {
         let t = f.progress;
         let phase = if t < jump::IGNITION {
             "充能  ·  X 取消"
         } else if t < 0.65 {
-            "跃迁中"
+            if nav::system(from.body) != nav::system(to.body) {
+                "星际跃迁中"
+            } else {
+                "跃迁中"
+            }
         } else {
             "退出跃迁"
         };

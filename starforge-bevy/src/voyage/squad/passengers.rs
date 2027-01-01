@@ -73,6 +73,24 @@ fn board(h: &mut Pilot, g: &mut Pilot, t: &mut Instant) {
 }
 
 #[test]
+fn borrowed_deck_does_not_move_an_owners_docking_target_to_another_system() {
+    let (mut h, mut g, mut t) = open(false);
+    crate::voyage::dynamics::initialize(&mut g.pass.log, &mut g.flight);
+    let home = g.pass.log.sim.state;
+    g.pass.log.sim.dock = Some(home);
+    board(&mut h, &mut g, &mut t);
+    h.pass.log.ship = Position::anchor(32);
+    sync(&mut h, &mut g, &mut t);
+    assert_eq!(g.pass.log.sim.state.body, 32);
+    assert!(g.pass.log.valid() && g.pass.log.sim.dock.is_none());
+    let mut checkpoint = g.pass.log.clone();
+    checkpoint.return_to_ship();
+    assert!(checkpoint.valid());
+    assert_eq!(checkpoint.sim.state.body, home.body);
+    assert_eq!(checkpoint.sim.dock.unwrap().r, home.r);
+}
+
+#[test]
 fn launch_lock_uses_the_packet_clock_even_between_receives() {
     let (mut h, mut g, mut t) = open(false);
     board(&mut h, &mut g, &mut t);
@@ -93,7 +111,10 @@ fn passenger_operates_lights_lands_on_moon_and_returns_to_parked_ship_over_udp()
     let home = g.pass.log.ship;
     g.flight.plot((4, 1));
     board(&mut h, &mut g, &mut t);
-    assert_eq!(g.pass.log.berth.unwrap().ship.world(), home.world());
+    assert_eq!(
+        g.pass.log.berth.as_ref().unwrap().ship.world(),
+        home.world()
+    );
     assert!(!h.flight.crew.lock && boarding::inside(&g.pass.log));
 
     let pilot = g.squad.office.me();
@@ -366,7 +387,7 @@ fn full_room_locks_launch_for_one_outside_and_restores_each_berth_on_captain_los
     let cap = LIMIT - 1;
     let parked: Vec<_> = room[..cap]
         .iter()
-        .map(|r| r.pass.log.berth.unwrap().ship.world())
+        .map(|r| r.pass.log.berth.as_ref().unwrap().ship.world())
         .collect();
     for p in &room {
         assert_eq!(p.squad.cabins.len(), cap);

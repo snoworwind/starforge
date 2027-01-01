@@ -11,6 +11,7 @@ struct PlasmaUniform {
     ions: vec4f,
     axis: vec4f,
     cross: vec4f,
+    field: vec4f,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> plasma: PlasmaUniform;
 
@@ -64,12 +65,59 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let heat = plasma.state.y;
     let excitation = plasma.state.z;
     let compression = plasma.state.w;
+    if plasma.field.z>0. {
+        // Each local nozzle carries its own commanded flow, including
+        // opposed attitude jets that produce no net linear acceleration.
+        let h=in.color.y;
+        let theta=in.color.x;
+        let clock=plasma.field.w;
+        let flutter=sin(7.*theta+14.*h-20.*clock)+0.37*sin(13.*theta-31.*h+16.*clock);
+        let knots=0.84+0.16*cos(31.*h-9.*clock+0.53*flutter);
+        let shimmer=1.+0.27*flutter*smoothstep(0.08,0.62,h);
+        let core=mix(vec3f(0.12,0.30,1.0),vec3f(0.68,0.91,1.),1.-h);
+        let strength=plasma.field.z*(1.-h)*(1.-h)*knots*shimmer*(1.12-0.67*mu);
+        var exhaust: FragmentOutput;
+        exhaust.color=vec4f(core*strength*5.4,0.);
+        return exhaust;
+    }
+
+    let lane=phase_at(in.color.x);
+    let distance=phase_at(in.color.y);
+    // Volumetric strands follow the open stream tubes, with different
+    // speeds in the hot filament, mixing layer and diffuse red afterglow.
+    if in.color.w>1.5 {
+        let seed=in.color.z;
+        let u=in.color.y;
+        let drive=in.color.w-2.;
+        let seconds=vec3f(t,0.,0.);
+        let offset=vec3f(seed*83.,0.,0.);
+        let convect=(128./62.8318530718)*seconds;
+        let swirl=warp(distance*17.-seconds*6.1+offset);
+        let bend=lane+0.13*swirl+0.045*warp(36.*distance+3.*lane-seconds*8.8+offset);
+        let clouds=billow(1.81*bend+offset,6.23*distance-3.*convect);
+        let clumps=billow(4.7*lane+offset+0.44*swirl,18.*distance-8.*convect);
+        let s=bend.x+0.22*clouds;
+        let footprint=min(1.,length(bend.yz));
+        let width=0.075+0.11*u+0.5*footprint;
+        let core=exp2(-2.36*s*s/(width*width))*(1.-0.62*footprint);
+        let mist=exp2(-4.7*s*s)*(1.-smoothstep(0.57,1.,abs(lane.x)));
+        let fuel=max(0.,0.76+0.86*clouds+0.45*clumps+0.15*swirl.x);
+        let fade=smoothstep(0.,0.095,u)*(1.-smoothstep(0.16,0.99,u));
+        let power=drive*heat*excitation*plasma.tint.w*smoothstep(2.,13.,range)*fade;
+        let hot=mix(vec3f(1.,0.49,0.16),vec3f(1.,0.058,0.005),smoothstep(0.,0.82,u));
+        let ash=mix(vec3f(1.,0.105,0.011),vec3f(0.65,0.012,0.007),u);
+        let ions=plasma.ions.rgb*plasma.field.x*exp2(-4.8*u)*0.19;
+        let glow=hot*core*(1.65+1.38*fuel)+mist*(0.94*ash+ions);
+        var filament: FragmentOutput;
+        filament.color=vec4f(glow*power*fuel,0.);
+        return filament;
+    }
     let outer = in.color.w < 0.0;
     let along = in.color.y;
     let tail = smoothstep(-0.29,0.37,along);
     let crest = smoothstep(-0.91,-0.22,along);
-    let azimuth = phase_at(in.color.x);
-    let axis = phase_at(along);
+    let azimuth = lane;
+    let axis = distance;
     let clock = vec3f(t,0.0,0.0);
 
     // Evaluate metres in the transported frame. The second set of
@@ -95,7 +143,7 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let edge = smoothstep(0.023,0.26+width,mu);
     let limb = 1.0-smoothstep(0.18,0.64+width,mu);
     let length_factor = inverseSqrt(0.076 + 5.4*mu*mu);
-    let depth = edge*(0.06+0.19*length_factor+0.97*limb);
+    let depth = edge*(0.086+0.23*length_factor+1.02*limb);
     // The free camera can pass through the thin wake. Feather its
     // near clip rather than filling the image with one bright streak.
     let glow = in.color.z*abs(in.color.w)*heat*plasma.tint.w*smoothstep(0.15,1.85,range);
@@ -130,11 +178,15 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
         let afterglow = mix(vec3f(1.0,0.009,0.0003),vec3f(1.0,0.118,0.003),energy);
         let thermal = plasma.tint.rgb*vec3f(1.0,0.89,0.36);
         let hot = mix(thermal,afterglow,clamp(0.73+0.36*cooling-0.24*ridge,0.0,1.0));
-        let core = hot*(2.86+1.37*compression+3.3*ridge)
+        let core = hot*(3.32+1.62*compression+4.2*ridge)
             + plasma.ions.rgb*line*(0.013+0.09*ridge)*(1.0-cooling);
         let edge_glow = (1.0-0.71*tail)*(0.39+0.68*energy)*limb;
         let hot_edge = vec3f(1.0,0.68,0.13)*edge_glow;
-        let light = (core+hot_edge)*stream*ripple;
+        // Dense leading filaments go through a yellow-white continuum
+        // before oxygen-rich afterglow takes over behind the ridges.
+        let contact=pow(max(0.,ridge),3.)*(1.-0.74*tail);
+        let incandescent=vec3f(2.4,2.12,1.42)*contact*(0.43+1.86*energy);
+        let light = (core+hot_edge+incandescent)*stream*ripple;
         // Looking straight down the open wake projects its entire length
         // around the aft silhouette. Preserve holes between separate jets.
         let aft = smoothstep(0.60,0.98,dot(ray,down));
@@ -143,6 +195,27 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
         let fade = 1.0-smoothstep(0.01,0.66,along)*(0.24+0.34*aft);
         let intensity = glow*depth*gaps*fade;
         radiance = light*intensity;
+    }
+    let guard=plasma.field.x*smoothstep(0.11,0.64,energy);
+    if outer {
+        // Bright doublets follow the stand-off sheet, separating the
+        // electric-blue upstream edge from the orange boundary layer.
+        let bow=smoothstep(-0.92,-0.36,along)*(1.-smoothstep(-0.04,0.18,along));
+        let knot=warp(8.*arc+11.*axis+1.3*swirl-2.1*clock);
+        let sheet=0.70+0.17*lanes+0.13*band(33.*arc+7.3*axis+4.6*swirl-5.4*clock);
+        let banding=band(47.*axis+0.85*knot+0.39*braid-0.6*clock);
+        let electric=vec3f(0.054,0.39,1.0)+0.27*plasma.ions.rgb;
+        let violet=vec3f(0.35,0.052,1.);
+        let colour=mix(electric,violet,0.5+0.5*knot.x);
+        let twin=smoothstep(0.39,0.97,banding);
+        let luminous=colour*(0.57+1.45*twin)+vec3f(0.26,0.7,1.)*twin*twin;
+        radiance+=guard*luminous*glow*sheet*depth*bow*(0.82+2.6*limb+0.47*compression);
+    }
+    // Near Mach one the pressure expansion forms an unheated vapour
+    // collar. Never paint a red re-entry wake in a transonic pass.
+    if plasma.field.y>0. || (excitation==0. && heat<0.30) {
+        let collar=(1.-smoothstep(0.025,0.26,abs(along-0.078)))*(0.87+0.13*lanes);
+        radiance=vec3f(0.69,0.83,0.98)*collar*depth*plasma.field.y*plasma.tint.w*0.22;
     }
     var out: FragmentOutput;
     // Optically thin, depth tested against the ship and instruments.

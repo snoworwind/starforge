@@ -62,7 +62,10 @@ pub(in crate::voyage::missions) fn stop(log: &Journal, dest: usize) -> Stop {
     // Any remaining cargo is dest's own export. Every other export zone
     // buys that stack and can provide a compatible load on the way back.
     let mut fallback = None;
-    for p in std::iter::once(b).chain((0..PORTS).filter(|&p| p != b && EXPORT[p] == NEED[dest])) {
+    for p in std::iter::once(b)
+        .filter(|&p| p < PORTS)
+        .chain((0..PORTS).filter(|&p| p != b && EXPORT[p] == NEED[dest]))
+    {
         let i = EXPORT[p];
         if i == EXPORT[dest] {
             continue;

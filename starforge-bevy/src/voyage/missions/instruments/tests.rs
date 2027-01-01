@@ -275,7 +275,7 @@ fn mouse_corrections_drive_the_real_attitude_servo_without_thrust() {
             update(&mut log, &mut f, &keys, 0.1);
             keys.clear();
         }
-        assert_eq!(log.ship.world(), origin);
+        assert!(log.ship.world().distance(origin) < 0.1);
         assert!(log.ops.instruments.signal(b), "servo at body {b}");
     }
 }

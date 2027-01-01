@@ -70,16 +70,206 @@ fn ecliptic() -> DQuat {
     DQuat::from_rotation_x(-OBLIQUITY.to_radians())
 }
 
-/// Heliocentric metres, without light-time or aberration. All other planets
-/// are system barycentres. The Earth and Moon are resolved separately.
+/// J2000 ecliptic offset to the host in metres. Never add this to a
+/// local position for surface rendering or intra-system navigation.
+pub(crate) fn stellar_origin(body: usize) -> DVec3 {
+    const PARSEC: f64 = 3.085677581491367e16;
+    let (ra, dec, pc) = match super::system(body) {
+        1 => (217.3934657, -62.6761821, 1.30119),
+        2 => (346.6263919, -5.0434618, 12.42988881),
+        _ => return DVec3::ZERO,
+    };
+    ecliptic() * super::normal(dec, ra) * (pc * PARSEC)
+}
+
+/// Stellar radius in metres, for apparent size and eclipse geometry.
+pub(crate) fn star_radius(body: usize) -> f64 {
+    695_700_000. * [1., 0.141, 0.1192][super::system(body)]
+}
+
+/// Bolometric irradiance above the atmosphere in units of the solar constant.
+pub(crate) fn irradiance(body: usize, utc: f64) -> f64 {
+    let luminosity = [1., 0.001510, 0.000553][super::system(body)];
+    luminosity * AU * AU / solar_position(body, utc).length_squared()
+}
+
+fn y(deg: f64) -> DQuat {
+    DQuat::from_rotation_y(deg.rem_euclid(360.).to_radians())
+}
+
+fn pole_frame(ra: f64, dec: f64) -> DQuat {
+    ecliptic() * y(ra + 90.) * DQuat::from_rotation_x((90. - dec).to_radians())
+}
+
+/// Position relative to the primary and the body-fixed frame in one
+/// convention. Mean rotation retains the optical libration of an ellipse.
+struct Orbit {
+    position: DVec3,
+    rotation: DQuat,
+}
+
+fn kepler(plane: DQuat, axis: f64, e: f64, mean: f64) -> Orbit {
+    let m = mean.rem_euclid(360.).to_radians();
+    let mut anomaly = m;
+    // Largest e here is 0.751 (Nereid). At most eight Newton updates.
+    for _ in 0..8 {
+        let (s, c) = anomaly.sin_cos();
+        let step = (anomaly - e * s - m) / (1. - e * c);
+        anomaly -= step;
+        if step.abs() < 1e-13 {
+            break;
+        }
+    }
+    let (s, c) = anomaly.sin_cos();
+    let position = plane * DVec3::new(c - e, 0., -s * (1. - e * e).sqrt()) * axis;
+    Orbit {
+        position,
+        rotation: plane * y(mean + 180.),
+    }
+}
+
+fn ceres(d: f64) -> Orbit {
+    // JPL SBDB orbit 48 at JD 2461200.5 TDB, ecliptic J2000.
+    let plane =
+        y(80.24862682) * DQuat::from_rotation_x(10.5880278_f64.to_radians()) * y(73.29421453);
+    let mean = 274.41934638 + 360. * (d - 9655.5) / super::period_days(9);
+    let mut orbit = kepler(plane, 2.765552595 * AU, 0.079692295, mean);
+    orbit.rotation = pole_frame(291.418, 66.764) * y(170.650 + 952.1532 * d);
+    orbit
+}
+
+fn pluto_pair(body: usize, d: f64) -> Orbit {
+    // DE440 supplies the system barycentre. Pluto permanently faces
+    // Charon at zero longitude, and Charon returns the favour.
+    let rotation = pole_frame(132.993, -6.163) * y(302.695 + 56.3625225 * d);
+    let separation = rotation * DVec3::X * 19_596_000.;
+    let pluto = -separation * (106.1 / (869.6 + 106.1));
+    if body == 10 {
+        Orbit {
+            position: pluto,
+            rotation,
+        }
+    } else {
+        Orbit {
+            position: pluto + separation,
+            rotation: rotation * y(180.),
+        }
+    }
+}
+
+// JPL mean elements at J2000, except Nereid (2020 Jan 1 TDB).
+// a (km), e, argument of periapsis, M, i, node, reference pole RA/Dec.
+// Zero pole columns denote a planetary equator or the ecliptic instead.
+#[rustfmt::skip]
+fn satellite_elements(body: usize) -> [f64; 8] {
+    match body {
+        12 => [9375., 0.015, 216.3, 189.7, 1.1, 169.2, 317.7, 52.9], // Phobos
+        13 => [23457., 0., 0., 205., 1.8, 54.3, 316.6, 53.5],
+        14 => [421800., 0.004, 49.1, 330.9, 0., 0., 268.1, 64.5], // Io
+        15 => [671100., 0.009, 45., 345.4, 0.5, 184., 268.1, 64.5],
+        16 => [1070400., 0.001, 198.3, 324.8, 0.2, 58.5, 268.2, 64.6],
+        17 => [1882700., 0.007, 43.8, 87.4, 0.3, 309.1, 268.7, 64.8],
+        18 => [186000., 0.020, 160.4, 275.3, 1.6, 66.2, 40.6, 83.5], // Mimas
+        19 => [238400., 0.005, 119.5, 57., 0., 0., 40.6, 83.5],
+        20 => [295000., 0.001, 335.3, 0., 1.1, 273., 40.6, 83.5],
+        21 => [377700., 0.002, 116., 212., 0., 0., 40.6, 83.5],
+        22 => [527200., 0.001, 44.3, 31.5, 0.3, 133.7, 40.6, 83.5],
+        23 => [1221900., 0.029, 78.3, 11.7, 0.3, 78.6, 36.4, 84.],
+        24 => [3561700., 0.028, 254.5, 74.8, 7.6, 86.5, 288.7, 78.9],
+        25 => [129846., 0.001, 154.8, 73., 4.4, 100.9, 0., 0.], // Miranda
+        26 => [190929., 0.001, 9.6, 193.5, 0., 0., 0., 0.],
+        27 => [265986., 0.004, 183.4, 253., 0.1, 174.8, 0., 0.],
+        28 => [436298., 0.002, 184., 68.1, 0.1, 29.5, 0., 0.],
+        29 => [583511., 0.002, 132.2, 143.6, 0.1, 76.8, 0., 0.],
+        30 => [354800., 0., 0., 63., 157.3, 177.7, 0., 0.], // Triton
+        31 => [5513900., 0.751, 296.8, 318.5, 5.1, 319.5, 0., 0.],
+        40 => [1481500., 0.105, 214., 122.9, 0.6, 87.1, 40.2, 83.6], // Hyperion
+        41 => [117700., 0.001, 357.2, 297.4, 0.6, 355.5, 0., 0.], // Proteus
+        _ => unreachable!("satellite outside the mean-element catalogue"),
+    }
+}
+
+fn satellite(body: usize, d: f64) -> Orbit {
+    let [a, e, arg, m, inc, node, ra, dec] = satellite_elements(body);
+    let frame = match body {
+        // Use the orbital normal rather than the IAU north pole for
+        // retrograde Uranus. Triton's inclination already encodes reversal.
+        25..=29 => pole_frame(77.311, 15.175),
+        30 | 41 => {
+            let (ra, dec, _) = pole(8, 0., 0.);
+            pole_frame(ra, dec)
+        }
+        31 => DQuat::IDENTITY,
+        _ => pole_frame(ra, dec),
+    };
+    let plane = frame * y(node) * DQuat::from_rotation_x(inc.to_radians()) * y(arg);
+    let epoch = if body == 31 { 7304.5 } else { 0. };
+    let mean = m + 360. * (d - epoch) / super::period_days(body);
+    let mut orbit = kepler(plane, a * 1000., e, mean);
+    if body == 31 {
+        // Nereid is not tidally locked. Its spin axis and phase are unknown.
+        orbit.rotation = plane * y(360. * d / super::BODIES[body].day);
+    } else if body == 40 {
+        // Hyperion tumbles chaotically. This smooth, deterministic wobble
+        // illustrates the changing pole without claiming a known attitude.
+        let spin = 360. * d / super::BODIES[body].day;
+        let tilt = 0.86 * (d * 0.211).sin() + 0.44 * (d * 0.1073).cos();
+        orbit.rotation = plane * DQuat::from_rotation_x(tilt) * y(spin + 33. * (d * 0.137).sin());
+    } else if super::BODIES[body].day < 0. {
+        // Keep north up in the geographic map for a retrograde orbit.
+        orbit.rotation *= DQuat::from_rotation_x(std::f64::consts::PI);
+    }
+    orbit
+}
+
+// NASA Exoplanet Archive composite parameters: a (AU), e, inclination,
+// argument of periastron, inferior conjunction (BJD - 2451545).
+#[rustfmt::skip]
+const EXOPLANETS: [[f64; 5]; 8] = [
+    [0.04848, 0., 88., 0., 6352.9], // Proxima b, assumed inclination
+    [0.01154, 0.00622, 89.728, 336.86, 5777.514193],
+    [0.01580, 0.00654, 89.778, 282.45, 5737.8113871],
+    [0.02227, 0.00837, 89.896, -8.73, 6125.1463014],
+    [0.02925, 0.00510, 89.793, 108.37, 6115.3676621],
+    [0.03849, 0.01007, 89.740, 368.81, 6126.3737299],
+    [0.04683, 0.00208, 89.742, 191.34, 6120.3628439],
+    [0.06189, 0.00567, 89.805, 338.92, 6117.5741486],
+];
+
+fn exoplanet(body: usize, d: f64) -> Orbit {
+    let [a, e, inc, arg, epoch] = EXOPLANETS[body - 32];
+    // Adopt one line of nodes for the compact system. The line from
+    // host to observer points along +Y in this sky frame.
+    let sky = DQuat::from_rotation_arc(DVec3::Y, -stellar_origin(body).normalize());
+    let plane = sky * DQuat::from_rotation_x(inc.to_radians()) * y(arg);
+    let (s, c) = (90. - arg).to_radians().sin_cos();
+    let anomaly = ((1. - e * e).sqrt() * s).atan2(e + c);
+    let mean =
+        (anomaly - e * anomaly.sin()).to_degrees() + 360. * (d - epoch) / super::period_days(body);
+    kepler(plane, a * AU, e, mean)
+}
+
+/// Host-centred metres, without light-time or aberration. Within Sol
+/// the major planets except Earth use their system barycentres.
 pub(crate) fn solar_position(body: usize, utc: f64) -> DVec3 {
     let t = tdb(utc);
+    let d = t / DAY;
     let system = match body {
         2 | 3 => {
             let moon = series(3, t);
             let earth = series(2, t) - moon / (1. + EARTH_MOON_MASS_RATIO);
             if body == 2 { earth } else { earth + moon }
         }
+        9 => return ceres(d).position,
+        10 | 11 => {
+            let q = series(10, t) - series(9, t);
+            return ecliptic() * DVec3::new(q.x, q.z, -q.y) + pluto_pair(body, d).position;
+        }
+        12..=31 | 40 | 41 => {
+            let host = super::parent(body).expect("satellite primary");
+            return solar_position(host, utc) + satellite(body, d).position;
+        }
+        32..=39 => return exoplanet(body, d).position,
         _ => series(body, t),
     };
     let q = system - series(9, t);
@@ -206,6 +396,13 @@ fn pole(body: usize, d: f64, t: f64) -> (f64, f64, f64) {
 /// is this rotation times the tangent frame, including at the poles.
 pub(crate) fn body_to_inertial(body: usize, utc: f64) -> DQuat {
     let d = tdb(utc) / DAY;
+    match body {
+        9 => return ceres(d).rotation,
+        10 | 11 => return pluto_pair(body, d).rotation,
+        12..=31 | 40 | 41 => return satellite(body, d).rotation,
+        32..=39 => return exoplanet(body, d).rotation,
+        _ => {}
+    }
     let t = d / 36_525.;
     let equatorial = if body == 2 {
         terrestrial(utc, t)
@@ -222,14 +419,17 @@ pub(crate) fn sun(body: usize, utc: f64) -> DVec3 {
     body_to_inertial(body, utc).inverse() * -solar_position(body, utc).normalize()
 }
 
-/// Fraction of the solar disc visible past the Earth or Moon. Apply to
+/// Fraction of the stellar disc visible past a paired body or parent. Apply to
 /// direct light at the observer, never to the whole planet. The observer
 /// is a body-fixed displacement from the centre in metres (Position::world).
 pub(crate) fn eclipse(body: usize, local_eye: DVec3, utc: f64) -> f32 {
     let companion = match body {
         2 => 3,
-        3 => 2,
-        _ => return 1.,
+        10 => 11,
+        _ => match super::parent(body) {
+            Some(host) => host,
+            None => return 1.,
+        },
     };
     let eye = solar_position(body, utc) + body_to_inertial(body, utc) * local_eye;
     let to_companion = solar_position(companion, utc) - eye;
@@ -238,7 +438,7 @@ pub(crate) fn eclipse(body: usize, local_eye: DVec3, utc: f64) -> f32 {
     if distance >= eye.length() || to_companion.dot(-eye) <= 0. {
         return 1.;
     }
-    let sun_radius = (695_700_000. / eye.length()).asin();
+    let sun_radius = (star_radius(body) / eye.length()).asin();
     let shadow_radius = (radius / distance).min(1.).asin();
     // acos of a normalized dot loses the small separation at conjunction.
     let d = to_companion
@@ -301,6 +501,70 @@ mod tests {
     }
 
     #[test]
+    fn pluto_barycentre_matches_de440_and_both_faces_stay_locked() {
+        // Independent evaluation of DE440s target 9 using NumPy at NEW_YEAR.
+        let expected = DVec3::new(2876456042516., -357168819627., 4435932793268.);
+        let pluto = solar_position(10, NEW_YEAR);
+        let charon = solar_position(11, NEW_YEAR);
+        let centre = pluto.lerp(charon, 106.1 / (869.6 + 106.1));
+        assert!(centre.distance(expected) < 20.);
+        assert!((charon.distance(pluto) - 19_596_000.).abs() < 0.01);
+        let toward = (charon - pluto).normalize();
+        assert!((body_to_inertial(10, NEW_YEAR) * DVec3::X).dot(toward) > 0.99999);
+        assert!((body_to_inertial(11, NEW_YEAR) * DVec3::X).dot(toward) < -0.99999);
+        assert!((ceres(10_054.84146661).position.length() / AU - 2.54515936).abs() < 1e-7);
+    }
+
+    #[test]
+    fn satellites_keep_separation_and_advance_relative_to_moving_parents() {
+        for body in (12..=31).chain([40, 41]) {
+            let [a, e, ..] = satellite_elements(body);
+            assert_eq!(super::super::system(body), 0);
+            let parent = super::super::parent(body).unwrap();
+            let relative = |t| solar_position(body, t) - solar_position(parent, t);
+            let period = super::super::period_days(body) * DAY;
+            for step in 0..12 {
+                let t = NEW_YEAR + period * f64::from(step) / 12.;
+                let pos = relative(t);
+                assert!((pos.length() / (a * 1000.) - 1.).abs() < e + 1e-6);
+                assert!(pos.distance(relative(t + period)) < pos.length() * 1e-6);
+                if !matches!(body, 31 | 40) {
+                    let facing = body_to_inertial(body, t) * DVec3::X;
+                    assert!(facing.dot(-pos.normalize()) > 0.998, "lock on {body}");
+                }
+            }
+            let orbit_axis = relative(NEW_YEAR).cross(relative(NEW_YEAR + period * 0.01));
+            let north = body_to_inertial(parent, NEW_YEAR) * DVec3::Y;
+            assert_eq!(
+                orbit_axis.dot(north) < 0.,
+                matches!(body, 25..=30),
+                "orbit {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn distant_hosts_preserve_local_light_and_transit_geometry() {
+        for (body, light_years) in [(2, 0.), (32, 4.244), (33, 40.54)] {
+            assert!((stellar_origin(body).length() / 9.46073e15 - light_years).abs() < 0.01);
+        }
+        let fluxes = [0.641, 4.153, 2.214, 1.115, 0.646, 0.373, 0.252, 0.144];
+        for (i, expected) in fluxes.into_iter().enumerate() {
+            let body = 32 + i;
+            let [a, _, inc, _, epoch] = EXOPLANETS[i];
+            let orbit = exoplanet(body, epoch);
+            let at_transit = orbit
+                .position
+                .normalize()
+                .dot(-stellar_origin(body).normalize());
+            assert!((at_transit - inc.to_radians().sin()).abs() < 1e-8);
+            assert!((orbit.position.length() / AU / a - 1.).abs() < 0.011);
+            assert!((irradiance(body, NEW_YEAR) / expected - 1.).abs() < 0.03);
+            assert!(sun(body, NEW_YEAR).x > 0.999);
+        }
+    }
+
+    #[test]
     fn late_light_dispatch_times_use_moving_receivers() {
         // 2093-02-28 08:00 UTC. Keep a common barycentric origin across the
         // emission and reception epochs (the Sun itself also moves).
@@ -328,7 +592,7 @@ mod tests {
 
     #[test]
     fn record_boundaries_and_clock_limits_are_safe() {
-        for slot in 0..10 {
+        for slot in 0..11 {
             let step = f64::from(DATA[slot * 20 + 4]) * DAY;
             let at = FIRST + step * ((tdb(NEW_YEAR) - FIRST) / step).floor();
             let gap = series(slot, at - 0.000001).distance(series(slot, at));
@@ -362,6 +626,18 @@ mod tests {
             assert!(r.is_normalized());
             let local = r.inverse() * (next * DVec3::X);
             assert_eq!(local.z > 0., matches!(body, 1 | 7));
+        }
+        for (body, data) in super::super::BODIES.iter().enumerate().skip(9) {
+            let start = body_to_inertial(body, NEW_YEAR);
+            let quarter = body_to_inertial(body, NEW_YEAR + DAY * data.day.abs() / 4.);
+            if body == 40 {
+                assert!(quarter.is_normalized());
+                assert!((start * DVec3::Y).distance(quarter * DVec3::Y) > 0.01);
+                continue;
+            }
+            let spun = start.inverse() * (quarter * DVec3::X);
+            let expected = DVec3::NEG_Z * data.day.signum();
+            assert!(spun.distance(expected) < 0.001, "rotation of {}", data.name);
         }
         let mut near = f64::MAX;
         let mut far = 0f64;

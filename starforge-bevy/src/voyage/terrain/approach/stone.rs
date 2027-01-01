@@ -145,7 +145,7 @@ impl Stones {
 
 impl Patch {
     pub(super) fn stones(mut self, p: Position, level: f64, yaw: f32, roam: f32) -> Self {
-        if p.body >= 5 {
+        if !crate::voyage::nav::landable(p.body) {
             return self;
         }
         let mut stones = Stones {

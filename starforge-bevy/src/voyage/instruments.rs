@@ -331,6 +331,17 @@ fn letter(ch: u8) -> [u8; 7] {
 
 #[derive(Default, Clone, PartialEq)]
 pub(super) struct Readout {
+    pub ball: super::hud::navball::Ball,
+    pub reference: &'static str,
+    pub afcs: &'static str,
+    pub fuel: f32,
+    pub power: f32,
+    pub powered: bool,
+    pub protection: bool,
+    pub apsides: [f64; 2],
+    pub node: Option<f64>,
+    pub eta: f64,
+    pub warning: bool,
     pub speed: f32,
     pub climb: f32,
     pub altitude: f64,
@@ -435,7 +446,10 @@ impl Display<'_> {
 
     fn propulsion(&mut self, r: &Readout) {
         let vertical = r.vertical;
-        self.header(if vertical { "LIFT" } else { "THR" }, r.mode);
+        self.header(
+            if vertical { "LIFT" } else { "THR" },
+            if r.powered { r.mode } else { "OFF" },
+        );
         let power = percent(r.throttle);
         let tint = if power >= 98 { AMBER } else { ICE };
         self.number(15, 34, 153, 54, &format!("{power:03}"), tint);
@@ -466,8 +480,10 @@ impl Display<'_> {
         self.line(point(r.throttle, -6.), point(r.throttle, 44.), 4., ICE);
         self.ring((297., 76.), 6., 5., CYAN);
         self.label(267, 130, if vertical { "VTOL" } else { "POWER" }, 2, STEEL);
-        for (i, label, value, ink) in [(0, "CRUISE", r.cruise, CYAN), (1, "LIMIT", r.limit, AMBER)]
-        {
+        for (i, label, value, ink) in [
+            (0, "FUEL", r.fuel, if r.fuel < 0.08 { AMBER } else { CYAN }),
+            (1, "LIMIT", r.limit, AMBER),
+        ] {
             let y = 102 + i * 29;
             self.label(14, y, label, 2, STEEL);
             self.bar(100, y + 4, 66, value, ink);
@@ -476,14 +492,26 @@ impl Display<'_> {
     }
 
     fn attitude(&mut self, r: &Readout) {
+        let measured = if r.reference.is_empty() {
+            r.speed
+        } else {
+            r.ball.speed as f32
+        };
         let (speed, unit) = if r.mode == "JUMP" {
             (100. * r.progress, "%")
-        } else if r.speed >= 1000. {
-            (r.speed / 1000., "KM/S")
+        } else if measured >= 1000. {
+            (measured / 1000., "KM/S")
         } else {
-            (r.speed, "M/S")
+            (measured, "M/S")
         };
-        self.header(if r.mode == "JUMP" { "JUMP" } else { "SPD" }, unit);
+        self.header(
+            if r.mode == "JUMP" {
+                "JUMP"
+            } else {
+                r.reference
+            },
+            unit,
+        );
         if r.systems[5] {
             self.rect(134, 7, 52, 22, GREEN);
             self.label(143, 11, "LVL", 2, BLACK);
@@ -494,35 +522,50 @@ impl Display<'_> {
             self.right(180, y, &format!("{v:+.1}"), 2, ICE);
         }
 
-        // Resolve each pixel in the rotating horizon's coordinate frame.
-        // Pitch is positive nose-up, which moves ground down the display.
-        // Positive Bevy Z rotation is a left bank. The horizon rolls right.
-        let (sin, cos) = (-r.roll).to_radians().sin_cos();
-        for y in 10..149 {
-            for x in 200..372 {
-                let u = x as f32 - 286.;
-                let v = y as f32 - 79.;
-                let across = (u * cos - v * sin).abs();
-                let down = u * sin + v * cos - r.pitch * 1.85;
-                let ink = if down < 0. {
-                    [22, 72, 103, 255]
+        // Orthographic hemisphere in hull space, shared marker directions
+        // with the AFCS panel. Negative Z faces the pilot.
+        for y in 11..148 {
+            for x in 218..355 {
+                let u = (x as f32 - 286.) / 68.;
+                let v = (79. - y as f32) / 68.;
+                let z2 = 1. - u * u - v * v;
+                if z2 < 0. {
+                    continue;
+                }
+                let q = bevy::math::Vec3::new(u, v, -z2.sqrt());
+                let latitude = q.dot(r.ball.up).clamp(-1., 1.);
+                let mut ink = if latitude > 0. {
+                    [22, 72, 103]
                 } else {
-                    [86, 60, 46, 255]
+                    [86, 60, 46]
                 };
-                let i = self.start + y as usize * STRIDE + x as usize * 4;
-                self.pixels[i..i + 4].copy_from_slice(&ink);
-                let level = (down / 18.5).round();
-                let len = if level == 0. {
-                    120.
-                } else if level % 2. == 0. {
-                    37.
-                } else {
-                    20.
-                };
-                if across < len {
-                    let coverage =
-                        if level == 0. { 2. } else { 1.25 } - (down - level * 18.5).abs();
-                    self.cover(x, y, ICE, coverage);
+                if latitude.abs() < 0.018 {
+                    ink = ICE;
+                } else if (latitude.abs() - 0.5).abs() < 0.01
+                    || (latitude.abs() - 0.866).abs() < 0.01
+                {
+                    ink = STEEL;
+                }
+                let i = self.start + y * STRIDE + x * 4;
+                self.pixels[i..i + 3].copy_from_slice(&ink);
+            }
+        }
+        self.ring((286., 79.), 68., 2., CYAN);
+        for (i, q) in r.ball.directions.iter().enumerate() {
+            if q.z > 0. || q.length_squared() < 0.5 {
+                continue;
+            }
+            let ink = [GREEN, [245, 132, 252], CYAN, AMBER, ICE][i / 2];
+            let at = (286. + q.x * 68., 79. - q.y * 68.);
+            self.ring(at, 5., 2., ink);
+            if i % 2 != 0 {
+                for sign in [-1., 1.] {
+                    self.line(
+                        (at.0 - 3., at.1 - 3. * sign),
+                        (at.0 + 3., at.1 + 3. * sign),
+                        1.5,
+                        ink,
+                    );
                 }
             }
         }
@@ -669,7 +712,7 @@ impl Display<'_> {
         if r.site > 0 {
             self.right(368, 11, &format!("WP {:02}", r.site), 2, AMBER);
         }
-        let size = if r.target.len() > 6 { 4 } else { 5 };
+        let size = (32 / r.target.len().max(1) as i32).clamp(2, 5);
         self.label(173, 58 - size * 3, r.target, size, CYAN);
         self.rect(12, 96, 360, 55, WELL);
         for offset in -11..=11 {
@@ -708,9 +751,28 @@ impl Display<'_> {
             3,
             ICE,
         );
-        self.label(15, 73, &format!("{:.0} KM", r.km), 2, CYAN);
-        self.label(15, 103, &format!("LAT {:+.3}", r.latitude), 2, STEEL);
-        self.label(15, 130, &format!("LON {:+.3}", r.longitude), 2, STEEL);
+        for (i, key) in ["AP", "PE"].into_iter().enumerate() {
+            let km = r.apsides[i] / 1000.;
+            let text = if km.is_finite() {
+                format!("{key} {km:.0} KM")
+            } else {
+                format!("{key} ESC")
+            };
+            self.label(
+                15,
+                73 + i as i32 * 27,
+                &text,
+                if text.len() > 16 { 1 } else { 2 },
+                CYAN,
+            );
+        }
+        if let Some(t) = r.node {
+            self.label(15, 130, &format!("NODE {:.0}S", t), 2, AMBER);
+        } else if r.eta > 0. {
+            self.label(15, 130, &format!("ETA {:.0}S", r.eta), 2, GREEN);
+        } else {
+            self.label(15, 130, &format!("LAT {:+.3}", r.latitude), 2, STEEL);
+        }
         for rad in [24., 44., 64.] {
             self.ring((291., 78.), rad, 1.7, GRID);
         }
@@ -841,7 +903,7 @@ impl Display<'_> {
     }
 
     fn systems(&mut self, r: &Readout) {
-        self.header("SYS", r.mode);
+        self.header("AFCS", if r.warning { "WARNING" } else { r.afcs });
         self.right(370, 11, r.body, 2, CYAN);
         for (y, name, on) in [(42, "CABIN", r.lights), (81, "GUIDE", r.guide)] {
             self.label(14, y, name, 3, STEEL);
@@ -849,10 +911,22 @@ impl Display<'_> {
             self.rect(120, y - 4, 72, 29, colour);
             self.label(139, y + 3, if on { "ON" } else { "OFF" }, 2, BLACK);
         }
-        self.label(214, 44, "FOV", 2, STEEL);
-        self.right(368, 44, &format!("{:.0} DEG", r.fov), 2, ICE);
-        self.label(214, 84, "G", 2, STEEL);
-        self.right(368, 84, &format!("{:.2} M/S2", r.gravity), 2, ICE);
+        self.label(212, 44, "PWR", 2, STEEL);
+        self.right(
+            370,
+            44,
+            &format!("{:.1} TW", r.power),
+            2,
+            if r.powered { ICE } else { AMBER },
+        );
+        self.label(212, 84, "SHIELD", 2, STEEL);
+        self.right(
+            370,
+            84,
+            if r.protection { "ON" } else { "OFF" },
+            2,
+            if r.protection { GREEN } else { AMBER },
+        );
         if let Some(m) = r.gate {
             self.label(14, 128, "GATE", 2, AMBER);
             self.right(367, 128, &format!("{m:.0} M"), 2, ICE);
@@ -893,7 +967,7 @@ pub(super) fn paint(pixels: &mut [u8], r: &Readout, map: Option<&scope::Tile>) {
             _ if r.water => "WATER / NO LANDING",
             _ => "HOLD TO LAND",
         },
-        "STAR CHART",
+        "L CHART / R AFCS",
         if r.mode == "FLIGHT" {
             "HOLD TO SCAN"
         } else {

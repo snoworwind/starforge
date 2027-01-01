@@ -671,7 +671,7 @@ pub(crate) fn menu_system(
         } else if crate::voyage::resume(&mut commands, &name) {
             *menu = default();
         } else {
-            menu.error = Some("无法读取太阳系档案或返航坐标，已保留原档。".into());
+            menu.error = Some("无法读取写实航程档案或返航坐标，已保留原档。".into());
         }
     } else if let Some(request) = request {
         if !request.load && menu.universe == Universe::Sol {

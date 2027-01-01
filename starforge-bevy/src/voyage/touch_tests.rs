@@ -190,6 +190,18 @@ fn short_clicks_do_not_move_the_lift_or_take_over_the_helm() {
     assert!(log(&app).walker.is_none() && app.world().resource::<Flight>().cockpit);
 }
 
+fn complete_rest(app: &mut App) {
+    // The stop is an absolute UTC target. Physics advances in bounded
+    // batches, including while the pilot is off the bridge.
+    for _ in 0..650 {
+        if log(app).sim.stop_at.is_none() {
+            return;
+        }
+        input(app, None, 1);
+    }
+    panic!("rest did not reach requested UTC");
+}
+
 #[test]
 fn the_upper_bunk_accepts_a_click_rests_once_and_returns_to_the_aisle() {
     let mut app = decks();
@@ -204,10 +216,11 @@ fn the_upper_bunk_accepts_a_click_rests_once_and_returns_to_the_aisle() {
     input(&mut app, Some(KeyW), 32);
     let b = &app.world().resource::<Flight>().boarding;
     assert!(b.settled() && b.place() == Some(boarding::Place::Upper));
-    let before = log(&app).elapsed;
+    let before = log(&app).utc;
     input(&mut app, Some(KeyR), 22);
-    let expected = 10800. + 2.2;
-    assert!((log(&app).elapsed - before - expected).abs() < 0.001);
+    complete_rest(&mut app);
+    let elapsed = log(&app).utc - before;
+    assert!((10799.9..10802.3).contains(&elapsed), "{elapsed}");
     assert_eq!(log(&app).orbital, 0);
     input(&mut app, Some(KeyE), 1);
     input(&mut app, None, 32);
@@ -240,6 +253,7 @@ fn physical_keys_cancel_probes_file_channels_separately_and_route_power() {
     assert_eq!(log(&app).orbital, 0);
     tap(&mut app, ProbeBay, 4);
     tap(&mut app, Bunk, 0);
+    complete_rest(&mut app);
     assert_eq!(log(&app).orbital, 1 << 2);
     app.world_mut().resource_mut::<Passport>().log.samples = 1 << 2;
     tap(&mut app, Archive, 0);

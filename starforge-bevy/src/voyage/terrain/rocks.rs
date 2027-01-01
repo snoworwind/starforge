@@ -549,6 +549,19 @@ fn shelves(p: Position, ground: Bed, out: &mut Batch) {
                             1 | 2 => cut.range(0.53, 0.89),
                             _ => cut.range(0.08, 0.42),
                         };
+                    // Preserve the same number of cuts in the walking mesh.
+                    let cuts = if full_radius > 9. {
+                        2
+                    } else if full_radius > 3.6 {
+                        1
+                    } else {
+                        0
+                    };
+                    if ground.scan.is_none()
+                        && out.idx.len() / 3 + 104 * 4usize.pow(cuts) > MAX_TRIANGLES
+                    {
+                        continue;
+                    }
                     let block_radius = full_radius * fade;
                     let direction = if index == 0 {
                         Vec3::ZERO
@@ -571,22 +584,92 @@ fn shelves(p: Position, ground: Bed, out: &mut Batch) {
                     if floor + height < sea + 0.025 {
                         continue;
                     }
+                    let stack_weather = ((full_radius - 3.6) / 7.).clamp(0., 1.);
                     let block = Block {
                         foot: Vec3::new(at.x, floor, at.y),
                         radius: block_radius,
                         width: block_radius * cut.range(0.41, 0.98),
-                        height,
+                        height: height * (1. - 0.21 * stack_weather),
                         yaw: yaw + cut.range(-0.57, 0.57),
                         dip,
                         colour: tint * cut.range(0.78, 1.13),
                         sea,
                         chipped: full_radius < 1.45,
                     };
+                    // Retain the same topology in the walking survey and
+                    // colour mesh. Do not consume any additional seed draws.
+                    let start = out.idx.len();
                     block.emit(ground, out, &mut cut);
+                    for _ in 0..cuts {
+                        weather_faces(out, start, &block);
+                    }
                 }
             }
         }
     }
+}
+
+// Split large faces along chipped edges. Two UV islands need separate
+// vertices but identical displacement at the shared position. Evaluate
+// the fracture field in block coordinates to keep it attached on rebase.
+fn weather_faces(mesh: &mut Batch, start: usize, block: &Block) {
+    let original = mesh.idx.split_off(start);
+    let mut edges = std::collections::HashMap::new();
+    let inverse = Quat::from_rotation_y(-block.yaw);
+    for &[a, b, c] in original.as_chunks::<3>().0 {
+        let [u, v, w] = [(a, b), (b, c), (c, a)].map(|(i, j)| {
+            *edges.entry((i.min(j), i.max(j))).or_insert_with(|| {
+                let [i, j] = [i as usize, j as usize];
+                let [p, q] = [i, j].map(|k| Vec3::from_array(mesh.positions[k]));
+                let mid = (p + q) * 0.5;
+                let local = inverse * (mid - block.foot);
+                let x = local / block.radius;
+                let seam = noise((x * 4.3).as_dvec3()) as f32;
+                let fissure = noise((x * 10.7).as_dvec3()) as f32;
+                let split = (1. - (seam + 0.24 * fissure).abs() * 6.).max(0.);
+                let band = (x.y * 29. + x.z * 6. + seam * 2.).sin();
+                let relief = (0.086 + 0.18 * seam + 0.085 * band + 0.13 * fissure - 0.19 * split)
+                    * p.distance(q).min(block.radius * 0.74);
+                let outward =
+                    (mid - block.foot - Vec3::Y * block.height * 0.34).normalize_or_zero();
+                let uv = (Vec2::from_array(mesh.uv[i]) + Vec2::from_array(mesh.uv[j])) * 0.5;
+                let color =
+                    (Vec4::from_array(mesh.colors[i]) + Vec4::from_array(mesh.colors[j])) * 0.5;
+                let tint = color.truncate() * (1.04 + 0.36 * seam + 0.21 * band - 0.35 * split);
+                let index = mesh.positions.len() as u32;
+                mesh.vertex(mid + outward * relief, tint.extend(1.).to_array(), uv);
+                index
+            })
+        });
+        mesh.idx.extend([a, u, w, u, b, v, w, v, c, u, v, w]);
+    }
+}
+
+#[test]
+fn weathering_preserves_uv_seams_and_shared_edges() {
+    let mut mesh = Batch::default();
+    let block = Block {
+        foot: Vec3::ZERO,
+        radius: 8.,
+        width: 6.,
+        height: 7.,
+        yaw: 0.31,
+        dip: 0.,
+        colour: Vec3::ONE,
+        sea: 0.,
+        chipped: false,
+    };
+    for p in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ONE, Vec3::Y, Vec3::X] {
+        mesh.vertex(p, [1.; 4], Vec2::splat(mesh.positions.len() as f32));
+    }
+    mesh.idx.extend([0, 1, 2, 4, 5, 3]);
+    weather_faces(&mut mesh, 0, &block);
+    assert_eq!(mesh.idx.len(), 24);
+    let a = mesh.idx[5] as usize;
+    let b = mesh.idx[13] as usize;
+    assert_eq!(mesh.positions[a], mesh.positions[b]);
+    assert_ne!(mesh.uv[a], mesh.uv[b]);
+    assert!(mesh.positions.iter().flatten().all(|x| x.is_finite()));
 }
 
 #[test]

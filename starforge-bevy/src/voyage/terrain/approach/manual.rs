@@ -149,7 +149,10 @@ impl Guard {
     // current snapshot is still valid. The worker owns only a prediction;
     // it never changes a live ship or replaces an active contact lattice.
     pub(in crate::voyage) fn prepare(&mut self, p: Position, velocity: Vec3) {
-        if p.body >= 5 || p.altitude > 40_000. || p.altitude - height(p.body, p.up) > NEAR + 120. {
+        if !crate::voyage::nav::landable(p.body)
+            || p.altitude > 40_000.
+            || p.altitude - height(p.body, p.up) > NEAR + 120.
+        {
             self.next = None;
             self.pending = None;
             return;
@@ -209,7 +212,7 @@ impl Guard {
         roll: &mut f32,
         clearance: f64,
     ) -> bool {
-        if from.body >= 5 || clearance > NEAR + delta.length() {
+        if !crate::voyage::nav::landable(from.body) || clearance > NEAR + delta.length() {
             return false;
         }
         let path = Move::new(from, *to, bank, *roll, delta);

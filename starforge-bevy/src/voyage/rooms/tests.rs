@@ -108,7 +108,10 @@ fn only_the_captain_simulates_and_files_one_probe_return() {
     assert_eq!(serde_json::to_vec(&p.log).unwrap(), after);
     assert!(p.log.valid());
     mirror(&mut visitor, &mut view, snapshot(&p, &f));
-    assert_eq!(readings(&visitor.log, &view)[2].value, "01 / 14");
+    assert_eq!(
+        readings(&visitor.log, &view)[2].value,
+        format!("01 / {FILE_COUNT}")
+    );
     assert_eq!(serde_json::to_vec(&visitor.log).unwrap(), original);
 }
 

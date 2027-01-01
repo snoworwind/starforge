@@ -412,7 +412,8 @@ impl Probe {
         // Match the handoff to the orbital atlas, including while its
         // lower mip is still loading. Above that height a new beach or
         // forest under the ship no longer invalidates the whole probe.
-        let site = (b < 5 && p.altitude < Self::site_limit(p)).then(|| terrain::ground_light(p));
+        let site = (crate::voyage::nav::landable(b) && p.altitude < Self::site_limit(p))
+            .then(|| terrain::ground_light(p));
         let height = site.as_ref().map_or(0., |s| s.height);
         let radius =
             (terrain::horizon_radius(p, height) / (p.radius() + p.altitude)).min(1.) as f32;
@@ -426,7 +427,7 @@ impl Probe {
             .to_vec3();
         let (air, zenith, transmission) = sunlight(b, p.altitude, sun);
         let eclipse = nav::eclipse(b, p.world(), seconds);
-        let au = 1. / f64::from(super::solar_flux(b, seconds)).sqrt();
+        let au = super::stellar_distance_au(b, seconds);
         let open = super::scene::horizon_visibility(p, height, au, sun);
         // At altitude the path from the observer to the Sun may run
         // through the planet. It neither shades the entire visible disc
@@ -446,7 +447,10 @@ impl Probe {
             5 => Vec3::new(0.86, 0.64, 0.44),
             6 => Vec3::new(0.83, 0.69, 0.44),
             7 => Vec3::new(0.25, 0.74, 0.82),
-            _ => Vec3::new(0.075, 0.25, 0.81),
+            8 => Vec3::new(0.075, 0.25, 0.81),
+            14 | 23 => Vec3::new(0.63, 0.37, 0.10),
+            9 | 12 | 13 | 17 | 31..=34 => Vec3::new(0.14, 0.11, 0.085),
+            _ => Vec3::new(0.49, 0.51, 0.53),
         };
         let ground = site.map_or(average, |s| s.albedo);
         let diffuse = ground.lerp(average, orbital);
@@ -636,7 +640,8 @@ impl Probe {
             5 => c * Vec3::new(1.52, 1.2, 1.03),
             6 => c * Vec3::new(1.09, 1.12, 1.04),
             7 => c * Vec3::new(0.74, 1.35, 1.54),
-            _ => c * Vec3::new(0.38, 0.72, 1.18),
+            8 => c * Vec3::new(0.38, 0.72, 1.18),
+            _ => c,
         };
         self.ground
             .lerp(globe.min(Vec3::ONE), distant)
@@ -1034,15 +1039,30 @@ mod tests {
             // Reference sites can now be at night. Put the observer on
             // the illuminated meridian for the day vs shadow comparison.
             let mut p = Position::anchor(b);
-            p.up = nav::normal(body.lat, nav::lat_lon(nav::sun(b, 0.)).1);
+            // Sample a clear disc, away from both an eclipse and polar night.
+            // Keep the original terrestrial latitude so the zenith test
+            // measures blue sky outside the direct solar aureole.
+            let t = (0..48)
+                .map(|h| h as f64 * 3600.)
+                .find(|&t| {
+                    p.up = if b < super::super::PORT_COUNT {
+                        nav::normal(body.lat, nav::lat_lon(nav::sun(b, t)).1)
+                    } else {
+                        nav::sun(b, t)
+                    };
+                    nav::eclipse(b, p.world(), t) > 0.99
+                })
+                .expect("sunlit orbit");
             p.east = nav::east(p.up);
-            let orbit = Probe::new(p, 0.);
+            let orbit = Probe::new(p, t);
             let mut rotated = p;
             rotated.yaw = 2.;
-            assert!(orbit.matches(&Probe::new(rotated, 0.)));
-            assert!(!orbit.matches(&Probe::new(p, body.day.abs() * 43_200.)));
+            assert!(orbit.matches(&Probe::new(rotated, t)));
+            if nav::system(b) == 0 {
+                assert!(!orbit.matches(&Probe::new(p, t + body.day.abs() * 43_200.)));
+            }
             assert!(orbit.radius < 0.6);
-            assert_eq!(orbit.air, 0.);
+            assert!(orbit.air < 1e-6, "{}", body.code);
             let sunlit = orbit.radiance(Vec3::NEG_Y);
             assert!(sunlit.is_finite() && sunlit.min_element() > 0.);
             let shadow = Probe {
@@ -1050,13 +1070,13 @@ mod tests {
                 ..orbit.clone()
             };
             assert!(sunlit.length() > shadow.radiance(Vec3::NEG_Y).length());
-            if b < 5 {
+            if crate::voyage::nav::landable(b) {
                 let mut landed = p;
                 landed.altitude = terrain::height(b, p.up);
-                let site = Probe::new(landed, 0.);
+                let site = Probe::new(landed, t);
                 assert!(!site.matches(&orbit));
                 assert_eq!(site.radius, 1.);
-                assert_eq!(site.air > 0., matches!(b, 1 | 2 | 4));
+                assert_eq!(site.air > 0., sky::atmosphere(b).is_some());
                 let ground = site.radiance(Vec3::NEG_Y);
                 if b == 4 {
                     assert!(ground.x > 4. * ground.z);

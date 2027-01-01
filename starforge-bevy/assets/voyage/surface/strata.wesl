@@ -576,7 +576,19 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             var slope = vec3f(0.0);
             var normal_strength = 0.72;
             var dust = 1.0-exposed;
-            if body == 0u || body == 3u {
+            if body >= 9u {
+                // Use the local regolith scans as neutral grain on each
+                // world's mineral/ice pigment, retaining the orbital colour.
+                let grains=regolith(in.uv,warp,curl,exposed,0.5+0.4*outcrop.b,
+                    surface_gradient(world_dx,world_dy,geometric_normal),span);
+                let facets=dot(grains.albedo,vec3f(1.6,1.8,2.2));
+                let ice=smoothstep(0.42,0.91,in.color.b);
+                tint=in.color.rgb*mix(facets,1.,0.52*ice);
+                tint=mix(tint,regional*vec3f(0.405,0.42,0.431),approach);
+                slope+=grains.relief*(1.-0.41*ice);
+                roughness=mix(roughness,0.47,ice);
+                pbr.diffuse_occlusion*=1.-0.39*grains.cavities;
+            } else if body == 0u || body == 3u {
                 // The lunar mare / highland and Mercurian thrust fields vary
                 // in chromaticity even when the same ejecta brightens them.
                 let moon = body == 3u;
@@ -1363,9 +1375,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             // Keep quantized fields in the mask, outside the derivative.
             let bedding = 0.047*h+dot(chart_xy,vec2f(13.0,-8.0)/384.0)
                 +dot(broad_arc,vec2f(0.24,0.13))+0.032*curl.x;
-            let bed = profile(bedding)*seam;
+            // Above the forest line, kilometre-high headwalls expose too
+            // many courses to keep a continuous periodic bedding normal.
+            // Follow the local drainage and fracture fields instead.
+            let alpine_wall = smoothstep(1550.0,2800.0,h);
+            let bed = profile(bedding)*seam*(1.0-alpine_wall);
             let lamina = profile(7.0*bedding+0.15*broad_arc.y);
-            let section = seam*lamina*(0.58+0.84*bed.x);
+            let section = seam*lamina*(0.58+0.84*bed.x)*(1.0-alpine_wall);
             let dip = vec2f(dpdx(bedding),dpdy(bedding));
             let strike = surface_gradient(world_dx,world_dy,geometric_normal)*dip;
             // Cap the response at silhouettes and at LOD transitions.
@@ -1408,7 +1424,44 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             let apron = max(contact,tide_rim*(1.0-0.64*gravel));
             let bed_tint = vec3f(0.085,0.070,0.052)*(1.0+bank_grain*0.62);
             let mantle = mix(mix(cover_colour,bed_tint,apron),vec3f(0.65,0.79,0.79),froth);
-            var dry = mantle;
+            // Diffuse wrap in snow and backlit vegetation. Modulate the
+            // material before PBR so cast shadows and eclipses still apply.
+            // Moist ravines hold deeper evergreen cover. Windward rock
+            // beds follow the survey elevation across adjacent triangles.
+            let slope_cover = smoothstep(3.0,30.0,h)*(1.0-desert)*(1.0-snow)
+                *(1.0-approach)*(1.0-apron)*(1.0-smoothstep(95.0,280.0,metres));
+            let ravine = smoothstep(-0.32,0.33,runoff-0.73*spurs+0.26*veins);
+            let scrub = (0.43+0.57*ravine)*(1.0-0.52*aridity)*meadow_weight;
+            let rock_slope = smoothstep(0.18,0.57,grade+0.16*broken);
+            let strata_lines = sin(h*0.31+3.7*spurs+2.2*veins)*(1.0-smoothstep(2.0,10.0,metres));
+            let banding = mix(strata_lines,clamp(0.91*spurs-0.68*runoff+0.55*veins,-1.0,1.0),alpine_wall);
+            let ledge_tint = mix(vec3f(0.59,0.63,0.68),vec3f(1.23,1.15,1.04),
+                smoothstep(-0.42,0.43,spurs-0.72*runoff+0.23*banding));
+            let growth = mix(vec3f(1.0),vec3f(0.19,0.54,0.25),scrub);
+            var dry = mantle*mix(vec3f(1.0),mix(growth,ledge_tint,rock_slope),slope_cover);
+            // Rock ribs punch through snow on steep alpine faces.
+            // Use the survey normal for masks so near-field grain cannot
+            // create unstable snow speckles as the camera turns.
+            let bare_face = smoothstep(0.37,0.78,grade+0.22*spurs-0.11*runoff)
+                *smoothstep(380.0,1560.0,h)*(1.0-approach)*(1.0-desert);
+            let granite = mix(vec3f(0.051,0.061,0.078),vec3f(0.245,0.226,0.195),
+                smoothstep(-0.33,0.42,spurs+0.34*banding-0.69*runoff+0.28*veins));
+            dry = mix(dry,granite,bare_face*(0.38+0.47*snow));
+            if lights.n_directional_lights > 0u {
+                let key = lights.directional_lights[0].direction_to_light;
+                let facing_sun = dot(geometric_normal,key);
+                let grazing = 1.0-clamp(dot(geometric_normal,pbr.V),0.0,1.0);
+                let backlit = smoothstep(0.26,0.96,-dot(pbr.V,key));
+                let solar = smoothstep(-0.05,0.14,dot(up,key));
+                let foliage = meadow_weight*(1.0-exposed_soil)*(1.0-alluvium);
+                let rim = grazing*grazing*backlit*(0.42+0.58*wooded);
+                let wrap = smoothstep(-0.25,0.35,facing_sun);
+                let leaf_light = vec3f(0.55,0.73,0.23)*(rim*foliage*wrap);
+                let blue_ice = vec3f(0.72,0.87,1.06);
+                let snow_light = mix(blue_ice,vec3f(1.04,1.01,0.96),wrap)-1.0;
+                let bounce = leaf_light+skin.y*snow_light;
+                dry *= vec3f(1.0)+bounce*(solar*(1.0-approach)*(1.0-apron));
+            }
             if river > 0.0 {
                 // Opaque blackwater shallows. The pale bank sediment
                 // disappears under tannin-rich water towards the thalweg.

@@ -96,7 +96,7 @@ mod tests {
                                     .any(|&g| matches!(g, Site(x, _) | Transect(x, _) if x == b))
                             ),
                             Orbit(b) | Signal(b) | Spectrum(b) | Supply(b) => {
-                                assert!(b < BODIES.len())
+                                assert!(b < crate::voyage::PORT_COUNT)
                             }
                             _ => panic!("unsupported goal {g:?}"),
                         }

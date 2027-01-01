@@ -3,6 +3,25 @@
 use super::*;
 pub(super) const CONE: f32 = 4.5_f32.to_radians();
 pub(super) const IGNITION: f32 = 0.18;
+pub(super) const LIGHT_YEAR_KM: f64 = 9_460_730_472_580.8;
+
+pub(super) fn range(km: f64) -> String {
+    if km >= 0.01 * LIGHT_YEAR_KM {
+        format!("{:.3} ly", km / LIGHT_YEAR_KM)
+    } else {
+        format!("{km:.0} km")
+    }
+}
+
+// Subtract stellar origins first. Computing distant absolute coordinates
+// before subtracting would lose metres of precision inside TRAPPIST-1.
+pub(super) fn separation(from: usize, to: usize, utc: f64) -> DVec3 {
+    let local = solar_position(to, utc) - solar_position(from, utc);
+    if nav::system(from) == nav::system(to) {
+        return local;
+    }
+    (nav::stellar_origin(to) - nav::stellar_origin(from)) + local
+}
 
 pub(super) struct Solution {
     pub direction: Vec3,
@@ -29,15 +48,19 @@ pub(super) fn solve_to(log: &Journal, body: usize, site: usize) -> Solution {
         to.world()
     } else {
         nav::body_to_inertial(p.body, t).inverse()
-            * (solar_position(to.body, t) - solar_position(p.body, t)
-                + nav::body_to_inertial(to.body, t) * to.world())
+            * (separation(p.body, to.body, t) + nav::body_to_inertial(to.body, t) * to.world())
     };
     let offset = p.offset(relative);
     let mut direction = offset.try_normalize().unwrap_or(DVec3::Y);
     // A body on the opposite side of the local planet needs a departure
     // tangent. Mark the detour explicitly instead of pointing into the ground.
     let radius = p.radius();
-    let shell = radius + if p.body >= 5 { radius * 0.08 } else { 12000. };
+    let shell = radius
+        + if nav::landable(p.body) {
+            12000_f64.min(radius * 0.08)
+        } else {
+            radius * 0.08
+        };
     let floor = -(shell / (radius + p.altitude)).clamp(0., 1.).acos() + 0.10;
     let closest = -(radius + p.altitude) * direction.y;
     let bypass = direction.y < floor.sin() && closest < offset.length();
@@ -169,6 +192,24 @@ mod tests {
     }
 
     #[test]
+    fn interstellar_round_trip_and_local_bearings_use_distinct_origins() {
+        let log = Journal::new(2);
+        for (id, ly) in [(32, 4.246), (36, 40.54)] {
+            let outward = solve_to(&log, id, 0);
+            assert!((outward.km / LIGHT_YEAR_KM - ly).abs() < 0.03);
+            let back = solve_to(&Journal::new(id), 2, 0);
+            assert!(outward.direction.is_normalized() && back.direction.is_normalized());
+            let delta = separation(2, id, log.utc);
+            assert_eq!(delta, -separation(id, 2, log.utc));
+        }
+        assert_eq!(
+            separation(33, 34, log.utc),
+            solar_position(34, log.utc) - solar_position(33, log.utc)
+        );
+        assert!(separation(32, 39, log.utc).length() > LIGHT_YEAR_KM * 30_000.);
+    }
+
+    #[test]
     fn passenger_preloads_only_a_valid_active_destination() {
         let mut watch = crew::Watch::default();
         watch.destination = Some(4);
@@ -199,11 +240,40 @@ mod tests {
         assert!(solve(&log, &f).bypass);
     }
     #[test]
+    fn marking_then_aligning_visits_the_catalogue_and_returns_to_earth() {
+        let mut log = Journal::new(2);
+        for target in (0..BODIES.len()).chain([2]) {
+            let mut flight = Flight {
+                target,
+                panel: Panel::Chart,
+                ..default()
+            };
+            assert!(!initiate(&mut flight, &log));
+            assert_eq!(flight.plotted(), Some((target, 0)));
+            let ray = solve(&log, &flight).direction;
+            log.ship.pitch = ray.y.clamp(-1., 1.).asin().clamp(-1.54, 1.52);
+            log.ship.yaw = (-ray.x).atan2(-ray.z);
+            assert!(
+                initiate(&mut flight, &log),
+                "target {target}: {}",
+                flight.notice
+            );
+            trajectory(flight.course.unwrap(), &mut log, 1.);
+            assert_eq!(log.ship.body, target);
+            assert!(log.valid(), "target {target}");
+        }
+        assert_eq!(log.visits.count_ones() as usize, BODIES.len());
+        let saved = serde_json::to_vec(&log).unwrap();
+        let reopened: Journal = serde_json::from_slice(&saved).unwrap();
+        assert!(reopened.valid() && reopened.visits == log.visits);
+    }
+
+    #[test]
     fn coast_never_reverses_or_forces_the_nose_down() {
-        for body in 0..9 {
+        for body in 0..BODIES.len() {
             let mut from = Position::anchor(body);
             from.pitch = 0.26;
-            let to = Position::anchor((body + 1) % 9);
+            let to = Position::anchor((body + 1) % BODIES.len());
             for (a, b) in [(0., 0.49999), (0.5, 1.)] {
                 let mut p = passage(from, to, a);
                 for step in 1..=100 {

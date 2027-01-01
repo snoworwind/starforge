@@ -20,6 +20,7 @@ use bevy::{
 #[extract_app(bevy::render::RenderApp)]
 struct LocalExposure {
     strength: f32,
+    voyage: u32,
 }
 
 impl FullscreenMaterial for LocalExposure {
@@ -61,8 +62,11 @@ fn sync_detail(
     for (entity, hdr, local, cas) in &cameras {
         let strength = tuning.local_exposure;
         if enabled && hdr && strength > 0.0 {
-            if local.is_none_or(|old| old.strength != strength) {
-                commands.entity(entity).insert(LocalExposure { strength });
+            let voyage = u32::from(voyage);
+            if local.is_none_or(|old| old.strength != strength || old.voyage != voyage) {
+                commands
+                    .entity(entity)
+                    .insert(LocalExposure { strength, voyage });
             }
         } else if local.is_some() {
             commands.entity(entity).remove::<LocalExposure>();
@@ -112,7 +116,14 @@ mod tests {
         app.insert_resource(LightingTuning::default())
             .insert_resource(PixelTarget(default()));
         check(&mut app, false, false);
+        app.insert_resource(State::new(crate::GameState::Voyage));
+        check(&mut app, true, true);
+        let profile = |app: &App| app.world().get::<LocalExposure>(camera).unwrap().voyage;
+        assert_eq!(profile(&app), 1);
         app.world_mut().remove_resource::<PixelTarget>();
+        app.world_mut().remove_resource::<State<crate::GameState>>();
+        check(&mut app, true, true);
+        assert_eq!(profile(&app), 0);
         app.world_mut().entity_mut(camera).remove::<Hdr>();
         check(&mut app, false, true);
         app.world_mut().entity_mut(camera).insert(Hdr);

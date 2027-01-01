@@ -76,18 +76,33 @@ fn passage_preserves_the_passenger_frame_across_bodies_and_arrival() {
 #[test]
 fn landing_during_a_lift_ride_unlocks_the_airlock_without_ejecting_the_pilot() {
     let mut app = simulation();
-    input(&mut app, Some(KeyL), 1);
+    {
+        let mut pass = app.world_mut().resource_mut::<Passport>();
+        land(&mut pass.log);
+        pass.log.ship.altitude += 100.;
+        pass.log.mode = Mode::Flight;
+    }
     input(&mut app, Some(KeyE), 26);
-    input(&mut app, Some(KeyX), 4);
-    assert!(app.world().resource::<Flight>().course.is_some());
     input(&mut app, Some(KeyW), 32);
-    input(&mut app, Some(KeyE), 16);
+    input(&mut app, Some(KeyE), 8);
     assert!(app.world().resource::<Flight>().boarding.busy());
-    app.world_mut().resource_mut::<Flight>().progress = 0.99999;
-    input(&mut app, None, 1);
+    // Request a real terminal approach and time-compress the flight
+    // during the lift ride. Never set the descent progress or position.
+    app.world_mut().resource_scope(|world, mut f: Mut<Flight>| {
+        let log = &mut world.resource_mut::<Passport>().log;
+        let cmd = dynamics::site(log.ship, true);
+        dynamics::command(log, &mut f, cmd);
+        dynamics::command(log, &mut f, dynamics::Command::Warp(5));
+    });
+    for _ in 0..14 {
+        input(&mut app, None, 1);
+        if log(&app).ground() {
+            break;
+        }
+    }
     assert_eq!(log(&app).mode, Mode::Walk);
     assert!(app.world().resource::<Flight>().boarding.busy());
-    input(&mut app, None, 30);
+    input(&mut app, None, 38);
     assert!(log(&app).valid() && boarding::inside(log(&app)));
     input(&mut app, Some(KeyA), 65);
     assert!(feet(&app).x > 10.);
@@ -110,9 +125,10 @@ fn cruise_and_walk_use_independent_velocities_and_helm_inputs() {
     let f = app.world().resource::<Flight>();
     assert!(f.course.is_none() && f.gate.is_none() && !f.inspecting);
     assert_eq!(f.cruise, 0.2);
-    assert!(f.velocity.length() > 1000. && f.boarding.velocity.length() < 0.01);
-    assert!(origin.world().distance(log(&app).ship.world()) > 50000.);
-    assert_eq!(origin.pitch, log(&app).ship.pitch);
+    assert!((45.0..80.).contains(&f.velocity.length()) && f.boarding.velocity.length() < 0.01);
+    let travel = origin.world().distance(log(&app).ship.world());
+    assert!((600.0..1200.).contains(&travel), "{travel}");
+    assert!((origin.pitch - log(&app).ship.pitch).abs() < 0.002);
     assert!(log(&app).valid());
 }
 
@@ -135,7 +151,7 @@ fn returning_to_the_helm_does_not_cancel_a_transfer() {
 }
 
 #[test]
-fn leave_the_helm_after_liftoff_and_rest_until_hover() {
+fn leave_the_helm_after_liftoff_and_walk_to_the_bunk_while_hovering() {
     let mut app = simulation();
     land(&mut app.world_mut().resource_mut::<Passport>().log);
     let altitude = log(&app).ship.altitude;
@@ -145,26 +161,32 @@ fn leave_the_helm_after_liftoff_and_rest_until_hover() {
     input(&mut app, Some(KeyD), 25);
     assert_eq!(rooms::nearby(feet(&app).xz()), Some(rooms::Station::Bunk));
 
-    let rate = |app: &App| rooms::course_rate(log(app), app.world().resource::<Flight>());
-    let walking = rate(&app);
-    input(&mut app, Some(KeyE), 3);
-    assert!(rate(&app) > walking);
-    input(&mut app, Some(KeyA), 9);
-    input(&mut app, None, 2);
-    assert_eq!(rate(&app), walking);
-
-    input(&mut app, Some(KeyD), 10);
-    input(&mut app, Some(KeyE), 1);
-    input(&mut app, None, 30);
+    // The passenger's movement does not change the AFCS clock.
+    let utc = log(&app).utc;
+    input(&mut app, None, 150);
+    assert!((log(&app).utc - utc - 15.).abs() < 0.001);
     assert!(app.world().resource::<Flight>().course.is_none());
-    assert!((log(&app).ship.altitude - altitude - 80.).abs() < 0.001);
+    assert!((log(&app).ship.altitude - altitude - 80.).abs() < 0.5);
+    assert!(log(&app).sim.vehicle.burn > 0.);
     assert!(log(&app).valid() && boarding::inside(log(&app)));
     assert_eq!(rooms::nearby(feet(&app).xz()), Some(rooms::Station::Bunk));
+}
+
+// Put the ship in unpowered free fall before releasing the lock.
+// An assisted surface-relative hover here would exceed the EVA limit.
+fn coast(app: &mut App) {
+    let mut pass = app.world_mut().resource_mut::<Passport>();
+    let radius = pass.log.ship.radius() + pass.log.ship.altitude;
+    pass.log.sim.mode = dynamics::Mode::Manual;
+    pass.log.sim.vehicle.powered = false;
+    app.world_mut().resource_mut::<Flight>().velocity =
+        Vec3::X * (orbital::mu(2) / radius).sqrt() as f32;
 }
 
 #[test]
 fn eva_cycles_the_airlock_coasts_brakes_and_returns_to_a_safe_checkpoint() {
     let mut app = simulation();
+    coast(&mut app);
     reach_lower_deck(&mut app);
     input(&mut app, Some(KeyA), 60);
     let anchor = feet(&app);
@@ -191,7 +213,7 @@ fn eva_cycles_the_airlock_coasts_brakes_and_returns_to_a_safe_checkpoint() {
     let f = app.world().resource::<Flight>();
     assert!((f.boarding.eva_distance().unwrap() - boarding::TETHER_LENGTH).abs() < 0.001);
     assert!(!boarding::first_person(log(&app), f));
-    assert!(log(&app).valid() && log(&app).ship.world() == ship.world());
+    assert!(log(&app).valid() && log(&app).ship.world().distance(ship.world()) > 100000.);
     let saved: Journal = serde_json::from_slice(&serde_json::to_vec(log(&app)).unwrap()).unwrap();
     assert!(saved.valid() && boarding::inside(&saved));
     input(&mut app, Some(KeyE), 180);
@@ -242,6 +264,9 @@ fn holding_right_mouse_orbits_without_steering_a_walker_or_a_spacewalk() {
             p.advance(DVec3::X * 80.);
             p.altitude = terrain::height(p.body, p.up);
         } else {
+            if stage == 2 {
+                coast(&mut app);
+            }
             reach_lower_deck(&mut app);
             if stage == 2 {
                 input(&mut app, Some(KeyA), 60);
@@ -267,11 +292,20 @@ fn holding_right_mouse_orbits_without_steering_a_walker_or_a_spacewalk() {
             .delta = Vec2::new(175., -36.);
         input(&mut app, None, 3);
         let after = log(&app).walker.unwrap();
-        assert_eq!((body.yaw, body.pitch), (after.yaw, after.pitch));
-        assert_eq!(
-            cable,
-            app.world().resource::<Flight>().boarding.eva_distance()
-        );
+        assert!((body.pitch - after.pitch).abs() < 1e-6);
+        // In free fall local yaw tracks the rotating tangent while the
+        // helmet remains fixed to the hull. The tether feels small tides.
+        if stage == 2 {
+            let length = app
+                .world()
+                .resource::<Flight>()
+                .boarding
+                .eva_distance()
+                .unwrap();
+            assert!((length - cable.unwrap()).abs() < 0.002);
+        } else {
+            assert_eq!(body.yaw, after.yaw);
+        }
         let side = pose(&app);
         assert!(side.forward().dot(*before.forward()) < 0.3, "stage {stage}");
         app.world_mut()
@@ -286,7 +320,10 @@ fn holding_right_mouse_orbits_without_steering_a_walker_or_a_spacewalk() {
             .delta = Vec2::ZERO;
         input(&mut app, None, 14);
         let returned = log(&app).walker.unwrap();
-        assert_eq!((body.yaw, body.pitch), (returned.yaw, returned.pitch));
+        assert!((body.pitch - returned.pitch).abs() < 1e-6);
+        if stage != 2 {
+            assert_eq!(body.yaw, returned.yaw);
+        }
         assert!(pose(&app).forward().dot(*before.forward()) > 0.9999);
         assert_eq!(app.world().resource::<Flight>().boarding.gaze(), Vec2::ZERO);
     }

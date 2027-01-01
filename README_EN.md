@@ -2,7 +2,7 @@
 
 [中文](README.md) · [English](README_EN.md) · [Setup](starforge-bevy/README.md#运行) · [Controls](starforge-bevy/README.md#操作)
 
-**SOL expedition** · Start in Earth orbit from the main menu or open a wormhole with `I` during solo spaceflight in the voxel universe. Press `M` for the star chart and `J` for transit. Over solid ground, press `L` to land or `X` to abort the descent. The descent from the starting Earth orbit takes about 71 seconds. Watch the clouds give way to ridges, layered rock and scree as you approach the surface.
+**SOL expedition** · Start in Earth orbit from the main menu or open a wormhole with `I` during solo spaceflight in the voxel universe. Press `M` to browse 42 destinations across the Solar System, Proxima Centauri and TRAPPIST-1. Press `J` to mark a target, align and press `J` again to jump. Press `T` for the local globe. Exoplanet landscapes, atmospheres and spin are speculative. Over solid ground, press `L` to land or `X` to abort the descent. The descent from the starting Earth orbit takes about 71 seconds. Watch the clouds give way to ridges, layered rock and scree as you approach the surface.
 
 **[Joint expedition (Chinese guide)](starforge-bevy/docs/voyage/expedition.md)** · Earth and the Moon recorded the same flash. Press `F8` to claim the Earth station, hold `R` in orbit and submit the exposure before leaving. Fly all eight chapters solo or press `O` to split the observations with friends, invest in nine ports and add stations to the shared chart.
 
@@ -14,7 +14,7 @@ Hold `E` to leave the pilot seat, then hold it again at each lift to reach the s
 
 ![In-game view of the return wormhole from Earth orbit](starforge-bevy/docs/voyage/transit.webp)
 
-STARFORGE combines a voxel sandbox for solo and multiplayer expeditions with a separate solar system for solo or LAN flights. SOL focuses on exploration, research and trade. Both universes run in Rust and Bevy. The fleet below belongs to the voxel universe.
+STARFORGE combines a voxel sandbox for solo and multiplayer expeditions with a separate three-system universe for solo or LAN flights. SOL focuses on exploration, research and trade. Both universes run in Rust and Bevy. The fleet below belongs to the voxel universe.
 
 ![Fleet and station preview rendered offline from game meshes](starforge-bevy/docs/expedition/fleet.webp)
 
@@ -24,7 +24,7 @@ Once you’ve repaired your ship, you can take off from your base, trade at the 
 
 ## Getting started
 
-Version **0.1.0-alpha.5** uses Bevy 0.20.1. To build from source, install stable Rust 1.97.1 or later and run the following from the repository root.
+Version **0.1.0-alpha.6** uses Bevy 0.20.1. To build from source, install stable Rust 1.97.1 or later and run the following from the repository root.
 
 ```sh
 cd starforge-bevy

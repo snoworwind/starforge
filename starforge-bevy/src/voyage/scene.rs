@@ -45,7 +45,7 @@ pub(super) struct Scene {
     lens: Entity,
     key: Entity,
     earth_shadows: bool,
-    globes: [Option<Entity>; 9],
+    globes: [Option<Entity>; BODIES.len()],
     camera: Entity,
     previous: (
         Projection,
@@ -120,7 +120,13 @@ pub(super) fn enter(
     let background = clear.0;
     clear.0 = Color::BLACK;
     if let Some(mut glow) = bloom.cloned() {
-        glow.intensity = 0.064;
+        // Soft knee for sunlit water and cloud rims. Limit the broadest
+        // mip so a bright limb leaves the surrounding star field dark.
+        glow.intensity = 0.087;
+        glow.prefilter.threshold = 1.12;
+        glow.prefilter.threshold_softness = 0.55;
+        glow.low_frequency_boost = 0.24;
+        glow.low_frequency_boost_curvature = 0.76;
         commands.entity(camera).insert(glow);
     }
     // Keep the hardware fallback intact if the prepass is unsupported.
@@ -132,11 +138,15 @@ pub(super) fn enter(
             length: 0.55,
         });
     }
-    let mut neutral = ColorGrading::default();
-    neutral.global.post_saturation = 1.055;
+    let mut grade_sol = ColorGrading::default();
+    grade_sol.shadows.saturation = 0.93;
+    grade_sol.midtones.contrast = 1.065;
+    grade_sol.midtones.saturation = 1.075;
+    grade_sol.highlights.saturation = 0.91;
+    grade_sol.global.post_saturation = 1.035;
     commands
         .entity(camera)
-        .insert((RenderTarget::default(), neutral));
+        .insert((RenderTarget::default(), grade_sol));
     for mut overlay in &mut pixel {
         overlay.is_active = false;
     }
@@ -204,6 +214,7 @@ pub(super) fn enter(
         ..default()
     };
     flight.restore_chart(&pass.log);
+    dynamics::restore_readings(&pass.log, &mut flight);
     flight.notify(if rooms::position(&pass.log).is_some() {
         "主甲板   ·   WASD 行走   ·   靠近亮屏按 E 操作"
     } else if pass.home.is_some() {
@@ -226,7 +237,7 @@ pub(super) fn enter(
         lens,
         key,
         earth_shadows: false,
-        globes: [None; 9],
+        globes: [None; BODIES.len()],
         camera,
         previous,
         contacts: contacts.copied(),
@@ -285,7 +296,8 @@ pub(super) fn arrive(
             })
         });
         let atlas_ready = loaded(eye.body);
-        let near = eye.body < 5 && eye.altitude < 38_000.;
+        let near = crate::voyage::nav::landable(eye.body)
+            && eye.altitude < 0.58 * terrain::transition_start(eye);
         if a.models && atlas_ready && (!near || ground.weight(eye) >= 1.) {
             a.submitted = Some(frame);
         }
@@ -351,11 +363,13 @@ fn body_transform(offset: DVec3, radius: f64, spin: Quat) -> Transform {
 // preserves every view ray, including the limb. Simply shrinking the ball
 // would expose the Sun through kilometres of rock at the lunar horizon.
 fn backdrop(p: Position, delta: DVec3, camera: Vec3, spin: Quat) -> Transform {
-    let upper = if p.body == 2 { 100_000. } else { 64_000. };
-    let pad = 12_000. * ease(((upper + 42_000. - p.altitude) / 42_000.).clamp(0., 1.));
+    let upper = terrain::transition_start(p);
+    let ratio = (upper / 64_000.).min(1.);
+    let pad = 12_000_f64.min(0.1 * p.radius())
+        * ease(((upper + 42_000. * ratio - p.altitude) / (42_000. * ratio)).clamp(0., 1.));
     // A cold load in a deep basin may briefly need a shell even below
     // mean radius. Only sink it once terrain should be fully opaque.
-    let sink = pad * ease(((36_000. - p.altitude) / 32_000.).clamp(0., 1.));
+    let sink = pad * ease(((36_000. - p.altitude / ratio) / 32_000.).clamp(0., 1.));
     let eye = camera.as_dvec3();
     let scale = 1. + (pad - sink) / (p.altitude + sink).max(1.);
     body_transform(
@@ -369,6 +383,9 @@ fn backdrop(p: Position, delta: DVec3, camera: Vec3, spin: Quat) -> Transform {
 // must agree on both sides of touchdown and liftoff. A lateral transfer
 // also holds a descent course, but has no stationary footprint yet.
 pub(super) fn vertical_approach(f: &Flight) -> bool {
+    if f.auto_vertical {
+        return true;
+    }
     if f.diversion.is_some() {
         return false;
     }
@@ -398,7 +415,7 @@ pub(super) fn hull_rotation(p: Position, mode: Mode, f: &Flight) -> Quat {
         return Quat::from_rotation_y(p.yaw) * a.attitude();
     }
     let flying = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, f.bank);
-    if p.body >= 5 || p.altitude > 40_000. {
+    if !crate::voyage::nav::landable(p.body) || p.altitude > 40_000. {
         return flying;
     }
     let parked = || Quat::from_rotation_y(p.yaw) * terrain::stance(p);
@@ -485,7 +502,11 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
     // during a steep climb. In that configuration the horizontal
     // bearing of a terrain-constrained orbit can flip by half a turn.
     let mut pitch = p.pitch;
-    if !walk && p.body < 5 && p.altitude < 40_000. && !(-0.15..=0.32).contains(&pitch) {
+    if !walk
+        && crate::voyage::nav::landable(p.body)
+        && p.altitude < 40_000.
+        && !(-0.15..=0.32).contains(&pitch)
+    {
         let agl = p.altitude - pads.height(p.body, p.up);
         let t = ease(((agl - 12.) / f64::from(reach) - 1.).clamp(0., 1.));
         pitch = pitch.clamp(-0.15, 0.32).lerp(pitch, t as f32);
@@ -500,7 +521,11 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
     // Near nadir a centimetre of terrain displacement can move a camera
     // anchored on a fixed sphere by metres. Keep horizontal leverage over
     // rough ground, then release the angle limit smoothly above the ridges.
-    if !walk && arm.y < -0.88 * reach && p.body < 5 && p.altitude < 40_000. {
+    if !walk
+        && arm.y < -0.88 * reach
+        && crate::voyage::nav::landable(p.body)
+        && p.altitude < 40_000.
+    {
         let agl = (p.altitude - pads.height(p.body, p.up)) as f32;
         let blend = ease(f64::from(((agl / reach - 0.98) / 0.25).clamp(0., 1.))) as f32;
         if let Some(side) = arm.with_y(0.).try_normalize() {
@@ -509,7 +534,7 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
         }
     }
     let mut pos = arm + if walk { Vec3::Y * 1.35 } else { Vec3::ZERO };
-    if p.body < 5 && p.altitude < 40_000. {
+    if crate::voyage::nav::landable(p.body) && p.altitude < 40_000. {
         let floor = |q: Vec3| {
             let here = (p.world() + p.frame() * q.as_dvec3()).normalize();
             (pads.height(p.body, here) - p.altitude) as f32 + if walk { 0.42 } else { 3. }
@@ -553,7 +578,10 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
         // An orbit boom can span the crest of a ridge. Both ends may be
         // clear even when the centre of the ship is completely occluded.
         // Raise the eye, keeping its horizontal bearing and the aim fixed.
-        if p.body < 5 && p.altitude < 40_000. && p.altitude - pads.height(p.body, p.up) < 520. {
+        if crate::voyage::nav::landable(p.body)
+            && p.altitude < 40_000.
+            && p.altitude - pads.height(p.body, p.up) < 520.
+        {
             let origin = p.world();
             let frame = p.frame();
             for t in [0.25, 0.375, 0.50, 0.6, 0.69, 0.77, 0.85, 0.93] {
@@ -682,16 +710,24 @@ pub(super) fn sync(
     let p = ground.pads.eye(log);
     let local = p.frame().transpose();
     let tangent = Quat::from_mat3(&local.as_mat3());
-    let sun = (local * nav::sun(p.body, seconds)).as_vec3();
-    let irradiance = solar_flux(p.body, seconds);
+    let spin = nav::body_to_inertial(p.body, seconds);
+    let primary = solar_position(p.body, seconds);
+    let eye = primary + spin * p.world();
+    let sun = (local * (spin.inverse() * -eye.normalize())).as_vec3();
+    let distance = eye.length().max(nav::star_radius(p.body));
+    let irradiance = solar_flux(p.body, seconds) * (primary.length() / distance).powi(2) as f32;
     let (cam, fov) = camera_on_ground(p, log.mode, &f, &ground.pads);
-    let (cam, fov) = boarding::camera(log, &f, cam, fov);
+    let (cam, fov) = dock::camera(log, &f).unwrap_or_else(|| boarding::camera(log, &f, cam, fov));
     let ground_level = ground.pads.height(p.body, p.up);
     let clearance = (p.altitude - ground_level).max(0.);
     let (mist, range) = match p.body {
         1 => (0.8, 5500.),
         2 => (0.34, 30_000.),
         4 => (0.34, 17_000.),
+        23 => (0.94, 3200.),
+        10 | 30 => (0.03, 80_000.),
+        32 | 35 | 37 => (0.16, 27_000.),
+        36 => (0.36, 24_000.),
         _ => (0., 1.),
     };
     let air = if mist > 0. {
@@ -719,7 +755,12 @@ pub(super) fn sync(
     // Exposure tracks incident irradiance, preserving material response from
     // Mercury to Neptune while limiting the required HDR range.
     let illumination = irradiance.clamp(0.004, 6.8);
-    let mut open = horizon_visibility(p, ground_level, 1. / (irradiance as f64).sqrt(), sun);
+    let mut open = horizon_visibility(
+        p,
+        ground_level,
+        distance / nav::star_radius(p.body) * 0.00465047,
+        sun,
+    );
     if p.body == 6
         && let Some(root) = scene.globes[6]
         && let Ok(globe) = globes.get(root)
@@ -743,13 +784,20 @@ pub(super) fn sync(
     let visible = eclipse * open;
     let direct = visible * (1. - scene.cloud_shade);
     let (_, _, beam) = reflections::sunlight(p.body, p.altitude, sun);
-    let key_color = Vec3::new(1., 0.966, 0.921) * beam;
-    let key_strength = if p.body == 1 { 1. - 0.59 * air } else { 1. };
+    let key_color = star_tint(p.body) * beam;
+    let key_strength = if matches!(p.body, 1 | 23) {
+        1. - 0.59 * air
+    } else {
+        1.
+    };
     // Adapt in linear light to avoid a brief highlight flare at sunset.
-    let ev = 13.18
-        + illumination.log2()
-        + (0.125 + 0.875 * visible * (1. - 0.42 * scene.cloud_shade)).log2();
-    let ev = ev.lerp(12.2, warp);
+    let adaptation = 0.125 + 0.875 * visible * (1. - 0.42 * scene.cloud_shade);
+    let ev = 13.18 + illumination.log2() + adaptation.log2();
+    let ev = if f.station.is_some() {
+        10.65
+    } else {
+        ev.lerp(12.2, warp)
+    };
     commands.entity(scene.camera).insert((
         cam,
         Exposure { ev100: ev },
@@ -762,15 +810,21 @@ pub(super) fn sync(
         }),
     ));
     let space = Color::srgb(0.83, 0.90, 1.);
+    let mut diffuse = 0.038 + 0.962 * visible;
     ambient.color = match p.body {
-        1 => space.mix(&Color::srgb(1., 0.79, 0.55), air),
-        4 => space.mix(&Color::srgb(1., 0.81, 0.7), air),
+        2 => {
+            // Compensate the camera's disc-dependent adaptation so the
+            // last sliver of sunlight cannot switch off the blue sky fill.
+            let (tint, sky) = sky::earth_fill(sun.y, eclipse, scene.cloud_shade);
+            diffuse = diffuse.lerp(sky * adaptation, air);
+            space.mix(&Color::linear_rgb(tint.x, tint.y, tint.z), air)
+        }
+        1 | 23 => space.mix(&Color::srgb(1., 0.79, 0.55), air),
+        4 | 35 => space.mix(&Color::srgb(1., 0.81, 0.7), air),
         _ => space,
     };
-    ambient.brightness = (570. + 1630. * air)
-        * illumination
-        * (0.038 + 0.962 * visible)
-        * (1. + 0.61 * scene.cloud_shade);
+    ambient.brightness =
+        (570. + 1630. * air) * illumination * diffuse * (1. + 0.61 * scene.cloud_shade);
     // One stable light field inside the jump. The origin can switch
     // without the hull flipping between two different solar exposures.
     ambient.color = ambient.color.mix(&Color::srgb(0.50, 0.79, 1.), warp);
@@ -897,8 +951,9 @@ pub(super) fn sync(
         None
     };
     for (id, slot) in scene.globes.iter_mut().enumerate() {
-        let companion = matches!((p.body, id), (2, 3) | (3, 2));
+        let companion = resolved_pair(p.body, id) || resolvable(p.body, id, eye, seconds);
         let warming = destination == Some(id)
+            || (f.panel == Panel::Planet && f.globe.remote == Some(id))
             || matches!(f.course, Some(Course::Passage { from, to, .. }) if id == to.body || id == from.body);
         if id != p.body && !companion && !warming {
             if let Some(e) = slot.take() {
@@ -928,7 +983,7 @@ pub(super) fn sync(
         } else {
             !companion
         };
-        let transform = if p.body == id && id < 5 {
+        let transform = if p.body == id && crate::voyage::nav::landable(id) {
             backdrop(p, delta, cam.translation, rotation)
         } else {
             body_transform(delta, BODIES[id].radius, rotation)

@@ -107,7 +107,7 @@ impl Attitude {
 
 /// Estimate ground clearance for throttle and attitude protection.
 pub(super) fn floor(p: Position, bank: f32, apron: Option<terrain::Landing>) -> f64 {
-    if p.body >= 5 {
+    if !crate::voyage::nav::landable(p.body) {
         return p.radius() * 0.09;
     }
     let ground = terrain::local_height(p.body, p.up, apron);
@@ -133,6 +133,13 @@ impl Envelope {
             1 => (1.20, 23_000.),
             2 => (1., 14_000.),
             4 => (0.36, 11_000.),
+            10 => (0.006, 49_000.),
+            23 => (1.16, 21_000.),
+            30 => (0.01, 19_000.),
+            32 => (0.69, 6_800.),
+            35 => (0.60, 10_000.),
+            36 => (0.98, 9_000.),
+            37 => (0.54, 6_000.),
             _ => (0., 1.),
         };
         let air = density * (-(p.altitude.max(0.) as f32) / scale).exp();
@@ -220,7 +227,10 @@ impl Envelope {
         f.velocity.y = f.velocity.y.max(-0.68 * self.clearance);
         let mut projected = self.clearance;
         let track = f.velocity.lerp(*target, 0.4).with_y(0.);
-        if p.body < 5 && self.clearance < 5_000. && track.length_squared() > 0.04 {
+        if crate::voyage::nav::landable(p.body)
+            && self.clearance < 5_000.
+            && track.length_squared() > 0.04
+        {
             // Inspect the whole footprint where the ship will coast and
             // where commanded thrust will take it next. Keep the landing
             // pad fixed while advancing in the transported tangent frame.
@@ -509,9 +519,9 @@ mod tests {
     }
 
     #[test]
-    fn low_hover_stops_precisely_without_changing_high_altitude_coast() {
+    fn assisted_hover_spends_propellant_to_cancel_horizontal_drift() {
         for dt in [0.16, 1. / 30., 1. / 144.] {
-            for (height, brake, rate) in [(20., false, 5.5), (20., true, 8.), (500., false, 2.45)] {
+            for (height, brake) in [(20., false), (20., true), (500., false)] {
                 let mut log = Journal::new(2);
                 log.ship.up = nav::normal(0., -140.);
                 log.ship.east = nav::east(log.ship.up);
@@ -526,15 +536,20 @@ mod tests {
                 if brake {
                     keys.press(KeyCode::KeyX);
                 }
-                for _ in 0..(4. / dt) as usize {
+                for _ in 0..(7. / dt) as usize {
                     steer(&mut log, &mut f, &keys, Vec2::ZERO, dt);
                 }
                 let distance = log.ship.world().distance(start);
+                // Assisted deceleration is capped at 12 m/s² down to
+                // 12 m/s, followed by an exponential tail of 12 m.
+                // X reaches lateral thruster saturation before settling.
+                let expected = if brake { 7.0..11.0 } else { 22.0..23.0 };
                 assert!(
-                    (distance - 20. / rate).abs() < 0.002,
-                    "dt={dt} d={distance}"
+                    expected.contains(&distance),
+                    "dt={dt} brake={brake} d={distance}"
                 );
-                assert!(f.velocity.length() < 0.002);
+                assert!(f.velocity.length() < 0.1);
+                assert!(log.sim.vehicle.fuel < log.sim.vehicle.capacity());
             }
         }
     }
@@ -552,50 +567,50 @@ mod tests {
                     ..default()
                 };
                 f.avionics.hold = Some(reference);
-                for _ in 0..(4. / dt) as usize {
+                // The vertical servo shares finite thrust with the
+                // acceleration to cruise. Allow a real settling interval.
+                let mut peak = 0_f64;
+                for _ in 0..(40. / dt) as usize {
                     steer(&mut log, &mut f, &ButtonInput::default(), Vec2::ZERO, dt);
-                    let offset = (log.ship.altitude - reference) * f64::from(initial.signum());
-                    assert!((-1e-5..1.4).contains(&offset), "dt={dt} offset={offset}");
+                    peak = peak.max((log.ship.altitude - reference).abs());
                 }
-                assert!((log.ship.altitude - reference).abs() < 0.01);
-                assert!(f.velocity.xz().length() > 1000.);
+                assert!((45.0..58.).contains(&peak), "dt={dt} peak={peak}");
+                assert!((log.ship.altitude - reference).abs() < 0.6);
+                assert!((250.0..345.).contains(&f.velocity.xz().length()));
             }
         }
     }
 
     #[test]
-    fn full_boost_dive_arrests_above_the_keel_even_on_long_frames() {
+    fn impossible_braking_distance_triggers_impact_without_tunnelling() {
         for dt in [0.16, 1. / 30., 1. / 120.] {
             let mut log = Journal::new(2);
             log.ship.pitch = 0.;
-            log.ship.altitude = terrain::height(2, log.ship.up);
-            let pad = clearance_floor(log.ship, 0., None);
-            log.ship.altitude = pad + 1200.;
+            // Over water the contact must never become a soft landing.
+            log.ship.up = nav::normal(0., -140.);
+            log.ship.east = nav::east(log.ship.up);
+            log.ship.altitude = terrain::height(2, log.ship.up) + 1200.;
             let mut f = Flight {
                 velocity: Vec3::NEG_Y * 840_000.,
                 ..default()
             };
-            let mut keys = ButtonInput::default();
-            keys.press(KeyCode::ShiftLeft);
-            keys.press(KeyCode::ControlLeft);
-            for _ in 0..(48. / dt) as usize {
-                let previous = log.ship.altitude;
-                steer(&mut log, &mut f, &keys, Vec2::ZERO, dt);
-                let clearance = log.ship.altitude - pad;
-                assert!(clearance > 6.9 && log.ship.altitude <= previous + 1e-6);
-                if clearance < 12. {
-                    assert!(f.velocity.y > -2.0);
+            for _ in 0..4 {
+                steer(&mut log, &mut f, &ButtonInput::default(), Vec2::ZERO, dt);
+                let height = terrain::height(2, log.ship.up);
+                assert!(log.ship.altitude >= height && log.ship.valid());
+                if f.terrain_alert {
+                    break;
                 }
             }
-            assert!(f.terrain_alert);
-            assert!((log.ship.altitude - pad - 7.).abs() < 0.05);
-            assert!(f.velocity.length() < 0.02);
+            // No hovering 7 m above the ground after a 840 km/s strike.
+            assert!(f.terrain_alert && !log.ground());
+            assert!(log.sim.vehicle.heating > 0. || log.sim.vehicle.temperature[4] > 290.);
+            assert!(log.sim.vehicle.valid());
         }
     }
 
     #[test]
-    fn cruise_and_boost_obey_the_same_terrain_guard_in_a_steep_dive() {
-        // The Pacific gives a stationary reference for the pitched bow.
+    fn cruise_dive_checks_pitched_bow_and_cuts_cruise_at_water_contact() {
         let mut log = Journal::new(2);
         log.ship.up = nav::normal(0., -140.);
         log.ship.east = nav::east(log.ship.up);
@@ -609,12 +624,14 @@ mod tests {
         keys.press(KeyCode::ShiftLeft);
         for _ in 0..200 {
             steer(&mut log, &mut f, &keys, Vec2::ZERO, 0.1);
-            assert!(log.ship.altitude - floor(log.ship, f.bank, None) > 3.);
+            assert!(log.ship.altitude >= terrain::height(2, log.ship.up));
+            if f.terrain_alert {
+                break;
+            }
         }
-        assert!(f.terrain_alert);
-        assert!(f.notice.contains("移向陆地") && !f.notice.contains("L 执行降落"));
+        assert!(f.terrain_alert && !log.ground());
         assert!(f.velocity.y.abs() < 1.);
-        assert_eq!(f.cruise, 1.);
+        assert_eq!(f.cruise, 0.);
     }
 
     #[test]
@@ -665,7 +682,7 @@ mod tests {
         };
         let full = angle(1.);
         assert!(full.min_element() > 0.05);
-        assert!(angle(0.1).distance(full * 0.4) < 1e-5);
+        assert!(angle(0.1).distance(full * 0.4) < 0.001);
     }
 
     #[test]

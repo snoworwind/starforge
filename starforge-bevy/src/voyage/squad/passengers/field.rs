@@ -1,7 +1,10 @@
 //! Share a lunar station over loopback while keeping the fieldwork in each
 //! visitor's own journal. Drive the same key holds and checkpoints as fly.
 use super::*;
-use crate::voyage::tests::{input, simulation};
+use crate::voyage::{
+    dynamics,
+    tests::{input, simulation},
+};
 use KeyCode::*;
 
 fn controls(p: &mut Pilot, keys: &[(KeyCode, usize)]) {
@@ -119,8 +122,10 @@ fn passenger_keeps_the_captains_apron_after_liftoff_and_aborted_descent() {
     h.pass.log.ship = sites::orbit(3, 1);
     land(&mut h.pass.log);
     let from = h.pass.log.ship;
-    h.pass.log.mode = Mode::Flight;
-    h.flight.set_course(Course::Ascent { from });
+    h.pass.log.sim.reset_after_jump();
+    h.flight.crew.ready = true;
+    dynamics::command(&mut h.pass.log, &mut h.flight, dynamics::Command::Hover);
+    assert_eq!(h.pass.log.mode, Mode::Flight);
     sync(&mut h, &mut g, &mut t);
     assert_eq!(g.flight.crew.transit, 3);
     let pad = scene::landing_site(&g.pass.log, Some(&g.flight)).unwrap();
@@ -128,8 +133,8 @@ fn passenger_keeps_the_captains_apron_after_liftoff_and_aborted_descent() {
     // The first manual pose arrives after some lateral motion.
     // The low-gravity ascent is acceleration limited. Drive through the
     // actual lunar takeoff at the simulation's 100 ms time step.
-    let frames = (Course::Ascent { from }.duration() * 10.).ceil() as usize + 1;
-    controls(&mut h, &[(KeyX, frames)]);
+    controls(&mut h, &[(F13, 300), (KeyX, 1)]);
+    assert!(h.pass.log.ship.altitude - from.altitude > 40.);
     h.pass.log.ship.advance(DVec3::X * 12.);
     sync(&mut h, &mut g, &mut t);
     assert_eq!(g.flight.crew.transit, 0);
@@ -150,6 +155,7 @@ fn passenger_keeps_the_captains_apron_after_liftoff_and_aborted_descent() {
         let p = &mut h.pass.log.ship;
         p.advance(DVec3::X * distance);
         p.altitude = terrain::height(p.body, p.up) + height;
+        h.pass.log.sim.reset_after_jump();
         controls(&mut h, &[(KeyX, 1)]);
         sync(&mut h, &mut g, &mut t);
         assert_eq!(h.flight.apron.is_some(), retained);
@@ -161,6 +167,7 @@ fn passenger_keeps_the_captains_apron_after_liftoff_and_aborted_descent() {
     sync(&mut h, &mut g, &mut t);
     assert!(g.flight.apron.is_some());
     h.pass.log.ship.altitude += 2.;
+    h.pass.log.sim.reset_after_jump();
     controls(&mut h, &[(KeyX, 1)]);
     sync(&mut h, &mut g, &mut t);
     assert!(h.flight.apron.is_none() && g.flight.apron.is_none());

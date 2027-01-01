@@ -174,7 +174,9 @@ fn every_full_size_shell_supports_close_inspection_and_safe_recovery() {
             close - Vec3::Y,
         ] {
             let center = feet + Vec3::Y;
-            let mut line = Line::new().route(MOUTH, center, Some(&hull)).unwrap();
+            let mut line = Line::new()
+                .route(MOUTH, center, Some(&hull))
+                .unwrap_or_else(|| panic!("unreachable EVA point {center:?} on ship {variant}"));
             let mut length = line.length(center);
             for _ in 0..100 {
                 if feet == EXIT {

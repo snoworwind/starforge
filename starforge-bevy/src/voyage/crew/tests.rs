@@ -8,7 +8,10 @@ fn ship(p: Position, landed: bool) -> squad::Pose {
         paint: [1; 3],
         trim: [2; 3],
         bank: 0.,
+        utc: 1_767_225_600.,
+        velocity: bevy::math::DVec3::ZERO,
         capture_nav: None,
+        clock: 0,
         thrust: 0.,
     }
 }

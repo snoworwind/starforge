@@ -38,8 +38,8 @@ impl Pulse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Records {
-    pulse: [Option<Pulse>; BODIES.len()],
-    lines: [Option<SpectrumFit>; BODIES.len()],
+    pulse: [Option<Pulse>; crate::voyage::PORT_COUNT],
+    lines: [Option<SpectrumFit>; crate::voyage::PORT_COUNT],
     stations: Box<[Field; sites::TOTAL]>,
 }
 
@@ -49,7 +49,7 @@ fn slot(b: usize, i: usize) -> usize {
 
 impl Records {
     pub(super) fn valid(&self, log: &Journal) -> bool {
-        (0..BODIES.len()).all(|b| {
+        (0..crate::voyage::PORT_COUNT).all(|b| {
             let visited = log.visits & (1 << b) != 0;
             self.pulse[b].is_none_or(|o| visited && o.valid(b))
                 && self.lines[b].is_none_or(|o| visited && o.valid(b))
@@ -169,6 +169,9 @@ fn same_place(log: &Journal, mode: Goal) -> bool {
 
 fn preferred(log: &Journal) -> Option<Goal> {
     let b = log.ship.body;
+    if b >= PORT_COUNT {
+        return None;
+    }
     if log.mode == Mode::Walk {
         return Some(Array(b, sites::near(log.walker?)?));
     }
@@ -306,6 +309,10 @@ pub(in crate::voyage) fn update(
         *s = default();
     }
     if keys.just_pressed(KeyV) {
+        if log.ship.body >= PORT_COUNT {
+            f.notify("远征区 · 长按 R 进行轨道观测或舱外采样");
+            return false;
+        }
         if boarding::inside(log) || log.mode == Mode::Landed {
             f.notify("飞行时在驾驶座开 V   ·   着陆后到地标舱外开 V");
             return false;

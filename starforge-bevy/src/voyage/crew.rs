@@ -201,12 +201,19 @@ pub(super) fn advertise(f: &Flight, pass: &Passport) -> Cabin {
     Cabin {
         transit: match f.course {
             Some(Course::Passage { .. }) => 1,
-            // A v4 receiver without capture_nav already sees the full
+            // A receiver without capture_nav already sees the full
             // YXZ pose. It must not blend in the terrain slope a second time.
             // A lateral diversion has no fixed ground footprint either.
             Some(Course::Descent { .. }) if f.alignment.is_some() || f.diversion.is_some() => 0,
             Some(Course::Descent { .. }) => 2,
             Some(Course::Ascent { .. }) => 3,
+            None if f.auto_vertical && !log.ground() => {
+                if log.sim.stage == dynamics::Stage::Descent {
+                    2
+                } else {
+                    3
+                }
+            }
             None => 0,
         },
         destination: match f.course {
@@ -218,14 +225,20 @@ pub(super) fn advertise(f: &Flight, pass: &Passport) -> Cabin {
         enabled: true,
         aboard: c.own.as_ref().map_or(0, |h| h.captain),
         local,
-        park: log.berth.map(|b| b.ship),
+        park: log.berth.as_ref().map(|b| b.ship),
         seated: log.walker.is_none(),
         rest: f.boarding.place().filter(|_| f.boarding.settled()),
         motion: f.boarding.posture_motion(),
         ride: f.boarding.ride(),
         outside,
         seal: if outside { 0 } else { c.seal },
-        busy: f.course.is_some() || f.gate.is_some() || f.boarding.eva_position().is_some(),
+        busy: f.course.is_some()
+            || f.gate.is_some()
+            || f.boarding.eva_position().is_some()
+            || matches!(
+                log.sim.stage,
+                dynamics::Stage::Launch | dynamics::Stage::Approach | dynamics::Stage::Descent
+            ),
         controls: send.axes,
         brake: send.brake,
         landing: send.land,
@@ -246,6 +259,10 @@ pub(super) fn join(pass: &mut Passport, f: &mut Flight, cap: u32, pose: &squad::
     f.action = None;
     f.rendezvous = None;
     log.berth = Some(journal::Berth {
+        // Keep all owner-only state off the visitor. In particular, a
+        // docking target in Sol must not follow a host to Proxima.
+        sim: Box::new(std::mem::take(&mut log.sim)),
+        utc: log.utc,
         ship: log.ship,
         walker: log.walker,
         mode: log.mode,
@@ -268,9 +285,13 @@ pub(super) fn join(pass: &mut Passport, f: &mut Flight, cap: u32, pose: &squad::
     f.guidance = false;
     f.chart_preview = None;
     f.apron = None;
+    f.auto_vertical = false;
     f.target = pose.ship.body;
     f.instruments = default();
     (log.ship, f.crew.capture) = pose.deck_frame();
+    log.sim.target = pose.ship.body;
+    log.sim.state = pose.motion();
+    log.sim.state.retime(pose.utc, log.utc);
     let mut p = log.ship;
     p.pitch = 0.;
     if pose.landed {
@@ -306,6 +327,7 @@ pub(super) fn leave(pass: &mut Passport, f: &mut Flight) {
     (f.target, f.waypoint, f.guidance) = old.nav;
     f.chart_preview = None;
     f.apron = None;
+    f.auto_vertical = false;
     f.hand = default();
     f.helm.reset();
     f.instruments = default();
@@ -380,6 +402,14 @@ fn follow(s: &mut Squad, pass: &mut Passport, f: &mut Flight, cap: u32, me: u32,
         f.crew.transit = 0;
     }
     (pass.log.ship, f.crew.capture) = pose.deck_frame();
+    pass.log.sim.target = pose.ship.body;
+    pass.log.sim.state = pose.motion();
+    pass.log.sim.state.retime(pose.utc, pass.log.utc);
+    let displayed = pass.log.ship;
+    let rel = pass.log.sim.state.surface_velocity(pass.log.utc);
+    f.velocity = (displayed.frame().transpose()
+        * (nav::body_to_inertial(displayed.body, pass.log.utc).inverse() * rel))
+        .as_vec3();
     pass.log.mode = if pose.landed {
         Mode::Walk
     } else {

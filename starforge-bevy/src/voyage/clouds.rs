@@ -662,3 +662,12 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(super) fn probe_sample() -> super::reflections::WeatherSource {
+    let volume = Arc::new(OnceLock::new());
+    let map = bank_map(&volume).unwrap();
+    let source = super::reflections::WeatherSource::default();
+    source.publish(&map, volume, &erosion::cells());
+    source
+}

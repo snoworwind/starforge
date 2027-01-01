@@ -90,7 +90,7 @@ impl Climate {
     }
 
     pub(in crate::voyage::terrain) fn ground_tint(self, world: DVec3, y: f32, dry: f32) -> Vec3 {
-        let straw = smooth((dry - 0.26) / 0.47);
+        let straw = smooth((dry - 0.26) / 0.47) * (1. - 0.38 * self.mediterranean);
         let alpine = smooth((y - self.treeline + 430.) / 570.);
         let tint = Vec3::ONE
             .lerp(Vec3::new(0.66, 0.82, 0.77), self.tropical)

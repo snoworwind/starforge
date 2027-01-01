@@ -221,7 +221,7 @@ pub(in crate::voyage) struct Ground {
     pending: Option<Plan>,
     task: Option<Task<(Patch, samples::Cache)>>,
     cache: samples::Cache,
-    surfaces: [Option<Handle<strata::Crust>>; 5],
+    surfaces: Vec<Option<Handle<strata::Crust>>>,
     grain: strata::GrainCache,
     stone: Option<Handle<StandardMaterial>>,
     branches: Option<Handle<vegetation::Foliage>>,
@@ -465,7 +465,9 @@ impl Ground {
         }
     }
     fn prune(&mut self, commands: &mut Commands, p: Position) {
-        let retain = |plan| p.body < 5 && p.altitude <= 185_000. && nearby(plan, p);
+        let retain = |plan| {
+            crate::voyage::nav::landable(p.body) && p.altitude <= 185_000. && nearby(plan, p)
+        };
         for resident in [&mut self.active, &mut self.incoming] {
             if resident.as_ref().is_some_and(|o| !retain(o.plan)) {
                 commands.entity(resident.take().unwrap().root).try_despawn();
@@ -566,6 +568,7 @@ impl Ground {
     ) {
         self.stone
             .get_or_insert_with(|| mats.add(material(server, 5)));
+        self.surfaces.resize_with(BODIES.len(), Default::default);
         self.surfaces[p.body].get_or_insert_with(|| {
             crust.add(strata::Crust {
                 base: material(server, p.body),
@@ -764,7 +767,7 @@ impl Ground {
         seconds: f64,
     ) {
         self.prune(commands, p);
-        if p.body >= 5 || p.altitude > 185_000. {
+        if !crate::voyage::nav::landable(p.body) || p.altitude > 185_000. {
             return;
         }
         self.prepare(server, mats, crust, seas, foliage, p, sun, horizon, seconds);

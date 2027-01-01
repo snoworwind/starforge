@@ -20,7 +20,7 @@ pub(super) fn job(g: usize, n: u32) -> &'static Job {
             let cycle = if client == 1 {
                 sites::TOTAL
             } else {
-                BODIES.len()
+                crate::voyage::PORT_COUNT
             };
             (0..BOOK + cycle as u32).map(|i| build(client, i)).collect()
         })

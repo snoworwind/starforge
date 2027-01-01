@@ -63,7 +63,7 @@ impl Frame {
 
     fn hull(p: Position, bank: f32, landed: bool) -> Self {
         let mut frame = Self::at(p, Some(bank));
-        if landed && p.body < 5 {
+        if landed && crate::voyage::nav::landable(p.body) {
             frame.rotation = DQuat::from_mat3(&p.frame())
                 * DQuat::from_rotation_y(p.yaw as f64)
                 * terrain::stance(p).as_dquat();
@@ -113,7 +113,10 @@ impl Snapshot {
     // Only a fresh vertical transit has a fixed footprint. Do not
     // survey passing low flyers or substitute a pilot for a parked hull.
     fn approach(&mut self, squad: &Squad, now: Instant) {
-        if self.landed || self.body >= 5 || !matches!(self.model, Model::Ship(..)) {
+        if self.landed
+            || !crate::voyage::nav::landable(self.body)
+            || !matches!(self.model, Model::Ship(..))
+        {
             return;
         }
         let Some(peer) = squad.peers.get(&self.id) else {
@@ -152,7 +155,7 @@ impl Snapshot {
     }
 
     fn parked(self, at: Position) -> Self {
-        let landed = at.body < 5
+        let landed = crate::voyage::nav::landable(at.body)
             && at.pitch == 0.
             && (at.altitude - terrain::height(at.body, at.up) - f64::from(ships::GROUND_CLEARANCE))
                 .abs()
@@ -227,7 +230,7 @@ impl Snapshot {
         }
         let radius = frame.point.length();
         let altitude = radius - eye.radius();
-        if eye.body >= 5 || altitude > 40_000. {
+        if !crate::voyage::nav::landable(eye.body) || altitude > 40_000. {
             return 0.;
         }
         super::scene::gear_extension(altitude - terrain::height(eye.body, frame.point / radius))
@@ -412,7 +415,7 @@ impl Remote {
 // A passenger transmits their captain's moving position. Keep the
 // passenger's own parked hull on its original terrain footprint.
 pub(super) fn stands(squad: &Squad) -> impl Iterator<Item = (Position, bool)> + '_ {
-    let parked = |p: Position| (p, p.body < 5 && p.pitch == 0.);
+    let parked = |p: Position| (p, crate::voyage::nav::landable(p.body) && p.pitch == 0.);
     squad
         .cabin
         .park

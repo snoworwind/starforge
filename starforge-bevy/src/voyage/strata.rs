@@ -153,6 +153,10 @@ fn atlas_weight(eye: Position) -> f32 {
         2 => (10_000., 65_000.),
         3 => (12_000., 43_000.),
         4 => (23_000., 43_000.),
+        9.. => {
+            let start = terrain::transition_start(eye);
+            (start * 0.12, start * 0.62)
+        }
         _ => return 0.,
     };
     ease(((eye.altitude - low) / (high - low)).clamp(0., 1.)) as f32
@@ -285,7 +289,7 @@ impl Layers {
                 server.add_async(async { scans(false) }),
                 Some(server.add_async(async { scans(true) })),
             ),
-            0 | 3 => {
+            0 | 3 | 9.. => {
                 let (normal, colour) = grain.airless.get_or_insert_with(|| {
                     (
                         server.add_async(async { airless(false) }),

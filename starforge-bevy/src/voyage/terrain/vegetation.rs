@@ -752,7 +752,7 @@ fn smooth(t: f32) -> f32 {
 
 // Combined vegetation budget. A dry grassland can hand unused tree
 // capacity to the meadow; grass never displaces the distant forest.
-const MAX_TRIANGLES: usize = 362_000;
+const MAX_TRIANGLES: usize = 338_000;
 
 /// Integral site count per parallel. Rows advance along latitude, not the
 /// local east axis, which can rotate during flight. Visit concentric rings
@@ -1201,6 +1201,86 @@ fn foliage(batch: Batch, meadow: bool, ribs: &[shrub::RibNormal]) -> Option<Mesh
     Some(mesh)
 }
 
+// Low, flexible thickets between the tall tree cohorts. The near shrubs
+// have their own woody stems. Beyond them, three leaning sprays share a
+// root and remain legible from above as well as from the beach.
+fn thickets(p: Position, ground: &Batch, climate: Climate, batch: &mut Batch) {
+    let mut sites = Vec::new();
+    scatter::<false>(
+        p,
+        3.65,
+        374.,
+        23,
+        |_| 374.,
+        |_, n, q, d, seed| {
+            if d < 44. {
+                return true;
+            }
+            let Some(y) = plant_height(ground, q) else {
+                return true;
+            };
+            let world = n * p.radius();
+            let dry = climate.aridity(world, y);
+            let stand =
+                smooth((noise(world / 43.) as f32 + 0.52 * noise(world / 11.) as f32 + 0.24) * 2.1);
+            let chance = (0.026 + 0.97 * stand) * climate.scrub(y, dry) * smooth((y - 2.4) / 4.);
+            let mut rnd = fate(seed);
+            if rnd() < chance
+                && let Some(base) = footing(ground, q, y, 1.2)
+            {
+                let range = 245. + 129. * rnd();
+                let rank = d / range;
+                if rank < 1. {
+                    let size = (1.28 + 2.32 * rnd()) * base * smooth((d - 44.) / 42.);
+                    sites.push((rank, seed, Vec3::new(q.x, y, q.y), size, dry));
+                }
+            }
+            true
+        },
+    );
+    // Fade at the last retained radius even in dense habitats.
+    sites.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let limit = sites.get(4200).map_or(1., |s| s.0);
+    for (rank, seed, root, size, dry) in sites.into_iter().take(4200) {
+        let size = size * smooth((limit - rank) / 0.27);
+        if size < 0.08 {
+            continue;
+        }
+        let mut rnd = fate(seed ^ 0x15e4_a382);
+        let tint = Vec3::new(0.57, 0.94, 0.53).lerp(Vec3::new(1.12, 1.06, 0.62), dry)
+            * (0.68 + 0.44 * rnd());
+        let phase = rnd() * std::f32::consts::TAU;
+        // Uneven crown lobes around a shaded core. The fourth
+        // spray spans the top, hiding the central gap when seen from orbit.
+        for j in 0..4 {
+            let axis = radial(phase + 2.094395 * j as f32);
+            let side = axis.cross(Vec3::Y) * size;
+            let (base, tip) = if j == 3 {
+                (
+                    root + (Vec3::Y * 0.58 - axis * 0.62) * size,
+                    root + (Vec3::Y * 0.89 + axis * 0.68) * size,
+                )
+            } else {
+                (
+                    root - Vec3::Y * (0.11 * size),
+                    root + (axis * (0.53 + 0.44 * rnd()) + Vec3::Y * (0.63 + 0.47 * rnd())) * size,
+                )
+            };
+            let first = batch.positions.len() as u32;
+            let [u, v, r, b] = LEAVES;
+            for (at, x, y, light, flex) in [
+                (base - side * 0.43, u, b, 0.38, 0.),
+                (base + side * 0.43, r, b, 0.38, 0.),
+                (tip + side * 0.76, r, v, 1.12, 0.57),
+                (tip - side * 0.76, u, v, 0.92, 0.57),
+            ] {
+                batch.vertex(at, (tint * light).extend(flex).to_array(), Vec2::new(x, y));
+            }
+            batch.idx.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+        }
+    }
+}
+
 pub(super) fn grow(
     p: Position,
     ground: &mut Batch,
@@ -1262,7 +1342,7 @@ pub(super) fn grow(
             };
             let dry = climate.aridity(world, y);
             let chance =
-                (0.10 + 0.14 * climate.canopy(world, y, dry) + 0.18 * dry) * climate.scrub(y, dry);
+                (0.15 + 0.23 * climate.canopy(world, y, dry) + 0.24 * dry) * climate.scrub(y, dry);
             if rnd() < chance {
                 let reach = 85. + 50. * rnd();
                 let size = (0.31 + 1.17 * rnd().powi(2)) * footing;
@@ -1311,6 +1391,7 @@ pub(super) fn grow(
         grove.shrub(ground, s.root, s.size, distance, s.dry, &mut s.rnd);
     }
 
+    thickets(p, ground, climate, &mut grove.sprays);
     if plan.close {
         meadow::grow(p, ground, climate, &shade, &mut grove);
     }

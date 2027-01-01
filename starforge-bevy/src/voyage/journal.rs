@@ -19,13 +19,13 @@ pub(super) struct Journal {
     pub ship: Position,
     pub walker: Option<Position>,
     pub mode: Mode,
-    // Wall clock is sampled once per frame, never resumed from a save.
-    #[serde(skip, default = "utc_now")]
+    // Inertial state and ephemeris epoch form one checkpoint.
+    pub sim: super::dynamics::Sim,
     pub utc: f64,
     pub elapsed: f64,
-    pub visits: u16,
-    pub orbital: u16,
-    pub samples: u16,
+    pub visits: u64,
+    pub orbital: u64,
+    pub samples: u64,
     pub sites: u32,
     #[serde(default)]
     pub cabin: super::rooms::Manifest,
@@ -39,8 +39,10 @@ pub(super) struct Journal {
     #[serde(default)]
     pub track: super::coop::Track,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Berth {
+    pub sim: Box<super::dynamics::Sim>,
+    pub utc: f64,
     pub ship: Position,
     pub walker: Option<Position>,
     pub mode: Mode,
@@ -54,12 +56,13 @@ pub(super) fn utc_now() -> f64 {
 impl Journal {
     pub fn new(body: usize) -> Self {
         Self {
-            version: 1,
+            version: 2,
             berth: None,
             ship: Position::anchor(body),
             walker: None,
             mode: Mode::Flight,
             utc: utc_now(),
+            sim: Default::default(),
             elapsed: 0.,
             visits: 1 << body,
             orbital: 0,
@@ -75,28 +78,40 @@ impl Journal {
     pub(super) fn return_to_ship(&mut self) {
         if let Some(b) = self.berth.take() {
             self.ship = b.ship;
+            self.sim = *b.sim;
+            if self.sim.state.body == b.ship.body && self.sim.state.r.length_squared() > 1. {
+                // A borrowed deck is a virtual berth. Restore the parked
+                // vehicle in the same geographic frame at the new epoch.
+                let q = self.sim.state.retime(b.utc, self.utc);
+                self.sim.vehicle.attitude = q * self.sim.vehicle.attitude;
+                self.sim.vehicle.omega = q * self.sim.vehicle.omega;
+            }
             self.walker = b.walker;
             self.mode = b.mode;
             self.plotted = b.chart;
         }
     }
     pub fn valid(&self) -> bool {
-        self.version == 1
+        self.version == 2
+            && self.utc.is_finite()
+            && self.sim.valid()
             && self.track.valid()
             && self.ship.valid()
             && self
                 .plotted
                 .is_none_or(|(b, i)| b < BODIES.len() && i < super::sites::count(b).max(1))
             && (0.0..1e12).contains(&self.elapsed)
-            && (0.0..1e15).contains(&self.kilometres)
-            && self.visits < 512
-            && self.samples < 32
+            && (0.0..1e20).contains(&self.kilometres)
+            && self.visits < 1 << BODIES.len()
+            && self.samples < 1 << BODIES.len()
+            && self.samples & (0b1111 << 5) == 0
             && self.sites < (1 << super::sites::TOTAL)
             && self.cabin.valid(self)
             && self.ops.valid(self)
-            && self.orbital < 512
-            && (self.mode == Mode::Flight || self.ship.body < 5)
-            && (self.ship.body < 5 || self.ship.altitude >= self.ship.radius() * 0.08)
+            && self.orbital < 1 << BODIES.len()
+            && (self.mode == Mode::Flight || crate::voyage::nav::landable(self.ship.body))
+            && (crate::voyage::nav::landable(self.ship.body)
+                || self.ship.altitude >= self.ship.radius() * 0.08)
             && match (self.mode, self.walker) {
                 (Mode::Walk | Mode::Flight, Some(p)) => {
                     p.valid() && p.body == self.ship.body && super::boarding::stable(self)
@@ -110,13 +125,13 @@ impl Journal {
     /// walker before moving anyone, including flood recovery.
     fn align_ground(&mut self) {
         use super::{boarding, handling, ships, terrain};
-        if self.version != 1 {
+        if self.version != 2 {
             return;
         }
         boarding::restore_clearance(self);
         let ship = self.ship;
         if !ship.valid()
-            || ship.body >= 5
+            || !crate::voyage::nav::landable(ship.body)
             || (self.ground() && (self.mode == Mode::Walk) != self.walker.is_some())
             || self
                 .walker
@@ -234,7 +249,7 @@ impl Journal {
             && let Some(i) = super::sites::near(p)
         {
             let flag = super::sites::flag(p.body, i);
-            discovered = self.sites & flag == 0;
+            discovered = flag != 0 && self.sites & flag == 0;
             self.sites |= flag;
         }
         let records = if self.mode == Mode::Walk {
@@ -269,7 +284,9 @@ fn archive(file: &Path) -> io::Result<Option<(Journal, Vec<u8>)>> {
         Err(e) => return Err(e),
     };
     let mut log: Journal = serde_json::from_slice(&bytes)?;
-    log.align_ground();
+    if log.sim.state.r.length_squared() == 0. {
+        log.align_ground();
+    }
     if !log.valid() || !log.anchored() {
         return Err(io::Error::other("invalid Sol coordinates or version"));
     }
@@ -378,7 +395,30 @@ impl Passport {
         let grove = name.eq_ignore_ascii_case("grove");
         let surf = name.eq_ignore_ascii_case("surf");
         let coast = surf || grove || name.eq_ignore_ascii_case("coast");
-        if marsh {
+        // Disposable, reproducible viewpoints. Use the same terrain,
+        // weather and ship systems as a normal expedition.
+        if name.eq_ignore_ascii_case("massif") {
+            log.ship.up = super::nav::normal(27.906, 86.910);
+            log.ship.east = super::nav::east(log.ship.up);
+            log.ship.altitude = (super::terrain::height(2, log.ship.up) + 530.).max(8720.);
+            log.ship.yaw = -8_f32.to_radians();
+            log.ship.pitch = -7_f32.to_radians();
+        } else if name.eq_ignore_ascii_case("cumulus") {
+            // At 2027-01-01 08:45 UTC the first cloud wall opens into a
+            // gap, with a second bank several kilometres beyond it.
+            log.ship.up = super::nav::normal(1.36, 93.70);
+            log.ship.east = super::nav::east(log.ship.up);
+            log.ship.altitude = 3680.;
+            log.ship.yaw = 22.5_f32.to_radians();
+            log.ship.pitch = 0.;
+        } else if name.eq_ignore_ascii_case("cloudbank") || name.eq_ignore_ascii_case("cloudbase") {
+            let low = name.eq_ignore_ascii_case("cloudbase");
+            log.ship.up = super::nav::normal(2.34, if low { 96.116 } else { 96.26 });
+            log.ship.east = super::nav::east(log.ship.up);
+            log.ship.altitude = if low { 2890. } else { 4820. };
+            log.ship.yaw = if low { 1.07 } else { -0.24 };
+            log.ship.pitch = if low { 0.07 } else { -0.11 };
+        } else if marsh {
             // Natural clearing on an Amazonian alluvial terrace. The
             // ship, ramp and footpath use the normal unaltered terrain.
             log.ship.up = super::nav::normal(-3.1489284467462393, -62.13250297765241);
@@ -398,7 +438,7 @@ impl Passport {
             super::rooms::window_preview(&mut log);
         } else if name.eq_ignore_ascii_case("decks") {
             super::rooms::preview(&mut log);
-        } else if (walk || grove || marsh || surf) && id < 5 {
+        } else if (walk || grove || marsh || surf) && crate::voyage::nav::landable(id) {
             super::land(&mut log);
             super::disembark(&mut log);
             // A normal EVA faces the airlock. Keep the bay in view for this preview.
@@ -434,7 +474,15 @@ impl Passport {
             #[cfg(test)]
             test_path: None,
             home: None,
-            variant: 0,
+            variant: super::ships::MODELS
+                .iter()
+                .position(|path| {
+                    path.rsplit('/')
+                        .next()
+                        .and_then(|file| file.strip_suffix(".glb"))
+                        .is_some_and(|model| model.eq_ignore_ascii_case(name))
+                })
+                .unwrap_or_default(),
             paint: Color::srgb(0.87, 0.31, 0.10),
             trim: Color::srgb(0.92, 0.34, 0.1),
             log,
@@ -571,9 +619,9 @@ mod tests {
             Mode::Flight
         );
         let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(raw.contains("\"fuel\""));
         for token in [
             "inventory",
-            "fuel",
             "pixel",
             "equipment",
             "quests",
@@ -623,11 +671,15 @@ mod tests {
             floating.walker.as_mut().unwrap().altitude += 2.3;
             floating.align_ground();
             assert!(!floating.valid());
-            log.align_ground();
+            if log.sim.state.r.length_squared() == 0. {
+                log.align_ground();
+            }
             assert!(log.valid());
             let expected = old + axis.y_axis * f64::from(terrain::lift_shift(ship));
             assert!(log.eye().world().distance(expected) < 0.00001);
-            log.align_ground();
+            if log.sim.state.r.length_squared() == 0. {
+                log.align_ground();
+            }
             assert!(log.eye().world().distance(expected) < 0.00001);
         }
     }
@@ -650,7 +702,9 @@ mod tests {
         invalid.walker.as_mut().unwrap().altitude += 200.;
         invalid.align_ground();
         assert!(!invalid.valid());
-        log.align_ground();
+        if log.sim.state.r.length_squared() == 0. {
+            log.align_ground();
+        }
         assert!(log.valid());
         assert_eq!(log.eye().up, p.up);
         assert!((log.eye().altitude - terrain::height(4, p.up)).abs() < 0.035);
@@ -749,12 +803,16 @@ mod tests {
             mixed.walker.as_mut().unwrap().altitude = terrain::legacy::height(p, Some(log.ship));
             mixed.align_ground();
             assert!(!mixed.anchored());
-            log.align_ground();
+            if log.sim.state.r.length_squared() == 0. {
+                log.align_ground();
+            }
             assert!(log.valid() && log.anchored());
             assert_eq!(log.eye().up, p.up);
             assert!((log.eye().altitude - terrain::height(2, p.up)).abs() < 1e-6);
             let loaded = log.eye();
-            log.align_ground();
+            if log.sim.state.r.length_squared() == 0. {
+                log.align_ground();
+            }
             assert_eq!(loaded.world(), log.eye().world());
         }
     }
@@ -764,7 +822,9 @@ mod tests {
         use super::super::{boarding::deck, ships, terrain};
         let mut log = Journal::new(4);
         let orbit = log.ship;
-        log.align_ground();
+        if log.sim.state.r.length_squared() == 0. {
+            log.align_ground();
+        }
         assert_eq!(log.ship.world(), orbit.world());
         log.ship.pitch = 0.;
         log.ship.altitude = terrain::height(4, log.ship.up) - 61.;
@@ -773,7 +833,9 @@ mod tests {
         deck::place(log.ship, &mut p, q, ships::UPPER_DECK);
         log.walker = Some(p);
         assert!(log.valid());
-        log.align_ground();
+        if log.sim.state.r.length_squared() == 0. {
+            log.align_ground();
+        }
         assert!(log.valid());
         assert!(
             log.ship.altitude
@@ -796,7 +858,9 @@ mod tests {
                 > terrain::height(4, log.ship.up) + f64::from(ships::GROUND_CLEARANCE)
         );
         assert!(floor - log.ship.altitude > 23.);
-        log.align_ground();
+        if log.sim.state.r.length_squared() == 0. {
+            log.align_ground();
+        }
         assert_eq!(log.ship.altitude, floor);
         assert!(log.valid());
     }
@@ -826,7 +890,9 @@ mod tests {
         corrupt.walker.as_mut().unwrap().altitude += 53.;
         corrupt.align_ground();
         assert!(!corrupt.valid());
-        log.align_ground();
+        if log.sim.state.r.length_squared() == 0. {
+            log.align_ground();
+        }
         assert!(log.valid());
         assert_eq!(log.samples, 4);
         assert_eq!(log.kilometres, 225.);

@@ -9,7 +9,7 @@ import sys
 # type 2 SPKs. The packed coefficient directory uses Starforge's body order.
 SHA = "c1c7feeab882263fc493a9d5a5b2ddd71b54826cdf65d8d17a76126b260a49f2"
 FIRST, LAST = -949060800, 3787041600  # seconds from J2000 TDB
-ORDER = (1, 2, 3, 301, 4, 5, 6, 7, 8, 10)
+ORDER = (1, 2, 3, 301, 4, 5, 6, 7, 8, 10, 9)
 ENTRY = struct.Struct("<IBB14s")
 
 

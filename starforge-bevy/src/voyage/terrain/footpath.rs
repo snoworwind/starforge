@@ -411,7 +411,7 @@ impl Footpath {
             return false;
         };
         let from = field.origin;
-        if from.body >= 5 || from.body != to.body {
+        if !crate::voyage::nav::landable(from.body) || from.body != to.body {
             return false;
         }
         let delta = from.offset(to.world()).with_y(0.);

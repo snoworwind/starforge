@@ -6,7 +6,7 @@ mod routing;
 pub(super) use panel::{along, rows, sheet};
 pub(super) use routing::stop;
 
-const PORTS: usize = BODIES.len();
+const PORTS: usize = crate::voyage::PORT_COUNT;
 pub(in crate::voyage) const GOODS: [&str; 5] = ["净水", "合金坯", "惰性气", "冷却剂", "密封芯"];
 const ITEMS: usize = GOODS.len();
 pub(in crate::voyage) const EXPORT: [usize; PORTS] = [1, 2, 0, 1, 0, 2, 0, 2, 1];

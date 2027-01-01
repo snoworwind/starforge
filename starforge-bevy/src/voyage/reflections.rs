@@ -7,13 +7,21 @@ use bevy::{
     image::ImageSampler,
     light::{AtmosphereEnvironmentMapLight, GeneratedEnvironmentMapLight},
     prelude::*,
-    render::render_resource::{
-        Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
+    render::{
+        Extract, ExtractSchedule, RenderApp,
+        render_asset::RenderAssets,
+        render_resource::{
+            Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
+        },
+        texture::GpuImage,
     },
     tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
 };
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 mod air;
 mod atlas;
 mod earth;
@@ -137,6 +145,9 @@ impl Globe {
 }
 
 pub(super) fn install(app: &mut App) {
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render.add_systems(ExtractSchedule, confirm_upload);
+    }
     app.add_systems(OnEnter(GameState::Voyage), enter)
         .add_systems(
             Update,
@@ -159,7 +170,57 @@ pub(super) struct Reflections {
     filters: Arc<OnceLock<Filters>>,
     current: Option<Probe>,
     active: Option<Probe>,
-    pending: Option<(Probe, Task<(Image, Image)>)>,
+    pending: Option<(Probe, Pending)>,
+}
+
+enum Pending {
+    Baking(Task<(Image, Image)>),
+    Uploading(EnvironmentMapLight, AtomicBool),
+}
+
+impl Pending {
+    fn poll(&mut self, images: &mut Assets<Image>, intensity: f32) -> Option<EnvironmentMapLight> {
+        match self {
+            Self::Baking(task) => {
+                let (diffuse, specular) = check_ready(task)?;
+                *self = Self::Uploading(
+                    EnvironmentMapLight {
+                        diffuse_map: images.add(diffuse),
+                        specular_map: images.add(specular),
+                        ..default()
+                    },
+                    AtomicBool::new(false),
+                );
+                None
+            }
+            Self::Uploading(light, ready) => {
+                if !ready.load(Ordering::Acquire) {
+                    return None;
+                }
+                // The exposure may have changed during upload.
+                light.intensity = intensity;
+                Some(light.clone())
+            }
+        }
+    }
+
+    fn confirm(&self, uploaded: impl Fn(&Handle<Image>) -> bool) {
+        if let Self::Uploading(light, ready) = self
+            && uploaded(&light.diffuse_map)
+            && uploaded(&light.specular_map)
+        {
+            ready.store(true, Ordering::Release);
+        }
+    }
+}
+
+// Bevy gathers camera lighting during extraction, before it prepares new
+// images. Keep the current pair bound until both replacements are visible
+// to that same lookup. The acknowledgement belongs to just this bake.
+fn confirm_upload(state: Extract<Option<Res<Reflections>>>, images: Res<RenderAssets<GpuImage>>) {
+    if let Some((_, pending)) = state.as_ref().and_then(|s| s.pending.as_ref()) {
+        pending.confirm(|map| images.get(map).is_some());
+    }
 }
 
 impl Reflections {
@@ -253,21 +314,14 @@ fn refresh(
             .remove::<EnvironmentMapLight>();
         state.active = None;
     }
-    if let Some((old, task)) = &mut state.pending {
-        // Never publish a bake from the previous cloud quality or grow
-        // a clear sky over the first cloudy bake after asset load.
+    if let Some((old, pending)) = &mut state.pending {
+        // Recheck the sky during upload too: the planet or cloud quality
+        // can change after the CPU job finishes.
         if !old.same_sky(&now) {
             state.pending = None;
-        } else if let Some((diffuse, specular)) = check_ready(task) {
-            let baked = old.clone();
-            commands.entity(state.camera).insert(EnvironmentMapLight {
-                diffuse_map: images.add(diffuse),
-                specular_map: images.add(specular),
-                // Match scene::sync's irradiance compensation and EV100.
-                intensity,
-                ..default()
-            });
-            state.active = Some(baked);
+        } else if let Some(light) = pending.poll(&mut images, intensity) {
+            state.active = Some(old.clone());
+            commands.entity(state.camera).insert(light);
             state.pending = None;
         }
     }
@@ -275,8 +329,10 @@ fn refresh(
         let filters = state.filters.clone();
         state.pending = Some((
             now.clone(),
-            AsyncComputeTaskPool::get()
-                .spawn(async move { bake(&now, filters.get_or_init(Filters::new)) }),
+            Pending::Baking(
+                AsyncComputeTaskPool::get()
+                    .spawn(async move { bake(&now, filters.get_or_init(Filters::new)) }),
+            ),
         ));
     }
 }
@@ -1226,6 +1282,31 @@ mod tests {
             );
             assert!((taps.iter().map(|v| v.w).sum::<f32>() - 1.).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn reflection_swap_waits_for_both_maps_in_the_same_render_frame() {
+        let mut images = Assets::<Image>::default();
+        let diffuse = images.add(Image::default());
+        let specular = images.add(Image::default());
+        let mut pending = Pending::Uploading(
+            EnvironmentMapLight {
+                diffuse_map: diffuse.clone(),
+                specular_map: specular.clone(),
+                ..default()
+            },
+            AtomicBool::new(false),
+        );
+        assert!(pending.poll(&mut images, 100.).is_none());
+        for only in [&diffuse, &specular] {
+            pending.confirm(|map| map == only);
+            assert!(pending.poll(&mut images, 200.).is_none());
+        }
+        pending.confirm(|map| map == &diffuse || map == &specular);
+        let light = pending.poll(&mut images, 300.).unwrap();
+        assert_eq!(light.diffuse_map, diffuse);
+        assert_eq!(light.specular_map, specular);
+        assert_eq!(light.intensity, 300.);
     }
 
     #[test]

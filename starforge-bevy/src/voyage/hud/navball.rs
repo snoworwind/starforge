@@ -255,7 +255,7 @@ mod tests {
         });
         let orbit = vectors(log, &f);
         assert!((orbit.speed - log.sim.state.v.length()).abs() < 1e-6);
-        for pair in orbit.directions[..8].chunks_exact(2) {
+        for pair in orbit.directions[..8].as_chunks::<2>().0 {
             assert!(pair[0].is_normalized());
             assert_eq!(pair[0], -pair[1]);
         }

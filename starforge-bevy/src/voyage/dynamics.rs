@@ -71,7 +71,7 @@ pub enum Command {
         land: bool,
         hover: bool,
     },
-    Itinerary(orbital::Itinerary),
+    Itinerary(Box<orbital::Itinerary>),
     Transfer {
         body: usize,
         departure: f64,
@@ -363,6 +363,7 @@ impl Sim {
                 }
             }
             Itinerary(plan) => {
+                let plan = *plan;
                 if !plan.valid()
                     || plan.from != b
                     || plan.arrival() <= t

@@ -6,6 +6,7 @@ use afcs::{adjust, compute, radius, seconds, speed};
 use bevy::math::DQuat;
 use dynamics::Command;
 use orbital::{Maneuver, Node, State};
+use std::f64::consts::FRAC_PI_2;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -583,7 +584,7 @@ pub(super) fn draw(
         }
         if input.dragged_by(egui::PointerButton::Primary) && !a.drag_node {
             a.yaw += input.drag_delta().x as f64 * 0.007;
-            a.pitch = (a.pitch + input.drag_delta().y as f64 * 0.007).clamp(-1.5708, 1.5708);
+            a.pitch = (a.pitch + input.drag_delta().y as f64 * 0.007).clamp(-FRAC_PI_2, FRAC_PI_2);
         }
         if input.drag_stopped() {
             if a.drag_node

@@ -141,8 +141,10 @@ mod tests {
     #[test]
     fn orbital_release_cancels_uniform_gravity_and_retains_tides() {
         let mut log = Journal::new(2);
-        let mut f = Flight::default();
-        f.velocity = Vec3::X * 7670.;
+        let f = Flight {
+            velocity: Vec3::X * 7670.,
+            ..Default::default()
+        };
         log.sim.state = orbital::State {
             body: 2,
             r: DVec3::Y * 6771000.,

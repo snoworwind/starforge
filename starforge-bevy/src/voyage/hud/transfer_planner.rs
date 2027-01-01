@@ -407,7 +407,7 @@ pub(super) fn draw(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
         afcs::launch(
             f,
             if plan.assist.is_some() || plan.air.is_some() {
-                dynamics::Command::Itinerary(plan)
+                dynamics::Command::Itinerary(Box::new(plan))
             } else {
                 dynamics::Command::Transfer {
                     body: to,

@@ -1680,11 +1680,10 @@ fn braking_at_ignition_does_not_steal_the_next_authorized_climb() {
     keys.press(KeyX);
     app.update();
     assert!(
-        app.world()
+        !app.world()
             .resource::<Flight>()
             .interlock
             .read(app.world().resource::<ButtonInput<KeyCode>>())[4]
-            == false
     );
     input(&mut app, None, 1);
     // Braking at ignition can settle the ship back onto the gear. In that
@@ -1755,7 +1754,7 @@ fn local_map_preserves_course_and_ignores_travel_keys() {
 fn expedition_archives_survive_footfall_and_remote_trade_forecasts() {
     let f = Flight::default();
     let mut log = Journal::new(2);
-    for b in PORT_COUNT..BODIES.len() {
+    for (b, body) in BODIES.iter().enumerate().skip(PORT_COUNT) {
         log.ship = Position::anchor(b);
         log.mode = Mode::Flight;
         log.walker = None;
@@ -1769,11 +1768,11 @@ fn expedition_archives_survive_footfall_and_remote_trade_forecasts() {
             assert!(missions::sheet(&log, &f, page, n).is_some());
         }
         land(&mut log);
-        assert!(disembark(&mut log), "{}", BODIES[b].code);
+        assert!(disembark(&mut log), "{}", body.code);
         assert!(missions::field_marker(&log).is_none());
         missions::scan(&mut log);
         assert!(log.samples & (1 << b) != 0);
-        assert!(log.valid(), "{}", BODIES[b].code);
+        assert!(log.valid(), "{}", body.code);
     }
     assert_eq!(
         missions::pending_files(&log),

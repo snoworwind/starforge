@@ -245,9 +245,9 @@ fn dock() {
 
 #[test]
 fn station_orbits_do_not_depend_on_the_player() {
-    for body in 0..BODIES.len() {
+    for (body, spec) in BODIES.iter().enumerate() {
         let d = station(body, EPOCH);
-        assert!(d.r.length() > BODIES[body].radius && d.r.is_finite());
+        assert!(d.r.length() > spec.radius && d.r.is_finite());
         assert!(d.r.normalize().dot(d.v.normalize()).abs() < 1e-10);
         let expected = d.r.length() * std::f64::consts::TAU / d.v.length();
         let next = station(body, EPOCH + expected);
@@ -273,7 +273,7 @@ fn finite_burn() {
 #[test]
 fn warp() {
     let mut r = None;
-    for warp in 0..10 {
+    for (warp, rate) in RATES.iter().enumerate() {
         let (mut l, mut f) = circular();
         l.sim.warp = warp;
         l.sim.stop_at = Some(EPOCH + 120.);
@@ -284,7 +284,7 @@ fn warp() {
             }
         }
         let miss = l.sim.state.r.distance(*r.get_or_insert(l.sim.state.r));
-        println!("warp {} miss {miss} m", RATES[warp]);
+        println!("warp {rate} miss {miss} m");
         assert!(miss < 2. && (l.utc - EPOCH - 120.).abs() < 0.001)
     }
 }

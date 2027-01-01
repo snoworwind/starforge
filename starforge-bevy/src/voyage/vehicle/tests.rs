@@ -231,7 +231,7 @@ fn thermal_lock_survives_a_reload_and_only_restarts_after_cooling() {
     saved.temperature[0] = 700.;
     vacuum(&mut saved, 1., DVec3::ZERO, DVec3::ZERO);
     assert!(!saved.tripped && vacuum(&mut saved, 1., command, DVec3::ZERO).z < -29.);
-    let mut old = serde_json::to_value(&v).unwrap();
+    let mut old = serde_json::to_value(v).unwrap();
     old.as_object_mut().unwrap().remove("tripped");
     let restored: Vehicle = serde_json::from_value(old).unwrap();
     assert!(!restored.tripped && restored.valid());

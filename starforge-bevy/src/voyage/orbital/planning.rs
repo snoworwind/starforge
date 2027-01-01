@@ -61,11 +61,10 @@ pub fn windows_from(start: State, to: usize, utc: f64) -> Vec<Window> {
         if host != Some(from) {
             return origin(from, utc + dt);
         }
-        if parked {
-            if let Some((dr, dv)) = conic::drift(start.r, start.v, gm, dt) {
-                return (start.r + dr, start.v + dv);
-            }
+        if parked && let Some((dr, dv)) = conic::drift(start.r, start.v, gm, dt) {
+            return (start.r + dr, start.v + dv);
         }
+
         parking(from, dt)
     };
     let arrival = |dt: f64| {

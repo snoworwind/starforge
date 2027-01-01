@@ -309,10 +309,10 @@ pub fn impact(a: State, b: State, t: f64, dt: f64) -> Option<(usize, f64)> {
         }
         let r = a.r + (p[a.body] - p[i]);
         let end = b.r + (q[b.body] - q[i]);
-        if let Some(f) = intersection(r, end - r, BODIES[i].radius) {
-            if first.is_none_or(|(_, prior)| f < prior) {
-                first = Some((i, f));
-            }
+        if let Some(f) = intersection(r, end - r, BODIES[i].radius)
+            && first.is_none_or(|(_, prior)| f < prior)
+        {
+            first = Some((i, f));
         }
     }
     first

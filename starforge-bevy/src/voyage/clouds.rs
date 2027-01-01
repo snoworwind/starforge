@@ -443,6 +443,15 @@ fn update(
 }
 
 #[cfg(test)]
+pub(super) fn probe_sample() -> super::reflections::WeatherSource {
+    let volume = Arc::new(OnceLock::new());
+    let map = bank_map(&volume).unwrap();
+    let source = super::reflections::WeatherSource::default();
+    source.publish(&map, volume, &erosion::cells());
+    source
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -661,13 +670,4 @@ mod tests {
             assert!((0.8..1.25).contains(&ratio));
         }
     }
-}
-
-#[cfg(test)]
-pub(super) fn probe_sample() -> super::reflections::WeatherSource {
-    let volume = Arc::new(OnceLock::new());
-    let map = bank_map(&volume).unwrap();
-    let source = super::reflections::WeatherSource::default();
-    source.publish(&map, volume, &erosion::cells());
-    source
 }

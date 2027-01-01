@@ -234,7 +234,7 @@ fn node_forecast_matches_continuous_coast_around_a_commanded_impulse() {
 
 #[test]
 fn ephemeris_rebase_preserves_geographic_position_and_local_speed() {
-    for b in 0..BODIES.len() {
+    for (b, body) in BODIES.iter().enumerate() {
         let p = Position::anchor(b);
         let mut s = surface(p, T);
         let q = nav::body_to_inertial(b, T);
@@ -245,9 +245,9 @@ fn ephemeris_rebase_preserves_geographic_position_and_local_speed() {
         let now = nav::body_to_inertial(b, time);
         assert!((now.inverse() * s.r).distance(p.world()) < 1e-5);
         assert!((now.inverse() * s.surface_velocity(time)).distance(local) < 1e-5);
-        let angular = TAU / (BODIES[b].day.abs() * 86400.);
+        let angular = TAU / (body.day.abs() * 86400.);
         for k in 0..30 {
-            let epoch = T + 0.033 * k as f64 * BODIES[b].day.abs() * 86400.;
+            let epoch = T + 0.033 * k as f64 * body.day.abs() * 86400.;
             assert!(spin(b, epoch).length() < 2.5 * angular, "spin jump at {b}");
         }
     }

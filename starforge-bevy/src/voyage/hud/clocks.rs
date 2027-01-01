@@ -140,9 +140,9 @@ mod tests {
             assert_eq!(solar(up, DVec3::X, true), Some((24 - t) % 24 * 3600));
         }
         assert_eq!(solar(DVec3::Y, DVec3::X, false), None);
-        for i in 0..BODIES.len() {
+        for (i, body) in BODIES.iter().enumerate() {
             let star = nav::sun(i, 1798790400.);
-            assert_eq!(solar(star, star, BODIES[i].day < 0.), Some(43200));
+            assert_eq!(solar(star, star, body.day < 0.), Some(43200));
         }
     }
 }

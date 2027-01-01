@@ -131,11 +131,13 @@ mod tests {
     fn departure() -> (Sim, Position) {
         let mut p = Position::anchor(2);
         p.altitude = 400_000.;
-        let mut sim = Sim::default();
-        sim.state = State {
-            body: 2,
-            r: DVec3::X * (p.radius() + p.altitude),
-            v: DVec3::NEG_Z * 7672.6,
+        let mut sim = Sim {
+            state: State {
+                body: 2,
+                r: DVec3::X * (p.radius() + p.altitude),
+                v: DVec3::NEG_Z * 7672.6,
+            },
+            ..Default::default()
         };
         sim.vehicle.shield = true;
         (sim, p)
@@ -150,7 +152,7 @@ mod tests {
             .filter(|p| p.valid())
             .min_by(|a, b| a.window.dv.total_cmp(&b.window.dv))
             .unwrap();
-        s.start(p, t, Command::Itinerary(plan), false);
+        s.start(p, t, Command::Itinerary(Box::new(plan)), false);
         let a = plan.assist.unwrap();
         assert_eq!(s.target, a.body);
         assert_eq!(s.stage, Stage::Transfer);
@@ -188,7 +190,7 @@ mod tests {
             .filter(|p| p.valid())
             .min_by(|a, b| a.window.dv.total_cmp(&b.window.dv))
             .unwrap();
-        s.start(p, t, Command::Itinerary(plan), false);
+        s.start(p, t, Command::Itinerary(Box::new(plan)), false);
         let air = plan.air.unwrap();
         s.state = State {
             body: 4,
@@ -233,7 +235,7 @@ mod tests {
         log.sim.state.v = tangent.reject_from_normalized(radial).normalize()
             * (mu(2) / (log.ship.radius() + 400000.)).sqrt();
         let fuel = log.sim.vehicle.fuel;
-        command(&mut log, &mut f, Command::Itinerary(plan));
+        command(&mut log, &mut f, Command::Itinerary(Box::new(plan)));
         log.sim.warp = 9;
         log.sim.auto_warp = false;
         let mut passed = false;

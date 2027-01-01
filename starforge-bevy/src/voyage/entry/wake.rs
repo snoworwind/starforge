@@ -120,7 +120,7 @@ fn filaments_follow_wind_without_overlap_at_the_mesh_seam() {
             &mut c,
         );
         fill(&state, 0., &mut p, &mut n, &mut c);
-        for ribbon in p[TOTAL..].chunks_exact(STRIDE) {
+        for ribbon in p[TOTAL..].as_chunks::<STRIDE>().0 {
             let axis = |row: usize| Vec3::from_array(ribbon[row]).dot(-forward);
             for row in 2..STRIDE {
                 assert!(axis(row) > axis(row - 2));

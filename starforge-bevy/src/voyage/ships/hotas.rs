@@ -8,7 +8,6 @@ use bevy::mesh::Indices;
 pub(in crate::voyage) struct Controls {
     pub(in crate::voyage) dual: bool,
     axes: Vec3,
-    start_offset: Vec3,
     target: Vec3,
     opening: Option<(usize, Vec2, f32)>,
     reach: Option<(usize, f32)>,
@@ -28,7 +27,6 @@ impl Controls {
             Some((key, t)) if key == id => self.reach = Some((id, t.min(0.36))),
             Some(_) => self.pending = Some(id),
             None => {
-                self.start_offset = self.sight().translation;
                 self.reach = Some((id, 0.));
             }
         }
@@ -101,24 +99,14 @@ impl Controls {
     // Projection, picking and the first-person camera share this transform.
     pub(in crate::voyage) fn sight(&self) -> Transform {
         let u = self.reach();
-        let key = self
-            .reach
-            .map(|(id, _)| console::center(id))
-            .unwrap_or(console::center(console::AP));
-        let forward = self.axes.length().min(1.) * (1. - u);
-        let offset = Vec3::new(
-            key.x * 0.41 * u,
-            -0.095 * u + 0.045 * forward,
-            -0.52 * u - 0.115 * forward,
-        );
-        let ray = key - COCKPIT;
-        let rotation = if u > 0. {
-            let before = Vec3::new(0., 0.045, -0.115) * self.axes.length().min(1.);
-            let anchor = before.lerp(self.start_offset, (u * 3.).min(1.));
-            Quat::from_rotation_arc((ray - anchor).normalize(), (ray - offset).normalize())
-        } else {
-            Quat::IDENTITY
+        // Stick and throttle move the hands, never the seated eye point.
+        let Some((id, _)) = self.reach else {
+            return Transform::IDENTITY;
         };
+        let key = console::center(id);
+        let offset = Vec3::new(key.x * 0.41, -0.095, -0.52) * u;
+        let ray = key - COCKPIT;
+        let rotation = Quat::from_rotation_arc(ray.normalize(), (ray - offset).normalize());
         Transform::from_translation(offset).with_rotation(rotation)
     }
     pub(in crate::voyage) fn wrist(&self, left: bool, seat: Vec3) -> (Vec3, Quat, f32) {

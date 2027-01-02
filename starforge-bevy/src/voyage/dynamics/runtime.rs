@@ -296,13 +296,24 @@ fn controls(
         let bank = s.local.to_euler(EulerRot::YXZ).2;
         if turn != DVec3::ZERO || f.avionics.level || (s.aim == Aim::Surface && bank.abs() > 1e-5) {
             let (yaw, pitch, roll) = s.local.to_euler(EulerRot::YXZ);
+            // The stick can outrun the wheels. Limit unserved input relative
+            // to the measured heading, with continuous wrap across +/- pi.
+            let lead = |target: f64, actual: f32, input: f64| {
+                if input == 0. {
+                    return target;
+                }
+                let actual = f64::from(actual);
+                let diff = target - actual;
+                let pending = diff.sin().atan2(diff.cos());
+                actual + (pending + input).clamp(-0.55, 0.55)
+            };
             s.local = DQuat::from_euler(
                 EulerRot::YXZ,
-                yaw + turn.y,
+                lead(yaw, log.ship.yaw, turn.y),
                 if f.avionics.level {
                     0.
                 } else {
-                    (pitch + turn.x).clamp(-1.57, 1.57)
+                    lead(pitch, log.ship.pitch, turn.x).clamp(-1.57, 1.57)
                 },
                 if turn.z == 0. {
                     roll * (-3.5 * f64::from(dt)).exp()

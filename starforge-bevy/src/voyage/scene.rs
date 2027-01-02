@@ -468,7 +468,11 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
                 )
             } else {
                 let feel = f.feel;
-                let shift = (-feel.accel * Vec3::new(0.0011, 0.0009, 0.0013))
+                // At a hover the drive counters gravity. Its changing hull-space
+                // components during pitch are not a surge through the seat.
+                let motion = ((f.velocity.length() - 1.) / 9.).clamp(0., 1.);
+                let surge = feel.accel * (motion * motion * (3. - 2. * motion));
+                let shift = (-surge * Vec3::new(0.0011, 0.0009, 0.0013))
                     .clamp(Vec3::splat(-0.055), Vec3::splat(0.055));
                 let s = feel.shake;
                 let shake_pos = Vec3::new(
@@ -482,7 +486,7 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
                 } else {
                     0.
                 };
-                let pitch_lag = (feel.accel.z * 0.0007).clamp(-0.025, 0.025);
+                let pitch_lag = (surge.z * 0.0007).clamp(-0.025, 0.025);
                 let shake_pitch = (feel.sway(31.3) * 0.0042) * s;
                 let shake_roll = (feel.heave(27.1) * 0.0055) * s;
                 let head = Quat::from_euler(
@@ -1095,6 +1099,34 @@ mod tests {
             last = hull;
         }
         assert!(last.angle_between(Quat::IDENTITY) < 0.001);
+    }
+
+    #[test]
+    fn steering_keeps_the_cockpit_eye_fixed_in_hull_space() {
+        let mut p = Position::anchor(2);
+        let mut f = Flight {
+            cockpit: true,
+            ..default()
+        };
+        for i in 0..180 {
+            p.yaw = i as f32 * 0.05;
+            p.pitch = p.yaw.sin() * 0.6;
+            let hull = hull_rotation(p, Mode::Flight, &f);
+            f.feel.accel = hull.inverse() * Vec3::Y * 9.81;
+            f.velocity = Vec3::Y * 0.05;
+            f.hotas.command(0., p.yaw.cos(), p.yaw.sin());
+            f.hotas.step(1. / 60., None);
+            f.helm.lean = f.hotas.sight();
+            let (cam, fov) = camera_pose(p, Mode::Flight, &f, None);
+            let eye = hull.inverse() * cam.translation;
+            assert!(
+                cam.rotation.abs_diff_eq(hull, 1e-6),
+                "{:?} vs {hull:?}",
+                cam.rotation
+            );
+            assert!(eye.distance(ships::COCKPIT) < 0.0001);
+            assert_eq!(fov, 82.);
+        }
     }
 
     #[test]

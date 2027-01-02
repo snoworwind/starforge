@@ -1072,3 +1072,33 @@ fn deep_space_handoff_matrix() {
         );
     }
 }
+
+#[test]
+fn sustained_assisted_turn_crosses_heading_wrap_without_reversing() {
+    for (sign, fps) in [(1., 30), (-1., 60), (1., 120)] {
+        let (mut l, mut f) = start(0);
+        l.mode = nav::Mode::Flight;
+        l.ship.altitude = 12000.;
+        l.ship.yaw = -sign * 3.12;
+        l.ship.pitch = 0.;
+        l.sim.ready = false;
+        initialize(&mut l, &mut f);
+        command(&mut l, &mut f, Command::Mode(Mode::Assist));
+        let mut total = 0.;
+        for _ in 0..fps * 13 {
+            let before = l.ship.yaw;
+            frame(
+                &mut l,
+                &mut f,
+                &ButtonInput::default(),
+                Vec2::new(sign * 500., 0.),
+                1. / fps as f32,
+            );
+            let d = before - l.ship.yaw;
+            let step = d.sin().atan2(d.cos()) * sign;
+            assert!(step >= -0.00001, "fps={fps} step={step} total={total}");
+            total += step;
+        }
+        assert!(total > std::f32::consts::TAU, "fps={fps} total={total}");
+    }
+}

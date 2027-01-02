@@ -204,7 +204,10 @@ impl Sim {
                 ),
             }
         };
-        let error = (desired * q.inverse()).to_scaled_axis();
+        // q and -q encode the same orientation. Choose the short arc even
+        // when the local Euler heading wraps or the reference frame flips sign.
+        let delta = desired * q.inverse();
+        let error = (if delta.w < 0. { -delta } else { delta }).to_scaled_axis();
         let k = (0.78 / dt).min(2.);
         let feed = if auto && self.stage == Stage::Rendezvous && self.following.is_none() {
             self.dock.map_or(Z, station::rotation_rate)

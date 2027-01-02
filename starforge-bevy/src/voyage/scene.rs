@@ -1111,7 +1111,8 @@ mod tests {
 
     #[test]
     fn chase_is_above_and_behind_the_hull_through_roll_and_vertical_flight() {
-        for (yaw, pitch, bank) in [(0., 0., 0.28), (1.34, 1.57079, -1.1), (3.8, -1.57, 2.98)] {
+        use std::f32::consts::FRAC_PI_2;
+        for (yaw, pitch, bank) in [(0., 0., 0.28), (1.34, FRAC_PI_2, -1.1), (3.8, -1.57, 2.98)] {
             let f = Flight {
                 boom: Vec2::new(0., 0.235),
                 bank,

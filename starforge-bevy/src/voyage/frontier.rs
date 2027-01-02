@@ -176,7 +176,7 @@ mod tests {
         assert_eq!(app.world().resource::<Flight>().briefing, Some(1));
         input(&mut app, Some(Escape), 1);
         assert!(log(&app).ops.briefed);
-        assert_eq!(log(&app).utc, t);
+        assert!(log(&app).utc > t);
         assert!(app.world().resource::<Flight>().briefing.is_none());
         input(&mut app, Some(F4), 1);
         assert_eq!(app.world().resource::<Flight>().briefing, Some(2));

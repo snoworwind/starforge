@@ -1623,6 +1623,22 @@ def digit(j, path, radii, reference):
     # Smooth each phalanx into the next. Use symmetric tangents at the
     # knuckles, where a polyline sweep can intersect the neighbouring pad.
     path = V(path)
+    # Three deform bones per digit. Blend at each knuckle using the same
+    # longitudinal parameter on both the liner and its sewn pads.
+    thumb = len(path) == 4
+    pivots = [0, 1, 2] if thumb else [0, 2, 3]
+    base = len(BONES)
+    label = ["Index", "Middle", "Ring", "Little", "Thumb"][((base - 15) // 3) % 5]
+    for k, i in enumerate(pivots):
+        BONES.append((f"{label}{k + 1} {'L' if j == 5 else 'R'}", tuple(path[i])))
+
+    def links(u):
+        u = u[:, None]
+        segment = (u >= (pivots[1] + pivots[2]) / 2).astype(int) + (u >= pivots[1] / 2)
+        previous = np.where(segment == 0, j, base + segment - 1)
+        weight = np.clip(0.5 + (u - V(pivots)[segment]) / 0.85, 0, 1)
+        return previous, (base + segment, weight)
+
     r = V(radii)
     slope = np.gradient(path, axis=0)
     distance = np.arange(len(path))
@@ -1649,7 +1665,8 @@ def digit(j, path, radii, reference):
     flex = np.r_[np.sin(PI * t) ** 2, 0.0, 0.0]
     radial = radius * (0.929 + 0.071 * flex)
     skin = line[:, None] + cross_section * radial[:, None, None]
-    parts[SHELL].grid(skin, CARBON, j, caps=True, shade=(0.52 + 0.38 * flex[:, None]))
+    bone, blend = links(np.r_[t, t[-1], t[-1]])
+    parts[SHELL].grid(skin, CARBON, bone, caps=True, shade=(0.52 + 0.38 * flex[:, None]), secondary=blend)
     # Each pad returns into the liner around its perimeter. The gap between
     # pads is black elastomer, keeping the flex channels clear of the weave.
     for start in range(0, len(t) - 4, 4):
@@ -1659,7 +1676,8 @@ def digit(j, path, radii, reference):
         panel = skin[part, 2:9] + shape * (0.0033 * pad - 0.0005)[..., None]
         along = np.linalg.norm(np.diff(line[part], axis=0), axis=1).cumsum()
         uv = np.stack(np.meshgrid(np.linspace(-0.041, 0.041, 7), 5 * np.r_[0.0, along]), axis=-1)
-        parts[CLOTH].grid(panel, 0x727679, j, uv, loop=False, shade=0.52 + 0.58 * pad)
+        bone, blend = links(t[part])
+        parts[CLOTH].grid(panel, 0x727679, bone, uv, loop=False, shade=0.52 + 0.58 * pad, secondary=blend)
 
 
 def glove(s, j):

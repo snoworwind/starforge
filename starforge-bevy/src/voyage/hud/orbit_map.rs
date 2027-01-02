@@ -156,6 +156,7 @@ pub(super) struct Map {
     editor: Editor,
     span: f64,
     drag_node: bool,
+    drag_axis: Option<(usize, Pos2, f64)>,
     show_soi: bool,
 }
 impl Default for Map {
@@ -173,6 +174,7 @@ impl Default for Map {
             editor: Editor::default(),
             span: 0.,
             drag_node: false,
+            drag_axis: None,
             show_soi: true,
         }
     }
@@ -329,6 +331,10 @@ pub(super) fn draw(
         ui.make_persistent_id("trajectory"),
         egui::Sense::click_and_drag(),
     );
+    if !ui.input(|i| i.pointer.primary_down()) || Editor::locked(log) {
+        a.drag_axis = None;
+        a.drag_node = false;
+    }
     if input.hovered() {
         let wheel = ui.input(|i| i.smooth_scroll_delta.y);
         a.zoom = (a.zoom * (wheel as f64 * 0.006).exp()).clamp(0.001, 1e7);
@@ -574,7 +580,7 @@ pub(super) fn draw(
         }
         let node_pos = projected_node(a.editor.draft.time).filter(|_| {
             !a.editor.preset
-                && (log.sim.nodes.is_empty() || a.editor.draft.dv.length() > 1e-6 || a.drag_node)
+                && (log.sim.nodes.is_empty() || a.editor.draft.time > now || a.drag_node)
         });
         if let Some(at) = node_pos {
             let label = a
@@ -584,7 +590,60 @@ pub(super) fn draw(
             mark(at, &label, SKY, 4.);
             p.circle_stroke(project(at), 10. * d.s, Stroke::new(1.7, AMBER));
         }
-        if let Some(mouse) = input.interact_pointer_pos() {
+        // Screen-space controls stay distinct even when the orbit is edge-on.
+        let mut handle_hit = false;
+        if let Some(at) = node_pos
+            && !Editor::locked(log)
+        {
+            let center = project(at);
+            let origin = ui.input(|i| i.pointer.press_origin());
+            for (i, (name, tint)) in [("顺", SKY), ("法", TEXT), ("径", AMBER)]
+                .into_iter()
+                .enumerate()
+            {
+                let dir = axis_dir(i);
+                let tip = center + dir * 54. * d.s;
+                let hit = |pos: Pos2| tip.distance(pos) <= 15. * d.s;
+                let hot = input.hover_pos().is_some_and(hit);
+                handle_hit |= hot;
+                if hot {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if input.drag_started_by(egui::PointerButton::Primary)
+                    && let Some(start) = origin.filter(|q| hit(*q))
+                {
+                    a.drag_axis = Some((i, start, a.editor.draft.dv[i]));
+                    a.drag_node = false;
+                }
+                let active = a.drag_axis.is_some_and(|q| q.0 == i);
+                p.line_segment(
+                    [center + dir * 12. * d.s, tip],
+                    Stroke::new(1.5 * d.s, tint),
+                );
+                p.circle_filled(tip, if active || hot { 14. } else { 11. } * d.s, tint);
+                p.text(tip, CENTER, name, FontId::proportional(13. * d.s), DARK);
+            }
+        }
+        if let Some((i, start, base)) = a.drag_axis
+            && let Some(mouse) = input.interact_pointer_pos()
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let factor = ui.input(|v| {
+                if v.modifiers.shift {
+                    10.
+                } else if v.modifiers.ctrl {
+                    0.1
+                } else {
+                    1.
+                }
+            });
+            a.editor.draft.dv[i] = drag_component(
+                base,
+                (mouse - start) / d.s,
+                i,
+                STEPS[a.editor.step] * factor,
+            );
+        } else if !handle_hit && let Some(mouse) = input.interact_pointer_pos() {
             if input.drag_started() {
                 let origin = ui.input(|i| i.pointer.press_origin().unwrap_or(mouse));
 
@@ -629,7 +688,7 @@ pub(super) fn draw(
                 a.editor.draft.time = t.max(now + 1.);
             }
         }
-        if input.dragged_by(egui::PointerButton::Primary) && !a.drag_node {
+        if input.dragged_by(egui::PointerButton::Primary) && !a.drag_node && a.drag_axis.is_none() {
             a.yaw += input.drag_delta().x as f64 * 0.007;
             a.pitch = (a.pitch + input.drag_delta().y as f64 * 0.007).clamp(-FRAC_PI_2, FRAC_PI_2);
         }
@@ -709,10 +768,18 @@ pub(super) fn draw(
         LEFT,
         13.,
         SOFT,
-        "拖动旋转  ·  右拖平移  ·  滚轮缩放  ·  双击天体聚焦  ·  单击轨迹放置，拖动节点后保存",
+        "点轨迹放置 · 拖中心改时间 · 拖顺 / 法 / 径调 Δv，向外增、向内减 · 右拖平移 · 滚轮缩放",
     );
     a.editor
         .draw(ui, d, log, f.target, &mut f.command, &mut a.span);
+}
+
+const STEPS: [f64; 5] = [0.01, 0.1, 1., 10., 100.];
+fn axis_dir(i: usize) -> egui::Vec2 {
+    [vec2(1., 0.), vec2(-0.5, -0.8660254), vec2(-0.5, 0.8660254)][i]
+}
+fn drag_component(base: f64, motion: egui::Vec2, axis: usize, step: f64) -> f64 {
+    (base + f64::from(motion.dot(axis_dir(axis))) * step).clamp(-1e7, 1e7)
 }
 
 struct Editor {
@@ -1068,7 +1135,7 @@ impl Editor {
             ) {
                 self.history(log, true, command);
             }
-            let steps = [0.01, 0.1, 1., 10., 100.];
+            let steps = STEPS;
             let step = steps[self.step];
             if self.draft.time <= 0.
                 || (self.selected.is_none()
@@ -1189,7 +1256,7 @@ impl Editor {
             } else {
                 nodes.first()
             };
-            let a = log.sim.vehicle.rcs_accel() * 0.87;
+            let a = log.sim.node_accel();
             if let Some(n) = burn {
                 let duration = n.dv.length() / a.max(0.01);
                 let lead = n.time - log.utc - duration * 0.5;
@@ -1220,28 +1287,61 @@ impl Editor {
             }
         }
         let preview = self.queue(log);
-        let dv = preview.iter().map(|n| n.dv.length()).sum::<f64>();
+        let dv = preview.iter().fold(0., |total, n| total + n.dv.length());
         let can = !locked
             && !self.dirty(log)
             && command.is_none()
             && !nodes.is_empty()
             && !log.ground()
             && log.sim.vehicle.rcs_accel() > 0.;
-        let acceleration = log.sim.vehicle.rcs_accel() * 0.87;
-        let overlap = Self::overlap(&preview, log.sim.vehicle.rcs_accel() * 0.87);
-        d.rule(746., 439., 399.);
+        let acceleration = log.sim.node_accel();
+        let overlap = Self::overlap(&preview, acceleration);
+        let bar = d.area([746., 443., 216., 34.]);
+        let drag = ui
+            .interact(
+                bar,
+                ui.make_persistent_id("burn-power"),
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if drag.is_pointer_button_down_on()
+            && let Some(pos) = drag.interact_pointer_pos()
+        {
+            let percent = ((pos.x - bar.left()) / bar.width() * 100.)
+                .round()
+                .clamp(5., 100.) as u8;
+            if log.sim.node_power != percent {
+                *command = Some(Command::NodePower(percent));
+            }
+        }
+        d.fill([746., 443., 216., 34.], RULE);
+        d.fill([746., 474., 2.16 * f32::from(log.sim.node_power), 3.], SKY);
         d.text(
-            746.,
-            462.,
+            754.,
+            459.,
             LEFT,
-            14.,
-            if acceleration <= 0. { AMBER } else { SKY },
+            13.,
+            TEXT,
             format!(
-                "{}  {}   /   Δv {}   /   驱动约 {}",
-                if self.dirty(log) { "预览" } else { "队列" },
+                "队列推力 {}%  {:.2} m/s²  ↔",
+                log.sim.node_power, acceleration
+            ),
+        );
+        d.text(
+            1145.,
+            460.,
+            RIGHT,
+            13.,
+            SKY,
+            format!(
+                "{} 次 · {} · {}",
                 preview.len(),
                 speed(dv),
-                seconds(dv / acceleration)
+                if acceleration > 0. {
+                    seconds(dv / acceleration)
+                } else {
+                    "--".into()
+                }
             ),
         );
         if d.button(ui, [746., 484., 194., 39.], "执行首个", false, can) {
@@ -1282,7 +1382,7 @@ impl Editor {
             warning.as_deref().or(self.error).unwrap_or(if self.preset {
                 "预设替换队列，可撤销。"
             } else {
-                "步长单位 m/s，时间步长为其 10 倍。Shift 粗调，Ctrl 微调"
+                "横拖数值或推力条 · Shift 粗调 / Ctrl 微调 · 加入队列后执行"
             }),
         );
     }
@@ -1385,5 +1485,14 @@ mod tests {
         assert_eq!(q[1].time, log.utc + 460.);
         assert_eq!(q[3].time, log.utc + 620.);
         assert_eq!(log.sim.nodes[3].time, log.utc + 320.);
+    }
+}
+
+#[test]
+fn axis_drag_is_signed_and_uses_the_original_value() {
+    for i in 0..3 {
+        let v = axis_dir(i) * 20.;
+        assert!((drag_component(7., v, i, 0.1) - 9.).abs() < 1e-5);
+        assert!((drag_component(7., -v, i, 1.) + 13.).abs() < 1e-5);
     }
 }

@@ -15,12 +15,13 @@ fn vacuum(v: &mut Vehicle, dt: f64, command: DVec3, turn: DVec3) -> DVec3 {
 }
 #[test]
 fn curvature_acceleration_is_independent_of_jump_reserve() {
-    for (id, (forward, lift)) in [(6., 2.8), (2.5, 1.6), (9., 3.5), (2., 1.4)]
-        .into_iter()
-        .enumerate()
-    {
+    for (id, (forward, lift)) in [(60., 40.); 4].into_iter().enumerate() {
         let mut v = Vehicle::new(id);
         let empty = v.max_accel();
+        assert!((empty / G - forward).abs() < 1e-9);
+        assert!((v.lift_accel() / G - lift).abs() < 1e-9);
+        let fraction = v.mass() / (v.mass() + MAX_CARGO);
+        let (forward, lift) = (forward * fraction, lift * fraction);
         v.set_cargo(40_000.);
         assert!(empty > v.max_accel());
         assert!((v.max_accel() / G - forward).abs() < 1e-10);
@@ -28,13 +29,13 @@ fn curvature_acceleration_is_independent_of_jump_reserve() {
         let m = v.mass();
         let reserve = v.exotic_matter;
         let dt = 1.;
-        let a = vacuum(&mut v, dt, DVec3::NEG_Z * 1000., DVec3::ZERO);
+        let a = vacuum(&mut v, dt, DVec3::NEG_Z * 2500., DVec3::ZERO);
         assert!((v.thrust / m - forward * G).abs() < 1e-8);
         assert_eq!(v.mass(), m);
         assert_eq!(v.exotic_matter, reserve);
         assert!(v.power <= v.spec().reactor && v.valid());
         v.exotic_matter = 0.;
-        let empty = vacuum(&mut v, dt, DVec3::NEG_Z * 1000., DVec3::ZERO);
+        let empty = vacuum(&mut v, dt, DVec3::NEG_Z * 2500., DVec3::ZERO);
         assert_eq!(a, empty);
         assert_eq!(v.mass(), m);
         assert!(v.valid());
@@ -146,7 +147,7 @@ fn thermal_protection_rejects_normal_entry_but_sustained_boost_derates() {
         // Observe thermal derating under sustained field load.
         let mut elapsed = 0;
         while elapsed < 3600 && hot.heat < 0.85 {
-            vacuum(&mut hot, 1., DVec3::NEG_Z * 300., DVec3::ZERO);
+            vacuum(&mut hot, 1., DVec3::NEG_Z * 2100., DVec3::ZERO);
             elapsed += 1;
         }
         assert!(hot.exotic_matter > 0. && hot.thrust > 0.);
@@ -296,7 +297,7 @@ fn presets_obey_reactor_and_propellant_budget() {
             v.mode = mode;
             let exotic_matter = v.exotic_matter;
             let mass = v.mass();
-            let a = vacuum(&mut v, 0.1, DVec3::NEG_Z * 1000., DVec3::ZERO);
+            let a = vacuum(&mut v, 0.1, DVec3::NEG_Z * 2500., DVec3::ZERO);
             let twr = v.thrust / (G * mass);
             assert!(
                 a.z < 0.
@@ -304,10 +305,36 @@ fn presets_obey_reactor_and_propellant_budget() {
                     && v.power <= v.spec().reactor
                     && v.exotic_matter == exotic_matter
             );
-            if mode == EngineMode::Boost {
-                assert!((twr - v.spec().main * 3.).abs() < 1e-6);
-            }
+            let (main, lift) = match mode {
+                EngineMode::Economy => (10., 5.),
+                EngineMode::Standard => (60., 40.),
+                EngineMode::Boost => (200., 150.),
+            };
+            let scale = (mass - MAX_CARGO) / mass;
+            assert!((twr - main * scale).abs() < 1e-6);
+            assert!((v.lift_accel() / G - lift * scale).abs() < 1e-6);
             previous = twr;
         }
     }
+}
+
+#[test]
+fn field_diverts_hypersonic_flow_but_preserves_dynamic_pressure() {
+    let mut v = Vehicle::new(0);
+    let mut naked = v;
+    naked.shield = false;
+    let gas = gas(2, 25000.);
+    let air = DVec3::NEG_Z * 6500.;
+    let (drag, _) = v.aerodynamics(gas, air, 1. / 60.);
+    let (raw, _) = naked.aerodynamics(gas, air, 1. / 60.);
+    assert_eq!(v.pressure, naked.pressure);
+    assert!(v.heating > 0. && v.heating < naked.heating * 0.05);
+    assert!(drag.dot(air) < 0. && drag.length() < raw.length() * 0.1);
+    assert!(v.cabin_fraction() * 200. < 0.5);
+    v.aerobraking = true;
+    assert_eq!(v.transmission(v.mach), (1., 1.));
+    v.aerobraking = false;
+    v.integrity = 0.;
+    assert_eq!(v.cabin_fraction(), 1.);
+    assert_eq!(v.transmission(v.mach), (1., 1.));
 }

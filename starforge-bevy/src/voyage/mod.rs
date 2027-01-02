@@ -218,6 +218,7 @@ pub(crate) fn install(app: &mut App) {
                 squad::exchange,
                 fly,
                 squad::transmit,
+                ships::hotas::link,
                 scene::sync,
                 (ships::refresh_hull, ships::fit_gear).chain(),
                 formation::sync,
@@ -374,6 +375,7 @@ struct Flight {
     auto_vertical: bool,
     leader: Option<(u32, orbital::State)>,
     afcs_ui: hud::AfcsUi,
+    auto_pace: bool,
     command: Option<dynamics::Command>,
     online: bool,
     fast_vote: bool,
@@ -396,6 +398,7 @@ struct Flight {
     action: Option<Action>,
     cockpit: bool,
     helm: helm::Helm,
+    hotas: ships::hotas::Controls,
     avionics: avionics::Avionics,
     auto_rates: Vec2,
     head: Vec2,
@@ -435,7 +438,6 @@ struct Flight {
     cruise: f32,
     inspecting: bool,
     boom: Vec2,
-    look_delay: f32,
     zoom: f32,
     lens: inspection::Lens,
     attitude: handling::Attitude,
@@ -710,6 +712,105 @@ fn steer(log: &mut Journal, f: &mut Flight, keys: &ButtonInput<KeyCode>, mouse: 
     dynamics::frame(log, f, keys, mouse, dt)
 }
 
+fn advance_course(
+    pass: &mut Passport,
+    f: &mut Flight,
+    course: Course,
+    keys: &ButtonInput<KeyCode>,
+    brake: bool,
+    dt: f32,
+) {
+    if let Course::Descent { from } | Course::Ascent { from } = course {
+        f.course = None;
+        f.retracing = false;
+        f.alignment = None;
+        f.diversion = None;
+        f.operation = "";
+        f.progress = 0.;
+        if brake {
+            dynamics::abort(&mut pass.log, f, keys);
+            return;
+        }
+        let cmd = if matches!(course, Course::Descent { .. }) {
+            dynamics::site(from, true)
+        } else {
+            pass.log.mode = Mode::Landed;
+            f.interlock.brake(keys);
+            dynamics::Command::Hover
+        };
+        dynamics::command(&mut pass.log, f, cmd);
+        return;
+    }
+    pass.log.utc += dt as f64;
+    let mut step = dt * rooms::course_rate(&pass.log, f) / course.duration();
+    if matches!(course, Course::Passage { .. }) {
+        step = step.min(0.055);
+        if f.jump_wait > 0. && f.jump_wait < 12. && f.progress <= 0.46 {
+            step = step.min(0.46 - f.progress);
+        }
+    }
+    // The captain pays exactly once on crossing the irreversible threshold.
+    if matches!(course, Course::Passage { .. })
+        && f.progress < jump::IGNITION
+        && f.progress + step >= jump::IGNITION
+    {
+        let v = &mut pass.log.sim.vehicle;
+        let cost = v.jump_cost();
+        if v.exotic_matter < cost {
+            f.course = None;
+            f.progress = 0.;
+            f.operation = "";
+            f.guidance = true;
+            f.notify("跃迁中止 · 奇异物质不足 5%");
+            return;
+        }
+        v.exotic_matter -= cost;
+    }
+    f.progress = (f.progress + step).min(1.);
+    let before = pass.log.ship;
+    trajectory(course, &mut pass.log, f.progress as f64);
+    boarding::carry(&mut pass.log, f, before);
+    f.auto_rates = if matches!(course, Course::Passage { .. }) {
+        Vec2::ZERO
+    } else {
+        avionics::rates(before, pass.log.ship, dt)
+    };
+    if f.progress >= 1. {
+        f.course = None;
+        f.operation = "";
+        f.progress = 0.;
+        {
+            pass.log.sim.reset_after_jump();
+            f.velocity = Vec3::ZERO;
+            f.bank = 0.;
+            dynamics::initialize(&mut pass.log, f);
+            let b = &BODIES[pass.log.ship.body];
+            let landmark = sites::get(pass.log.ship.body, sites::near(pass.log.ship).unwrap_or(0));
+            f.notify(format!("已抵达 {}   /   {}", b.name, landmark.label));
+        }
+        // The transit completion will checkpoint if we reach the
+        // destination while the passenger is between decks.
+        if !f.boarding.busy() {
+            f.save(pass, false);
+        }
+    }
+}
+
+// Panels consume local input, but the vessel and mission share the same clock.
+fn panel_tick(pass: &mut Passport, f: &mut Flight, focused: bool, dt: f32) {
+    if f.arrival.is_some() || (!f.online && (!focused || f.panel == Panel::Pause)) {
+        return;
+    }
+    let neutral = ButtonInput::default();
+    pass.log.elapsed += dt as f64;
+    rooms::tick(&mut pass.log, f, dt);
+    if let Some(course) = f.course {
+        advance_course(pass, f, course, &neutral, false, dt);
+    } else {
+        dynamics::frame(&mut pass.log, f, &neutral, Vec2::ZERO, dt);
+    }
+}
+
 fn fly(
     time: Res<Time>,
     mut commands: Commands,
@@ -741,6 +842,7 @@ fn fly(
     if f.arrival.is_none() && (focused || f.briefing.is_some()) {
         let empty = ButtonInput::default();
         if frontier::handle(&mut pass, &mut f, if focused { &keys } else { &empty }) {
+            panel_tick(&mut pass, &mut f, focused, dt);
             for (_, mut cursor) in &mut windows {
                 cursor.visible = true;
                 cursor.grab_mode = CursorGrabMode::None;
@@ -889,17 +991,9 @@ fn fly(
         f.notice_time = 0.;
     }
     // Keep a click on a contract or a route out of the cockpit, even on
-    // the frame that closes the desk. Local flight time stays frozen.
+    // the frame that closes the desk.
     if f.panel == Panel::Missions {
-        if f.online && f.course.is_none() {
-            dynamics::frame(
-                &mut pass.log,
-                &mut f,
-                &ButtonInput::default(),
-                Vec2::ZERO,
-                dt,
-            );
-        }
+        panel_tick(&mut pass, &mut f, focused, dt);
         f.pause_controls(&keys);
         f.helm.reset();
         f.hand.cancel(keys.pressed(AltLeft));
@@ -998,6 +1092,7 @@ fn fly(
             dt,
         )
     {
+        f.hotas.touch(id);
         command = avionics::actuate(&mut f, &pass.log, id, steps);
         crate::audio::play(
             &mut commands,
@@ -1020,6 +1115,16 @@ fn fly(
             Some(Control::Save) => Some(Action::Save),
             _ => action,
         };
+        if matches!(action, Some(Action::Afcs | Action::Chart)) {
+            let view = f.helm.view(f.head, 82. + f.pilot_zoom);
+            f.hotas.open_after_touch(id, view);
+        }
+    }
+    if buttons
+        .is_some_and(|b| b.just_pressed(MouseButton::Left) || b.just_pressed(MouseButton::Right))
+        && let Some(id) = f.helm.pressed
+    {
+        f.hotas.touch(id);
     }
     let brake = keys.pressed(KeyX) || press(KeyX) || command == Some(Control::Brake);
     if pass.log.mode == Mode::Landed && (brake || f.panel != Panel::None || !focused) {
@@ -1035,15 +1140,7 @@ fn fly(
     }
     // Do not route chat, address or room-code keystrokes to flight controls.
     if f.panel == Panel::Radio {
-        if f.online && f.course.is_none() {
-            dynamics::frame(
-                &mut pass.log,
-                &mut f,
-                &ButtonInput::default(),
-                Vec2::ZERO,
-                dt,
-            );
-        }
+        panel_tick(&mut pass, &mut f, focused, dt);
         f.pause_controls(&keys);
         f.helm.reset();
         f.hand.cancel(alt);
@@ -1183,18 +1280,7 @@ fn fly(
     }
     if (!playing && reel.is_none()) || f.arrival.is_some() {
         f.pause_controls(&keys);
-        if (f.online || focused && f.panel == Panel::Afcs)
-            && f.course.is_none()
-            && f.arrival.is_none()
-        {
-            dynamics::frame(
-                &mut pass.log,
-                &mut f,
-                &ButtonInput::default(),
-                Vec2::ZERO,
-                dt,
-            )
-        }
+        panel_tick(&mut pass, &mut f, focused, dt);
         return;
     }
     f.release_scan &= keys.pressed(KeyR);
@@ -1229,14 +1315,7 @@ fn fly(
     let right = !using_console && buttons.is_some_and(|b| b.pressed(MouseButton::Right));
     let automatic = !walking && pass.log.sim.mode == dynamics::Mode::Autopilot;
     let reset_view = buttons.is_some_and(|b| b.just_pressed(MouseButton::Middle));
-    f.look_delay = if !automatic || reset_view {
-        0.
-    } else if !using_console && (pointer.delta != Vec2::ZERO || wheel != 0.) {
-        1.25
-    } else {
-        (f.look_delay - dt).max(0.)
-    };
-    let free_look = right || f.look_delay > 0.;
+    let free_look = right || (automatic && !using_console);
     let orbit = !walking && !f.cockpit && (f.inspecting || free_look);
     let looking = !walking && f.cockpit && free_look;
     // A zoom or dial gesture may keep sending inertial wheel events after
@@ -1259,22 +1338,27 @@ fn fly(
     let wheel = if using_console { 0. } else { wheel };
     // The pilot turns their head about the seat eye point, independent
     // of angular momentum, thrust and the exterior inspection boom.
-    if looking {
+    if automatic && reset_view && !using_console && !f.inspecting {
+        f.head = Vec2::ZERO;
+        f.pilot_zoom = 0.;
+        f.boom = Vec2::new(0., 0.235);
+        f.zoom = 0.;
+    }
+    if looking && !(automatic && reset_view) {
         f.head.x = (f.head.x - pointer.delta.x * 0.003).clamp(-1.65, 1.65);
         f.head.y = (f.head.y - pointer.delta.y * 0.003).clamp(-1.48, 0.84);
         f.pilot_zoom = (f.pilot_zoom - wheel * 2.).clamp(-14., 8.);
-    } else {
+    } else if !automatic {
         f.head *= (-9. * dt).exp();
         if f.head.length_squared() < 1e-7 {
             f.head = Vec2::ZERO;
         }
     }
     if orbit {
-        if !using_console && reel.is_none() {
-            let reset = buttons.is_some_and(|b| b.just_pressed(MouseButton::Middle));
-            f.orbit(pointer.delta, wheel, right, reset);
+        if !using_console && reel.is_none() && (!automatic || !reset_view || f.inspecting) {
+            f.orbit(pointer.delta, wheel, right, reset_view);
         }
-    } else {
+    } else if !automatic {
         let goal = Vec2::new(0., 0.235);
         f.boom.x = (f.boom.x + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
             - std::f32::consts::PI;
@@ -1442,81 +1526,7 @@ fn fly(
             f.notify("跃迁充能已取消");
             return;
         }
-        if let Course::Descent { from } | Course::Ascent { from } = course {
-            f.course = None;
-            f.retracing = false;
-            f.alignment = None;
-            f.diversion = None;
-            f.operation = "";
-            f.progress = 0.;
-            if brake {
-                dynamics::abort(&mut pass.log, &mut f, &keys);
-                return;
-            }
-            let cmd = if matches!(course, Course::Descent { .. }) {
-                dynamics::site(from, true)
-            } else {
-                pass.log.mode = Mode::Landed;
-                f.interlock.brake(&keys);
-                dynamics::Command::Hover
-            };
-            dynamics::command(&mut pass.log, &mut f, cmd);
-            return;
-        }
-        pass.log.utc += dt as f64;
-        let mut step = dt * rooms::course_rate(&pass.log, &f) / course.duration();
-        if matches!(course, Course::Passage { .. }) {
-            step = step.min(0.055);
-            if f.jump_wait > 0. && f.jump_wait < 12. && f.progress <= 0.46 {
-                step = step.min(0.46 - f.progress);
-            }
-        }
-        // The captain pays exactly once on crossing the irreversible threshold.
-        if matches!(course, Course::Passage { .. })
-            && f.progress < jump::IGNITION
-            && f.progress + step >= jump::IGNITION
-        {
-            let v = &mut pass.log.sim.vehicle;
-            let cost = v.jump_cost();
-            if v.exotic_matter < cost {
-                f.course = None;
-                f.progress = 0.;
-                f.operation = "";
-                f.guidance = true;
-                f.notify("跃迁中止 · 奇异物质不足 5%");
-                return;
-            }
-            v.exotic_matter -= cost;
-        }
-        f.progress = (f.progress + step).min(1.);
-        let before = pass.log.ship;
-        trajectory(course, &mut pass.log, f.progress as f64);
-        boarding::carry(&mut pass.log, &mut f, before);
-        f.auto_rates = if matches!(course, Course::Passage { .. }) {
-            Vec2::ZERO
-        } else {
-            avionics::rates(before, pass.log.ship, dt)
-        };
-        if f.progress >= 1. {
-            f.course = None;
-            f.operation = "";
-            f.progress = 0.;
-            {
-                pass.log.sim.reset_after_jump();
-                f.velocity = Vec3::ZERO;
-                f.bank = 0.;
-                dynamics::initialize(&mut pass.log, &mut f);
-                let b = &BODIES[pass.log.ship.body];
-                let landmark =
-                    sites::get(pass.log.ship.body, sites::near(pass.log.ship).unwrap_or(0));
-                f.notify(format!("已抵达 {}   /   {}", b.name, landmark.label));
-            }
-            // The transit completion will checkpoint if we reach the
-            // destination while the passenger is between decks.
-            if !f.boarding.busy() {
-                f.save(&mut pass, false);
-            }
-        }
+        advance_course(&mut pass, &mut f, course, &keys, brake, dt);
         return;
     }
     let p = pass.log.ship;

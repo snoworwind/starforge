@@ -59,6 +59,7 @@ pub enum Command {
     Pause,
     Resume,
     Cancel,
+    NodePower(u8),
     Nodes(Vec<Node>, bool),
     Execute(bool),
     Orbit {
@@ -103,10 +104,15 @@ pub struct Sim {
     pub mode: Mode,
     pub warp: usize,
     pub auto_warp: bool,
+    #[serde(default = "full_burn")]
+    pub node_power: u8,
     #[serde(default)]
     pub itinerary: Option<orbital::Itinerary>,
     pub actual: f64,
     pub paused: bool,
+    // Retain intent, never a stale trajectory, orbital state or burn window.
+    #[serde(skip)]
+    route: Option<(usize, Command)>,
     pub nodes: Vec<Node>,
     pub status: String,
     #[serde(skip)]
@@ -177,9 +183,11 @@ impl Default for Sim {
             mode: Mode::Assist,
             warp: 0,
             auto_warp: false,
+            node_power: full_burn(),
             itinerary: None,
             actual: 1.,
             paused: false,
+            route: None,
             nodes: vec![],
             status: String::new(),
             terrain_alert: None,
@@ -244,10 +252,14 @@ pub(super) fn site(p: Position, land: bool) -> Command {
         hover: false,
     }
 }
+fn full_burn() -> u8 {
+    100
+}
 impl Sim {
     pub fn valid(&self) -> bool {
         let ok = |s: State| s.body < BODIES.len() && s.r.is_finite() && s.v.is_finite();
-        ok(self.state)
+        (5..=100).contains(&self.node_power)
+            && ok(self.state)
             && self
                 .itinerary
                 .is_none_or(|p| p.valid() && nav::system(p.from) == nav::system(self.state.body))
@@ -289,7 +301,16 @@ impl Sim {
             && self.hold.is_normalized()
             && self.local.is_normalized()
     }
+    pub fn can_resume_route(&self) -> bool {
+        self.stage == Stage::Idle && self.route.is_some()
+    }
+    fn handoff(&mut self, mode: Mode, msg: &str) {
+        let route = self.route.take();
+        self.stop(mode, msg);
+        self.route = route;
+    }
     fn stop(&mut self, mode: Mode, msg: &str) {
+        self.route = None;
         self.vehicle.program = Program::Pilot;
         self.following = None;
         self.dock = None;
@@ -332,7 +353,7 @@ impl Sim {
                 }
             }
             Mode(m) => {
-                self.stop(m, "控制权已切换");
+                self.handoff(m, "控制权已切换");
                 self.local = frame_at(p, t).inverse() * self.vehicle.attitude;
             }
             Engine(e) => {
@@ -356,14 +377,8 @@ impl Sim {
                 self.hold = self.vehicle.attitude;
                 self.local = frame_at(p, t).inverse() * self.hold;
             }
-            AutoWarp => {
-                if self.mode == self::Mode::Autopilot && !self.paused {
-                    self.auto_warp = !self.auto_warp;
-                    self.stop_at = None;
-                    self.warp = 0;
-                }
-            }
-            Rescue => return false, // Handled by runtime with full crew context.
+            AutoWarp => return false, // Session preference handled in runtime::command.
+            Rescue => return false,   // Handled by runtime with full crew context.
             Warp(i) => {
                 self.auto_warp = false;
                 self.warp = i.min(9);
@@ -387,6 +402,11 @@ impl Sim {
             Cancel => {
                 self.stop(self::Mode::Guidance, "自由滑行");
                 self.dock = None
+            }
+            NodePower(percent) => {
+                if self.stage != Stage::Nodes {
+                    self.node_power = percent.clamp(5, 100);
+                }
             }
             Nodes(mut n, run) => {
                 if self.stage == Stage::Nodes
@@ -473,6 +493,10 @@ impl Sim {
                     self.home = Some(p)
                 };
                 self.stop(self::Mode::Autopilot, "飞控工作中");
+                self.route = match &cmd {
+                    Go { .. } | Orbit { .. } | Dock | Air { .. } => Some((b, cmd.clone())),
+                    _ => None,
+                };
                 self.target = target;
                 self.departure = b;
                 self.land = false;
@@ -506,9 +530,11 @@ impl Sim {
                         hover,
                         ..
                     } => {
-                        self.site = (land || hover || b == target).then(|| nav::normal(lat, lon));
+                        self.site = (land || hover).then(|| nav::normal(lat, lon));
                         self.land = land;
-                        if b == target {
+                        if b == target && self.site.is_none() {
+                            Stage::Orbit
+                        } else if b == target {
                             Stage::Approach
                         } else if p.altitude < parking(b) * 0.75 {
                             Stage::Launch

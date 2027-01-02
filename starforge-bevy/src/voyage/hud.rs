@@ -242,6 +242,11 @@ pub(super) fn draw(
             camera.single().ok(),
         );
     }
+    // Input is already locked to the panel. Let the hand finish the
+    // physical press before covering the cockpit with the new window.
+    if matches!(flight.panel, Panel::Chart | Panel::Afcs) && flight.hotas.opening_view().is_some() {
+        return;
+    }
     match flight.panel {
         Panel::Radio => {
             radio::panel(ctx, viewport, &mut squad, &passport, &mut flight);
@@ -285,6 +290,7 @@ fn console(
     let frame = Box2::from_center_size(viewport.center(), size);
     egui::Area::new(egui::Id::new(("sol_console", w as i32)))
         .order(egui::Order::Foreground)
+        .movable(false)
         .fixed_pos(frame.min)
         .default_size(size)
         .constrain(false)
@@ -416,6 +422,9 @@ impl Deck {
                 egui::Sense::hover()
             },
         );
+        if enabled && reply.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         let (fill, stroke, ink) = if !enabled {
             (DARK, RULE, SOFT)
         } else if accent {

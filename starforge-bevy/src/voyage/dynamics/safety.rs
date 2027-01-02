@@ -40,6 +40,18 @@ pub(in crate::voyage) fn warp_limit(log: &Journal, f: &Flight) -> usize {
         p.radius(),
         h >= p.radius().max(1000000.) && s.state.r.length() > orbital::soi(p.body, log.utc),
     );
+    // A high, vacuum parking orbit can coast through a long launch window.
+    // Each substep still obeys max_step and stops at departure or ignition.
+    let waiting = matches!(s.stage, Stage::Transfer | Stage::Brake) && s.time > log.utc
+        || s.stage == Stage::Nodes && s.remaining.is_none()
+        || s.stop_at.is_some() && s.stage == Stage::Idle && s.mode != Mode::Assist;
+    if waiting && h >= 120000. {
+        let orbit = s.state.elements();
+        let peri = orbit.peri - p.radius();
+        if peri >= 120000. && orbit.ecc < 1. && vehicle::gas(p.body, peri).density < 1e-8 {
+            cap = 9;
+        }
+    }
     if cap == 0 || s.dock_final {
         return 0;
     }
@@ -58,11 +70,15 @@ pub(in crate::voyage) fn warp_limit(log: &Journal, f: &Flight) -> usize {
         });
     }
     if s.stage == Stage::Nodes
+        && !s.paused
         && let Some(n) = s.nodes.first()
     {
         let ignition = s.ignition_in(n, log.utc);
-        if s.remaining.is_some() || ignition <= 40. {
+        if s.remaining.is_some() || ignition <= 3. {
             return 0;
+        }
+        if ignition <= 40. {
+            cap = cap.min(3);
         }
     }
     let v = &s.vehicle;
@@ -77,7 +93,8 @@ pub(in crate::voyage) fn warp_limit(log: &Journal, f: &Flight) -> usize {
         let seconds = h / sink;
         let braking = v.lift_accel() - mu(p.body) / s.state.r.length_squared().max(1.);
         // Restrict urgency to a local approach, not distant cruise.
-        let critical = seconds < 180. && sink * sink >= 1.5 * braking.max(0.) * h;
+        // Keep a minimum intervention window even with a high-rated drive.
+        let critical = seconds < 180. && sink * sink >= 1.5 * braking.clamp(0., 60.) * h;
         cap = cap.min(if seconds < 8. {
             0
         } else if critical || seconds < 30. {

@@ -1371,13 +1371,17 @@ mod touch_tests;
 #[test]
 fn radio_blocks_flight_commands_while_editing_text() {
     let mut app = simulation();
+    let mut reference = simulation();
+    reference.world_mut().resource_mut::<Passport>().log = log(&app).clone();
+    input(&mut reference, Some(KeyO), 1);
     input(&mut app, Some(KeyO), 1);
-    let before = log(&app).ship.world();
+
     for key in [KeyW, KeyO, KeyK, KeyM, KeyJ, KeyI, KeyL, Digit5, Enter] {
         input(&mut app, Some(key), 2);
+        input(&mut reference, None, 2);
         let f = app.world().resource::<Flight>();
         assert!(f.panel == Panel::Radio && f.course.is_none() && f.gate.is_none());
-        assert_eq!(before, log(&app).ship.world());
+        assert_eq!(log(&reference).ship.world(), log(&app).ship.world());
     }
     input(&mut app, Some(Escape), 1);
     assert!(app.world().resource::<Flight>().panel == Panel::None);
@@ -1386,7 +1390,7 @@ fn radio_blocks_flight_commands_while_editing_text() {
 }
 
 #[test]
-fn mission_desk_owns_keyboard_and_pauses_the_local_flight_clock() {
+fn mission_desk_owns_keyboard_while_the_local_flight_continues() {
     let mut app = simulation();
     input(&mut app, Some(KeyL), 4);
     let before = log(&app).ship.world();
@@ -1397,8 +1401,8 @@ fn mission_desk_owns_keyboard_and_pauses_the_local_flight_clock() {
         let f = app.world().resource::<Flight>();
         assert!(f.panel == Panel::Missions && log(&app).sim.stage == dynamics::Stage::Approach);
         assert_eq!(f.target, 2);
-        assert_eq!(before, log(&app).ship.world());
-        assert_eq!(elapsed, log(&app).elapsed);
+        assert_ne!(before, log(&app).ship.world());
+        assert!(log(&app).elapsed > elapsed);
     }
     input(&mut app, Some(Escape), 1);
     assert!(app.world().resource::<Flight>().panel == Panel::None);
@@ -1791,27 +1795,44 @@ fn expedition_archives_survive_footfall_and_remote_trade_forecasts() {
 }
 
 #[test]
-fn automatic_flight_freelook_uses_both_cameras_and_returns_to_chase() {
-    let mut app = simulation();
-    app.world_mut().resource_mut::<Flight>().command = Some(dynamics::Command::Dock);
-    input(&mut app, None, 2);
-    app.world_mut()
-        .resource_mut::<AccumulatedMouseMotion>()
-        .delta = Vec2::new(60., 30.);
-    input(&mut app, Some(KeyW), 2);
-    assert!(app.world().resource::<Flight>().boom.x.abs() > 0.1);
-    assert_eq!(log(&app).sim.mode, dynamics::Mode::Autopilot);
-    input(&mut app, Some(KeyF), 2);
-    let f = app.world().resource::<Flight>();
-    assert!(f.cockpit && f.head.x.abs() > 0.05);
-    app.world_mut()
-        .resource_mut::<AccumulatedMouseMotion>()
-        .delta = Vec2::ZERO;
-    input(&mut app, Some(KeyF), 1);
-    input(&mut app, None, 45);
-    let f = app.world().resource::<Flight>();
-    assert!(f.boom.distance(Vec2::new(0., 0.235)) < 0.001);
-    assert_eq!(log(&app).sim.mode, dynamics::Mode::Autopilot);
+fn automatic_flight_holds_both_camera_angles_until_middle_click() {
+    for cockpit in [false, true] {
+        let mut app = simulation();
+        app.init_resource::<ButtonInput<MouseButton>>();
+        app.world_mut().resource_mut::<Flight>().command = Some(dynamics::Command::Dock);
+        input(&mut app, None, 2);
+        if cockpit {
+            input(&mut app, Some(KeyF), 1);
+        }
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseMotion>()
+            .delta = Vec2::new(60., 30.);
+        input(&mut app, Some(KeyW), 2);
+        let angle = |app: &App| {
+            let f = app.world().resource::<Flight>();
+            if cockpit { f.head } else { f.boom }
+        };
+        let held = angle(&app);
+        assert!(held.x.abs() > 0.1);
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseMotion>()
+            .delta = Vec2::ZERO;
+        input(&mut app, None, 60);
+        assert_eq!(angle(&app), held);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Middle);
+        input(&mut app, None, 1);
+        assert_eq!(
+            angle(&app),
+            if cockpit {
+                Vec2::ZERO
+            } else {
+                Vec2::new(0., 0.235)
+            }
+        );
+        assert_eq!(log(&app).sim.mode, dynamics::Mode::Autopilot);
+    }
 }
 
 #[test]
@@ -1902,4 +1923,25 @@ fn right_click_on_pilot_key_opens_planning_without_engaging() {
     input(&mut app, None, 1);
     assert!(app.world().resource::<Flight>().panel == Panel::Afcs);
     assert_ne!(log(&app).sim.mode, dynamics::Mode::Autopilot);
+}
+
+#[test]
+fn only_escape_menu_freezes_both_clocks_during_local_flight() {
+    let mut app = simulation();
+    input(&mut app, Some(KeyL), 3);
+    for panel in [
+        Panel::Afcs,
+        Panel::Chart,
+        Panel::Planet,
+        Panel::Radio,
+        Panel::Missions,
+        Panel::Pause,
+    ] {
+        app.world_mut().resource_mut::<Flight>().panel = panel;
+        let (utc, met) = (log(&app).utc, log(&app).elapsed);
+        input(&mut app, None, 3);
+        let expected = if panel == Panel::Pause { 0. } else { 0.3 };
+        assert!((log(&app).utc - utc - expected).abs() < 1e-5);
+        assert!((log(&app).elapsed - met - expected).abs() < 1e-5);
+    }
 }

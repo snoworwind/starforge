@@ -128,6 +128,7 @@ pub fn entry(b: usize, excess: f64, v: &Vehicle) -> Option<Entry> {
             let x = (i as f64 + 0.5) * dx;
             let col = gas(b, altitude + x * x / (2. * curvature));
             e.peak_q = e.peak_q.max(0.5 * col.density * airspeed * airspeed);
+            // The flight controller retracts the outer diverter during this pass.
             e.flux = e.flux.max(col.flux_mw(airspeed));
             airspeed *= (-0.5 * cd_area * col.density * dx / v.mass()).exp();
         }

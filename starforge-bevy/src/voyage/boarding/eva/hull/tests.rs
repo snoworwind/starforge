@@ -592,12 +592,17 @@ fn turning_suit_skin_and_thruster_pack_fit_the_full_yaw_envelope() {
                         skinned += skin[joint as usize].transform_point3(p) * weight;
                     }
                 }
-                if matches!(indices[0], 5 | 11) {
+                let primary = indices[usize::from(weights[1] > weights[0])];
+                if matches!(primary, 5 | 11 | 15..=44) {
                     // Gloves clear the moving waist ferrule in every
                     // direction of pull, and do not cross one another.
                     assert!(skinned.y > 1.034, "glove near tape {skinned}");
                     let chest = skin[1].inverse().transform_point3(skinned);
-                    let side = if indices[0] == 5 { -1. } else { 1. };
+                    let side = if matches!(primary, 5 | 15..=29) {
+                        -1.
+                    } else {
+                        1.
+                    };
                     assert!(side * chest.x > 0.005, "crossed gloves {chest}");
                 }
                 // The capsule is a surface of revolution, so this also

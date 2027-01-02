@@ -455,10 +455,17 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
         let (eye, view, fov) = if walk {
             (Vec3::Y * 1.68, rot, 73.)
         } else {
-            let (angles, base_fov) = f.helm.view(f.head, 82. + f.pilot_zoom);
-            if f.helm.active() {
+            let lean = f.helm.lean;
+            let opening = f.hotas.opening_view();
+            let (angles, base_fov) =
+                opening.unwrap_or_else(|| f.helm.view(f.head, 82. + f.pilot_zoom));
+            if f.helm.active() || opening.is_some() {
                 let head = Quat::from_euler(EulerRot::YXZ, angles.x, angles.y, 0.);
-                (rot * ships::COCKPIT, rot * head, base_fov)
+                (
+                    rot * (ships::COCKPIT + lean.translation),
+                    rot * lean.rotation * head,
+                    base_fov,
+                )
             } else {
                 let feel = f.feel;
                 let shift = (-feel.accel * Vec3::new(0.0011, 0.0009, 0.0013))
@@ -484,10 +491,11 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
                     angles.y + pitch_lag + shake_pitch,
                     shake_roll,
                 );
-                let eye = rot * (ships::COCKPIT + shift + shake_pos + Vec3::Y * settle);
+                let eye = rot
+                    * (ships::COCKPIT + lean.translation + shift + shake_pos + Vec3::Y * settle);
                 (
                     eye,
-                    rot * head,
+                    rot * lean.rotation * head,
                     (base_fov + feel.fov_delta).clamp(62., 102.),
                 )
             }

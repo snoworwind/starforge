@@ -47,6 +47,16 @@ pub(super) fn center(id: usize) -> Vec3 {
     }
 }
 
+// Aim inside the near edge of the larger LCD touch areas. The tiny
+// hardware keys still require centre contact.
+pub(super) fn touch_point(id: usize) -> Vec3 {
+    let p = center(id);
+    match id {
+        0..=3 => p + DOWN * 0.082 - Vec3::X * p.x.signum() * 0.11,
+        4 | 5 => p + Vec3::Z * 0.055 - Vec3::X * p.x.signum() * 0.085,
+        _ => p,
+    }
+}
 #[derive(Clone, Copy)]
 struct Face {
     p: Vec3,
@@ -79,14 +89,14 @@ impl Face {
         self.down.cross(Vec3::X).normalize()
     }
 
-    fn intersect(self, ray: Vec3) -> Option<(f32, Vec2)> {
+    fn intersect(self, eye: Vec3, ray: Vec3) -> Option<(f32, Vec2)> {
         let n = self.normal();
         let denom = ray.dot(n);
         if denom >= -1e-5 {
             return None;
         }
-        let t = (self.p - COCKPIT).dot(n) / denom;
-        let d = COCKPIT + ray * t - self.p;
+        let t = (self.p - eye).dot(n) / denom;
+        let d = eye + ray * t - self.p;
         (t > 0.).then_some((t, Vec2::new(d.x, d.dot(self.down))))
     }
 }
@@ -94,13 +104,13 @@ impl Face {
 /// Ray from the seat in ship coordinates. Keep the six rotary centres
 /// clickable ahead of the adjacent LCDs. Forgiving edges and the four
 /// companion keys on each dial only take effect in otherwise empty space.
-pub(super) fn hit(ray: Vec3) -> Option<usize> {
+pub(super) fn hit(offset: Vec3, ray: Vec3) -> Option<usize> {
     let mut nearest = f32::INFINITY;
     let mut exact = None;
     let mut padding = None;
     for id in 0..COUNT {
         let pad = face(id);
-        let Some((t, d)) = pad.intersect(ray) else {
+        let Some((t, d)) = pad.intersect(COCKPIT + offset, ray) else {
             continue;
         };
         let half = pad.span * 0.5;
@@ -215,7 +225,7 @@ impl Travel {
         self.lit = approach(self.lit, lit);
         self.focus = approach(self.focus, f32::from(flight.helm.hover == Some(id)));
         // A one-frame click must give a full detent, then spring back.
-        self.press = if flight.helm.pressed == Some(id) {
+        self.press = if flight.hotas.contact(id) {
             1.
         } else {
             approach(self.press, 0.)
@@ -567,11 +577,11 @@ mod tests {
     fn seat_can_target_every_screen_dial_and_rocker() {
         for id in 0..COUNT {
             let ray = (center(id) - COCKPIT).normalize();
-            assert_eq!(hit(ray), Some(id));
-            assert_eq!(hit(-ray), None);
+            assert_eq!(hit(Vec3::ZERO, ray), Some(id));
+            assert_eq!(hit(Vec3::ZERO, -ray), None);
         }
-        assert_eq!(hit(Vec3::NEG_Z), None);
-        assert_eq!(hit(Vec3::ZERO), None);
+        assert_eq!(hit(Vec3::ZERO, Vec3::NEG_Z), None);
+        assert_eq!(hit(Vec3::ZERO, Vec3::ZERO), None);
     }
 
     #[test]

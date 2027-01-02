@@ -101,6 +101,7 @@ fn pose(i: usize, now: f32, look: f32, talking: bool) -> [Transform; JOINTS] {
             p[k + 1].translation = p[k].translation + p[k].rotation * (b[k + 1] - b[k]);
         }
     }
+    fingers::pose(&mut p, &b, 0., [0.; 2], false);
     p
 }
 

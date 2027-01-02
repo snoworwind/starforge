@@ -77,7 +77,7 @@ export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64 CARGO_PROFILE_RELEASE_STRIP=symbol
 target=x86_64-pc-windows-gnu
 cargo build --locked --release --manifest-path starforge-bevy/Cargo.toml --target "$target" --bin starforge-bevy
 exe="starforge-bevy/target/$target/release/starforge-bevy.exe"
-python3 -B .github/scripts/package_release.py --tag v0.1.0-alpha.7 --target "$target" --binary "$exe" --output dist
+python3 -B .github/scripts/package_release.py --tag v0.1.0-alpha.8 --target "$target" --binary "$exe" --output dist
 x86_64-w64-mingw32-objdump -p "$exe" | grep "DLL Name"
 ```
 

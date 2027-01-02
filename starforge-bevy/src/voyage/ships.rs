@@ -3,6 +3,7 @@
 mod actuator;
 pub(super) mod cabin;
 mod gear;
+pub(super) mod hotas;
 mod model;
 use model::Model;
 mod wear;

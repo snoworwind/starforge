@@ -1492,6 +1492,8 @@ fn boom(log: &Journal, f: &Flight) -> f32 {
     ))
 }
 
+pub(super) const PILOT_ROOT: Vec3 = Vec3::new(SEAT.x, BRIDGE, SEAT.y);
+
 // Use the same support points as the other crew see over the network.
 pub(super) fn cabin_body(log: &Journal, f: &Flight) -> Option<(Transform, f32)> {
     let b = &f.boarding;
@@ -1516,7 +1518,7 @@ pub(super) fn cabin_body(log: &Journal, f: &Flight) -> Option<(Transform, f32)> 
         ));
     }
     f.cockpit
-        .then(|| (Transform::from_xyz(SEAT.x, BRIDGE, SEAT.y), 0.47))
+        .then(|| (Transform::from_translation(PILOT_ROOT), 0.47))
 }
 
 pub(super) fn first_person(log: &Journal, f: &Flight) -> bool {

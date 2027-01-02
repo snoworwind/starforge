@@ -47,8 +47,11 @@ fn terrain_profile(
 }
 
 impl Sim {
+    pub(in crate::voyage) fn node_accel(&self) -> f64 {
+        self.vehicle.rcs_accel() * 0.87 * f64::from(self.node_power) / 100.
+    }
     pub(in crate::voyage) fn ignition_in(&self, node: &Node, t: f64) -> f64 {
-        node.time - t - node.dv.length() / (2. * (self.vehicle.rcs_accel() * 0.87).max(0.01))
+        node.time - t - node.dv.length() / (2. * self.node_accel().max(0.01))
     }
     pub(in crate::voyage) fn aligning_node(&self, t: f64) -> bool {
         self.stage == Stage::Nodes
@@ -83,9 +86,9 @@ impl Sim {
 
     fn envelope(&self) -> Envelope {
         let (fraction, vertical, horizontal, ceiling, q) = match self.vehicle.mode {
-            EngineMode::Economy => (0.54, 5., 12., 1350., 19000.),
-            EngineMode::Standard => (0.79, 14., 37., 2450., 35000.),
-            EngineMode::Boost => (0.88, 45., 105., 4700., 65000.),
+            EngineMode::Economy => (0.63, 20., 32., 2400., 28000.),
+            EngineMode::Standard => (0.79, 180., 240., 7500., 145000.),
+            EngineMode::Boost => (0.88, 750., 950., 15000., 500000.),
         };
         // Ease off before the independent reactor trip. Never suppress
         // the physical thermal or structural response.
@@ -216,6 +219,15 @@ impl Sim {
     pub(super) fn guide(&mut self, p: Position, t: f64, dt: f64) -> DVec3 {
         let s = self.state;
         let b = s.body;
+        // A missed capture or departure from the local sphere during a
+        // pause must not circularize around the wrong primary.
+        if matches!(self.stage, Stage::Orbit | Stage::Approach | Stage::Descent)
+            && self.target != b
+            && matches!(self.route, Some((_, Command::Go { .. })))
+        {
+            self.stage = Stage::Transfer;
+            self.status = "已飞越目标 · 重新拦截".into();
+        }
         let r = s.r.length();
         let u = s.r / r;
         let vr = s.v.dot(u);
@@ -233,7 +245,7 @@ impl Sim {
         let radial = |h: f64, a: f64| braking(h - p.altitude, a).clamp(-safe, safe);
         let budget = self.envelope();
         let approach = (limit * budget.fraction)
-            .min(budget.horizontal * 0.68)
+            .min((budget.horizontal * 0.68).min(65.))
             .max(1.);
         let level = |speed: f64, ac: f64, goal: DVec3| {
             let vertical = ((speed - vr) / servo).clamp(-ac, ac);
@@ -384,6 +396,27 @@ impl Sim {
                     }
                     self.duration = 0.;
                     self.remaining = None;
+                }
+                // Intercept from a free-flight state can point through an
+                // intervening primary. Deflect the predicted impact parameter
+                // before the close-range horizon controller takes over.
+                if b != dest && vr < -100. && r > p.radius() * 1.5 {
+                    let until = -s.r.dot(s.v) / s.v.length_squared();
+                    let miss = s.r + s.v * until;
+                    let clearance = p.radius() + edge * 1.5;
+                    if until > 0. && until < 1800. && miss.length() < clearance {
+                        self.vehicle.program = Program::Pilot;
+                        let along = s.v.normalize();
+                        let axis = miss
+                            .try_normalize()
+                            .filter(|_| miss.length() > 100.)
+                            .or_else(|| dir.reject_from_normalized(along).try_normalize())
+                            .unwrap_or_else(|| along.any_orthonormal_vector());
+                        let need = 2. * (clearance - miss.length()) / until.powi(2);
+                        let cap = self.vehicle.rcs_accel() * 0.8;
+                        self.terrain_alert = Some("航路受阻 · 绕开天体");
+                        return -g + axis * need.min(cap) - along * (need - cap).clamp(0., cap);
+                    }
                 }
                 let tangent = dir.reject_from_normalized(u);
                 // Keep thrust clear of the departure horizon. Coast around the limb
@@ -561,6 +594,7 @@ impl Sim {
                 }
             }
             Stage::Nodes => {
+                let limit = self.node_accel();
                 let Some(node) = self.nodes.first().copied() else {
                     self.stop(Mode::Guidance, "无节点");
                     return Z;

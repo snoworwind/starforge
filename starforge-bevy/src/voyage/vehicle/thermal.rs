@@ -177,8 +177,9 @@ impl Vehicle {
             // Damage depends on time above the limit, including a short
             // transient that cools again inside a long coast step.
             let damage = (self.heat - 1.12).max(0.) * 0.0025;
-            let overload = ((self.pressure / 2.5e6 - 1.).max(0.) * (self.load / 45. - 1.).max(0.))
-                .min(12.)
+            let overload = ((self.pressure * self.transmission(self.mach).0 / 2.5e6 - 1.).max(0.)
+                * (self.load / 45. - 1.).max(0.))
+            .min(12.)
                 * 0.003;
             let repair = (0.64 - self.heat).max(0.) * 0.00024;
             self.integrity = (self.integrity + (repair - damage - overload) * h).clamp(0., 1.);

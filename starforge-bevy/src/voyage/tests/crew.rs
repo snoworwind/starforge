@@ -39,6 +39,9 @@ fn crew_desk_blocks_steering_and_flight_commands_until_closed() {
     let mut app = offline_flight();
     let before = log(&app).ship.world();
     let elapsed = log(&app).elapsed;
+    let mut reference = offline_flight();
+    reference.world_mut().resource_mut::<Passport>().log = log(&app).clone();
+    input(&mut reference, Some(F8), 1);
     input(&mut app, Some(F8), 1);
     for key in [
         ArrowUp,
@@ -58,13 +61,14 @@ fn crew_desk_blocks_steering_and_flight_commands_until_closed() {
         KeyR,
     ] {
         input(&mut app, Some(key), 3);
+        input(&mut reference, None, 3);
         let f = app.world().resource::<Flight>();
         assert!(f.panel == Panel::Radio && f.bridge.desk, "{key:?}");
         assert!(f.course.is_none() && f.gate.is_none());
         assert_eq!(f.target, 2);
-        assert_eq!(f.velocity, Vec3::ZERO);
-        assert_eq!(log(&app).ship.world(), before);
-        assert_eq!(log(&app).elapsed, elapsed);
+        assert_eq!(f.velocity, reference.world().resource::<Flight>().velocity);
+        assert_eq!(log(&app).ship.world(), log(&reference).ship.world());
+        assert!(log(&app).elapsed > elapsed);
     }
     input(&mut app, Some(F8), 1);
     input(&mut app, Some(KeyW), 3);

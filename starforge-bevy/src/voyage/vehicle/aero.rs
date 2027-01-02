@@ -120,11 +120,27 @@ pub(in crate::voyage) fn wind(body: usize, z: f64, up: DVec3, east: DVec3) -> DV
 }
 
 impl Vehicle {
+    fn flow_diversion(&self, mach: f64) -> f64 {
+        if !self.shield || self.aerobraking {
+            return 0.;
+        }
+        let x = ((mach - 0.8) / 3.).clamp(0., 1.);
+        let emitters = ((2950. - self.temperature[4]) / 720.).clamp(0., 1.);
+        x * x * (3. - 2. * x) * emitters * self.integrity
+    }
+    // Fractions of ambient pressure and heat flux that reach the hull.
+    pub(in crate::voyage) fn transmission(&self, mach: f64) -> (f64, f64) {
+        let diverted = self.flow_diversion(mach);
+        (1. - 0.92 * diverted, 1. - 0.985 * diverted)
+    }
     pub(super) fn aerodynamics(&mut self, gas: Gas, velocity: DVec3, dt: f64) -> (DVec3, DVec3) {
         let speed = velocity.length();
         self.pressure = 0.5 * gas.density * speed * speed;
         self.mach = gas.mach(speed);
-        self.heating = gas.flux_mw(speed);
+        // The outer field diverts the hypersonic flow before it reaches the
+        // inner heat shield. Keep ambient q for telemetry and safety checks.
+        let (pressure_fraction, thermal_fraction) = self.transmission(self.mach);
+        self.heating = gas.flux_mw(speed) * thermal_fraction;
         self.aoa = 0.;
         self.slip = 0.;
         if self.pressure < 1e-10 {
@@ -146,7 +162,7 @@ impl Vehicle {
         let lateral = normal - u * normal.dot(u);
         // Exact quadratic drag for frozen density and direction. Rotate
         // that shortened vector for lift, which may not inject energy.
-        let resistance = cd * area * self.pressure / self.mass();
+        let resistance = cd * area * self.pressure * pressure_fraction / self.mass();
         let ratio = dt * resistance / speed;
         let deflection = ratio.ln_1p() * lateral.length() / cd;
         let out = (u * deflection.cos() + lateral.normalize_or_zero() * deflection.sin())
@@ -155,7 +171,7 @@ impl Vehicle {
         let accel = self.attitude * dv;
         // Mean pressure centre slightly behind COM. At very high q the
         // magnetic envelope moves the centre inboard to unload the hull.
-        let arm = 1.15 * (1. - 0.76 * field);
+        let arm = 1.15 * (1. - 0.76 * field) * (1. - 0.96 * self.flow_diversion(self.mach));
         let weathercock = DVec3::Z.cross(dv * self.mass()) * arm;
         let damping = self.omega * (area * self.pressure * 140. / speed);
         let i = self.inertia();

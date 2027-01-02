@@ -21,10 +21,10 @@ pub(super) fn drift(
     let ship = log.ship;
     let boots = log.sim.boots;
     let gravity = gravity(log);
-    let compensator = log.sim.vehicle.integrity;
-    let residual =
-        (log.sim.vehicle.attitude.inverse() * log.sim.acceleration * (1. - 0.996 * compensator))
-            .as_vec3();
+    let residual = (log.sim.vehicle.attitude.inverse()
+        * log.sim.acceleration
+        * log.sim.vehicle.cabin_fraction())
+    .as_vec3();
     let Some(p) = log.walker.as_mut() else { return };
     let frame = Quat::from_rotation_y(ship.yaw);
     let thrust = Quat::from_rotation_y(p.yaw - ship.yaw)

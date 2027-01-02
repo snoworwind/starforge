@@ -719,7 +719,10 @@ fn manual_and_wait_warp_obey_height_and_entry_risk() {
     let (mut l, mut f) = circular();
     assert_eq!(warp_limit(&l, &f), 6);
     command(&mut l, &mut f, Command::Warp(9));
-    assert_eq!(l.sim.warp, 6);
+    assert_eq!(l.sim.warp, 9);
+    let t = l.utc;
+    frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1);
+    assert!((l.utc - t - 100.).abs() < 1e-4);
     l.sim.state.v = -l.sim.state.r.normalize() * 8000.;
     assert!(warp_limit(&l, &f) <= 2);
     l.ship.altitude = super::super::terrain::height(2, l.ship.up) + 80.;
@@ -763,4 +766,309 @@ fn handoff_releases_cruise_and_hold_without_changing_velocity() {
     assert!(f.avionics.hold.is_none() && !f.avionics.level && f.cruise == 0.);
     assert_eq!(old.v, l.sim.state.v);
     assert_eq!(old.r, l.sim.state.r);
+}
+
+#[test]
+fn optional_pacing_flies_to_mars_and_returns_to_realtime() {
+    let (mut l, mut f) = start(0);
+    command(&mut l, &mut f, Command::AutoWarp);
+    assert!(f.auto_pace && !l.sim.auto_warp);
+    command(&mut l, &mut f, site(Position::anchor(4), false));
+    assert!(l.sim.auto_warp);
+    let mut peak = 0_f64;
+    for _ in 0..6000 {
+        frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1);
+        peak = peak.max(l.sim.actual);
+        if l.sim.stage == Stage::Idle {
+            break;
+        }
+    }
+    println!("peak {peak}x, {} {}", l.utc - EPOCH, l.sim.status);
+    assert!(peak > 10000.);
+    assert_eq!(l.ship.body, 4);
+    assert_eq!(l.sim.stage, Stage::Idle);
+    assert_eq!(l.sim.warp, 0);
+    assert!(l.sim.state.elements().ecc < 0.001);
+    command(&mut l, &mut f, Command::Warp(0));
+    assert!(!f.auto_pace);
+}
+
+#[test]
+fn node_throttle_changes_burn_lead_and_real_acceleration() {
+    let (mut l, mut f) = circular();
+    let full = l.sim.node_accel();
+    command(&mut l, &mut f, Command::NodePower(25));
+    let node = Node {
+        time: l.utc + 100.,
+        dv: DVec3::X * full * 4.,
+    };
+    assert!((l.sim.ignition_in(&node, l.utc) - 92.).abs() < 1e-6);
+    command(&mut l, &mut f, Command::Nodes(vec![node], true));
+    command(&mut l, &mut f, Command::NodePower(100));
+    assert_eq!(l.sim.node_power, 25);
+    assert_eq!(warp_limit(&l, &f), 9);
+    l.utc += 80.;
+    assert_eq!(warp_limit(&l, &f), 3);
+    l.utc += 12.1;
+    assert_eq!(warp_limit(&l, &f), 0);
+    let request = l.sim.guide(l.ship, l.utc, 0.1);
+    assert!((request.length() - full * 0.25).abs() < 1e-6);
+}
+
+#[test]
+fn pilot_atmosphere_departure() {
+    for mode in EngineMode::ALL {
+        let (mut l, mut f) = start(0);
+        command(&mut l, &mut f, Command::Engine(mode));
+        command(&mut l, &mut f, Command::Hover);
+        for _ in 0..1800 {
+            frame(
+                &mut l,
+                &mut f,
+                &ButtonInput::default(),
+                Vec2::ZERO,
+                1. / 60.,
+            );
+            if l.ship.altitude - terrain::height(2, l.ship.up) > 70. {
+                break;
+            }
+        }
+        command(&mut l, &mut f, Command::Mode(Mode::Assist));
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::Space);
+        keys.press(KeyCode::ShiftLeft);
+        let start = l.utc;
+        let mut peak = 0_f64;
+        for _ in 0..9000 {
+            frame(&mut l, &mut f, &keys, Vec2::ZERO, 1. / 60.);
+            peak = peak.max(l.sim.vehicle.heat);
+            if l.ship.altitude >= 100000. || l.ground() {
+                break;
+            }
+        }
+        println!(
+            "PILOT {mode:?} h={} time={} heat={peak} integrity={} v={}",
+            l.ship.altitude,
+            l.utc - start,
+            l.sim.vehicle.integrity,
+            l.sim.state.v.length()
+        );
+        assert!(l.ship.altitude >= 100000. && l.sim.vehicle.integrity > 0.999 && peak < 1.);
+    }
+}
+
+#[test]
+fn direct_mars_route_recovers_after_handoff() {
+    // Synthetic inbound and outbound states based on observed Mars approach speeds.
+    for (height, speed) in [
+        (17836000., 13286.),
+        (689000., 2195.),
+        (671000., 20000.),
+        (671000., -20000.),
+    ] {
+        let (mut l, mut f) = circular();
+        command(&mut l, &mut f, site(Position::anchor(4), false));
+        command(&mut l, &mut f, Command::Mode(Mode::Manual));
+        assert!(l.sim.can_resume_route());
+        l.ship = Position::anchor(4);
+        l.ship.altitude = height;
+        l.sim.state = orbital::surface(l.ship, l.utc);
+        l.sim.state.v = -l.sim.state.r.normalize() * speed;
+        let before = l.sim.state;
+        command(&mut l, &mut f, Command::Resume);
+        assert_eq!(l.sim.state.v, before.v);
+        assert_eq!(l.sim.state.r, before.r);
+        assert_eq!(l.sim.stage, Stage::Orbit);
+        command(&mut l, &mut f, Command::AutoWarp);
+        let mut min = height;
+        for _ in 0..6000 {
+            frame(
+                &mut l,
+                &mut f,
+                &ButtonInput::default(),
+                Vec2::ZERO,
+                1. / 60.,
+            );
+            min = min.min(l.ship.altitude);
+            if l.sim.stage == Stage::Idle || l.ground() {
+                break;
+            }
+        }
+        println!(
+            "CAPTURE speed={speed} h={height} min={min} final={} {} ecc={}",
+            l.ship.altitude,
+            l.sim.status,
+            l.sim.state.elements().ecc
+        );
+        assert_eq!(l.ship.body, 4);
+        assert!(
+            min > 10000.
+                && l.sim.stage == Stage::Idle
+                && !l.ground()
+                && l.sim.state.elements().ecc < 0.001
+                && !l.sim.can_resume_route()
+        );
+    }
+}
+
+#[test]
+fn route_does_not_replace_explicit_hover_or_survive_cancel() {
+    let (mut l, mut f) = circular();
+    command(
+        &mut l,
+        &mut f,
+        Command::Go {
+            body: 2,
+            lat: 3.,
+            lon: 11.,
+            hover: true,
+            land: false,
+        },
+    );
+    assert_eq!(l.sim.stage, Stage::Approach);
+    command(&mut l, &mut f, Command::Mode(Mode::Manual));
+    command(&mut l, &mut f, Command::Resume);
+    assert_eq!(l.sim.stage, Stage::Approach);
+    assert!(l.sim.site.unwrap().distance(nav::normal(3., 11.)) < 1e-8);
+    command(&mut l, &mut f, Command::Mode(Mode::Manual));
+    command(&mut l, &mut f, Command::Cancel);
+    assert!(!l.sim.can_resume_route());
+}
+
+#[test]
+fn assisted_earth_return() {
+    for mode in [EngineMode::Standard, EngineMode::Boost] {
+        let (mut l, mut f) = start(0);
+        l.mode = nav::Mode::Flight;
+        l.ship.altitude = 100000.;
+        l.sim.ready = false;
+        initialize(&mut l, &mut f);
+        command(&mut l, &mut f, Command::Engine(mode));
+        command(&mut l, &mut f, Command::Mode(Mode::Assist));
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::ControlLeft);
+        keys.press(KeyCode::ShiftLeft);
+        let mut peak = 0_f64;
+        let mut vmax = 0_f64;
+        for _ in 0..6000 {
+            frame(&mut l, &mut f, &keys, Vec2::ZERO, 1. / 60.);
+            peak = peak.max(l.sim.vehicle.heat);
+            vmax = vmax.max(l.sim.state.surface_velocity(l.utc).length());
+            if l.ship.altitude - terrain::height(2, l.ship.up) < 80. || l.ground() {
+                break;
+            }
+        }
+        let clearance = l.ship.altitude - terrain::height(2, l.ship.up);
+        println!(
+            "RETURN {mode:?} clearance={clearance} t={} heat={peak} health={} speed={} vmax={vmax}",
+            l.utc - EPOCH,
+            l.sim.vehicle.integrity,
+            l.sim.state.surface_velocity(l.utc).length()
+        );
+        assert!(
+            (0.0..80.).contains(&clearance)
+                && l.sim.state.surface_velocity(l.utc).length() < 25.
+                && !l.ground()
+                && l.sim.vehicle.integrity > 0.999
+                && peak < 1.
+        );
+    }
+}
+
+#[test]
+fn handoff_rechecks_power_and_disallows_stale_local_orders() {
+    let (mut l, mut f) = circular();
+    command(&mut l, &mut f, Command::Dock);
+    command(&mut l, &mut f, Command::Mode(Mode::Manual));
+    l.sim.vehicle.tripped = true;
+    command(&mut l, &mut f, Command::Resume);
+    assert!(l.sim.can_resume_route());
+    l.sim.vehicle.tripped = false;
+    l.ship = Position::anchor(4);
+    l.sim.state = orbital::surface(l.ship, l.utc);
+    command(&mut l, &mut f, Command::Resume);
+    assert_eq!(l.sim.stage, Stage::Idle);
+    assert!(f.notice.contains("引力中心"));
+}
+
+#[test]
+fn head_on_obstruction_deflects_without_changing_state() {
+    let (mut l, mut f) = circular();
+    l.ship.altitude = 9_000_000.;
+    l.sim.state = orbital::surface(l.ship, l.utc);
+    let u = l.sim.state.r.normalize();
+    l.sim.state.v = -u * 20000.;
+    command(&mut l, &mut f, site(Position::anchor(4), false));
+    let state = l.sim.state;
+    let request = l.sim.guide(l.ship, l.utc, 0.1);
+    assert!(request.is_finite() && request.reject_from_normalized(u).length() > 1.);
+    assert!(l.sim.terrain_alert.is_some());
+    assert_eq!(l.sim.state.v, state.v);
+    assert_eq!(l.sim.state.r, state.r);
+}
+
+#[test]
+fn failed_drive_under_height_hold_is_ballistic() {
+    let (mut l, mut f) = circular();
+    command(&mut l, &mut f, Command::Mode(Mode::Assist));
+    l.sim.vehicle.powered = false;
+    f.avionics.hold = Some(l.ship.altitude + 500.);
+    frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1);
+    assert_eq!(l.sim.vehicle.thrust, 0.);
+    assert!(l.valid());
+}
+
+#[test]
+#[ignore = "extended interplanetary handoff benchmark"]
+fn deep_space_handoff_matrix() {
+    let (mut first, mut pilot) = start(0);
+    command(&mut first, &mut pilot, Command::AutoWarp);
+    command(&mut first, &mut pilot, site(Position::anchor(4), false));
+    let step = |l: &mut Journal, f: &mut Flight| {
+        frame(l, f, &ButtonInput::default(), Vec2::ZERO, 1. / 60.)
+    };
+    for _ in 0..3000 {
+        step(&mut first, &mut pilot);
+        if first.sim.state.r.length() > 1e10 {
+            break;
+        }
+    }
+    assert_eq!(first.sim.stage, Stage::Transfer);
+    for label in ["manual", "lateral", "reverse", "offset"] {
+        let mut l = first.clone();
+        let mut f = Flight {
+            auto_pace: true,
+            ..Default::default()
+        };
+        command(&mut l, &mut f, Command::Mode(Mode::Manual));
+        let rel = l.sim.state.relative(4, l.utc);
+        let u = rel.r.normalize();
+        let side = u.cross(DVec3::Y).normalize();
+        match label {
+            "lateral" => l.sim.state.v += side * 50000.,
+            "reverse" => l.sim.state.v += u * 20000. - rel.v,
+            "offset" => l.sim.state.r += side * 1e9,
+            _ => {}
+        }
+        for _ in 0..60 {
+            step(&mut l, &mut f);
+        }
+        command(&mut l, &mut f, Command::Resume);
+        for _ in 0..6000 {
+            step(&mut l, &mut f);
+            if l.sim.stage == Stage::Idle {
+                break;
+            }
+        }
+        println!(
+            "HANDOFF {label} body={} altitude={} ecc={} {}",
+            l.ship.body,
+            l.ship.altitude,
+            l.sim.state.elements().ecc,
+            l.sim.status
+        );
+        assert!(
+            l.ship.body == 4 && l.sim.stage == Stage::Idle && l.sim.state.elements().ecc < 0.001
+        );
+    }
 }

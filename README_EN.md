@@ -24,7 +24,7 @@ Once you’ve repaired your ship, you can take off from your base, trade at the 
 
 ## Getting started
 
-Version **0.1.0-alpha.7** uses Bevy 0.20.1. To build from source, install stable Rust 1.97.1 or later and run the following from the repository root.
+Version **0.1.0-alpha.8** uses Bevy 0.20.1. To build from source, install stable Rust 1.97.1 or later and run the following from the repository root.
 
 ```sh
 cd starforge-bevy

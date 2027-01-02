@@ -29,6 +29,7 @@ impl DialDrag {
 
 #[derive(Default)]
 pub(super) struct Helm {
+    pub lean: Transform,
     pub hover: Option<usize>,
     pub pressed: Option<usize>,
     pub hold: f32,
@@ -117,7 +118,9 @@ impl Helm {
         {
             return None;
         }
-        let dir = Quat::from_rotation_x(-LOOK_DOWN) * (console::center(id) - COCKPIT);
+        let dir = Quat::from_rotation_x(-LOOK_DOWN)
+            * self.lean.rotation.inverse()
+            * (console::center(id) - COCKPIT - self.lean.translation);
         if dir.z >= -0.045 {
             return None;
         }
@@ -179,7 +182,12 @@ impl Helm {
 
         let previous = self.hover;
         self.hover = if requested && settled {
-            uv.and_then(|p| console::hit(local_ray(p, size, self.field)))
+            uv.and_then(|p| {
+                console::hit(
+                    self.lean.translation,
+                    self.lean.rotation * local_ray(p, size, self.field),
+                )
+            })
         } else {
             None
         };
@@ -302,7 +310,7 @@ mod tests {
         // Use the rendered camera projection, independent of the inverse
         // picking calculation. The pilot can start from any zoom and look.
         let (angles, fov) = helm.view(Vec2::new(0.74, -0.3), 68.);
-        let rot = Quat::from_euler(EulerRot::YXZ, angles.x, angles.y, 0.);
+        let rot = helm.lean.rotation * Quat::from_euler(EulerRot::YXZ, angles.x, angles.y, 0.);
         let proj = PerspectiveProjection {
             fov: fov.to_radians(),
             aspect_ratio: size.x / size.y,
@@ -310,7 +318,9 @@ mod tests {
             ..default()
         }
         .get_clip_from_view();
-        let ndc = proj.project_point3(rot.inverse() * (console::center(id) - COCKPIT));
+        let ndc = proj.project_point3(
+            rot.inverse() * (console::center(id) - COCKPIT - helm.lean.translation),
+        );
         (ndc.xy() * Vec2::new(0.5, -0.5) + 0.5) * size
     }
 
@@ -325,6 +335,23 @@ mod tests {
         (helm, keys)
     }
 
+    #[test]
+    fn lean_keeps_the_key_under_the_cursor() {
+        for id in 0..console::COUNT {
+            let (mut helm, keys) = ready(SIZE);
+            let mut controls = super::super::ships::hotas::Controls::default();
+            let p = point(id, SIZE, &helm);
+            controls.touch(id);
+            for _ in 0..12 {
+                controls.step(0.06, None);
+                helm.lean = controls.sight();
+                let q = point(id, SIZE, &helm);
+                assert!(p.distance(q) < 0.005, "key {id}: {p} moved to {q}");
+                helm.update(&keys, None, Some(p), 0., SIZE, 0.06);
+                assert_eq!(helm.hover, Some(id));
+            }
+        }
+    }
     #[test]
     fn all_controls_are_reachable_in_the_actual_seat_projection() {
         for size in [

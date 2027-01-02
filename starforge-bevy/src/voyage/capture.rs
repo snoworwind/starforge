@@ -152,6 +152,7 @@ struct Shot {
     path: PathBuf,
     cockpit: bool,
     planet_map: bool,
+    hands: bool,
     drive_view: Option<usize>,
     wait: u32,
     taken: bool,
@@ -189,7 +190,10 @@ pub(super) fn snapshot(app: &mut App, path: PathBuf, cockpit: bool) {
         next,
         path,
         cockpit,
-        drive_view: std::env::var_os("STARFORGE_DRIVE_SERIES").map(|_| 0),
+        hands: std::env::var_os("STARFORGE_HANDS").is_some() && cockpit,
+        drive_view: std::env::var_os("STARFORGE_DRIVE_SERIES")
+            .or_else(|| std::env::var_os("STARFORGE_AFCS_SERIES"))
+            .map(|_| 0),
         planet_map: std::env::var("STARFORGE_VOYAGE_MAP").is_ok_and(|v| v == "1"),
         wait: 0,
         taken: false,
@@ -221,7 +225,22 @@ fn take_shot(
             ("profile", 1.47, 0.12, 0.23),
             ("above", -0.55, 0.57, 0.49),
         ];
-        let views = if shot.cockpit {
+        let afcs = std::env::var_os("STARFORGE_AFCS_SERIES").is_some();
+        let views = if afcs {
+            [
+                ("dashboard", 0., 0., 0.),
+                ("nodes", 0., 0., 0.),
+                ("clock", 0., 0., 0.),
+                ("pilot", 0., 0., 0.),
+            ]
+        } else if shot.hands {
+            [
+                ("grip", 0., -1.35, 0.),
+                ("turn", 0., -1.35, 0.),
+                ("press", 0., -0.95, 0.),
+                ("switch", 0.61, -0.98, 0.),
+            ]
+        } else if shot.cockpit {
             [
                 ("forward", 0., 0., 0.),
                 ("panel", 0., -0.73, 0.),
@@ -246,10 +265,24 @@ fn take_shot(
             shot.taken = false;
         }
         let (_, yaw, pitch, zoom) = views[i];
+        if afcs {
+            f.panel = Panel::Afcs;
+            f.target = 4;
+            f.afcs_ui.tab = [0, 1, 4, 3][i];
+        }
         if shot.cockpit {
             f.head = Vec2::new(yaw, pitch);
             let mut keys = ButtonInput::default();
-            if i == 1 {
+            if shot.hands {
+                // Hold a reproducible frame of the real linkage for the
+                // asynchronous renderer without changing the flight state.
+                f.hotas.sample = Some(match i {
+                    0 => (Vec3::ZERO, None),
+                    1 => (Vec3::new(1., 1., -0.85), None),
+                    2 => (Vec3::new(0.5, 0., 0.), Some((super::console::AP, 0.36))),
+                    _ => (Vec3::ZERO, Some((14, 0.36))),
+                });
+            } else if i == 1 {
                 keys.press(KeyCode::AltLeft);
             }
             if let Some(window) = windows.iter().next() {

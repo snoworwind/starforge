@@ -121,6 +121,9 @@ pub(super) struct Vehicle {
     pub power: f64,
     pub temperature: [f64; 6],
     pub shield: bool,
+    // Retract the outer flow diverter during planned aerobraking.
+    #[serde(skip)]
+    pub aerobraking: bool,
     #[serde(default)]
     pub tripped: bool,
     pub integrity: f64,
@@ -162,6 +165,7 @@ impl Vehicle {
             power: 0.,
             temperature: [480., 370., 289., 294., 290., 300.],
             shield: true,
+            aerobraking: false,
             tripped: false,
             integrity: 1.,
             mach: 0.,
@@ -222,16 +226,33 @@ impl Vehicle {
     pub fn jumps_left(&self) -> u8 {
         (self.exotic_matter / self.jump_cost()).floor() as u8
     }
-    fn field_gain(&self) -> f64 {
-        match self.program {
-            Program::Cruise => 0.14,
-            Program::Docking => 0.23,
+    // Empty hull ratings. Precision and long-duration programs use separate,
+    // hull-specific continuous ratings. Cargo never changes installed force.
+    fn rated_axes(&self) -> (f64, f64) {
+        let spec = self.spec();
+        let dry = spec.dry + spec.drive_mass;
+        let (forward, vertical) = match self.program {
             Program::Pilot => match self.mode {
-                EngineMode::Economy => 0.82,
-                EngineMode::Standard => 1.,
-                EngineMode::Boost => 3.,
+                EngineMode::Economy => (10., 5.),
+                EngineMode::Standard => (60., 40.),
+                EngineMode::Boost => (200., 150.),
             },
-        }
+            program => {
+                let factor = if program == Program::Cruise {
+                    0.14
+                } else {
+                    0.23
+                } * spec.gross()
+                    / dry;
+                (spec.main * factor, spec.vtol * factor)
+            }
+        };
+        let scale = G * self.authority() * dry / self.mass();
+        (forward * scale, vertical * scale)
+    }
+    // Compensation acts only on occupants. Structural loads stay unfiltered.
+    pub fn cabin_fraction(&self) -> f64 {
+        1. - 0.998 * self.integrity
     }
     pub fn active_label(&self) -> &'static str {
         match self.program {
@@ -248,14 +269,11 @@ impl Vehicle {
         // hardware cannot make nameplate thrust even after cooling.
         (1. - (self.heat - 0.84).max(0.) * 3.8).max(0.) * self.integrity
     }
-    fn gain(&self) -> f64 {
-        self.spec().gross() / self.mass() * G * self.authority() * self.field_gain()
-    }
     pub fn max_accel(&self) -> f64 {
-        self.gain() * self.spec().main
+        self.rated_axes().0
     }
     pub fn lift_accel(&self) -> f64 {
-        self.gain() * self.spec().vtol
+        self.rated_axes().1
     }
     pub fn rcs_accel(&self) -> f64 {
         self.lift_accel() * 0.90

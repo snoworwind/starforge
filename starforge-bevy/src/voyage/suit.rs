@@ -1,10 +1,11 @@
-//! Sol expedition suit. The skin binds fifteen sibling joints in root space,
+//! Sol expedition suit. The skin binds 45 sibling joints in root space,
 //! in metres with +Y up and -Z forward. See tools/voyage_suit.py for geometry.
 use bevy::{gltf::GltfAssetLabel, mesh::skinning::SkinnedMesh, prelude::*};
 use std::f32::consts::TAU;
 
 const MODEL: &str = "voyage/suit/sol.glb";
-const JOINTS: usize = 15;
+const JOINTS: usize = 45;
+pub(super) mod fingers;
 const PELVIS: Vec3 = Vec3::new(0., 0.954, 0.);
 pub(super) const CHEST: Vec3 = Vec3::new(0., 1.081, 0.);
 const NECK: Vec3 = Vec3::new(0., 1.566, 0.);
@@ -25,6 +26,7 @@ fn bind() -> [Vec3; JOINTS] {
         joints[base + 4] = Vec3::new(s * 0.106, 0.527, -0.039);
         joints[base + 5] = Vec3::new(s * 0.116, BOOT_Y, 0.);
     }
+    fingers::bind(&mut joints);
     joints
 }
 
@@ -465,6 +467,7 @@ impl Motion {
             bone.rotation = frame * bone.rotation;
         }
         pose[2].rotation = Quat::from_rotation_y(-self.bearing * 0.74) * pose[2].rotation;
+        fingers::pose(&mut pose, &rest, 0., [0.; 2], false);
         pose
     }
 }
@@ -493,6 +496,98 @@ fn solve_leg(hip: Vec3, foot: Vec3, femur: Vec3, tibia: Vec3, rotation: Quat) ->
         )),
         Transform::from_translation(ankle).with_rotation(rotation),
     ]
+}
+
+// Solve in seat coordinates. The elbow pole is outboard and below the
+// forearm, keeping the sleeves away from the knees and the instrument panel.
+fn fly_controls(
+    pose: &mut [Transform; JOINTS],
+    controls: &super::ships::hotas::Controls,
+    blend: f32,
+) {
+    let rest = bind();
+    let hands = [true, false].map(|left| controls.wrist(left, super::boarding::PILOT_ROOT));
+    let wrists = [0, 1].map(|i| pose[5 + i * 6].translation.lerp(hands[i].0, blend));
+    let hip = pose[0].translation;
+    let offsets = [3, 9].map(|i| rest[i] - PELVIS);
+    // Lean the rigid torso as a single unit. Project a small forward
+    // weight shift along the seat, then rotate around the pelvis. Each
+    // correction moves both shoulders together. Keep some elbow flex.
+    let reach = controls.reach() * blend;
+    let mut shift = Vec3::NEG_Z * 0.105 * reach;
+    let mut torso = pose[1].rotation * Quat::from_rotation_x(-blend * 0.23 - reach * 0.72);
+    let arm = rest[3].distance(rest[4]) + rest[4].distance(rest[5]);
+    let limit = arm - 0.018 * blend;
+    for _ in 0..14 {
+        let mut solved = true;
+        for i in 0..2 {
+            let offset = torso * offsets[i];
+            let delta = wrists[i] - hip - shift - offset;
+            let excess = delta.length() - limit;
+            if excess < 0.0001 {
+                continue;
+            }
+            solved = false;
+            let axis = offset.cross(delta.normalize());
+            let gain = excess / (axis.length_squared() + 0.054);
+            let tilt = (axis * gain).clamp_length_max(0.25);
+            torso = Quat::from_scaled_axis(tilt) * torso;
+            let step = delta.normalize() * gain;
+            shift = (shift + step * Vec3::new(0.018, 0., 0.054))
+                .clamp(Vec3::new(-0.085, 0., -0.235), Vec3::new(0.085, 0., 0.));
+        }
+        if solved {
+            break;
+        }
+    }
+    pose[0].translation += shift;
+    pose[1].translation = hip + shift + torso * (CHEST - PELVIS);
+    pose[1].rotation = torso;
+    // The pelvis can move forward on the cushion, never the boot soles.
+    for leg in [6, 12] {
+        let foot = pose[leg + 2];
+        let bones = solve_leg(
+            pose[leg].translation + shift,
+            foot.translation,
+            rest[leg + 1] - rest[leg],
+            rest[leg + 2] - rest[leg + 1],
+            foot.rotation,
+        );
+        pose[leg..leg + 3].copy_from_slice(&bones);
+    }
+    for (i, (base, side)) in [(3, -1.), (9, 1.)].into_iter().enumerate() {
+        let rotation = hands[i].1;
+        let humerus = rest[base + 1] - rest[base];
+        let radius = rest[base + 2] - rest[base + 1];
+        let (a, b) = (humerus.length(), radius.length());
+        let shoulder = hip + shift + torso * offsets[i];
+        let dir = (wrists[i] - shoulder).normalize_or(Vec3::NEG_Z);
+        // If a future cockpit puts a switch out of range, stop short.
+        // Never manufacture reach by moving a shoulder off the ribcage.
+        let d = wrists[i]
+            .distance(shoulder)
+            .clamp((a - b).abs() + 0.001, a + b - 0.001);
+        let wrist = shoulder + dir * d;
+        let along = (a * a - b * b + d * d) / (2. * d);
+        let pole = Vec3::new(0.45 * side, -1., 0.6);
+        let elbow = shoulder
+            + dir * along
+            + (pole - dir * pole.dot(dir)).normalize_or(Vec3::X * side)
+                * (a * a - along * along).max(0.).sqrt();
+        for (i, from, to, bone) in [
+            (base, shoulder, elbow, humerus),
+            (base + 1, elbow, wrist, radius),
+        ] {
+            let initial = pose[i].rotation;
+            pose[i].translation = from;
+            pose[i].rotation =
+                Quat::from_rotation_arc(initial * bone.normalize(), (to - from).normalize())
+                    * initial;
+        }
+        pose[base + 2].translation = wrist;
+        pose[base + 2].rotation = pose[base + 2].rotation.slerp(rotation, blend);
+    }
+    fingers::pose(pose, &rest, blend, hands.map(|h| h.2), controls.dual);
 }
 
 /// Run after writing the root transform. An occluded EVA suit still
@@ -603,6 +698,16 @@ pub(super) fn animate(
             continue;
         }
         let mut pose = pilot.motion.pose(now);
+        if pilot.first_person
+            && !remote
+            && !pilot.floating
+            && hip_drop > 0.25
+            && let Some(f) = flight.as_deref()
+            && f.cockpit
+            && f.boarding.place().is_none()
+        {
+            fly_controls(&mut pose, &f.hotas, smooth((hip_drop - 0.25) / 0.22));
+        }
         if pilot.first_person {
             // Neck is a sibling of the limb joints. Retract the entire
             // helmet into the chest without affecting arms or other suits.
@@ -758,6 +863,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grip_and_button_reach_keep_both_arm_lengths() {
+        let rest = bind();
+        let mut controls = super::super::ships::hotas::Controls::default();
+        for dual in [true, false] {
+            controls.dual = dual;
+            for axes in [
+                Vec3::ZERO,
+                Vec3::ONE,
+                Vec3::new(0., -1., -1.),
+                Vec3::new(1., -1., 1.),
+                Vec3::new(0., 1., -1.),
+            ] {
+                for id in 0..super::super::console::COUNT {
+                    for step in 0..=18 {
+                        let t = step as f32 * 0.04;
+                        controls.sample = Some((axes, Some((id, t))));
+                        controls.step(0., None);
+                        let mut pose = Motion {
+                            hip_drop: 0.47,
+                            ..default()
+                        }
+                        .pose(0.);
+                        fly_controls(&mut pose, &controls, 1.);
+                        for base in [3, 9] {
+                            let socket =
+                                pose[1].translation + pose[1].rotation * (rest[base] - CHEST);
+                            assert!(socket.distance(pose[base].translation) < 1e-5);
+                            assert!(pose[0].translation.distance(pose[1].translation) < 0.128);
+                            for j in base..base + 2 {
+                                let tip = pose[j].translation
+                                    + pose[j].rotation * (rest[j + 1] - rest[j]);
+                                assert!(tip.distance(pose[j + 1].translation) < 1e-5);
+                            }
+                            assert!(
+                                pose[base + 2].translation.distance(
+                                    controls
+                                        .wrist(base == 3, super::super::boarding::PILOT_ROOT)
+                                        .0
+                                ) < 1e-5,
+                                "miss at {id} t={t} arm={base} axes={axes:?} dual={dual}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn pilot_and_mess_chairs_keep_knees_bent_and_boots_planted() {
         for hip_drop in [0.25, 0.47] {

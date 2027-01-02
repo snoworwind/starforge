@@ -16,6 +16,7 @@ mod dynamics;
 mod entry;
 mod eva_kit;
 mod formation;
+mod frontier;
 mod gate;
 mod handling;
 mod helm;
@@ -196,7 +197,9 @@ pub(crate) fn install(app: &mut App) {
     ships::cabin::install(app);
     app.add_systems(
         Update,
-        dock::sync.after(fly).run_if(in_state(GameState::Voyage)),
+        (dock::sync, suit::attend.after(dock::sync), frontier::sync)
+            .after(fly)
+            .run_if(in_state(GameState::Voyage)),
     );
     app.init_resource::<squad::Squad>()
         .add_systems(OnExit(GameState::Voyage), squad::close);
@@ -366,6 +369,7 @@ impl CameraFeel {
 
 #[derive(Resource, Default)]
 struct Flight {
+    briefing: Option<usize>,
     station: Option<dock::Visit>,
     auto_vertical: bool,
     leader: Option<(u32, orbital::State)>,
@@ -431,6 +435,7 @@ struct Flight {
     cruise: f32,
     inspecting: bool,
     boom: Vec2,
+    look_delay: f32,
     zoom: f32,
     lens: inspection::Lens,
     attitude: handling::Attitude,
@@ -509,7 +514,9 @@ impl Flight {
             // A vertical burn uses the belly ports, not the aft drives.
             0.
         } else {
-            self.thrust.clamp(0., 2.)
+            // All translations energize the same aft curvature field;
+            // the forward channel alone is used by helm authority checks.
+            (log.sim.vehicle.burn as f32).clamp(0., 1.).sqrt()
         }
     }
     fn set_course(&mut self, course: Course) {
@@ -731,9 +738,19 @@ fn fly(
     f.crew.clear_input();
     let mut action = f.action.take();
     let focused = windows.iter().any(|(w, _)| w.focused && w.visible);
+    if f.arrival.is_none() && (focused || f.briefing.is_some()) {
+        let empty = ButtonInput::default();
+        if frontier::handle(&mut pass, &mut f, if focused { &keys } else { &empty }) {
+            for (_, mut cursor) in &mut windows {
+                cursor.visible = true;
+                cursor.grab_mode = CursorGrabMode::None;
+            }
+            return;
+        }
+    }
     if f.station.is_some() && f.panel == Panel::None {
         f.command = None;
-        if focused && press(Escape) {
+        if focused && press(Escape) && f.station.as_ref().is_none_or(|v| v.talking.is_none()) {
             f.panel = Panel::Pause;
         }
         let active = focused && f.panel == Panel::None;
@@ -760,6 +777,9 @@ fn fly(
             dock::update(&mut pass, &mut f, &ButtonInput::default(), Vec2::ZERO, dt);
         }
         return;
+    }
+    if f.panel != Panel::Afcs {
+        f.afcs_ui.rescue_confirm = false;
     }
     if focused && !f.crew.aboard() && f.arrival.is_none() {
         if f.panel == Panel::None && press(KeyB) && dock::enter(&pass.log, &mut f) {
@@ -986,6 +1006,14 @@ fn fly(
             Some(if (6..12).contains(&id) { 1.28 } else { 0.91 }),
         );
         action = match command {
+            Some(Control::Autopilot) => {
+                if let Some(cmd) = hud::afcs::pilot_key(&pass.log, &f).2 {
+                    dynamics::command(&mut pass.log, &mut f, cmd);
+                    None
+                } else {
+                    Some(Action::Afcs)
+                }
+            }
             Some(Control::Afcs) => Some(Action::Afcs),
             Some(Control::Chart) => Some(Action::Chart),
             Some(Control::Transfer) => Some(Action::Travel),
@@ -1065,6 +1093,13 @@ fn fly(
         .into_iter()
         .enumerate()
         {
+            if i < 3
+                && f.panel == Panel::None
+                && pass.log.walker.is_none()
+                && keys.any_pressed([ShiftLeft, ShiftRight])
+            {
+                continue;
+            }
             if press(key) && f.course.is_none() {
                 f.chart_preview = None;
                 f.target = i;
@@ -1192,8 +1227,18 @@ fn fly(
         }
     }
     let right = !using_console && buttons.is_some_and(|b| b.pressed(MouseButton::Right));
-    let orbit = !walking && !f.cockpit && (f.inspecting || right);
-    let looking = !walking && f.cockpit && right;
+    let automatic = !walking && pass.log.sim.mode == dynamics::Mode::Autopilot;
+    let reset_view = buttons.is_some_and(|b| b.just_pressed(MouseButton::Middle));
+    f.look_delay = if !automatic || reset_view {
+        0.
+    } else if !using_console && (pointer.delta != Vec2::ZERO || wheel != 0.) {
+        1.25
+    } else {
+        (f.look_delay - dt).max(0.)
+    };
+    let free_look = right || f.look_delay > 0.;
+    let orbit = !walking && !f.cockpit && (f.inspecting || free_look);
+    let looking = !walking && f.cockpit && free_look;
     // A zoom or dial gesture may keep sending inertial wheel events after
     // release. Wait for a quiet gap before handing the wheel to cruise.
     let view_change =
@@ -1216,7 +1261,7 @@ fn fly(
     // of angular momentum, thrust and the exterior inspection boom.
     if looking {
         f.head.x = (f.head.x - pointer.delta.x * 0.003).clamp(-1.65, 1.65);
-        f.head.y = (f.head.y - pointer.delta.y * 0.003).clamp(-1.04, 0.84);
+        f.head.y = (f.head.y - pointer.delta.y * 0.003).clamp(-1.48, 0.84);
         f.pilot_zoom = (f.pilot_zoom - wheel * 2.).clamp(-14., 8.);
     } else {
         f.head *= (-9. * dt).exp();
@@ -1241,6 +1286,7 @@ fn fly(
         }
         f.zoom *= (-5. * swing).exp();
         if !looking
+            && !automatic
             && !walking
             && !pass.log.ground()
             && f.course.is_none()
@@ -1425,6 +1471,23 @@ fn fly(
                 step = step.min(0.46 - f.progress);
             }
         }
+        // The captain pays exactly once on crossing the irreversible threshold.
+        if matches!(course, Course::Passage { .. })
+            && f.progress < jump::IGNITION
+            && f.progress + step >= jump::IGNITION
+        {
+            let v = &mut pass.log.sim.vehicle;
+            let cost = v.jump_cost();
+            if v.exotic_matter < cost {
+                f.course = None;
+                f.progress = 0.;
+                f.operation = "";
+                f.guidance = true;
+                f.notify("跃迁中止 · 奇异物质不足 5%");
+                return;
+            }
+            v.exotic_matter -= cost;
+        }
         f.progress = (f.progress + step).min(1.);
         let before = pass.log.ship;
         trajectory(course, &mut pass.log, f.progress as f64);
@@ -1463,12 +1526,13 @@ fn fly(
         .remote
         .filter(|c| remote_press && c.landing && f.gate.is_none())
         .map(|c| (c.epoch, c.permit));
-    let intent = if orbit || looking || view_change {
+    let intent = if automatic || orbit || looking || view_change {
         Vec2::ZERO
     } else {
         mouse
     };
-    let manual_override = !walking
+    let manual_override = !automatic
+        && !walking
         && !occupied
         && (keys.any_pressed([KeyW, KeyA, KeyS, KeyD, ControlLeft, Space])
             || intent.length_squared() > 0.);

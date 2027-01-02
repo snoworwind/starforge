@@ -346,16 +346,39 @@ pub(super) fn draw(
             p.circle_stroke(at, 3.3 * d.s, Stroke::new(1.6 * d.s, AMBER));
         }
     }
+    let camp = log
+        .ops
+        .camps
+        .iter()
+        .find(|s| s.body == world && s.up.dot(frame.front) > 0.)
+        .filter(|s| {
+            let at = c + frame.project(s.up) * radius;
+            if !rect.contains(at) {
+                return false;
+            }
+            p.circle_stroke(at, 10. * d.s, Stroke::new(2. * d.s, SKY));
+            p.text(
+                at + vec2(0., 24. * d.s),
+                CENTER,
+                "私人营地",
+                FontId::proportional(14. * d.s),
+                SKY,
+            );
+            pointer.is_some_and(|q| q.distance(at) < 12. * d.s)
+        });
     if response.double_clicked() {
         *globe = Globe::default();
     } else if response.clicked() {
-        if let Some(site) = hover {
+        if let Some(mark) = camp {
+            globe.focus = Some(lat_lon(mark.up));
+            globe.scale = globe.scale.max(2.);
+        } else if let Some(site) = hover {
             globe.focus = Some((site.lat, site.lon));
             globe.scale = globe.scale.max(2.);
         } else if let Some(n) = hover_point {
             globe.focus = Some(lat_lon(n));
         }
-        if hover_point.is_some() || hover.is_some() {
+        if camp.is_some() || hover_point.is_some() || hover.is_some() {
             globe.selected = globe.focus;
             globe.verdict = None;
         }

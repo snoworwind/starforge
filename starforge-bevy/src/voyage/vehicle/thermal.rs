@@ -22,8 +22,6 @@ impl Vehicle {
             Some("热保护停机")
         } else if self.integrity < 0.16 {
             Some("设备重损")
-        } else if self.fuel <= 0. {
-            Some("工质耗尽")
         } else if self.heat > 0.84 {
             Some("高温限推")
         } else if self.heating > 0.05 && self.field_strength() < 0.35 {
@@ -64,16 +62,16 @@ impl Vehicle {
         }
     }
 
-    /// Coupled to a station's coolant and propellant lines. Never edit
+    /// Coupled to a station's coolant and exotic matter lines. Never edit
     /// the orbit, orientation, angular momentum commands or cargo here.
     pub fn service(&mut self, dt: f64) {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
         let full = self.capacity();
-        self.fuel = (self.fuel + dt * (full / 90.)).min(full);
-        if full - self.fuel < 1e-6 {
-            self.fuel = full
+        self.exotic_matter = (self.exotic_matter + dt * (full / 90.)).min(full);
+        if full - self.exotic_matter < 1e-6 {
+            self.exotic_matter = full
         }
         self.integrity = (self.integrity + dt / 60.).min(1.);
         self.storage = (self.storage - dt * self.spec().reject * 2.).max(0.);
@@ -112,10 +110,10 @@ impl Vehicle {
         let protected = self.field_strength();
         let absorbed = (self.heating * 118. * (1. - 0.962 * protected)).min(2e6);
         let sunlight = (flux.max(0.) * 0.52).min(2e6);
-        // Fusion products escape through magnetic nozzles. The residual
+        // The curvature field returns energy to the drive bus. The residual
         // heat leak (parts per million of drive power) is fictional.
         let leak = self.power
-            * if self.mode == EngineMode::Boost {
+            * if self.mode == EngineMode::Boost && self.program == Program::Pilot {
                 3.15
             } else {
                 1.29

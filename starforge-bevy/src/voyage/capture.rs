@@ -152,6 +152,7 @@ struct Shot {
     path: PathBuf,
     cockpit: bool,
     planet_map: bool,
+    drive_view: Option<usize>,
     wait: u32,
     taken: bool,
     done: bool,
@@ -188,6 +189,7 @@ pub(super) fn snapshot(app: &mut App, path: PathBuf, cockpit: bool) {
         next,
         path,
         cockpit,
+        drive_view: std::env::var_os("STARFORGE_DRIVE_SERIES").map(|_| 0),
         planet_map: std::env::var("STARFORGE_VOYAGE_MAP").is_ok_and(|v| v == "1"),
         wait: 0,
         taken: false,
@@ -210,6 +212,54 @@ fn take_shot(
     }
     if f.arrival.is_some() {
         return;
+    }
+    // Orbit the live ship without reloading or forcing its drive state.
+    if let Some(index) = shot.drive_view {
+        const VIEWS: [(&str, f32, f32, f32); 4] = [
+            ("stern", 0., 0.14, 0.16),
+            ("quarter", 0.74, 0.20, 0.32),
+            ("profile", 1.47, 0.12, 0.23),
+            ("above", -0.55, 0.57, 0.49),
+        ];
+        let views = if shot.cockpit {
+            [
+                ("forward", 0., 0., 0.),
+                ("panel", 0., -0.73, 0.),
+                ("lap", 0., -1.43, 0.),
+                ("side", 0.95, -1.08, 0.),
+            ]
+        } else {
+            VIEWS
+        };
+        let i = index + usize::from(shot.done);
+        if shot.done {
+            println!("SHOT_OK {}", shot.path.display());
+            if i >= VIEWS.len() {
+                exit.write(AppExit::Success);
+                return;
+            }
+            shot.drive_view = Some(i);
+            shot.path.set_file_name(format!("{}.png", views[i].0));
+            shot.wait = 4;
+            shot.drain = 0;
+            shot.done = false;
+            shot.taken = false;
+        }
+        let (_, yaw, pitch, zoom) = views[i];
+        if shot.cockpit {
+            f.head = Vec2::new(yaw, pitch);
+            let mut keys = ButtonInput::default();
+            if i == 1 {
+                keys.press(KeyCode::AltLeft);
+            }
+            if let Some(window) = windows.iter().next() {
+                f.helm.update(&keys, None, None, 0., window.size(), 0.15);
+            }
+        } else {
+            f.boom = Vec2::new(yaw, pitch);
+            f.zoom = zoom;
+        }
+        f.afcs_ui.pro = true;
     }
     if shot.done {
         println!("SHOT_OK {}", shot.path.display());

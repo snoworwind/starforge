@@ -413,6 +413,7 @@ pub fn run() {
                 .set(bevy::render::RenderPlugin {
                     // Never photograph a placeholder while compiling the first terrain pipeline.
                     synchronous_pipeline_compilation: options.capture_descent.is_some()
+                        || std::env::var_os("STARFORGE_DRIVE_SERIES").is_some()
                         || options
                             .crew_check
                             .as_ref()

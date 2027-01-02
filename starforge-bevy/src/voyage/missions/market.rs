@@ -354,3 +354,29 @@ pub(super) fn testify(log: &mut Journal, b: usize) {
     log.ops.market.turnover += 25;
     log.ops.market.revision += 1;
 }
+
+pub(super) fn counter(log: &Journal, key: usize) -> (String, Option<Command>) {
+    let b = log.ship.body;
+    if b >= PORTS || key >= ITEMS {
+        return ("本站不在商贸网内".into(), None);
+    }
+    let i = panel::order(b)[key];
+    let action = if key == 0 {
+        Action::Buy(1)
+    } else {
+        Action::Sell(i, 1)
+    };
+    let label = format!(
+        "{}   {} {} × 1",
+        key + 1,
+        if key == 0 { "购买" } else { "出售" },
+        GOODS[i]
+    );
+    match fill(log, action) {
+        Ok(out) => (
+            format!("{label}     {} CR", out.trade.amount),
+            Some(Command::Trade(out.trade)),
+        ),
+        Err(reason) => (format!("{label}     {reason}"), None),
+    }
+}

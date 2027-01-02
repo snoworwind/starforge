@@ -101,6 +101,14 @@ pub(super) fn initiate(f: &mut Flight, log: &Journal) -> bool {
         f.notify("已标记航点   ·   将舰首十字对准菱形后按 J");
         return false;
     }
+    let v = &log.sim.vehicle;
+    if v.exotic_matter < v.jump_cost() {
+        f.notify(format!(
+            "跃迁需 5% 奇异物质 · 还差 {:.2} 个百分点",
+            v.jump_cost() - v.exotic_matter
+        ));
+        return false;
+    }
     if f.gate.is_some() {
         f.notify("请按 I 关闭虫洞再跃迁");
         return false;

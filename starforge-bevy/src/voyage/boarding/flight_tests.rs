@@ -84,16 +84,25 @@ fn landing_during_a_lift_ride_unlocks_the_airlock_without_ejecting_the_pilot() {
     }
     input(&mut app, Some(KeyE), 26);
     input(&mut app, Some(KeyW), 32);
-    input(&mut app, Some(KeyE), 8);
-    assert!(app.world().resource::<Flight>().boarding.busy());
-    // Request a real terminal approach and time-compress the flight
-    // during the lift ride. Never set the descent progress or position.
+    // Begin the real descent before entering the lift. The final 100 m
+    // now run at 1× even if the pilot requests fast-forward.
     app.world_mut().resource_scope(|world, mut f: Mut<Flight>| {
         let log = &mut world.resource_mut::<Passport>().log;
         let cmd = dynamics::site(log.ship, true);
         dynamics::command(log, &mut f, cmd);
         dynamics::command(log, &mut f, dynamics::Command::Warp(5));
     });
+    for _ in 0..900 {
+        let p = log(&app).ship;
+        if p.altitude - terrain::height(p.body, p.up) - f64::from(ships::GROUND_CLEARANCE) < 0.60 {
+            break;
+        }
+        input(&mut app, None, 1);
+    }
+    assert!(!log(&app).ground());
+    assert!((log(&app).sim.actual - 1.).abs() < 0.001);
+    input(&mut app, Some(KeyE), 8);
+    assert!(app.world().resource::<Flight>().boarding.busy());
     for _ in 0..14 {
         input(&mut app, None, 1);
         if log(&app).ground() {

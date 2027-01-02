@@ -109,7 +109,7 @@ pub(super) fn draw(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
             a.days = 10.;
         }
     }
-    for (i, label) in ["均衡", "省燃料", "短时间", "立即", "指定抵达"]
+    for (i, label) in ["均衡", "低 Δv", "短时间", "立即", "指定抵达"]
         .into_iter()
         .enumerate()
     {
@@ -287,16 +287,15 @@ pub(super) fn draw(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
             },
         );
     }
-    let kg = v.mass() * (1. - (-pick.dv / (9.80665 * v.isp())).exp());
-    let margin = v.dv() - pick.dv;
+    let acceleration = v.rcs_accel() * 0.87;
     let old = pick.departure + 120. < log.utc;
     for (i, (label, value)) in [
         ("等待", seconds((pick.departure - log.utc).max(0.))),
         ("航行时间", seconds(pick.duration)),
         ("所需 Δv", speed(pick.dv)),
-        ("预计耗剂", format!("{:.2} t", kg / 1e3)),
+        ("驱动时长估算", seconds(pick.dv / acceleration)),
         ("抵达相对速度", speed(pick.arrival_speed)),
-        ("Δv 余量", speed(margin)),
+        ("曲率驱动", v.active_label().to_owned()),
     ]
     .into_iter()
     .enumerate()
@@ -308,7 +307,11 @@ pub(super) fn draw(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
             y,
             RIGHT,
             15.,
-            if i == 5 && margin <= 0. { AMBER } else { TEXT },
+            if i == 5 && acceleration <= 0. {
+                AMBER
+            } else {
+                TEXT
+            },
             value,
         );
     }
@@ -402,7 +405,7 @@ pub(super) fn draw(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
         [773., 509., 363., 42.],
         "按选定窗口执行转移",
         true,
-        !old && margin > 0.,
+        !old && acceleration > 0.,
     ) {
         afcs::launch(
             f,

@@ -146,29 +146,39 @@ fn story_record(ops: &Operations, step: usize) -> Sheet {
 fn story_sheet(log: &Journal, f: &Flight) -> Sheet {
     let o = &log.ops;
     let step = o.step;
-    if o.receipt || step == COUNT {
+    if step == COUNT && !o.receipt {
+        return Sheet {
+            title: "自由开拓".into(),
+            sender: "新境开拓局  /  常设服务".into(),
+            brief: "独立开拓许可长期有效。穿过虫洞即可回到故乡，回来时继续你的航程。".into(),
+            result: format!(
+                "轨道首测已交付 {} 处   ·   营地 {} 处\n按 F4 查看开拓公约与信标。",
+                o.reports.count_ones(),
+                o.camps.len()
+            ),
+            actions: vec![
+                Button::new("查看委托", "选择轮班任务", Open(Page::Contracts)),
+                Button::new("航图网络", "管理各站配送", OpenFreight),
+                Button::new("前往商港", "买卖现货", Open(Page::Market)),
+            ],
+            ..default()
+        };
+    }
+    if o.receipt {
         let mut s = story_record(o, step - 1);
         if step == COUNT {
             let g = o.policy().unwrap();
-            s.title = format!("终章   /   {}", s.title);
+
             s.goals[0]
                 .1
                 .push_str(&format!("   ·   {}新单 +20%", GUILDS[g]));
         }
-        if o.receipt {
-            let (label, effect) = if step == COUNT {
-                ("封存调查", "在经营页解锁「种源复航」".into())
-            } else {
-                ("继续调查", format!("下一封   /   {}", o.chapter().title))
-            };
-            s.actions.push(Button::new(label, effect, Continue(step)));
+        let (label, effect) = if step == COUNT {
+            ("保存首航记录", "继续自由开拓，可选航图配送".into())
         } else {
-            s.actions.push(Button::new(
-                "种源复航",
-                "前往经营页，安排三站种源交付",
-                OpenFreight,
-            ));
-        }
+            ("继续测绘", format!("下一站   /   {}", o.chapter().title))
+        };
+        s.actions.push(Button::new(label, effect, Continue(step)));
         return s;
     }
     let c = o.chapter();
@@ -403,7 +413,6 @@ fn project_sheet(log: &Journal, g: usize) -> Sheet {
 enum Entry {
     Chapter(usize),
     Episode(usize, usize),
-    Letter,
     Contract(usize, u32),
     Port(usize),
 }
@@ -416,9 +425,6 @@ fn contract_label(g: usize, n: u32) -> String {
 }
 fn archive(o: &Operations) -> Vec<Entry> {
     let mut entries: Vec<_> = (0..o.step).rev().map(Entry::Chapter).collect();
-    if o.freight.finished() && !o.freight.receipt {
-        entries.push(Entry::Letter);
-    }
     for (line, b) in o.books.iter().enumerate() {
         entries.extend((0..b.step).rev().map(|n| Entry::Episode(line, n)));
     }
@@ -482,7 +488,12 @@ pub(in crate::voyage) fn rows(log: &Journal, page: Page) -> Vec<Row> {
             })
             .collect(),
         Page::Story => vec![Row {
-            title: "迟到的灯".into(),
+            title: if o.step == COUNT && !o.receipt {
+                "自由开拓"
+            } else {
+                "新境首航"
+            }
+            .into(),
             tag: format!("{} / {COUNT}", o.step),
             tracked: o.focus == Focus::Story,
         }],
@@ -506,7 +517,7 @@ pub(in crate::voyage) fn rows(log: &Journal, page: Page) -> Vec<Row> {
                     == Some(Build(g)),
             })
             .chain(o.unlocked().then(|| Row {
-                title: "种源复航".into(),
+                title: "航图发行".into(),
                 tag: format!("运抵 {} / 3 站", o.freight.count()),
                 tracked: managing(log),
             }))
@@ -542,11 +553,6 @@ pub(in crate::voyage) fn rows(log: &Journal, page: Page) -> Vec<Row> {
         Page::Archive => archive(o)
             .into_iter()
             .map(|entry| match entry {
-                Entry::Letter => Row {
-                    title: "返航来信".into(),
-                    tag: "十七号库   /   三站签收".into(),
-                    tracked: false,
-                },
                 Entry::Episode(line, i) => Row {
                     title: o.books[line].page(line, i).title.into(),
                     tag: format!("{}  /  {:02}", cycles::TITLES[line], i + 1),
@@ -566,8 +572,8 @@ pub(in crate::voyage) fn rows(log: &Journal, page: Page) -> Vec<Row> {
                     tracked: false,
                 },
                 Entry::Port(i) => Row {
-                    title: afterword::PORTS[i].title.into(),
-                    tag: format!("复航   /   第 {} 站", i + 1),
+                    title: charts::PORTS[i].title.into(),
+                    tag: format!("发行   /   第 {} 站", i + 1),
                     tracked: false,
                 },
                 Entry::Contract(g, n) => Row {
@@ -601,7 +607,6 @@ pub(in crate::voyage) fn sheet(
         }
         Page::Archive => match *archive(o).get(index)? {
             Entry::Chapter(i) => story_record(o, i),
-            Entry::Letter => freight_sheet(log, f),
             Entry::Episode(line, i) => book_record(o, line, i),
             Entry::Port(i) => port_record(o, i),
             Entry::Contract(g, n) => {
@@ -658,8 +663,8 @@ pub(in crate::voyage) fn tracker(log: &Journal, f: &Flight) -> Option<(String, S
                 "外传 · 核对记录并签署"
             },
         ),
-        Focus::Freight if o.freight.receipt => ("种源复航", "经营页查收签收单"),
-        Focus::Freight if !o.freight.finished() => ("种源复航", "经营页核对经费并批运"),
+        Focus::Freight if o.freight.receipt => ("航图发行", "经营页查收签收单"),
+        Focus::Freight if !o.freight.finished() => ("航图发行", "经营页核对经费并批运"),
         Focus::Freight => return None,
         Focus::Story if o.receipt => ("调查回执", "查收回信，继续航程"),
         Focus::Story if o.step < COUNT => (o.chapter().title, "证据齐备，查看调查结果"),
@@ -676,12 +681,12 @@ pub(in crate::voyage) fn managing(log: &Journal) -> bool {
 }
 
 fn port_record(o: &Operations, n: usize) -> Sheet {
-    let port = &afterword::PORTS[n];
+    let port = &charts::PORTS[n];
     let plan = o.freight.records[n].unwrap();
     Sheet {
         title: port.title.into(),
         sender: format!(
-            "复航签收单   /   第 {} 站   ·   {}   ·   支出 {} CR",
+            "发行签收单   /   第 {} 站   ·   {}   ·   支出 {} CR",
             n + 1,
             plan.name(),
             plan.price(o)
@@ -710,7 +715,7 @@ fn freight_sheet(log: &Journal, f: &Flight) -> Sheet {
         let mut s = port_record(o, n - 1);
         s.actions.push(Button::new(
             if freight.finished() {
-                "打开返航来信"
+                "查看航图网络"
             } else {
                 "安排下一站"
             },
@@ -721,8 +726,8 @@ fn freight_sheet(log: &Journal, f: &Flight) -> Sheet {
     }
     if freight.finished() {
         return Sheet {
-            title: "种源复航".into(),
-            sender: "十七号种子库   /   返航来信".into(),
+            title: "航图发行".into(),
+            sender: "新境开拓局   /   常设航图网络".into(),
             brief: freight.report(),
             goals: freight
                 .records
@@ -731,22 +736,26 @@ fn freight_sheet(log: &Journal, f: &Flight) -> Sheet {
                 .map(|(i, p)| {
                     (
                         true,
-                        format!("{}   ·   {}", afterword::PORTS[i].title, p.unwrap().name()),
+                        format!("{}   ·   {}", charts::PORTS[i].title, p.unwrap().name()),
                     )
                 })
                 .collect(),
-            result: freight.letter(o.policy().unwrap()).into(),
+            result: "各站持续收购观测数据。随时接取轮班合约，或按 F4 登记自己的营地。".into(),
+            actions: vec![
+                Button::new("查看委托", "选择新的测绘或补给任务", Open(Page::Contracts)),
+                Button::new("查看商港", "查询实时库存", Open(Page::Market)),
+            ],
             ..default()
         };
     }
-    let port = &afterword::PORTS[n];
+    let port = &charts::PORTS[n];
     let plan = freight.plan;
     let other = plan.other();
     let price = plan.price(o);
     let mut s = Sheet {
         title: port.title.into(),
         sender: format!(
-            "种源复航   /   第 {} 站   ·   {}   /   预算 {} CR",
+            "航图发行   /   第 {} 站   ·   {}   /   预算 {} CR",
             n + 1,
             plan.name(),
             price
@@ -759,12 +768,12 @@ fn freight_sheet(log: &Journal, f: &Flight) -> Sheet {
         navigation(log, f, Focus::Freight, goal, &mut s);
     } else {
         let (reason, guild) = if plan == Plan::Bulk {
-            ("今年能多播几行。冷机停转时，整批种子都要转运。", 1)
+            ("由主站统一校准，节省分发成本。", 1)
         } else {
-            ("本季少播几行，在另一处库房留一份原种。", 2)
+            ("增设备份，断联期间仍可查阅。", 2)
         };
         s.result = format!(
-            "{reason}本次交由{}承运。复航政策已为{}的航次减免 40 CR。今后要求本站手动复测的新合约每单加 {} CR。签收后无法更换。",
+            "{reason}本次交由{}承运。发行政策已为{}的航次减免 40 CR。今后要求本站手动复测的新合约每单加 {} CR。签收后无法更换。",
             GUILDS[guild],
             GUILDS[o.policy().unwrap()],
             plan.premium()

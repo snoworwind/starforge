@@ -1,4 +1,5 @@
 # 《迟到的灯》任务审查与回归记录
+> 历史资料。本文记录旧版任务的设计与测试。当前版本请看[新境开拓手册](new-frontier.md)。
 
 [任务手册](missions.md) · [设计札记](mission-research.md)
 

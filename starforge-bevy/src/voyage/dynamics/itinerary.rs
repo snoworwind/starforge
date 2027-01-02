@@ -1,5 +1,5 @@
 //! Terminal guidance for the powered gravity-assist and aerocapture legs.
-//! Requests are accelerations. State, drag and fuel remain runtime-owned.
+//! Requests are accelerations. State, drag and exotic matter remain runtime-owned.
 use super::*;
 
 impl Sim {
@@ -83,7 +83,7 @@ impl Sim {
                 self.plane = s.axes()[1];
                 self.duration = 0.;
                 self.itinerary = None;
-                self.vehicle.mode = EngineMode::Standard;
+                self.vehicle.program = Program::Pilot;
                 return DVec3::ZERO;
             }
             if height < air.altitude + 35000. {
@@ -234,7 +234,7 @@ mod tests {
         initialize(&mut log, &mut f);
         log.sim.state.v = tangent.reject_from_normalized(radial).normalize()
             * (mu(2) / (log.ship.radius() + 400000.)).sqrt();
-        let fuel = log.sim.vehicle.fuel;
+        let exotic_matter = log.sim.vehicle.exotic_matter;
         command(&mut log, &mut f, Command::Itinerary(Box::new(plan)));
         log.sim.warp = 9;
         log.sim.auto_warp = false;
@@ -257,11 +257,11 @@ mod tests {
         }
         let s = &log.sim;
         println!(
-            "Venus assist {passed}, Mars min {:.1}m q {:.1}Pa, heat {:.3}, fuel spent {:.1}kg, final {:.1}m {:.2}m/s {:?}",
+            "Venus assist {passed}, Mars min {:.1}m q {:.1}Pa, heat {:.3}, exotic_matter spent {:.1}kg, final {:.1}m {:.2}m/s {:?}",
             min_mars,
             max_q,
             peak_heat,
-            fuel - s.vehicle.fuel,
+            exotic_matter - s.vehicle.exotic_matter,
             log.ship.altitude,
             s.state.v.length(),
             s.status
@@ -269,6 +269,6 @@ mod tests {
         assert!(passed && min_mars > 12000. && max_q > 1000. && peak_heat < 1.10);
         assert_eq!(log.ship.body, 4);
         assert_eq!(s.stage, Stage::Idle);
-        assert!(s.state.elements().ecc < 0.01 && s.vehicle.fuel < fuel && s.vehicle.fuel > 0.);
+        assert!(s.state.elements().ecc < 0.01 && s.vehicle.exotic_matter == exotic_matter);
     }
 }

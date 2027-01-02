@@ -209,6 +209,7 @@ pub(super) fn enter(
     }
     let mut flight = Flight {
         arrival: Some(Arrival::default()),
+        briefing: (pass.home.is_some() && !pass.log.ops.briefed).then_some(0),
         boom: Vec2::new(0., 0.235),
         checkpoint: pass.log.elapsed,
         ..default()
@@ -218,9 +219,9 @@ pub(super) fn enter(
     flight.notify(if rooms::position(&pass.log).is_some() {
         "主甲板   ·   WASD 行走   ·   靠近亮屏按 E 操作"
     } else if pass.home.is_some() {
-        "已连接太阳系   /   K 任务终端   ·   M 星图"
+        "欢迎回到新境   /   F4 开拓手册   ·   K 委托   ·   M 星图"
     } else {
-        "太阳系试航   /   K 任务终端   ·   M 星图"
+        "新境试航   /   F4 开拓手册   ·   K 委托   ·   M 星图"
     });
     commands.insert_resource(flight);
     commands.insert_resource(terrain::Ground::default());
@@ -493,8 +494,8 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
         };
         return (Transform::from_translation(eye).with_rotation(view), fov);
     }
-    // Keep the external chase rig independent of the hull's banking.
-    // Manual orbit is the only thing allowed to move it off the centreline.
+    // Chase above the ship in its own frame. Yaw alone is discontinuous
+    // when the nose passes through a pole; the full rotation stays continuous.
     let view = f.lens.weight();
     let reach =
         ships::LENGTH * 1.19_f32.lerp(1.30, view) * f.zoom.max(inspection::DOLLY_STOP).exp();
@@ -511,7 +512,18 @@ fn camera_on_ground(p: Position, mode: Mode, f: &Flight, pads: &terrain::Pads) -
         let t = ease(((agl - 12.) / f64::from(reach) - 1.).clamp(0., 1.));
         pitch = pitch.clamp(-0.15, 0.32).lerp(pitch, t as f32);
     }
-    let rot = Quat::from_euler(EulerRot::YXZ, p.yaw, pitch, 0.);
+    let horizon = Quat::from_euler(EulerRot::YXZ, p.yaw, pitch, 0.);
+    let rot = if walk || mode != Mode::Flight {
+        horizon
+    } else {
+        let weight = if nav::landable(p.body) && p.altitude < 40_000. {
+            let agl = p.altitude - pads.height(p.body, p.up);
+            ease(((agl - 12.) / f64::from(reach) - 2.).clamp(0., 1.)) as f32
+        } else {
+            1.
+        };
+        horizon.slerp(hull_rotation(p, mode, f), weight)
+    };
     let mut arm = if walk {
         rot * Vec3::new(0.59, 0.41, 3.92)
     } else {
@@ -909,23 +921,46 @@ pub(super) fn sync(
         ),
     );
     let eva = f.boarding.eva_position();
-    let suit_pose = if let (Some(feet), Some(pilot)) = (eva, log.walker) {
+    let first = f.station.is_some() || f.cockpit || boarding::first_person(log, &f);
+    let (suit_pose, seat_drop) = if let Some(body) = dock::player_body(log, &f) {
+        (body, 0.)
+    } else if let (Some(feet), Some(pilot)) = (eva, log.walker) {
         let facing = Quat::from_rotation_y(pilot.yaw - log.ship.yaw);
-        Transform::from_translation(vessel.transform_point(feet))
-            .with_rotation(vessel.rotation * facing)
+        let offset = if first {
+            facing * Vec3::Z * 0.18
+        } else {
+            Vec3::ZERO
+        };
+        (
+            vessel.mul_transform(Transform::from_translation(feet + offset).with_rotation(facing)),
+            0.,
+        )
+    } else if let Some((body, drop)) = boarding::cabin_body(log, &f) {
+        (vessel.mul_transform(body), drop)
     } else {
-        Transform::from_translation(Vec3::Y * f.boarding.elevation())
-            .with_rotation(Quat::from_rotation_y(p.yaw))
+        let facing = Quat::from_rotation_y(p.yaw);
+        let offset = if first {
+            facing * Vec3::Z * 0.18
+        } else {
+            Vec3::ZERO
+        };
+        (
+            Transform::from_translation(Vec3::Y * f.boarding.elevation() + offset)
+                .with_rotation(facing),
+            0.,
+        )
     };
     commands.entity(scene.explorer).insert((
         suit_pose,
-        if (walk || eva.is_some()) && !f.cockpit && !boarding::first_person(log, &f) {
+        if walk || log.walker.is_some() || first {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         },
     ));
     if let Ok(mut actor) = actors.get_mut(scene.explorer) {
+        actor.first_person = first;
+        actor.seat_drop = seat_drop;
         actor.floating = eva.is_some();
         actor.airborne = eva.is_some() || f.boarding.jump_height > 0.;
         actor.velocity = if eva.is_some() {
@@ -1075,19 +1110,22 @@ mod tests {
     }
 
     #[test]
-    fn follow_camera_stays_on_the_centreline_even_while_banking() {
-        for yaw in [0., 1.34, 3.8] {
+    fn chase_is_above_and_behind_the_hull_through_roll_and_vertical_flight() {
+        for (yaw, pitch, bank) in [(0., 0., 0.28), (1.34, 1.57079, -1.1), (3.8, -1.57, 2.98)] {
             let f = Flight {
                 boom: Vec2::new(0., 0.235),
-                bank: 0.28,
+                bank,
                 ..default()
             };
             let mut p = Position::anchor(2);
+            p.altitude = 400000.;
             p.yaw = yaw;
+            p.pitch = pitch;
             let (cam, _) = camera_pose(p, Mode::Flight, &f, None);
-            let local = Quat::from_rotation_y(-yaw) * cam.translation;
-            assert!(local.x.abs() < 0.0001);
-            assert!(cam.right().y.abs() < 0.0001);
+            let q = Quat::from_euler(EulerRot::YXZ, yaw, pitch, bank);
+            let local = q.inverse() * cam.translation;
+            assert!(local.x.abs() < 0.001 && local.z > 0. && local.y > 0.);
+            assert!(cam.right().dot(q * Vec3::X) > 0.9999);
         }
     }
 

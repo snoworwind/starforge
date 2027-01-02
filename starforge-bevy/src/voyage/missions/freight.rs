@@ -1,6 +1,6 @@
 //! The seed-bank routes use money and the flight log. The player approves
 //! each manifest once. Surveying or comparing the bids is always free.
-use super::afterword::{PORTS, Shipment};
+use super::charts::{PORTS, Shipment};
 use super::*;
 
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -23,7 +23,7 @@ impl Plan {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Bulk => "整批交库",
-            Self::Reserve => "分仓留种",
+            Self::Reserve => "分仓备份",
         }
     }
     pub(super) fn other(self) -> Self {
@@ -112,16 +112,6 @@ impl Freight {
             self.count() - reserves,
             reserves
         )
-    }
-    pub fn letter(&self, policy: usize) -> &'static str {
-        let mask = self
-            .records
-            .iter()
-            .enumerate()
-            .fold(0u8, |bits, (i, plan)| {
-                bits | (u8::from(*plan == Some(Plan::Reserve)) << i)
-            });
-        afterword::letter(mask, policy)
     }
 }
 

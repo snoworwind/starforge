@@ -519,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn assisted_hover_spends_propellant_to_cancel_horizontal_drift() {
+    fn assisted_hover_preserves_exotic_matter_to_cancel_horizontal_drift() {
         for dt in [0.16, 1. / 30., 1. / 144.] {
             for (height, brake) in [(20., false), (20., true), (500., false)] {
                 let mut log = Journal::new(2);
@@ -549,7 +549,7 @@ mod tests {
                     "dt={dt} brake={brake} d={distance}"
                 );
                 assert!(f.velocity.length() < 0.1);
-                assert!(log.sim.vehicle.fuel < log.sim.vehicle.capacity());
+                assert!(log.sim.vehicle.exotic_matter == log.sim.vehicle.capacity());
             }
         }
     }
@@ -574,7 +574,9 @@ mod tests {
                     steer(&mut log, &mut f, &ButtonInput::default(), Vec2::ZERO, dt);
                     peak = peak.max((log.ship.altitude - reference).abs());
                 }
-                assert!((45.0..58.).contains(&peak), "dt={dt} peak={peak}");
+                // With 10 m/s initial sink or climb, even the full 12 m/s²
+                // budget needs >4 m. Holding altitude takes priority over cruise.
+                assert!((4.0..8.0).contains(&peak), "dt={dt} peak={peak}");
                 assert!((log.ship.altitude - reference).abs() < 0.6);
                 assert!((250.0..345.).contains(&f.velocity.xz().length()));
             }

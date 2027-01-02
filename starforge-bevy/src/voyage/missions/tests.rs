@@ -176,21 +176,22 @@ fn every_route_survives_reloads_failed_diagnosis_and_single_settlement() {
                 assert!(execute(&mut freight, &mut f, Read(n + 1)));
                 reload(&mut freight.log);
             }
-            assert_eq!(rows(&freight.log, Page::Archive).len(), COUNT + 4);
             let expected = 3 * 15 + allocation.count_ones() * 30;
             let demand = [Repeat(3), Repeat(4), Repeat(2)];
             assert_eq!(freight.log.ops.freight.premium(&demand), expected);
-            let end = sheet(&freight.log, &f, Page::Projects, 3).unwrap();
-            assert_eq!(
-                end.result,
-                afterword::letter(allocation, p.log.ops.policy().unwrap())
+            let network = sheet(&freight.log, &f, Page::Projects, 3).unwrap();
+            assert_eq!(network.goals.len(), 3);
+            assert!(
+                network
+                    .actions
+                    .iter()
+                    .any(|a| a.command == Open(Page::Contracts))
             );
-            assert!(end.actions.is_empty() && tracker(&freight.log, &f).is_none());
+            assert!(tracker(&freight.log, &f).is_none());
+            assert_eq!(rows(&freight.log, Page::Archive).len(), COUNT + 3);
             assert_eq!(
-                sheet(&freight.log, &f, Page::Archive, COUNT)
-                    .unwrap()
-                    .result,
-                end.result
+                sheet(&freight.log, &f, Page::Story, 0).unwrap().title,
+                "自由开拓"
             );
         }
     }
@@ -455,13 +456,13 @@ fn each_cold_chain_rotation_requires_a_new_surface_sample_at_the_correct_site() 
 }
 
 #[test]
-fn hearing_shows_the_raw_signals_before_helping_with_the_subtraction() {
+fn beacon_survey_does_not_reveal_order_before_the_calculation() {
     for choices in [0, 1 << 5] {
         for step in 0..=DIAGNOSIS {
             let c = chapter(step, choices);
             assert!(!c.result.contains("08:06:00"));
             if step < DIAGNOSIS {
-                assert!(c.options.iter().all(|d| !d.reply.contains("备泵接上")));
+                assert!(c.options.iter().all(|d| !d.reply.contains("红脉冲先发")));
             }
         }
         let c = chapter(DIAGNOSIS, choices);

@@ -308,3 +308,31 @@ fn old_lock_checkpoints_move_only_the_last_centimetres_on_the_passage() {
         }
     }
 }
+
+#[test]
+fn pilot_slides_in_from_either_side_with_no_yaw_detour() {
+    let log = parked(2);
+    for side in [-1., 1.] {
+        let start = Vec2::new(side * 1.04, -18.32);
+        assert!(Deck::Bridge.clear(start) && controls(start));
+        let mut p = log.ship;
+        let mut last = start;
+        let mut m = Transit {
+            action: Maneuver::Sit,
+            start,
+            slot: None,
+            yaw: log.ship.yaw + side * 0.5,
+            pitch: 0.,
+            time: 0.,
+        };
+        for step in 0..=80 {
+            m.time = m.action.duration() * step as f32 / 80.;
+            m.pose(log.ship, &mut p);
+            let q = local(log.ship, p).xz();
+            assert!(q.y <= last.y + 0.001 && q.x.abs() <= last.x.abs() + 0.001);
+            assert!((p.yaw - log.ship.yaw).abs() <= 0.501);
+            last = q;
+        }
+        assert!(last.distance(ships::COCKPIT.xz()) < 0.001);
+    }
+}

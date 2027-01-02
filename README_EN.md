@@ -6,7 +6,7 @@
 
 **[Joint expedition (Chinese guide)](starforge-bevy/docs/voyage/expedition.md)** · Earth and the Moon recorded the same flash. Press `F8` to claim the Earth station, hold `R` in orbit and submit the exposure before leaving. Fly all eight chapters solo or press `O` to split the observations with friends, invest in nine ports and add stations to the shared chart.
 
-**Late Light** · Press `K` in SOL to open the original single-player mission desk. Hold `R` in Earth orbit to recover the first signal from a seed vault near Neptune. Trace its journey through twelve chapters, take contracts from three clients, and decide how to reopen the seed routes. Four independent eight-chapter stories are available from the start. Press `V` to operate survey instruments. Use the mission desk to trade and manufacture cargo across nine ports. [Mission walkthrough in Chinese](starforge-bevy/docs/voyage/missions.md)
+**[New Frontier](starforge-bevy/docs/voyage/new-frontier.md)** · The wormhole leads to a parallel Earth where humans never evolved. Home is still thriving. Visit station staff, trade at the nine commercial ports, or plant a private camp beacon on land with `F4` and `G`. Press `K` for optional surveys and contracts. Free play continues indefinitely.
 
 Hold `E` to leave the pilot seat, then hold it again at each lift to reach the surface. Hold `R` to survey or collect samples. Back at the controls, hold Space to lift off into an 80 m hover. Climb above 1 km and press `I` to open a return wormhole. [Flight guide and data sources (Chinese)](starforge-bevy/docs/voyage/README.md)
 
@@ -24,7 +24,7 @@ Once you’ve repaired your ship, you can take off from your base, trade at the 
 
 ## Getting started
 
-Version **0.1.0-alpha.6** uses Bevy 0.20.1. To build from source, install stable Rust 1.97.1 or later and run the following from the repository root.
+Version **0.1.0-alpha.7** uses Bevy 0.20.1. To build from source, install stable Rust 1.97.1 or later and run the following from the repository root.
 
 ```sh
 cd starforge-bevy

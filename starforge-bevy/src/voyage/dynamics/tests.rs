@@ -32,7 +32,7 @@ fn run(l: &mut Journal, f: &mut Flight, c: Command) {
         let p = l.ship;
         if i % 100 == 0 || last != s.stage {
             println!(
-                "{} t={:.1} {:?} {} h={:.1} v={:.2} vr={:.1} fuel={:.2} heat={:.2} to={:.1} {}",
+                "{} t={:.1} {:?} {} h={:.1} v={:.2} vr={:.1} exotic_matter={:.2} heat={:.2} to={:.1} {}",
                 s.vehicle.variant,
                 l.utc - start,
                 s.stage,
@@ -40,7 +40,7 @@ fn run(l: &mut Journal, f: &mut Flight, c: Command) {
                 p.altitude,
                 s.state.v.length(),
                 f.velocity.y,
-                s.vehicle.fuel,
+                s.vehicle.exotic_matter,
                 s.vehicle.heat,
                 s.state.relative(s.target, l.utc).r.length(),
                 s.status
@@ -185,15 +185,22 @@ fn circular() -> (Journal, Flight) {
 }
 #[test]
 fn dock() {
+    for mode in EngineMode::ALL {
+        dock_with(mode);
+    }
+}
+fn dock_with(mode: EngineMode) {
     let (mut l, mut f) = circular();
+    command(&mut l, &mut f, Command::Engine(mode));
     let start = station(2, l.utc);
     assert!(start.r.distance(l.sim.state.r) > 1_000_000.);
-    let fuel = l.sim.vehicle.fuel;
+    let exotic_matter = l.sim.vehicle.exotic_matter;
     command(&mut l, &mut f, Command::Dock);
     assert_eq!(l.sim.dock.unwrap().r, start.r);
     command(&mut l, &mut f, Command::Warp(9));
     let mut recorded = false;
-    for _ in 0..1000 {
+    // Final 500 m fly at 1×, with an axial speed capped at 3 m/s.
+    for _ in 0..3000 {
         frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1);
         let d = station(2, l.utc);
         let range = d.r.distance(l.sim.state.r);
@@ -206,7 +213,7 @@ fn dock() {
             break;
         }
     }
-    assert!(recorded && l.sim.vehicle.fuel < fuel);
+    assert!(recorded && l.sim.vehicle.exotic_matter == exotic_matter);
     assert_eq!(l.sim.stage, Stage::Docked);
     assert!(l.valid());
     snap(&l, "docked");
@@ -215,7 +222,7 @@ fn dock() {
     command(&mut l, &mut f, Command::Mode(Mode::Manual));
     assert_eq!(l.sim.stage, Stage::Docked);
     command(&mut l, &mut f, Command::Warp(6));
-    let locked = l.sim.vehicle.fuel;
+    let locked = l.sim.vehicle.exotic_matter;
     for _ in 0..8 {
         frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1);
         let d = station(2, l.utc);
@@ -226,12 +233,12 @@ fn dock() {
         assert!((l.sim.vehicle.attitude * DVec3::Z).dot(offset.normalize()) > 0.999999);
         assert!(d.v.distance(s.v) < 0.2);
     }
-    assert!((l.sim.vehicle.fuel - locked).abs() < 1e-5);
+    assert!((l.sim.vehicle.exotic_matter - locked).abs() < 1e-5);
     command(&mut l, &mut f, Command::Undock);
     assert_eq!(l.sim.stage, Stage::Rendezvous);
     assert!(l.sim.separating);
     command(&mut l, &mut f, Command::Warp(5));
-    for _ in 0..100 {
+    for _ in 0..1200 {
         frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1);
         if l.sim.stage == Stage::Idle {
             break;
@@ -239,8 +246,10 @@ fn dock() {
     }
     assert_eq!(l.sim.stage, Stage::Idle);
     let clearance = l.sim.state.r.distance(station(2, l.utc).r);
+    assert_eq!(l.sim.vehicle.mode, mode);
+    assert_eq!(l.sim.vehicle.program, Program::Pilot);
     assert!((clearance - 500.).abs() < 0.5, "{clearance}");
-    assert!(l.sim.vehicle.fuel < locked);
+    assert!(l.sim.vehicle.exotic_matter == locked);
 }
 
 #[test]
@@ -336,7 +345,8 @@ fn hover_and_agl() {
         },
     );
     l.sim.warp = 4;
-    for _ in 0..20 {
+    // Preserve 100 s of simulated flight under the new 5× low-altitude cap.
+    for _ in 0..200 {
         frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1)
     }
     let h = l.ship.altitude - terrain::height(2, l.ship.up);
@@ -347,7 +357,7 @@ fn hover_and_agl() {
     assert!((h - 500.).abs() < 4. && (f.velocity.length() - 60.).abs() < 2.);
     command(&mut l, &mut f, Command::Hover);
     l.sim.warp = 4;
-    for _ in 0..10 {
+    for _ in 0..100 {
         frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1)
     }
     assert!(f.velocity.length() < 0.1);
@@ -409,4 +419,348 @@ fn displayed_clock_rate_uses_complete_physics_ticks() {
         assert!((l.utc - start - RATES[i]).abs() < 0.001);
         assert!((l.elapsed - elapsed - RATES[i]).abs() < 0.001);
     }
+}
+
+#[test]
+fn autopilot_ignores_stick_and_accelerates_only_on_request() {
+    let (mut l, mut f) = circular();
+    command(&mut l, &mut f, Command::Dock);
+    let mut held = ButtonInput::default();
+    for key in [KeyCode::KeyW, KeyCode::Space, KeyCode::Comma] {
+        held.press(key);
+    }
+    frame(&mut l, &mut f, &held, Vec2::splat(250.), 0.05);
+    assert_eq!(l.sim.mode, Mode::Autopilot);
+    assert_eq!((l.sim.auto_warp, l.sim.warp), (false, 0));
+    command(&mut l, &mut f, Command::AutoWarp);
+    assert!(l.sim.auto_warp);
+    command(&mut l, &mut f, Command::Warp(0));
+    assert!(!l.sim.auto_warp);
+    held.press(KeyCode::KeyX);
+    frame(&mut l, &mut f, &held, Vec2::ZERO, 0.05);
+    assert_ne!(l.sim.mode, Mode::Autopilot);
+}
+
+#[test]
+fn wheels_arrest_unpowered_spin_and_keep_propellant() {
+    let (mut l, mut f) = circular();
+    command(&mut l, &mut f, Command::Power(false));
+    let exotic_matter = l.sim.vehicle.exotic_matter;
+    l.sim.vehicle.omega = DVec3::new(0.2, -0.3, 0.4);
+    for _ in 0..240 {
+        frame(
+            &mut l,
+            &mut f,
+            &ButtonInput::default(),
+            Vec2::ZERO,
+            1. / 60.,
+        );
+    }
+    assert!(l.sim.vehicle.omega.length() < 0.001);
+    assert_eq!(l.sim.vehicle.exotic_matter, exotic_matter);
+    assert_eq!(l.sim.vehicle.torque, DVec3::ZERO);
+}
+
+#[test]
+fn coasting_transfer_turns_prograde() {
+    let (mut l, _) = circular();
+    l.sim.mode = Mode::Autopilot;
+    l.sim.stage = Stage::Transfer;
+    let dir = l.sim.state.v.normalize();
+    for _ in 0..720 {
+        let step = 1. / 60.;
+        let turn = l.sim.attitude(l.ship, l.utc, step, DVec3::ZERO);
+        l.sim.vehicle.advance(
+            step,
+            2,
+            400000.,
+            DVec3::Y,
+            DVec3::X,
+            DVec3::ZERO,
+            1.,
+            DVec3::ZERO,
+            turn,
+        );
+    }
+    assert!((l.sim.vehicle.attitude * DVec3::NEG_Z).dot(dir) > 0.999);
+}
+
+#[test]
+fn warp_does_not_integrate_a_whole_orbit_of_residual_spin() {
+    let (mut l, mut f) = circular();
+    let initial = l.sim.vehicle.attitude;
+    l.sim.vehicle.omega = DVec3::Y * 0.25;
+    command(&mut l, &mut f, Command::Warp(8));
+    frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1);
+    assert!(l.sim.vehicle.omega.length() < 1e-5);
+    assert!(l.sim.vehicle.attitude.angle_between(initial) < 0.35);
+}
+
+// Run with --ignored --nocapture for a 60 Hz benchmark, without rendering.
+fn ascent_profile(id: usize) {
+    for mode in EngineMode::ALL {
+        let (mut l, mut f) = start(id);
+        let t = l.utc;
+        let exotic_matter = l.sim.vehicle.exotic_matter;
+        command(&mut l, &mut f, Command::Engine(mode));
+        command(
+            &mut l,
+            &mut f,
+            Command::Orbit {
+                height: 400000.,
+                inclination: 0.9,
+                ecc: 0.,
+            },
+        );
+        let (mut q, mut heat, mut load, mut mark) = (0f64, 0f64, 0f64, 0.);
+        for _ in 0..26000 {
+            frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1);
+            let v = &l.sim.vehicle;
+            q = q.max(v.pressure);
+            heat = heat.max(v.heat);
+            load = load.max(v.load);
+            if mark == 0. && l.ship.altitude >= 100000. {
+                mark = l.utc - t;
+            }
+            assert_eq!(l.sim.warp, 0);
+            if l.ground() || l.sim.stage == Stage::Idle {
+                break;
+            }
+        }
+        let e = l.sim.state.elements();
+        println!(
+            "ASCENT {id} {mode:?} 100km={mark:.1}s orbit={:.1}s exotic_matter={:.0}% q={:.1}kPa heat={heat:.3} load={load:.2}g h={:.0} ecc={:.6} {}",
+            l.utc - t,
+            exotic_matter - l.sim.vehicle.exotic_matter,
+            q / 1000.,
+            l.ship.altitude,
+            e.ecc,
+            l.sim.status
+        );
+        assert!(
+            l.sim.stage == Stage::Idle
+                && !l.ground()
+                && e.ecc < 0.001
+                && (l.ship.altitude - 400000.).abs() < 10.
+                && exotic_matter == l.sim.vehicle.exotic_matter
+                && l.sim.vehicle.integrity > 0.999
+        );
+    }
+}
+#[test]
+#[ignore = "1x flight benchmark"]
+fn profile_striker() {
+    ascent_profile(0)
+}
+#[test]
+#[ignore = "1x flight benchmark"]
+fn profile_dispatcher() {
+    ascent_profile(1)
+}
+#[test]
+#[ignore = "1x flight benchmark"]
+fn profile_insurgent() {
+    ascent_profile(2)
+}
+#[test]
+#[ignore = "1x flight benchmark"]
+fn profile_prospector() {
+    ascent_profile(3)
+}
+
+// Replay guidance through a pristine copy of the physical plant. In particular,
+// a controller writing an impulse, extra lift or propellant would diverge.
+#[test]
+fn autopilot_replays_as_actuator_commands() {
+    let dt = 1. / 60.;
+    for mode in EngineMode::ALL {
+        let (mut l, mut f) = circular();
+        command(&mut l, &mut f, Command::Engine(mode));
+        command(
+            &mut l,
+            &mut f,
+            Command::Orbit {
+                height: 600000.,
+                inclination: 0.9,
+                ecc: 0.,
+            },
+        );
+        for _ in 0..120 {
+            let (t, p) = (l.utc, l.ship);
+            let b = p.body;
+            let mut controller = l.sim.clone();
+            let mut body = controller.state;
+            let mut plant = controller.vehicle;
+            let request = controller.guide(p, t, dt) - controller.drag.clamp_length_max(5.);
+            let turn = controller.attitude(p, t, dt, request);
+            let east = nav::body_to_inertial(b, t) * nav::east(p.up);
+            let sun = nav::solar_position(b, t);
+            let distance = (sun + body.r).length().max(nav::star_radius(b));
+            let flux = nav::irradiance(b, t) * (sun.length() / distance).powi(2);
+            let a = plant.advance(
+                dt,
+                b,
+                p.altitude,
+                body.r.normalize(),
+                east,
+                body.surface_velocity(t),
+                flux,
+                request,
+                turn,
+            );
+            body.step(t, dt, a);
+            frame(
+                &mut l,
+                &mut f,
+                &ButtonInput::default(),
+                Vec2::ZERO,
+                dt as f32,
+            );
+            assert_eq!(l.sim.mode, Mode::Autopilot);
+            assert_eq!(body.r, l.sim.state.r);
+            assert_eq!(body.v, l.sim.state.v);
+            let actual = l.sim.vehicle;
+            assert_eq!(plant.attitude, actual.attitude);
+            assert_eq!(plant.omega, actual.omega);
+            assert_eq!(plant.exotic_matter, actual.exotic_matter);
+            assert_eq!(plant.heat, actual.heat);
+        }
+        assert!(l.sim.vehicle.thrust > 0.);
+        l.sim.vehicle.exotic_matter = 0.;
+        frame(
+            &mut l,
+            &mut f,
+            &ButtonInput::default(),
+            Vec2::ZERO,
+            dt as f32,
+        );
+        assert_eq!(l.sim.mode, Mode::Autopilot);
+        assert!(l.sim.vehicle.thrust > 0.);
+        assert_eq!(l.sim.vehicle.exotic_matter, 0.);
+    }
+}
+
+#[test]
+#[ignore]
+fn profile_roundtrips() {
+    for id in 0..4 {
+        for mode in [EngineMode::Economy, EngineMode::Boost] {
+            let (mut l, mut f) = start(id);
+            let p = l.ship;
+            command(&mut l, &mut f, Command::Engine(mode));
+            orbit(&mut l, &mut f);
+            run(&mut l, &mut f, site(p, true));
+            let miss = l.ship.up.distance(p.up) * p.radius();
+            println!(
+                "LAND {id} {mode:?} miss={miss:.2}m integrity={}",
+                l.sim.vehicle.integrity
+            );
+            assert!(l.ground() && miss < 600.);
+            assert_eq!(l.sim.vehicle.mode, mode);
+        }
+    }
+}
+
+#[test]
+fn first_burn_at_zero_reserve_and_active_queue_are_isolated() {
+    let (mut l, mut f) = circular();
+    let small = Node {
+        time: EPOCH + 30.,
+        dv: DVec3::X * 42.,
+    };
+    let huge = Node {
+        time: EPOCH + 1000.,
+        dv: DVec3::Y * 20000.,
+    };
+    command(&mut l, &mut f, Command::Nodes(vec![huge, small], false));
+    l.sim.vehicle.exotic_matter = 0.;
+    command(&mut l, &mut f, Command::Execute(false));
+    assert_eq!(l.sim.stage, Stage::Nodes);
+    command(&mut l, &mut f, Command::Nodes(vec![], false));
+    assert_eq!(l.sim.nodes.len(), 2);
+    assert_eq!(l.sim.nodes[0].time, small.time);
+    l.sim.warp = 4;
+    // The last 40 s before ignition run at 1×.
+    for _ in 0..400 {
+        frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1);
+        if l.sim.stage == Stage::Idle {
+            break;
+        }
+    }
+    assert_eq!(l.sim.stage, Stage::Idle);
+    assert_eq!(l.sim.nodes.len(), 1);
+    assert_eq!(l.sim.nodes[0].dv, huge.dv);
+}
+
+#[test]
+fn empty_tank_rescue_returns_to_a_real_serviceable_port() {
+    let (mut l, mut f) = circular();
+    l.ship = Position::anchor(4);
+    l.sim.state = orbital::surface(l.ship, l.utc);
+    command(&mut l, &mut f, Command::Rescue);
+    assert_eq!(l.ship.body, 4);
+    l.sim.vehicle.exotic_matter = 0.;
+    l.sim.nodes.push(Node {
+        time: l.utc + 60.,
+        dv: DVec3::X,
+    });
+    l.sim.warp = 8;
+    command(&mut l, &mut f, Command::Rescue);
+    assert_eq!(l.ship.body, 2);
+    assert_eq!(l.sim.stage, Stage::Docked);
+    assert!(l.sim.nodes.is_empty() && l.sim.warp == 0 && l.valid());
+    frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1);
+    assert_eq!(l.sim.vehicle.exotic_matter, 0.);
+    assert!((l.sim.state.r.distance(station(2, l.utc).r) - STANDOFF).abs() < 1e-5);
+    assert!(super::super::dock::enter(&l, &mut f));
+}
+#[test]
+fn manual_and_wait_warp_obey_height_and_entry_risk() {
+    let (mut l, mut f) = circular();
+    assert_eq!(warp_limit(&l, &f), 6);
+    command(&mut l, &mut f, Command::Warp(9));
+    assert_eq!(l.sim.warp, 6);
+    l.sim.state.v = -l.sim.state.r.normalize() * 8000.;
+    assert!(warp_limit(&l, &f) <= 2);
+    l.ship.altitude = super::super::terrain::height(2, l.ship.up) + 80.;
+    l.sim.state = orbital::surface(l.ship, l.utc);
+    let start = l.utc;
+    command(&mut l, &mut f, Command::Until(start + 300.));
+    frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1);
+    assert!((l.utc - start - 0.1).abs() < 1e-5);
+    l.mode = nav::Mode::Landed;
+    assert_eq!(warp_limit(&l, &f), 9);
+}
+
+#[test]
+fn node_turns_before_ignition_without_spending_delta_v() {
+    let (mut l, mut f) = circular();
+    let node = Node {
+        time: EPOCH + 21.,
+        dv: DVec3::Y * 12.,
+    };
+    command(&mut l, &mut f, Command::Nodes(vec![node], true));
+    for _ in 0..150 {
+        frame(&mut l, &mut f, &ButtonInput::default(), Vec2::ZERO, 0.1);
+    }
+    let s = &l.sim;
+    assert!(s.aligning_node(l.utc) && s.ignition_in(&node, l.utc) > 0.);
+    assert!(s.remaining.is_none() && s.vehicle.burn == 0.);
+    let forward = s.vehicle.attitude * DVec3::NEG_Z;
+    assert!(forward.dot(node.inertial(s.state).normalize()) > 0.99);
+}
+
+#[test]
+fn handoff_releases_cruise_and_hold_without_changing_velocity() {
+    let (mut l, mut f) = circular();
+    command(&mut l, &mut f, Command::Mode(Mode::Assist));
+    let old = l.sim.state;
+    f.avionics.hold = Some(l.ship.altitude);
+    f.avionics.level = true;
+    f.cruise = 0.7;
+    command(&mut l, &mut f, Command::Mode(Mode::Manual));
+    command(&mut l, &mut f, Command::Mode(Mode::Assist));
+    assert!(f.avionics.hold.is_none() && !f.avionics.level && f.cruise == 0.);
+    assert_eq!(old.v, l.sim.state.v);
+    assert_eq!(old.r, l.sim.state.r);
 }

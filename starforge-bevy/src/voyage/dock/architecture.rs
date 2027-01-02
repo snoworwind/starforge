@@ -14,8 +14,12 @@ const WHITE: usize = 5;
 const BLUE: usize = 6;
 const AMBER: usize = 7;
 const MOSS: usize = 8;
+const SCREEN: usize = 9;
+const PANEL: usize = 10;
+const DECK: usize = 11;
+mod detail;
 #[derive(Default)]
-struct Kit([Option<Mesh>; 9]);
+struct Kit([Option<Mesh>; 12]);
 impl Kit {
     fn add(&mut self, m: usize, mesh: Mesh) {
         match &mut self.0[m] {
@@ -66,7 +70,10 @@ impl Kit {
         mats: &[Handle<StandardMaterial>],
     ) {
         for (i, part) in self.0.into_iter().enumerate() {
-            if let Some(part) = part {
+            if let Some(mut part) = part {
+                if matches!(i, HULL | ALLOY | SEAL | DECK) {
+                    part.generate_tangents().expect("port UVs and normals");
+                }
                 c.spawn((
                     Mesh3d(mesh.add(part)),
                     MeshMaterial3d(mats[i].clone()),
@@ -78,6 +85,7 @@ impl Kit {
 }
 fn exterior() -> Kit {
     let mut k = Kit::default();
+    detail::truss(&mut k);
     // Counter-braced toroidal habitat; illuminated windows run around both decks.
     for (r, z, w, m) in [
         (32., 2., 4.1, HULL),
@@ -93,8 +101,8 @@ fn exterior() -> Kit {
         let (s, c) = (i as f32 * TAU / 48.).sin_cos();
         let pt = |r: f32, z: f32| [r * c, r * s, z];
         if i % 6 == 0 {
-            k.shaft(ALLOY, pt(9., -3.), pt(30., 2.), 1.25);
-            k.shaft(SEAL, pt(9., 8.), pt(29., 1.), 0.85);
+            k.shaft(ALLOY, pt(10., -3.), pt(30., 2.), 1.25);
+            k.shaft(SEAL, pt(10., 8.), pt(29., 1.), 0.85);
             k.shaft(BLUE, pt(11., -4.24), pt(28., -0.22), 0.12);
         }
         k.shaft(
@@ -159,7 +167,12 @@ fn exterior() -> Kit {
     }
     for i in 0..12 {
         let (s, c) = (i as f32 * TAU / 12.).sin_cos();
-        k.shaft(ALLOY, [4. * c, 4. * s, -30.], [6.5 * c, 6.5 * s, -7.], 0.38);
+        k.shaft(
+            ALLOY,
+            [4. * c, 4. * s, -30.],
+            [6.5 * c, 6.5 * s, -8.2],
+            0.38,
+        );
         k.shaft(
             if i % 3 == 0 { AMBER } else { GOLD },
             [4. * c, 4. * s, -32.],
@@ -203,7 +216,7 @@ fn promenade() -> Kit {
     for x in -4..=4 {
         for z in -4..6 {
             k.panel(
-                if x % 2 == 0 { ALLOY } else { HULL },
+                if x % 2 == 0 { DECK } else { ALLOY },
                 [2. * x as f32, -1.62, 1. + 2. * z as f32],
                 [1.976, 0.08, 1.966],
             );
@@ -224,17 +237,13 @@ fn promenade() -> Kit {
             k.shaft(ALLOY, [s * x, 3.6, -8.], [s * x, 3.6, 11.8], 0.146);
         }
         k.panel(SEAL, [s * 7.6, 0.55, -0.5], [3.2, 4.45, 9.57]);
-        for i in 0..5 {
-            let z = -4.4 + 1.94 * i as f32;
-            k.panel(HULL, [s * 6., 0.49, z], [0.28, 4.1, 1.83]);
-            k.panel(SEAL, [s * 5.84, 0.57, z], [0.18, 1.88, 1.66]);
-            k.panel(
-                if s > 0. { AMBER } else { BLUE },
-                [s * 5.72, 1.87, z],
-                [0.04, 0.13, 1.45],
-            );
-            k.panel(ALLOY, [s * 5.71, -0.49, z], [0.45, 0.17, 1.7]);
-            if s > 0. {
+        if s > 0. {
+            for i in 0..5 {
+                let z = -4.4 + 1.94 * i as f32;
+                k.panel(HULL, [s * 6., 0.49, z], [0.28, 4.1, 1.83]);
+                k.panel(SEAL, [s * 5.84, 0.57, z], [0.18, 1.88, 1.66]);
+                k.panel(AMBER, [s * 5.72, 1.87, z], [0.04, 0.13, 1.45]);
+                k.panel(ALLOY, [s * 5.71, -0.49, z], [0.45, 0.17, 1.7]);
                 for j in 0..7 {
                     k.panel(
                         if j % 3 == 0 { AMBER } else { BLUE },
@@ -252,16 +261,6 @@ fn promenade() -> Kit {
                         [5.69, -1.55, z + 0.66 * side],
                         [5.69, 1.51, z + 0.66 * side],
                         0.064,
-                    );
-                }
-            } else {
-                for j in 0..6 {
-                    let h = 0.38 + (j % 3) as f32 * 0.16;
-                    k.shaft(
-                        MOSS,
-                        [-5.78, -0.31, z - 0.61 + j as f32 * 0.23],
-                        [-5.64, h, z - 0.68 + j as f32 * 0.24],
-                        0.13,
                     );
                 }
             }
@@ -290,10 +289,12 @@ fn promenade() -> Kit {
             .uv(16, 10)
             .transformed_by(Transform::from_xyz(1.26, 0.94, 2.)),
     );
+    detail::gallery(&mut k);
     k
 }
 
 pub(super) fn spawn(
+    server: &AssetServer,
     c: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
@@ -327,16 +328,49 @@ pub(super) fn spawn(
         ([0.96, 0.98, 1.], 0.12, 4.),
         ([0.08, 0.85, 1.], 0.14, 3.5),
         ([1., 0.44, 0.07], 0.18, 4.),
-        ([0.19, 0.66, 0.38], 0.01, 0.21),
+        ([0.14, 0.78, 0.5], 0.15, 0.55),
+        ([1., 1., 1.], 0., 0.),
+        ([0.67, 0.72, 0.78], 0.36, 0.),
+        ([0.28, 0.34, 0.41], 0.4, 0.),
     ];
-    let mats = palette.map(|([r, g, b], metallic, glow)| {
-        materials.add(StandardMaterial {
+    let mats: [_; 12] = std::array::from_fn(|i| {
+        let ([r, g, b], metallic, glow) = palette[i];
+        let mut mat = StandardMaterial {
             base_color: Color::srgb(r, g, b),
             emissive: LinearRgba::rgb(r * glow, g * glow, b * glow),
             perceptual_roughness: if metallic > 0.6 { 0.34 } else { 0.51 },
             metallic,
             ..default()
-        })
+        };
+        use crate::voyage::ships::image;
+        match i {
+            SCREEN => {
+                let atlas = image(server, "voyage/ships/instruments.png", true);
+                mat.base_color_texture = Some(atlas.clone());
+                mat.emissive_texture = Some(atlas);
+                mat.emissive = LinearRgba::rgb(2., 2.6, 3.);
+            }
+            PANEL => mat.base_color_texture = Some(image(server, "voyage/ships/panels.png", true)),
+            HULL | SEAL | ALLOY | DECK => {
+                let finish = match i {
+                    HULL => "enamel",
+                    DECK => "tread",
+                    _ => "alloy",
+                };
+                let map = |suffix: &str, srgb| {
+                    image(server, format!("voyage/ships/{finish}_{suffix}.png"), srgb)
+                };
+                mat.base_color_texture = Some(map("base", true));
+                mat.normal_map_texture = Some(map("normal", false));
+                let orm = map("orm", false);
+                mat.occlusion_texture = Some(orm.clone());
+                mat.metallic_roughness_texture = Some(orm);
+                mat.perceptual_roughness = 0.96;
+                mat.clearcoat = if i == HULL { 0.3 } else { 0.08 };
+            }
+            _ => (),
+        }
+        materials.add(mat)
     });
     exterior().install(c, root, meshes, &mats);
     promenade().install(c, deck, meshes, &mats);
@@ -354,6 +388,8 @@ pub(super) fn spawn(
         })),
     ));
     for (x, y, z, flux, color) in [
+        (-4.1, 1.6, 4., 117000., Color::srgb(0.69, 0.94, 1.)),
+        (-4.1, 1.6, 0., 99000., Color::srgb(0.96, 0.88, 0.74)),
         (-3., 2.8, -4., 460000., Color::srgb(0.67, 0.89, 1.)),
         (3., 2.8, -3., 405000., Color::srgb(1., 0.82, 0.62)),
         (0., 1.7, 2., 255000., Color::srgb(0.24, 0.73, 1.)),
@@ -378,8 +414,14 @@ pub(super) fn spawn(
 
 #[test]
 fn batched_habitat_has_indexed_geometry() {
-    for kit in [exterior(), promenade()] {
+    for mut kit in [exterior(), promenade()] {
         let n: usize = kit.0.iter().flatten().map(|m| m.count_vertices()).sum();
-        assert!(n > 3000 && n < 100000);
+        assert!(n > 3000 && n < 100000, "{n} station vertices");
+        for i in [HULL, SEAL, ALLOY, DECK] {
+            if let Some(mesh) = kit.0[i].as_mut() {
+                assert!(mesh.indices().is_some());
+                mesh.generate_tangents().unwrap();
+            }
+        }
     }
 }

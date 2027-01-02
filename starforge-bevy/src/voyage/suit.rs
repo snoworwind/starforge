@@ -30,6 +30,8 @@ fn bind() -> [Vec3; JOINTS] {
 
 #[derive(Component)]
 pub(super) struct Suit {
+    pub(super) first_person: bool,
+    pub(super) seat_drop: f32,
     pub(super) airborne: bool,
     pub(super) floating: bool,
     /// Velocity in the animation frame. Crew use the moving deck's axes,
@@ -66,6 +68,28 @@ pub(super) fn spawn(
     server: &AssetServer,
     tint: Color,
 ) -> Entity {
+    let (root, joints) = rig(commands, materials, server, tint);
+    super::eva_kit::pack(commands, joints[1], meshes, materials);
+    commands.entity(root).insert(Suit {
+        first_person: false,
+        seat_drop: 0.,
+        airborne: false,
+        floating: false,
+        velocity: Vec3::ZERO,
+        boarding: 0.,
+        joints,
+        previous: None,
+        motion: default(),
+    });
+    root
+}
+
+fn rig(
+    commands: &mut Commands,
+    materials: &mut Assets<StandardMaterial>,
+    server: &AssetServer,
+    tint: Color,
+) -> (Entity, [Entity; JOINTS]) {
     let root = commands
         .spawn((
             Name::new("Sol EVA"),
@@ -82,7 +106,7 @@ pub(super) fn spawn(
             ))
             .id()
     });
-    super::eva_kit::pack(commands, joints[1], meshes, materials);
+
     let skin = SkinnedMesh {
         inverse_bindposes: server.load(GltfAssetLabel::InverseBindMatrices(0).from_asset(MODEL)),
         joints: joints.to_vec(),
@@ -133,17 +157,11 @@ pub(super) fn spawn(
             bevy::camera::visibility::NoFrustumCulling,
         ));
     }
-    commands.entity(root).insert(Suit {
-        airborne: false,
-        floating: false,
-        velocity: Vec3::ZERO,
-        boarding: 0.,
-        joints,
-        previous: None,
-        motion: default(),
-    });
-    root
+    (root, joints)
 }
+
+mod counter;
+pub(super) use counter::attend;
 
 // Metres per left-to-left cycle, calibrated to deck walking and the
 // outdoor sprint. This clock also drives footsteps and the helmet view.
@@ -414,6 +432,20 @@ impl Motion {
                     (arm, lower, hand)
                 }
             };
+            // Deep flight seats have low side controls. Lower the elbows
+            // and wrists together without stretching either arm segment.
+            let pilot = smooth((self.hip_drop - 0.25) / 0.22);
+            let (arm, lower, hand) = if pilot > 0. {
+                let reach = Quat::from_rotation_z(0.11 * side);
+                let pitch = if side < 0. { 0.38 } else { 0.56 };
+                (
+                    arm.slerp(reach * Quat::from_rotation_x(0.51), pilot),
+                    lower.slerp(reach * Quat::from_rotation_x(pitch), pilot),
+                    hand.slerp(Quat::from_rotation_x(pitch + 0.36), pilot),
+                )
+            } else {
+                (arm, lower, hand)
+            };
             let elbow_at = shoulder + arm * (rest[base + 1] - rest[base]);
             let wrist = elbow_at + lower * (rest[base + 2] - rest[base + 1]);
             pose[base] = Transform::from_translation(shoulder).with_rotation(arm);
@@ -491,7 +523,7 @@ pub(super) fn animate(
         // A turn of the hull must not turn a stationary crew member's hips
         // or make them start walking. Compare only deck-relative poses.
         let (point, rotation, hip_drop) = member.map_or(
-            (root.translation, root.rotation, 0.),
+            (root.translation, root.rotation, pilot.seat_drop),
             super::formation::Aboard::pose,
         );
         let current = (point, rotation);
@@ -529,7 +561,9 @@ pub(super) fn animate(
             }
             pilot.motion = Motion::eva(free, turn, response);
         } else {
-            if pilot.motion.harness {
+            if hip_drop > 0. || pilot.motion.hip_drop > 0. {
+                pilot.motion = Motion::default()
+            } else if pilot.motion.harness {
                 pilot.motion = Motion {
                     gloves: 1.,
                     ..default()
@@ -568,7 +602,13 @@ pub(super) fn animate(
         if hidden {
             continue;
         }
-        let pose = pilot.motion.pose(now);
+        let mut pose = pilot.motion.pose(now);
+        if pilot.first_person {
+            // Neck is a sibling of the limb joints. Retract the entire
+            // helmet into the chest without affecting arms or other suits.
+            pose[2] =
+                Transform::from_translation(pose[1].translation).with_scale(Vec3::splat(0.0001));
+        }
         for (&joint, tf) in pilot.joints.iter().zip(pose) {
             if let Ok(mut bone) = joints.get_mut(joint) {
                 *bone = tf;
@@ -615,6 +655,8 @@ mod tests {
                     Transform::IDENTITY,
                     visibility,
                     Suit {
+                        first_person: false,
+                        seat_drop: 0.,
                         airborne: true,
                         floating: true,
                         velocity: Vec3::new(2., -2., -3.),
@@ -634,6 +676,24 @@ mod tests {
         app.world_mut()
             .entity_mut(helmet)
             .insert(Visibility::Inherited);
+        app.world_mut()
+            .get_mut::<Suit>(helmet)
+            .unwrap()
+            .first_person = true;
+        app.update();
+        let bones = |id| app.world().get::<Suit>(id).unwrap().joints;
+        for (i, (a, b)) in bones(helmet).into_iter().zip(bones(chase)).enumerate() {
+            let tf = app.world().get::<Transform>(a).unwrap();
+            if i == 2 {
+                assert!(tf.scale.max_element() < 0.001);
+            } else {
+                assert_eq!(Some(tf), app.world().get::<Transform>(b));
+            }
+        }
+        app.world_mut()
+            .get_mut::<Suit>(helmet)
+            .unwrap()
+            .first_person = false;
         app.update();
         let suit = |id| app.world().get::<Suit>(id).unwrap();
         assert!(suit(helmet).motion.floating > 0.99);
@@ -712,7 +772,12 @@ mod tests {
                 let boot = pose[i + 2].translation;
                 assert!((boot.y - BOOT_Y).abs() < 1e-4);
                 assert!(knee.z < -0.34 && boot.z < -0.4);
-                assert!(pose[i - 1].translation.z < -0.25);
+                let wrist = pose[i - 1].translation;
+                assert!(wrist.z < -0.25);
+                if hip_drop > 0.4 {
+                    assert!((0.44..0.58).contains(&wrist.y));
+                    assert!((0.27..0.39).contains(&wrist.x.abs()));
+                }
             }
         }
     }

@@ -2,6 +2,7 @@
 //! In port coordinates the approaching ship is on -Z, the planet is on +Z.
 use super::*;
 mod architecture;
+pub(super) mod staff;
 use dynamics::Stage;
 
 #[derive(Component)]
@@ -11,6 +12,7 @@ pub(super) struct Interior;
 #[derive(Default)]
 pub(super) struct Visit {
     pub pos: Vec2,
+    pub talking: Option<usize>,
     yaw: f32,
     pitch: f32,
     service: bool,
@@ -31,6 +33,7 @@ impl Visit {
         let z = q.y;
         let tube = x <= 1.57 && (-29.6..=-7.3).contains(&z);
         let hall = x <= 8.3
+            && !(q.x < -4.03 && z.abs() < 5.2)
             && (-7.5..=10.8).contains(&z)
             && !(x > 5.7 && (-5.6..=4.6).contains(&z))
             && !(x > 5.45 && z > 8.3)
@@ -52,18 +55,21 @@ impl Visit {
         }
     }
     pub fn hint(&self) -> &'static str {
+        if let Some(i) = self.nearby() {
+            return ["E 与开拓专员交谈", "E 与物资商人交易", "E 向研究员提交观测"][i];
+        }
         match self.region() {
             1 => "B 返回飞船　 ·　 W 穿过加压通道",
             2 => {
                 if self.service {
                     "E 停止维护"
                 } else {
-                    "E 接通岸电、补充工质并检修"
+                    "E 接通岸电、补充奇异物质并检修"
                 }
             }
             3 => "按住 E 采集轨道观测数据",
             4 => "E 切换轨道数据投影",
-            _ => "左侧橙灯　维护区　 /　 前方蓝灯　观测窗　 /　 返回接驳口按 B",
+            _ => "左侧维护　 /　 右侧驻站人员 E 交谈　 /　 前方观测窗　 /　 接驳口 B",
         }
     }
     fn step(
@@ -158,15 +164,20 @@ pub(super) fn update(
     mouse: Vec2,
     dt: f32,
 ) {
+    let talking = staff::converse(pass, f, keys);
     let l = &mut pass.log;
     l.elapsed += dt as f64;
     rooms::tick(l, f, dt);
     dynamics::frame(l, f, &ButtonInput::default(), Vec2::ZERO, dt);
     if l.sim.stage != Stage::Docked
         || l.sim.dock.is_none()
-        || f.station
-            .as_mut()
-            .is_some_and(|s| s.step(l, keys, mouse, dt))
+        || f.station.as_mut().is_some_and(|s| {
+            if talking {
+                s.step(l, &ButtonInput::default(), Vec2::ZERO, dt)
+            } else {
+                s.step(l, keys, mouse, dt)
+            }
+        })
     {
         f.station = None;
         f.pointer_guard = 3;
@@ -192,9 +203,9 @@ pub(super) fn status(v: &Visit, log: &Journal) -> String {
         return format!("观测中　{:.0}%", v.sample * 100.);
     }
     format!(
-        "{}　工质 {:.1}%　防护 {:.1}%　热负荷 {:.1}%",
+        "{}　奇异物质 {:.1}%　防护 {:.1}%　热负荷 {:.1}%",
         if v.service { "维护中" } else { "待命" },
-        100. * ship.fuel / ship.capacity(),
+        100. * ship.exotic_matter / ship.capacity(),
         100. * ship.integrity,
         100. * ship.heat
     )
@@ -221,6 +232,13 @@ fn anchor(l: &Journal) -> Option<Transform> {
             .with_rotation((inv.inverse() * dynamics::port_frame(d)).as_quat()),
     )
 }
+pub(super) fn player_body(l: &Journal, f: &Flight) -> Option<Transform> {
+    let v = f.station.as_ref()?;
+    let yaw = Quat::from_rotation_y(std::f32::consts::PI + v.yaw);
+    let feet = Vec3::new(v.pos.x, -1.585, v.pos.y) + yaw * Vec3::Z * 0.18;
+    Some(anchor(l)?.mul_transform(Transform::from_translation(feet).with_rotation(yaw)))
+}
+
 pub(super) fn camera(l: &Journal, f: &Flight) -> Option<(Transform, f32)> {
     if l.sim.stage == Stage::Docked
         && f.station.is_none()
@@ -248,6 +266,7 @@ pub(super) fn camera(l: &Journal, f: &Flight) -> Option<(Transform, f32)> {
 }
 
 pub(super) fn sync(
+    server: Res<AssetServer>,
     pass: Res<Passport>,
     f: Res<Flight>,
     mut commands: Commands,
@@ -278,7 +297,14 @@ pub(super) fn sync(
         }
         return;
     }
-    architecture::spawn(&mut commands, &mut meshes, &mut materials, tf, visibility);
+    architecture::spawn(
+        &server,
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        tf,
+        visibility,
+    );
 }
 
 /// A preview starts from the same airlock as a player, with the same deck collision.
@@ -310,8 +336,8 @@ mod tests {
             l.sim.stage = Stage::Docked;
             l.sim.mode = dynamics::Mode::Autopilot;
             l.sim.dock = Some(d);
-            l.sim.vehicle.fuel *= 0.5;
-            l.sim.vehicle.fuel
+            l.sim.vehicle.exotic_matter *= 0.5;
+            l.sim.vehicle.exotic_matter
         };
         input(&mut app, None, 2);
         input(&mut app, Some(KeyB), 1);
@@ -328,7 +354,7 @@ mod tests {
         };
         assert_eq!(zone(&app), 2);
         input(&mut app, Some(KeyE), 2);
-        assert!(log(&app).sim.vehicle.fuel > initial);
+        assert!(log(&app).sim.vehicle.exotic_matter > initial);
         input(&mut app, Some(KeyW), 45);
         assert_eq!(zone(&app), 3);
         input(&mut app, Some(KeyE), 22);

@@ -334,7 +334,8 @@ pub(super) struct Readout {
     pub ball: super::hud::navball::Ball,
     pub reference: &'static str,
     pub afcs: &'static str,
-    pub fuel: f32,
+    pub pilot_key: &'static str,
+    pub exotic_matter: f32,
     pub power: f32,
     pub powered: bool,
     pub protection: bool,
@@ -446,10 +447,7 @@ impl Display<'_> {
 
     fn propulsion(&mut self, r: &Readout) {
         let vertical = r.vertical;
-        self.header(
-            if vertical { "LIFT" } else { "THR" },
-            if r.powered { r.mode } else { "OFF" },
-        );
+        self.header("WARP", if r.powered { r.mode } else { "OFF" });
         let power = percent(r.throttle);
         let tint = if power >= 98 { AMBER } else { ICE };
         self.number(15, 34, 153, 54, &format!("{power:03}"), tint);
@@ -479,9 +477,14 @@ impl Display<'_> {
         }
         self.line(point(r.throttle, -6.), point(r.throttle, 44.), 4., ICE);
         self.ring((297., 76.), 6., 5., CYAN);
-        self.label(267, 130, if vertical { "VTOL" } else { "POWER" }, 2, STEEL);
+        self.label(267, 130, if vertical { "VTOL" } else { "FIELD" }, 2, STEEL);
         for (i, label, value, ink) in [
-            (0, "FUEL", r.fuel, if r.fuel < 0.08 { AMBER } else { CYAN }),
+            (
+                0,
+                "EM",
+                r.exotic_matter,
+                if r.exotic_matter < 0.05 { AMBER } else { CYAN },
+            ),
             (1, "LIMIT", r.limit, AMBER),
         ] {
             let y = 102 + i * 29;
@@ -851,25 +854,25 @@ impl Display<'_> {
             }
         }
         let center = (192., 96.);
-        for radius in [37., 73.] {
+        for radius in [25., 49.] {
             self.ring(center, radius, 1.3, [91, 148, 157]);
         }
         for i in 0..24 {
             let (s, c) = (i as f32 * std::f32::consts::TAU / 24.).sin_cos();
-            let l = if i % 3 == 0 { 64. } else { 69. };
+            let l = if i % 3 == 0 { 41. } else { 45. };
             self.line(
                 (192. + l * s, 96. - l * c),
-                (192. + 73. * s, 96. - 73. * c),
+                (192. + 49. * s, 96. - 49. * c),
                 2.,
                 ICE,
             );
         }
-        self.rect(97, 1, 190, 22, BLACK);
-        self.label(104, 5, "N", 2, CYAN);
-        self.label(130, 5, &format!("X{}", 1_u32 << (2 * r.zoom)), 2, STEEL);
+        self.rect(97, 30, 190, 16, BLACK);
+        self.label(104, 31, "N", 2, CYAN);
+        self.label(130, 31, &format!("X{}", 1_u32 << (2 * r.zoom)), 2, STEEL);
         if let Some(tile) = map {
             let (v, u) = scale(tile.range);
-            self.right(283, 5, &format!("{} {u}", decimals(v)), 2, ICE);
+            self.right(283, 31, &format!("{} {u}", decimals(v)), 2, ICE);
         }
         let (s, c) = r.heading.to_radians().sin_cos();
         let point = |x: f32, y: f32| (192. + x * c + y * s, 96. + x * s - y * c);
@@ -900,6 +903,16 @@ impl Display<'_> {
             2,
             if back == BLACK { ink } else { BLACK },
         );
+        let key = if r.focus == Some(super::console::AP) {
+            AMBER
+        } else if r.pilot_key == "AP PAUSE" {
+            GREEN
+        } else {
+            CYAN
+        };
+        self.rect(98, 2, 188, 28, WELL);
+        self.rect(98, 2, 188, 3, key);
+        self.label(192 - r.pilot_key.len() as i32 * 9, 7, r.pilot_key, 3, key);
     }
 
     fn systems(&mut self, r: &Readout) {

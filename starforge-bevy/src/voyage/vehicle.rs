@@ -9,50 +9,39 @@ mod thermal;
 pub(super) use aero::{gas, wind};
 
 const G: f64 = 9.80665;
-const C: f64 = 299_792_458.;
 const MAX_CARGO: f64 = 40_000.;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum EngineMode {
-    Precision,
+    Economy,
     #[default]
     Standard,
     Boost,
-    Cruise,
 }
 impl EngineMode {
+    pub const ALL: [Self; 3] = [Self::Economy, Self::Standard, Self::Boost];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Precision => "精密",
+            Self::Economy => "经济",
             Self::Standard => "标准",
-            Self::Boost => "增强",
-            Self::Cruise => "深空巡航",
-        }
-    }
-    pub fn next(self) -> Self {
-        match self {
-            Self::Precision => Self::Standard,
-            Self::Standard => Self::Boost,
-            Self::Boost => Self::Cruise,
-            Self::Cruise => Self::Precision,
-        }
-    }
-    fn gain(self) -> f64 {
-        match self {
-            Self::Precision => 0.23,
-            Self::Standard => 1.,
-            Self::Boost => 1.30,
-            Self::Cruise => 0.14,
+            Self::Boost => "极限",
         }
     }
 }
 
+// The pilot's selection survives automatic field changes during a route.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Program {
+    #[default]
+    Pilot,
+    Cruise,
+    Docking,
+}
 struct Spec {
     dry: f64,
-    tank: f64,
+    drive_mass: f64,
     main: f64,
     vtol: f64,
-    isp: f64,
     reactor: f64,
     reject: f64,
     // Principal moments per kg and projected area in the stock loadout.
@@ -63,17 +52,16 @@ struct Spec {
 
 impl Spec {
     fn gross(&self) -> f64 {
-        self.dry + self.tank + MAX_CARGO
+        self.dry + self.drive_mass + MAX_CARGO
     }
 }
 const FLEET: [Spec; 4] = [
     Spec {
         dry: 500_000.,
-        tank: 310_000.,
+        drive_mass: 310_000.,
         main: 6.,
         vtol: 2.8,
-        isp: 210_000.,
-        reactor: 65.,
+        reactor: 81.25,
         reject: 98.,
         inertia: DVec3::new(374., 463., 126.),
         area: DVec3::new(982., 2511., 622.),
@@ -81,11 +69,10 @@ const FLEET: [Spec; 4] = [
     },
     Spec {
         dry: 1_200_000.,
-        tank: 1_020_000.,
+        drive_mass: 1_020_000.,
         main: 2.5,
         vtol: 1.6,
-        isp: 175_000.,
-        reactor: 62.,
+        reactor: 77.5,
         reject: 108.,
         inertia: DVec3::new(360., 491., 165.),
         area: DVec3::new(998., 2624., 672.),
@@ -93,11 +80,10 @@ const FLEET: [Spec; 4] = [
     },
     Spec {
         dry: 690_000.,
-        tank: 460_000.,
+        drive_mass: 460_000.,
         main: 9.,
         vtol: 3.5,
-        isp: 190_000.,
-        reactor: 119.,
+        reactor: 148.75,
         reject: 179.,
         inertia: DVec3::new(386., 472., 121.),
         area: DVec3::new(960., 2497., 607.),
@@ -105,11 +91,10 @@ const FLEET: [Spec; 4] = [
     },
     Spec {
         dry: 1_430_000.,
-        tank: 1_120_000.,
+        drive_mass: 1_120_000.,
         main: 2.,
         vtol: 1.4,
-        isp: 235_000.,
-        reactor: 74.,
+        reactor: 92.5,
         reject: 128.,
         inertia: DVec3::new(388., 481., 128.),
         area: DVec3::new(990., 2547., 618.),
@@ -122,9 +107,13 @@ pub(super) struct Vehicle {
     pub variant: usize,
     pub attitude: DQuat,
     pub omega: DVec3,
-    pub fuel: f64,
+    // Percentage points in a separate jump reservoir. Its contents have negligible mass.
+    #[serde(default = "full_reserve")]
+    pub exotic_matter: f64,
     pub cargo: f64,
     pub mode: EngineMode,
+    #[serde(default)]
+    pub program: Program,
     pub powered: bool,
     pub burn: f64,
     pub main: f64,
@@ -152,6 +141,9 @@ impl Default for Vehicle {
         Self::new(0)
     }
 }
+fn full_reserve() -> f64 {
+    100.
+}
 impl Vehicle {
     pub fn new(variant: usize) -> Self {
         let variant = variant.min(FLEET.len() - 1);
@@ -159,9 +151,10 @@ impl Vehicle {
             variant,
             attitude: DQuat::IDENTITY,
             omega: DVec3::ZERO,
-            fuel: FLEET[variant].tank,
+            exotic_matter: 100.,
             cargo: 0.,
             mode: EngineMode::Standard,
+            program: Program::Pilot,
             powered: true,
             burn: 0.,
             main: 0.,
@@ -189,7 +182,7 @@ impl Vehicle {
             && self.omega.is_finite()
             && self.jets.is_finite()
             && self.torque.is_finite()
-            && (0.0..=self.capacity()).contains(&self.fuel)
+            && (0.0..=self.capacity()).contains(&self.exotic_matter)
             && (0.0..=MAX_CARGO).contains(&self.cargo)
             && (0.0..=1.).contains(&self.integrity)
             && self.storage <= self.spec().reject * 48. + 1e-6
@@ -214,30 +207,41 @@ impl Vehicle {
     fn spec(&self) -> &'static Spec {
         &FLEET[self.variant]
     }
+    pub fn jump_cost(&self) -> f64 {
+        self.capacity() / 20.
+    }
     pub fn capacity(&self) -> f64 {
-        self.spec().tank
+        100.
     }
     pub fn mass(&self) -> f64 {
-        self.spec().dry + self.cargo + self.fuel
+        self.spec().dry + self.spec().drive_mass + self.cargo
     }
     pub fn set_cargo(&mut self, kg: f64) {
         self.cargo = kg.clamp(0., MAX_CARGO);
     }
-    pub fn isp(&self) -> f64 {
-        self.spec().isp
-            * match self.mode {
-                EngineMode::Precision => 0.85,
-                EngineMode::Standard => 1.,
-                EngineMode::Boost => 0.76,
-                EngineMode::Cruise => 6.,
-            }
+    pub fn jumps_left(&self) -> u8 {
+        (self.exotic_matter / self.jump_cost()).floor() as u8
     }
-    pub fn dv(&self) -> f64 {
-        let rapidity = G * self.isp() / C * (self.fuel / (self.spec().dry + self.cargo)).ln_1p();
-        C * rapidity.tanh()
+    fn field_gain(&self) -> f64 {
+        match self.program {
+            Program::Cruise => 0.14,
+            Program::Docking => 0.23,
+            Program::Pilot => match self.mode {
+                EngineMode::Economy => 0.82,
+                EngineMode::Standard => 1.,
+                EngineMode::Boost => 3.,
+            },
+        }
+    }
+    pub fn active_label(&self) -> &'static str {
+        match self.program {
+            Program::Cruise => "深空巡航",
+            Program::Docking => "精密对接",
+            Program::Pilot => self.mode.label(),
+        }
     }
     fn authority(&self) -> f64 {
-        if !self.powered || self.tripped || self.fuel <= 0. {
+        if !self.powered || self.tripped {
             return 0.;
         }
         // At protection limit the field shunts the drive bus. Damaged
@@ -245,7 +249,7 @@ impl Vehicle {
         (1. - (self.heat - 0.84).max(0.) * 3.8).max(0.) * self.integrity
     }
     fn gain(&self) -> f64 {
-        self.spec().gross() / self.mass() * G * self.authority() * self.mode.gain()
+        self.spec().gross() / self.mass() * G * self.authority() * self.field_gain()
     }
     pub fn max_accel(&self) -> f64 {
         self.gain() * self.spec().main

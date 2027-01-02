@@ -188,7 +188,7 @@ pub(super) fn pixel(
         } else if state.gate.take().is_none() {
             let dir = crate::space::ship_forward(ship.yaw, ship.pitch);
             state.gate = Some(Portal::ahead(ship.pos, dir.as_dvec3()));
-            notify("太阳系通道已开启 · W 驶入光环 · I 关闭");
+            notify("新境 · 平行宇宙通道已开启 · W 驶入光环 · I 关闭");
         } else {
             notify("虫洞已关闭");
         }

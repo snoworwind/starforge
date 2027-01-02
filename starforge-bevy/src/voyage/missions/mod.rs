@@ -2,9 +2,10 @@
 //! explicit orders, new measurements and signed settlements change the ledger.
 use super::*;
 use serde::{Deserialize, Serialize};
-mod afterword;
 mod agreements;
+mod charts;
 mod contracts;
+pub(super) mod desk;
 mod freight;
 mod shift_letters;
 mod shifts;
@@ -285,6 +286,12 @@ struct Order {
 #[serde(deny_unknown_fields)]
 pub(super) struct Operations {
     pub step: usize,
+    #[serde(default)]
+    pub reports: u64,
+    #[serde(default)]
+    pub briefed: bool,
+    #[serde(default)]
+    pub camps: Vec<Position>,
     choices: u16,
     pub receipt: bool,
     retry: bool,
@@ -310,6 +317,10 @@ pub(super) struct Operations {
 }
 
 impl Operations {
+    pub(super) fn pause_tracking(&mut self) {
+        self.focus = Focus::Off;
+    }
+
     fn pending_readings(&self) -> u16 {
         let mut pending = 0;
         for (g, o) in self.orders.iter().enumerate() {
@@ -344,7 +355,9 @@ impl Operations {
         updated.count_ones()
     }
     pub(super) fn valid(&self, log: &Journal) -> bool {
-        if self.step > COUNT
+        if !frontier::valid(&self.camps)
+            || self.reports & !log.orbital != 0
+            || self.step > COUNT
             || (self.receipt && self.step == 0)
             || (self.retry && (self.step != DIAGNOSIS || self.receipt))
             || self.choices >> self.step != 0
@@ -737,6 +750,7 @@ pub(super) enum Command {
     Bind(usize, usize, usize),
     Next(usize, usize),
     Trade(market::Trade),
+    Report(usize),
     Continue(usize),
     Sign(usize, u32),
     Shift(usize, u32, u8),
@@ -762,6 +776,15 @@ fn transact(log: &mut Journal, cmd: Command) -> Option<String> {
         Bind(i, s, p) => expeditions::sign(log, i, s, p),
         Next(i, s) => expeditions::read(log, i, s),
         Trade(t) => market::apply(log, t),
+        Report(b)
+            if b == log.ship.body
+                && log.sim.stage == dynamics::Stage::Docked
+                && desk::report(log).1 == Some(cmd) =>
+        {
+            log.ops.credits = ops.credits.checked_add(40)?;
+            log.ops.reports |= 1 << b;
+            Some("本站首测入档   ·   +40 CR".into())
+        }
         Decide(s, pick) if s == ops.step && s < COUNT && !ops.receipt => {
             let c = ops.chapter();
             let d = c.options.get(pick)?;

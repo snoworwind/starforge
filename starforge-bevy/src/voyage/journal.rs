@@ -361,7 +361,8 @@ impl Passport {
                     "restore the existing Sol backup before resuming",
                 ));
             }
-            let arrival = Journal::new(2);
+            let mut arrival = Journal::new(2);
+            arrival.ops.pause_tracking();
             save(&file, &arrival)?;
             arrival
         };
@@ -619,7 +620,7 @@ mod tests {
             Mode::Flight
         );
         let raw = std::fs::read_to_string(&file).unwrap();
-        assert!(raw.contains("\"fuel\""));
+        assert!(raw.contains("\"exotic_matter\""));
         for token in [
             "inventory",
             "pixel",

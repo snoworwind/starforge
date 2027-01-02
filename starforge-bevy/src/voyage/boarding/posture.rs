@@ -36,6 +36,7 @@ impl Place {
             Lower => 2.08,
             Upper => 2.82,
             Aft => 2.12,
+            Port | Starboard => 1.12,
             _ => 1.65,
         }
     }
@@ -310,9 +311,12 @@ impl Posture {
             Port | Starboard => {
                 let side = if start.x < end.x { -1. } else { 1. };
                 at = start;
-                at.x = at.x.lerp(end.x + side * 0.80, span(0., 0.36));
-                at.z = at.z.lerp(end.z, span(0.30, 0.73));
-                at.x = at.x.lerp(end.x, span(0.64, 0.96));
+                at.x = at.x.lerp(
+                    end.x + side * (start.x - end.x).abs().max(0.86),
+                    span(0., 0.30),
+                );
+                at.z = at.z.lerp(end.z, span(0.20, 0.66));
+                at.x = at.x.lerp(end.x, span(0.54, 0.96));
                 at.y = at.y.lerp(end.y, span(0.66, 1.));
                 (0., -0.09, 0., 82.)
             }

@@ -8,7 +8,7 @@
 
 **写实宇宙 · [联合远征](starforge-bevy/docs/voyage/expedition.md)**　地球和月球拍到了同一次闪光。按 `F8` 认领地球站，在轨道长按 `R`，原地交回底片。可以独自飞完《底片背面》八章，也可以按 `O` 联机，分守两站、合营九港或在公图登记测站。
 
-**写实宇宙 · [迟到的灯](starforge-bevy/docs/voyage/missions.md)**　地球先收到复航绿灯，随后又收到海王星种子库的停泵告警。按 `K` 继续原有的单人调查，在地球轨道按住 `R` 取得第一份底稿。十二章调查与[四卷外传](starforge-bevy/docs/voyage/cycles.md)可以并行。也可以先在地球领一箱净水[跑商](starforge-bevy/docs/voyage/market.md)，或按 `V` 打开[科研仪器](starforge-bevy/docs/voyage/instruments.md)。
+**写实宇宙 · [新境](starforge-bevy/docs/voyage/new-frontier.md)**　虫洞另一端是一个没有演化出人类的平行宇宙。故乡仍然通航，先遣队驻守轨道站。你可以不接任何任务，挑一块喜欢的陆地，按 `F4` 打开开拓手册并在许可页按 `G` 部署私人营地信标。也可以按 `K` 开始[首航测绘](starforge-bevy/docs/voyage/missions.md)，按 `V` 操作[科研仪器](starforge-bevy/docs/voyage/instruments.md)，或到空间站[交易](starforge-bevy/docs/voyage/market.md)。
 
 在像素宇宙单人太空飞行中按 `I` 开启虫洞，穿过光环即可进入写实太阳系。按 `M` 在太阳系、比邻星系和 TRAPPIST-1 的 42 个航行目标间切换，按 `T` 查看当前位置的球形地图，在星图按 `J` 标记目的地，离地 1 千米以上将舰首十字对准 HUD 菱形，锁定后按 `J` 跃迁。按 `Y` 打开[飞行计算机](starforge-bevy/docs/voyage/controls.md)，可规划轨道、借力飞行、气动捕获或指定落点。选择「姿态与巡航」里的「自动交会对接」，锁定后按 B [进入轨道站](starforge-bevy/docs/voyage/v6.md)。按 `L` 自动降落。新版写实航程需要新建存档。穿过云层后，山脊、岩层和碎石会逐渐显现。按 `X` 可中止降落。停稳后长按 `E` 离座，走到内梯和右舷外梯，分别长按 `E` 下到地面。回驾驶座后按住空格起飞。[查看太阳系操作、返航与存档说明](starforge-bevy/docs/voyage/README.md)
 
@@ -26,7 +26,7 @@
 
 ## 开始游戏
 
-当前版本 **0.1.0-alpha.6** 使用 Bevy 0.20.1。从源码启动需要 Rust 1.97.1 或更新的稳定版。在仓库根目录执行以下命令。
+当前版本 **0.1.0-alpha.7** 使用 Bevy 0.20.1。从源码启动需要 Rust 1.97.1 或更新的稳定版。在仓库根目录执行以下命令。
 
 ```sh
 cd starforge-bevy

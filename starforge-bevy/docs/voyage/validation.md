@@ -1,4 +1,4 @@
-# Voyage V5 飞行验证记录
+# Voyage 飞行验证记录
 
 [飞控指南与复测命令](afcs.md) · [轨道模型](orbital.md) · [舰体参数](vehicle.md)
 
@@ -18,16 +18,37 @@
 
 两次自由落体的初始切向速度不同。十圈数据包含其他天体摄动，半径变化不能全部归为数值误差。
 
-## 四舰地表起飞、400 km 入轨与返回
+## 四舰地表起飞与入轨
 
-|舰型|入轨耗时 s|入轨偏心率|近地点高度偏差 m|返回着陆耗时 s|
+地球默认起点、满奇异物质、空货舱、目标高度 400 km、轨道倾角 0.9 rad、目标偏心率 0。以 1×、60 Hz 物理步长运行，每 0.1 秒检查一次。旧版为 `996f00b`。表内时间单位为秒。
+
+|舰型|旧版|经济|标准|极限|
 |---|---:|---:|---:|---:|
-|Striker|1228.0|0.00000463|−10.05|4376.0|
-|Dispatcher|1220.5|0.00000453|−9.91|4375.5|
-|Insurgent|1221.2|0.00000340|−2.00|4375.2|
-|Prospector|1223.0|0.00000442|−8.96|4375.8|
+|Striker|1226.8|710.8|406.1|236.7|
+|Dispatcher|1219.1|930.1|576.0|282.6|
+|Insurgent|1220.6|687.0|389.0|225.7|
+|Prospector|1221.8|1282.5|707.3|301.3|
 
-四次均检查着陆状态和距起点小于 600 m。回程单独计时。触地后日志中的约 410.55 m/s 来自地球自转。
+|舰型|档位|到达 100 km 用时 s|奇异物质消耗百分点|峰值动压 kPa|峰值过载 g|入轨偏心率|
+|---|---|---:|---:|---:|---:|---:|
+|Striker|经济|226.1|0|18.3|1.78|0.000012|
+|Striker|标准|141.2|0|33.2|3.77|0.000005|
+|Striker|极限|78.5|0|63.2|10.71|0.000005|
+|Dispatcher|经济|332.4|0|17.2|1.29|0.000012|
+|Dispatcher|标准|207.4|0|17.1|2.01|0.000006|
+|Dispatcher|极限|81.0|0|62.1|6.51|0.000003|
+|Insurgent|经济|209.6|0|18.4|1.84|0.000012|
+|Insurgent|标准|130.9|0|33.8|3.77|0.000004|
+|Insurgent|极限|75.6|0|64.6|10.75|0.000004|
+|Prospector|经济|471.7|0|12.6|1.13|0.000012|
+|Prospector|标准|252.7|0|12.4|1.60|0.000012|
+|Prospector|极限|85.4|0|56.3|5.31|0.000002|
+
+复测用 `cargo test voyage::dynamics::tests::profile_ -- --ignored --nocapture`。其中 `profile_roundtrips` 与常规测试 `fleet` 覆盖三档的起飞、入轨和返航，允许时间加速，检查接地和距起点小于 600 m。上述表格仅统计常速入轨。
+
+`autopilot_replays_as_actuator_commands` 从 400 km 圆轨道发起升轨，每档连续 120 步把飞控的推力和转向指令交给独立复制的同一套推进及轨道模型，逐步比对位置、速度、姿态、角速度、奇异物质和热指标。另验证零奇异物质也能维持曲率驱动。此测试检查飞控有无绕过积分，不能证明动力学模型本身精确。
+
+下方索引保留 V5 历史测量数据。
 
 ## 逐项复测索引
 
@@ -64,4 +85,15 @@
 ```sh
 STARFORGE_FLIGHT_SERIES=/tmp/flight STARFORGE_FLIGHT_REPLAY=/tmp/flight/orbit.json \
 STARFORGE_AFCS_TAB=1 STARFORGE_VOYAGE_SHOT=/tmp/orbit.png cargo run -- --voyage earth
+```
+
+## 曲率驱动四视角实机截图
+
+在同一段起飞回放中依次记录正后、斜后、侧面和俯视画面。只调整追尾相机，驱动负荷仍取自飞控。四张图片记录连续时刻，文件名依次为 `stern.png`、`quarter.png`、`profile.png` 和 `above.png`。请使用单独的输出目录。
+
+```sh
+mkdir -p /tmp/drive-log /tmp/drive-shots
+STARFORGE_FLIGHT_LOG=/tmp/drive-log cargo test voyage::dynamics::tests::fleet -- --nocapture
+STARFORGE_DRIVE_SERIES=1 STARFORGE_FLIGHT_REPLAY=/tmp/drive-log/ascent.json \
+STARFORGE_VOYAGE_SHOT=/tmp/drive-shots/stern.png cargo run -- --voyage earth
 ```

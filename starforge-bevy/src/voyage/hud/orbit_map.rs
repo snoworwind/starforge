@@ -156,7 +156,6 @@ pub(super) struct Map {
     editor: Editor,
     span: f64,
     drag_node: bool,
-    moved_queue_node: bool,
     show_soi: bool,
 }
 impl Default for Map {
@@ -174,7 +173,6 @@ impl Default for Map {
             editor: Editor::default(),
             span: 0.,
             drag_node: false,
-            moved_queue_node: false,
             show_soi: true,
         }
     }
@@ -246,7 +244,7 @@ pub(super) fn draw(
     };
     if a.last_body.replace(b) != Some(b) {
         reset_view(a);
-        a.editor.draft = default();
+        a.editor = Editor::default();
         a.focus = None;
         a.zoom = 1.;
         a.pan = egui::Vec2::ZERO;
@@ -305,14 +303,21 @@ pub(super) fn draw(
     } else {
         86400.
     };
-    let horizon = if a.span > 0. { a.span } else { default_horizon };
+    a.editor.sync(log);
+    let queue = a.editor.queue(log);
+    let horizon = if a.span > 0. {
+        a.span
+    } else {
+        // Keep the entire plan visible without re-keying a forecast every tick.
+        let end = queue.last().map_or(-60., |n| n.time - now);
+        default_horizon.max(((end + 60.) / 3600.).ceil().min(4320.) * 3600.)
+    };
     let key = Key {
         layer: a.layer,
         body: b,
         target: f.target,
         span: horizon,
     };
-    let queue = a.editor.queue(log);
     a.refresh(key, s, now, &queue);
     let plot = a
         .snapshot
@@ -508,12 +513,29 @@ pub(super) fn draw(
         {
             mark(key.point(target, now), "领航舰", AMBER, 4.);
         }
+        // Interpolate along visible line segments instead of snapping to a
+        // forecast sample. Both ballistic and planned traces can be picked.
         let nearest = |mouse: Pos2| {
-            plot.coast.arc.iter().min_by(|a, b| {
-                project(a.1)
-                    .distance(mouse)
-                    .total_cmp(&project(b.1).distance(mouse))
-            })
+            plot.burned
+                .iter()
+                .chain(std::iter::once(&plot.coast))
+                .flat_map(|trace| trace.arc.windows(2))
+                .filter(|pair| pair[1].0 > now)
+                .filter_map(|pair| {
+                    let (t0, a) = pair[0];
+                    let (t1, b) = pair[1];
+                    let p = project(a);
+                    let line = project(b) - p;
+                    if line.length_sq() < 1e-10 {
+                        return None;
+                    }
+                    let k = ((mouse - p).dot(line) / line.length_sq()).clamp(0., 1.);
+                    Some((
+                        t0 + (t1 - t0) * f64::from(k),
+                        (p + line * k).distance(mouse),
+                    ))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
         };
         let projected_node = |time: f64| {
             let arc = &plot.burned.as_ref().unwrap_or(&plot.coast).arc;
@@ -530,7 +552,20 @@ pub(super) fn draw(
         };
         let mut markers = Vec::new();
         for (i, burn) in log.sim.nodes.iter().enumerate() {
-            if let Some(at) = projected_node(burn.time) {
+            if !a.editor.preset && a.editor.selected == Some(i) && a.editor.valid_draft(log) {
+                continue;
+            }
+            let time = if !a.editor.preset
+                && a.editor.shift_tail
+                && a.editor.valid_draft(log)
+                && let Some(index) = a.editor.selected
+                && i > index
+            {
+                burn.time + (a.editor.draft.time - log.sim.nodes[index].time)
+            } else {
+                burn.time
+            };
+            if let Some(at) = projected_node(time) {
                 mark(at, &format!("N{}", i + 1), AMBER, 4.);
                 let q = project(at);
                 p.circle_stroke(q, 8. * d.s, Stroke::new(1.4, AMBER));
@@ -542,30 +577,30 @@ pub(super) fn draw(
                 && (log.sim.nodes.is_empty() || a.editor.draft.dv.length() > 1e-6 || a.drag_node)
         });
         if let Some(at) = node_pos {
-            mark(at, "草稿", AMBER, 4.);
+            let label = a
+                .editor
+                .selected
+                .map_or_else(|| "草稿".to_owned(), |i| format!("N{} · 编辑", i + 1));
+            mark(at, &label, SKY, 4.);
             p.circle_stroke(project(at), 10. * d.s, Stroke::new(1.7, AMBER));
         }
         if let Some(mouse) = input.interact_pointer_pos() {
-            let closest = nearest(mouse);
             if input.drag_started() {
                 let origin = ui.input(|i| i.pointer.press_origin().unwrap_or(mouse));
-                a.moved_queue_node = false;
-                let primary = input.drag_started_by(egui::PointerButton::Primary);
+
+                let primary =
+                    !Editor::locked(log) && input.drag_started_by(egui::PointerButton::Primary);
                 a.drag_node =
                     primary && node_pos.is_some_and(|at| project(at).distance(origin) < 14. * d.s);
                 if primary
                     && !a.drag_node
-                    && a.editor.draft.dv.length() <= 1e-6
+                    && !a.editor.dirty(log)
                     && !matches!(log.sim.stage, dynamics::Stage::Nodes)
                     && let Some((i, _)) =
                         markers.iter().find(|(_, q)| q.distance(origin) < 14. * d.s)
                 {
-                    let mut queue = log.sim.nodes.clone();
-                    a.editor.draft = queue.remove(*i);
-                    a.editor.preset = false;
+                    a.editor.select(log, *i);
                     a.drag_node = true;
-                    a.moved_queue_node = true;
-                    f.command = Some(Command::Nodes(queue, false));
                 }
             }
             if input.double_clicked() {
@@ -574,9 +609,21 @@ pub(super) fn draw(
                     .find(|(_, v)| project(*v).distance(mouse) < 16. * d.s)
                     .map(|q| q.0);
                 a.pan = egui::Vec2::ZERO;
-            } else if (input.clicked() || (input.dragged() && a.drag_node))
-                && let Some(&(t, r)) = closest
-                && (a.drag_node || project(r).distance(mouse) < 12. * d.s)
+            } else if input.clicked()
+                && !Editor::locked(log)
+                && let Some((i, _)) = markers.iter().find(|(_, q)| q.distance(mouse) < 14. * d.s)
+            {
+                if !a.editor.dirty(log) {
+                    a.editor.select(log, *i);
+                } else {
+                    a.editor.error = Some("请先保存或取消当前编辑");
+                }
+            } else if !Editor::locked(log)
+                && (input.clicked() || (input.dragged() && a.drag_node))
+                && (a.drag_node
+                    || node_pos.is_none_or(|at| project(at).distance(mouse) > 10. * d.s))
+                && let Some((t, distance)) = nearest(mouse)
+                && (a.drag_node || distance < 12. * d.s)
             {
                 a.editor.preset = false;
                 a.editor.draft.time = t.max(now + 1.);
@@ -587,16 +634,6 @@ pub(super) fn draw(
             a.pitch = (a.pitch + input.drag_delta().y as f64 * 0.007).clamp(-FRAC_PI_2, FRAC_PI_2);
         }
         if input.drag_stopped() {
-            if a.drag_node
-                && a.moved_queue_node
-                && a.editor.draft.dv.length() > 1e-6
-                && a.editor.draft.time >= now
-                && log.sim.nodes.len() < 32
-                && !matches!(log.sim.stage, dynamics::Stage::Nodes)
-            {
-                f.command = Some(Command::Nodes(a.editor.queue(log), false));
-                a.editor.draft = default();
-            }
             a.drag_node = false;
         }
         let tr = plot.burned.as_ref().unwrap_or(&plot.coast);
@@ -672,7 +709,7 @@ pub(super) fn draw(
         LEFT,
         13.,
         SOFT,
-        "拖动旋转  ·  右拖平移  ·  滚轮缩放  ·  双击天体聚焦  ·  单击蓝线放置节点，拖动调时",
+        "拖动旋转  ·  右拖平移  ·  滚轮缩放  ·  双击天体聚焦  ·  单击轨迹放置，拖动节点后保存",
     );
     a.editor
         .draw(ui, d, log, f.target, &mut f.command, &mut a.span);
@@ -680,6 +717,12 @@ pub(super) fn draw(
 
 struct Editor {
     draft: Node,
+    selected: Option<usize>,
+    expected: Vec<Node>,
+    undo: Vec<Vec<Node>>,
+    redo: Vec<Vec<Node>>,
+    step: usize,
+    shift_tail: bool,
     preset: bool,
     altitude: f64,
     inclination: f64,
@@ -691,6 +734,12 @@ impl Default for Editor {
     fn default() -> Self {
         Self {
             draft: default(),
+            selected: None,
+            expected: vec![],
+            undo: vec![],
+            redo: vec![],
+            step: 2,
+            shift_tail: false,
             preset: false,
             altitude: 500.,
             inclination: 28.,
@@ -701,13 +750,104 @@ impl Default for Editor {
     }
 }
 impl Editor {
+    fn locked(log: &Journal) -> bool {
+        matches!(
+            log.sim.stage,
+            dynamics::Stage::Nodes | dynamics::Stage::Docked
+        )
+    }
+    fn reset(&mut self) {
+        self.draft = default();
+        self.shift_tail = false;
+        self.selected = None;
+        self.error = None;
+    }
+    fn sync(&mut self, log: &Journal) {
+        // External changes (including a completed burn) invalidate old indices
+        // and undo snapshots. Never reinsert a maneuver already flown.
+        if Self::locked(log) || !equal_nodes(&self.expected, &log.sim.nodes) {
+            self.reset();
+            self.expected.clone_from(&log.sim.nodes);
+            self.undo.clear();
+            self.redo.clear();
+        }
+    }
+    fn select(&mut self, log: &Journal, i: usize) {
+        self.shift_tail = false;
+        self.selected = Some(i);
+        self.draft = log.sim.nodes[i];
+        self.preset = false;
+        self.error = None;
+    }
+    fn dirty(&self, log: &Journal) -> bool {
+        if let Some(i) = self.selected {
+            return log
+                .sim
+                .nodes
+                .get(i)
+                .is_none_or(|n| n.time != self.draft.time || n.dv != self.draft.dv);
+        }
+        self.draft.dv != DVec3::ZERO
+    }
+    fn valid_draft(&self, log: &Journal) -> bool {
+        self.draft.time >= log.utc
+            && self.draft.time.is_finite()
+            && self.draft.dv.is_finite()
+            && self.draft.dv.length() >= 0.005
+            && (self.selected.is_some() || log.sim.nodes.len() < 32)
+    }
     fn queue(&self, log: &Journal) -> Vec<Node> {
         let mut nodes = log.sim.nodes.clone();
-        if !self.preset && self.draft.dv.length() > 1e-6 && self.draft.time >= log.utc {
-            nodes.push(self.draft);
+        if !self.preset && self.valid_draft(log) {
+            if let Some(i) = self.selected {
+                if self.shift_tail {
+                    let delta = self.draft.time - nodes[i].time;
+                    for n in &mut nodes[i + 1..] {
+                        n.time += delta;
+                    }
+                }
+                nodes[i] = self.draft;
+            } else {
+                nodes.push(self.draft);
+            }
         }
         nodes.sort_by(|a, b| a.time.total_cmp(&b.time));
         nodes
+    }
+    fn publish(&mut self, next: Vec<Node>, command: &mut Option<Command>) {
+        self.reset();
+        self.expected.clone_from(&next);
+        *command = Some(Command::Nodes(next, false));
+    }
+    fn commit(&mut self, log: &Journal, next: Vec<Node>, command: &mut Option<Command>) {
+        if Self::locked(log) || equal_nodes(&next, &log.sim.nodes) {
+            return;
+        }
+        if self.undo.len() >= 32 {
+            self.undo.remove(0);
+        }
+        self.undo.push(log.sim.nodes.clone());
+        self.redo.clear();
+        self.publish(next, command);
+    }
+    fn history(&mut self, log: &Journal, redo: bool, command: &mut Option<Command>) {
+        if Self::locked(log) || self.dirty(log) {
+            return;
+        }
+        let (src, dst) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        if let Some(next) = src.pop() {
+            dst.push(log.sim.nodes.clone());
+            self.publish(next, command);
+        }
+    }
+    fn overlap(nodes: &[Node], a: f64) -> Option<usize> {
+        nodes.windows(2).position(|p| {
+            p[1].time - p[0].time < (p[0].dv.length() + p[1].dv.length()) / (2. * a.max(0.01))
+        })
     }
 
     fn draw(
@@ -719,6 +859,7 @@ impl Editor {
         command: &mut Option<Command>,
         span: &mut f64,
     ) {
+        let locked = Self::locked(log);
         d.glass([732., 129., 428., 447.], SKY);
         for (i, label) in ["机动节点", "机动预设"].into_iter().enumerate() {
             if d.button(
@@ -726,7 +867,7 @@ impl Editor {
                 [745. + 120. * i as f32, 142., 114., 31.],
                 label,
                 self.preset == (i == 1),
-                true,
+                !self.dirty(log),
             ) {
                 self.preset = i == 1;
                 self.error = None;
@@ -755,6 +896,32 @@ impl Editor {
         }
         let nodes = &log.sim.nodes;
         let s = log.sim.state;
+        if locked {
+            d.text(
+                746.,
+                202.,
+                LEFT,
+                15.,
+                AMBER,
+                "队列只读 · 执行结束或解除对接后可编辑",
+            );
+            for (i, n) in nodes.iter().take(8).enumerate() {
+                d.text(
+                    746.,
+                    240. + 37. * i as f32,
+                    LEFT,
+                    14.,
+                    TEXT,
+                    format!(
+                        "N{}    T−{}    Δv {}",
+                        i + 1,
+                        seconds((n.time - log.utc).max(0.)),
+                        speed(n.dv.length())
+                    ),
+                );
+            }
+            return;
+        }
         if self.preset {
             adjust(
                 ui,
@@ -838,150 +1005,284 @@ impl Editor {
                     ],
                     name,
                     false,
-                    !log.ground() && (i < 9 || reference.is_some()),
+                    !locked && !log.ground() && (i < 9 || reference.is_some()),
                 ) {
                     let set = orbital::maneuver(s, log.utc, m);
                     if set.is_empty() {
                         self.error = Some("当前轨道不满足所选机动条件");
                     } else {
-                        self.error = None;
-                        self.draft = default();
+                        self.reset();
                         self.preset = false;
-                        *command = Some(Command::Nodes(set, false));
+                        self.commit(log, set, command);
                     }
                 }
             }
         } else {
-            let mut delay = if self.draft.time <= 0. {
-                60.
-            } else {
-                (self.draft.time - log.utc).max(0.)
-            };
+            let idle = !self.dirty(log);
+            let count = nodes.len();
+            let selected = self.selected;
+            let index = selected.map_or_else(
+                || format!("新 / {count}"),
+                |i| format!("N{} / {count}", i + 1),
+            );
+            d.text(790., 196., LEFT, 14., SKY, index);
+            for (x, label, forward) in [(746., "〈", false), (855., "〉", true)] {
+                if d.button(ui, [x, 181., 36., 30.], label, false, idle && count > 0) {
+                    let i = if forward {
+                        selected.map_or(0, |i| (i + 1) % count)
+                    } else {
+                        selected.unwrap_or(0).checked_sub(1).unwrap_or(count - 1)
+                    };
+                    self.select(log, i);
+                }
+            }
+            if d.button(ui, [896., 181., 56., 30.], "新建", false, idle) {
+                self.reset();
+            }
+            if d.button(
+                ui,
+                [958., 181., 56., 30.],
+                "复制",
+                false,
+                idle && selected.is_some() && count < 32,
+            ) {
+                self.shift_tail = false;
+                self.selected = None;
+                self.draft.time = self.draft.time.max(log.utc) + 60.;
+            }
+            if d.button(
+                ui,
+                [1020., 181., 59., 30.],
+                "撤销",
+                false,
+                idle && !self.undo.is_empty(),
+            ) {
+                self.history(log, false, command);
+            }
+            if d.button(
+                ui,
+                [1085., 181., 60., 30.],
+                "重做",
+                false,
+                idle && !self.redo.is_empty(),
+            ) {
+                self.history(log, true, command);
+            }
+            let steps = [0.01, 0.1, 1., 10., 100.];
+            let step = steps[self.step];
+            if self.draft.time <= 0.
+                || (self.selected.is_none()
+                    && self.draft.dv == DVec3::ZERO
+                    && self.draft.time < log.utc)
+            {
+                self.draft.time = log.utc + 60.;
+            }
+            let mut delay = (self.draft.time - log.utc).max(0.);
             let before = delay;
             adjust(
                 ui,
                 d,
-                [746., 190., 399.],
-                "距点火时间   s",
+                [746., 217., 294.],
+                "距节点  s",
                 &mut delay,
-                10.,
+                step * 10.,
                 0.,
                 315576000.,
             );
-            if delay != before
-                || self.draft.time <= 0.
-                || (self.draft.time < log.utc && self.draft.dv.length() < 1e-6)
-            {
-                self.draft.time = log.utc
-                    + if delay == 0. && self.draft.dv.length() < 1e-6 {
-                        60.
-                    } else {
-                        delay
-                    };
+            if delay != before {
+                self.draft.time = log.utc + delay;
             }
-            for (i, name) in ["顺行  Δv   m/s", "法向  Δv   m/s", "径向  Δv   m/s"]
+            let period = s.elements().period;
+            if d.button(
+                ui,
+                [1046., 217., 99., 32.],
+                "+1 轨道周期",
+                false,
+                !locked && period.is_finite() && period > 0.,
+            ) {
+                self.draft.time += period;
+            }
+            for (i, name) in ["顺行  m/s", "法向  m/s", "径向  m/s"]
                 .into_iter()
                 .enumerate()
             {
+                let y = 254. + 37. * i as f32;
                 adjust(
                     ui,
                     d,
-                    [746., 230. + 40. * i as f32, 399.],
+                    [746., y, 294.],
                     name,
                     &mut self.draft.dv[i],
-                    1.,
+                    step,
                     -1e7,
                     1e7,
                 );
+                if d.button(
+                    ui,
+                    [1046., y, 99., 32.],
+                    ["顺行归零", "法向归零", "径向归零"][i],
+                    false,
+                    !locked && self.draft.dv[i] != 0.,
+                ) {
+                    self.draft.dv[i] = 0.;
+                }
             }
             if d.button(
                 ui,
-                [746., 353., 126., 32.],
-                "加入队列",
-                true,
-                self.draft.dv.length() > 1e-6 && nodes.len() < 32 && self.draft.time >= log.utc,
-            ) {
-                self.draft.time = self.draft.time.max(log.utc);
-                *command = Some(Command::Nodes(self.queue(log), false));
-                self.draft = default();
-            }
-            if d.button(
-                ui,
-                [880., 353., 130., 32.],
-                "编辑首个",
+                [746., 366., 90., 32.],
+                &format!("步长 {step}"),
                 false,
-                !nodes.is_empty(),
+                !locked,
+            ) {
+                self.step = (self.step + 1) % steps.len();
+            }
+            if d.button(
+                ui,
+                [842., 366., 94., 32.],
+                if self.selected.is_some() {
+                    "保存修改"
+                } else {
+                    "加入队列"
+                },
+                true,
+                !locked && self.dirty(log) && self.valid_draft(log),
+            ) {
+                self.commit(log, self.queue(log), command);
+            }
+            if d.button(ui, [942., 366., 58., 32.], "取消", false, !locked) {
+                self.reset();
+            }
+            if d.button(
+                ui,
+                [1006., 366., 65., 32.],
+                "删除",
+                false,
+                idle && self.selected.is_some(),
             ) {
                 let mut next = nodes.clone();
-                self.draft = next.remove(0);
-                *command = Some(Command::Nodes(next, false));
+                next.remove(self.selected.unwrap());
+                self.commit(log, next, command);
             }
-            if d.button(ui, [1018., 353., 127., 32.], "清空队列", false, true) {
-                self.draft = default();
-                *command = Some(Command::Nodes(vec![], false));
+            if d.button(
+                ui,
+                [1077., 366., 68., 32.],
+                "清空",
+                false,
+                idle && count > 0,
+            ) {
+                self.commit(log, vec![], command);
             }
-            if let Some(n) = nodes.first() {
-                d.text(
-                    748.,
-                    413.,
-                    LEFT,
-                    14.,
-                    TEXT,
+            let linked = self.selected.is_some_and(|i| i + 1 < count);
+            if linked
+                && d.button(
+                    ui,
+                    [1046., 404., 99., 29.],
+                    "联动后续",
+                    self.shift_tail,
+                    true,
+                )
+            {
+                self.shift_tail = !self.shift_tail;
+            }
+            let burn = if self.selected.is_some() || self.dirty(log) {
+                Some(&self.draft)
+            } else {
+                nodes.first()
+            };
+            let a = log.sim.vehicle.rcs_accel() * 0.87;
+            if let Some(n) = burn {
+                let duration = n.dv.length() / a.max(0.01);
+                let lead = n.time - log.utc - duration * 0.5;
+                let text = if a <= 0. {
+                    "推进不可用".to_owned()
+                } else {
                     format!(
-                        "下一次点火  T−{}    /   {}",
-                        seconds((n.time - log.utc).max(0.)),
-                        speed(n.dv.length())
-                    ),
-                );
+                        "Δv {:.2}   ·   约 {:.1} s   ·   点火 {}",
+                        n.dv.length(),
+                        duration,
+                        if lead < 0. {
+                            "立即".to_owned()
+                        } else {
+                            format!("T−{}", seconds(lead))
+                        }
+                    )
+                };
+                d.text(746., 418., LEFT, if linked { 12. } else { 13. }, TEXT, text);
             } else {
                 d.text(
-                    748.,
-                    413.,
+                    746.,
+                    418.,
                     LEFT,
-                    14.,
+                    13.,
                     SOFT,
-                    "数值框可拖动调节，负值代表反向。",
+                    "单击轨迹放置草稿，选 N 标记编辑已有节点",
                 );
             }
         }
-        let dv = nodes.iter().map(|n| n.dv.length()).sum::<f64>();
-        let can = !nodes.is_empty() && !log.ground() && dv < log.sim.vehicle.dv();
+        let preview = self.queue(log);
+        let dv = preview.iter().map(|n| n.dv.length()).sum::<f64>();
+        let can = !locked
+            && !self.dirty(log)
+            && command.is_none()
+            && !nodes.is_empty()
+            && !log.ground()
+            && log.sim.vehicle.rcs_accel() > 0.;
+        let acceleration = log.sim.vehicle.rcs_accel() * 0.87;
+        let overlap = Self::overlap(&preview, log.sim.vehicle.rcs_accel() * 0.87);
         d.rule(746., 439., 399.);
         d.text(
             746.,
             462.,
             LEFT,
             14.,
-            if dv > log.sim.vehicle.dv() {
-                AMBER
-            } else {
-                SKY
-            },
+            if acceleration <= 0. { AMBER } else { SKY },
             format!(
-                "队列  {}   /   Δv {}   /   余量 {}",
-                nodes.len(),
+                "{}  {}   /   Δv {}   /   驱动约 {}",
+                if self.dirty(log) { "预览" } else { "队列" },
+                preview.len(),
                 speed(dv),
-                speed(log.sim.vehicle.dv() - dv)
+                seconds(dv / acceleration)
             ),
         );
         if d.button(ui, [746., 484., 194., 39.], "执行首个", false, can) {
             *command = Some(Command::Execute(false));
         }
-        if d.button(ui, [950., 484., 194., 39.], "执行全部", true, can) {
+        if d.button(
+            ui,
+            [950., 484., 194., 39.],
+            "执行全部",
+            true,
+            can && overlap.is_none(),
+        ) {
             *command = Some(Command::Execute(true));
         }
+        let warning = if !self.dirty(log) && nodes.first().is_some_and(|n| n.time < log.utc) {
+            Some("存在过期节点，请选中后调整时间或删除".to_owned())
+        } else if self.dirty(log) && self.draft.time < log.utc {
+            Some("节点已过期，请调整时间".to_owned())
+        } else if self.dirty(log) && self.draft.dv.length() < 0.005 {
+            Some("有效机动至少需要 0.005 m/s".to_owned())
+        } else if self.dirty(log) && self.selected.is_none() && nodes.len() >= 32 {
+            Some("队列已满，最多 32 个节点".to_owned())
+        } else if let Some(i) = overlap {
+            Some(format!("N{} 与 N{} 预计驱动重叠，请拉开间隔", i + 1, i + 2))
+        } else if acceleration <= 0. {
+            Some("曲率驱动离线或热保护中".to_owned())
+        } else if self.dirty(log) {
+            Some("橙线与机动时间包含草稿，保存或取消后可执行".to_owned())
+        } else {
+            None
+        };
         d.text(
             746.,
             548.,
             LEFT,
             13.,
-            SOFT,
-            self.error.unwrap_or(if self.preset {
-                "单击预设替换队列；实际点火需再确认。"
-            } else if self.draft.time < log.utc && self.draft.dv.length() > 1e-6 {
-                "草稿已过期，请调整点火时间。"
+            if warning.is_some() { AMBER } else { SOFT },
+            warning.as_deref().or(self.error).unwrap_or(if self.preset {
+                "预设替换队列，可撤销。"
             } else {
-                "橙线包含草稿；执行仅使用已加入的节点。"
+                "步长单位 m/s，时间步长为其 10 倍。Shift 粗调，Ctrl 微调"
             }),
         );
     }
@@ -1008,5 +1309,81 @@ mod tests {
         assert_eq!(log.sim.nodes.len(), 1);
         edit.preset = true;
         assert_eq!(edit.queue(&log).len(), 1);
+    }
+    #[test]
+    fn edit_reorders_without_removing_live_nodes_and_undo_tracks_external_changes() {
+        let mut log = Journal::new(2);
+        let mut e = Editor::default();
+        let mut cmd = None;
+        let original: Vec<_> = (1..=32)
+            .map(|i| Node {
+                time: log.utc + 60. * i as f64,
+                dv: DVec3::X * i as f64,
+            })
+            .collect();
+        log.sim.nodes = original.clone();
+        e.sync(&log);
+        e.select(&log, 31);
+        e.draft.time = log.utc + 30.;
+        e.draft.dv = DVec3::Z * 7.;
+        let preview = e.queue(&log);
+        assert_eq!(preview.len(), 32);
+        assert_eq!(preview[0].dv, e.draft.dv);
+        assert!(equal_nodes(&log.sim.nodes, &original));
+        e.reset();
+        assert!(equal_nodes(&e.queue(&log), &original));
+        e.commit(&log, preview.clone(), &mut cmd);
+        let apply = |log: &mut Journal, e: &mut Editor, cmd: Option<Command>| {
+            let Some(Command::Nodes(next, false)) = cmd else {
+                panic!()
+            };
+            log.sim.nodes = next;
+            e.sync(log);
+        };
+        apply(&mut log, &mut e, cmd.take());
+        e.history(&log, false, &mut cmd);
+        apply(&mut log, &mut e, cmd.take());
+        assert!(equal_nodes(&log.sim.nodes, &original));
+        e.history(&log, true, &mut cmd);
+        apply(&mut log, &mut e, cmd.take());
+        assert!(equal_nodes(&log.sim.nodes, &preview));
+        log.sim.nodes.remove(0);
+        e.sync(&log);
+        assert!(e.undo.is_empty() && e.redo.is_empty());
+    }
+    #[test]
+    fn burn_overlap_uses_both_durations_and_actual_acceleration() {
+        let plan = [
+            Node {
+                time: 100.,
+                dv: DVec3::X * 20.,
+            },
+            Node {
+                time: 105.,
+                dv: DVec3::Y * 40.,
+            },
+        ];
+        assert_eq!(Editor::overlap(&plan, 5.), Some(0));
+        assert_eq!(Editor::overlap(&plan, 6.), None);
+    }
+
+    #[test]
+    fn linked_retime_keeps_spacing_and_does_not_touch_earlier_burns() {
+        let mut log = Journal::new(2);
+        log.sim.nodes = (1..=4)
+            .map(|i| Node {
+                time: log.utc + i as f64 * 80.,
+                dv: DVec3::X,
+            })
+            .collect();
+        let mut edit = Editor::default();
+        edit.select(&log, 1);
+        edit.shift_tail = true;
+        edit.draft.time += 300.;
+        let q = edit.queue(&log);
+        assert_eq!(q[0].time, log.utc + 80.);
+        assert_eq!(q[1].time, log.utc + 460.);
+        assert_eq!(q[3].time, log.utc + 620.);
+        assert_eq!(log.sim.nodes[3].time, log.utc + 320.);
     }
 }

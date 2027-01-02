@@ -4,6 +4,7 @@ pub(super) mod afcs;
 pub(super) mod atlas;
 mod chart;
 mod clocks;
+mod frontier_ui;
 pub(super) use afcs::AfcsUi;
 mod drift;
 #[path = "hud_jump.rs"]
@@ -119,6 +120,12 @@ pub(super) fn draw(
     if viewport.width() < 100. || viewport.height() < 100. {
         return;
     }
+    if let Some(page) = flight.briefing
+        && flight.arrival.is_none()
+    {
+        frontier_ui::briefing(ctx, viewport, page, &passport.log, &flight);
+        return;
+    }
     if flight.panel == Panel::None
         && flight.arrival.is_none()
         && passport.log.sim.stage == dynamics::Stage::Docked
@@ -128,6 +135,10 @@ pub(super) fn draw(
             "sol.meridian".into(),
         ));
         if let Some(v) = &flight.station {
+            if let Some(id) = v.talking {
+                frontier_ui::counter(ctx, viewport, id, &passport.log, &flight);
+                return;
+            }
             let scale = (viewport.width() / 820.).min(1.);
             let deck = Deck {
                 p: p.clone(),
@@ -141,7 +152,16 @@ pub(super) fn draw(
             p.text(
                 at - vec2(0., 13.),
                 CENTER,
-                v.hint(),
+                v.nearby().map_or_else(
+                    || v.hint().to_owned(),
+                    |i| {
+                        format!(
+                            "{}    ·    {}",
+                            dock::staff::name(passport.log.ship.body, i),
+                            v.hint()
+                        )
+                    },
+                ),
                 FontId::proportional(16.),
                 TEXT,
             );
@@ -1314,9 +1334,9 @@ fn instruments(ctx: &egui::Context, view: Box2, passport: &Passport, flight: &Fl
     let x = inset;
     let y = inset;
     let status = match log.mode {
-        Mode::Walk => "地表   SURFACE",
-        Mode::Landed => "着陆   PARK",
-        Mode::Flight => "飞行   FLIGHT",
+        Mode::Walk => "地表",
+        Mode::Landed => "着陆",
+        Mode::Flight => "飞行",
     };
     d.glass([x, y, 235., 73.], PLANETS[eye.body]);
     sphere(&d.p, d.pos(x + 30., y + 21.), 11. * d.s, eye.body);

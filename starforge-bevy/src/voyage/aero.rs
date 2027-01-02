@@ -149,7 +149,7 @@ mod tests {
             // Braking from orbital velocity for two seconds must leave
             // substantial kinetic energy and a visible shock.
             assert!((8000.0..8890.).contains(&f.velocity.length()) && f.cruise == 0.);
-            assert!(log.sim.vehicle.fuel < log.sim.vehicle.capacity());
+            assert!(log.sim.vehicle.exotic_matter == log.sim.vehicle.capacity());
             assert!(Reading::sample(&log, &f).is_some());
             let reference = *final_height.get_or_insert(log.ship.altitude);
             assert!((log.ship.altitude - reference).abs() < 5.);

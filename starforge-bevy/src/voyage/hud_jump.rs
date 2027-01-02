@@ -24,7 +24,7 @@ pub(super) fn draw(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) -
     if let Some(Course::Passage { from, to, .. }) = f.course {
         let t = f.progress;
         let phase = if t < jump::IGNITION {
-            "充能  ·  X 取消"
+            "充能  ·  点火消耗 5% 奇异物质  ·  X 取消"
         } else if t < 0.65 {
             if nav::system(from.body) != nav::system(to.body) {
                 "星际跃迁中"
@@ -97,12 +97,18 @@ pub(super) fn draw(ctx: &egui::Context, view: Box2, log: &Journal, f: &Flight) -
     if locked {
         p.circle_stroke(aim, 18. * s, stroke);
     }
+    let jumps = format!(
+        "J 跃迁 · −5% 奇异物质 · 可用 {} 次",
+        log.sim.vehicle.jumps_left()
+    );
     let status = if target.km < 1. {
         "已抵达"
     } else if ship.altitude - terrain::height(ship.body, ship.up) < 1000. {
         "爬升至 1 km"
+    } else if log.sim.vehicle.exotic_matter < log.sim.vehicle.jump_cost() {
+        "奇异物质不足 5%"
     } else if locked {
-        "锁定   J 跃迁"
+        jumps.as_str()
     } else if target.bypass {
         "绕行引导"
     } else {

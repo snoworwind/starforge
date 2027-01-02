@@ -67,7 +67,7 @@ fn material_slot(part: usize) -> usize {
 pub(super) const LOWER_DECK: f32 = -2.67;
 pub(super) const UPPER_DECK: f32 = 4.7;
 pub(super) const PLATFORM_FLOOR: f32 = -10.23;
-const NOZZLE_Z: f32 = 38.94;
+pub(super) const NOZZLE_Z: f32 = 38.94;
 const INJECTOR_Z: f32 = 37.245;
 const JET_LENGTH: f32 = 10.4;
 
@@ -128,7 +128,7 @@ pub(super) fn set_thrust(
 
 // These handles may be requested before the GLB importer sees its image
 // URIs. Match its linear, repeating sampler from the first request.
-fn image(
+pub(super) fn image(
     server: &AssetServer,
     file: impl Into<bevy::asset::AssetPath<'static>>,
     srgb: bool,
@@ -234,7 +234,7 @@ fn emissions(
     materials: &mut Assets<StandardMaterial>,
 ) -> (Handle<StandardMaterial>, Handle<StandardMaterial>) {
     let plasma = materials.add(StandardMaterial {
-        base_color: Color::linear_rgb(1.21, 1.43, 1.65),
+        base_color: Color::linear_rgb(0.16, 1.26, 5.8),
         unlit: true,
         alpha_mode: AlphaMode::Add,
         cull_mode: None,
@@ -654,14 +654,12 @@ mod remote;
 pub(super) use remote::{RemoteParts, View as RemoteView, install as install_remote, remote};
 
 fn plume(transform: &mut Transform, power: f32) -> bool {
-    // Every nozzle shares this mesh. Widening it about the ship centre
-    // would move the freighter's outer jets metres off their apertures.
-    // Account for the recessed feed so that only the visible length aft
-    // of the nozzle scales with thrust, even while the drive spins down.
-    let feed = NOZZLE_Z - INJECTOR_Z;
-    let length = (feed + JET_LENGTH * power) / (feed + JET_LENGTH);
+    // Remote LOD reuses the baked emitter, compressed to a shallow lens.
+    // Keep the remote light flush with the outlet.
+    let thickness = 0.10 + 0.14 * power.min(1.);
+    let length = thickness / (NOZZLE_Z - INJECTOR_Z + JET_LENGTH);
     transform.scale = Vec3::new(1., 1., length);
-    transform.translation.z = INJECTOR_Z * (1. - length);
+    transform.translation.z = NOZZLE_Z - INJECTOR_Z * length;
     power > 0.012
 }
 
@@ -805,7 +803,7 @@ pub(super) enum Spill {
 
 // (X, Y, mount radius) in metres. The outer pair on the Dispatcher
 // has a smaller aperture than the two inboard units.
-fn drives(variant: usize) -> &'static [(f32, f32, f32)] {
+pub(super) fn drives(variant: usize) -> &'static [(f32, f32, f32)] {
     match variant {
         0 => &[(-10.18, -0.281, 3.026), (10.18, -0.281, 3.026)],
         1 => &[
@@ -824,16 +822,11 @@ fn drives(variant: usize) -> &'static [(f32, f32, f32)] {
 }
 
 fn drive_spill(mount: f32, power: f32) -> (Color, f32, f32) {
-    // Integrating voyage_drive._injectors across the slit with the lamp
-    // multiplier gives (0.194, 0.546, 1) in linear RGB. At high flow the
-    // white-hot centre contributes an increasing share of the spill.
+    // Keep the reflected light subordinate to the two blue light guides.
     let core = 0.25 * power * power;
-    let tint = Color::linear_rgb(0.194 + 0.423 * core, 0.546 + 0.296 * core, 1.);
-    // Equal-area disk for the oval luminous fan at the lip, widening
-    // towards the first shock cell. Equal surface radiance requires flux
-    // proportional to aperture area. Keep the 3 m reference engine's flux.
+    let tint = Color::linear_rgb(0.012 + 0.048 * core, 0.16 + 0.12 * core, 1.);
     let radius = mount * (0.919 * (0.103 + 0.05 * power)).sqrt();
-    let flux = (150_000. + 980_000. * power) * (mount / 3.).powi(2);
+    let flux = (12_000. + 285_000. * power) * (mount / 3.).powi(2);
     (tint, radius, flux)
 }
 
@@ -1035,12 +1028,8 @@ pub(super) fn animate(
                 transform.translation.z = side * 1.285 * opening;
                 true
             }
-            Moving::Exhaust => {
-                let flicker = 1.
-                    + 0.035 * (time.elapsed_secs() * 39.).sin()
-                    + 0.018 * (time.elapsed_secs() * 67.).cos();
-                plume(&mut transform, drive.thrust * flicker)
-            }
+            // Local ships use the dedicated light guides.
+            Moving::Exhaust => false,
         };
         visibility.set_if_neq(if visible {
             Visibility::Inherited
@@ -1677,9 +1666,14 @@ mod tests {
             for variant in 0..MODELS.len() {
                 for &(x, y, _) in drives(variant) {
                     let injector = Vec3::new(x, y, INJECTOR_Z);
-                    assert!(transform.transform_point(injector).distance(injector) < 1e-5);
+                    assert!(
+                        transform
+                            .transform_point(injector)
+                            .distance(Vec3::new(x, y, NOZZLE_Z))
+                            < 1e-5
+                    );
                     let tip = Vec3::new(x, y, NOZZLE_Z + JET_LENGTH);
-                    let expected = Vec3::new(x, y, NOZZLE_Z + power * JET_LENGTH);
+                    let expected = Vec3::new(x, y, NOZZLE_Z + 0.10 + 0.14 * power.min(1.));
                     assert!(transform.transform_point(tip).distance(expected) < 1e-5);
                 }
             }

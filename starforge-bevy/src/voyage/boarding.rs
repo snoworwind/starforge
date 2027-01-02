@@ -62,7 +62,7 @@ impl Maneuver {
     fn duration(self) -> f32 {
         match self {
             Self::Stand => 1.57,
-            Self::Sit => 2.23,
+            Self::Sit => 1.12,
             _ => 3.35,
         }
     }
@@ -143,7 +143,7 @@ impl Transit {
     fn standing(self) -> f32 {
         match self.action {
             Maneuver::Stand => self.progress(),
-            Maneuver::Sit => 1. - ((self.time - 0.66) / 1.57).clamp(0., 1.),
+            Maneuver::Sit => 1. - self.progress(),
             _ => 1.,
         }
     }
@@ -156,24 +156,29 @@ impl Transit {
         use Maneuver::*;
         match self.action {
             Exit => unreachable!("EVA has its own airlock cycle"),
-            Stand | Sit => {
-                // Stand, slide past the starboard armrest, turn aft and
-                // step behind the chair. Reverse the path when taking it.
+            Sit => {
+                // Use the nearer armrest and face forward along the shortest
+                // arc. A pilot already beside the chair never steps aft.
+                let t = self.progress();
+                let side = if self.start.x < 0. { -1. } else { 1. };
+                let aisle = side * self.start.x.abs().max(1.02);
+                let mut q = self.start;
+                q.x = q.x.lerp(aisle, smooth(t / 0.30));
+                q.y = q.y.lerp(ships::COCKPIT.z, smooth((t - 0.20) / 0.47));
+                q.x = q.x.lerp(ships::COCKPIT.x, smooth((t - 0.54) / 0.43));
+                let turn = (ship.yaw - self.yaw + PI).rem_euclid(TAU) - PI;
+                p.yaw = self.yaw + turn * smooth(t / 0.86);
+                p.pitch = self.pitch * (1. - smooth(t / 0.80)) - 0.065 * (PI * t).sin();
+                place(ship, p, q, BRIDGE);
+            }
+            Stand => {
+                // Step around the right armrest to face the lift on exit.
                 let t = self.standing();
                 let mut q = ships::COCKPIT.xz();
                 q.x += 1.02 * (smooth((t - 0.10) / 0.31) - smooth((t - 0.69) / 0.31));
                 q.y = q.y.lerp(STANDING.y, smooth((t - 0.37) / 0.38));
                 p.pitch = -0.13 * (PI * t).sin();
                 p.yaw = ship.yaw - PI * smooth((t - 0.02) / 0.87);
-                if self.action == Sit && self.time < 0.66 {
-                    let a = self.time / 0.66;
-                    q = self.start;
-                    q.y = q.y.lerp(STANDING.y, smooth(a * 1.8));
-                    q.x = q.x.lerp(STANDING.x, smooth((a - 0.45) / 0.55));
-                    p.pitch = self.pitch * (1. - smooth(a));
-                    let turn = (p.yaw - self.yaw + PI).rem_euclid(TAU) - PI;
-                    p.yaw = self.yaw + turn * smooth(a);
-                }
                 place(ship, p, q, BRIDGE);
             }
             OuterUp | OuterDown | InnerUp | InnerDown => {
@@ -1485,6 +1490,33 @@ fn boom(log: &Journal, f: &Flight) -> f32 {
         q + Vec3::Y * (1.66 + f.boarding.elevation()),
         offset,
     ))
+}
+
+// Use the same support points as the other crew see over the network.
+pub(super) fn cabin_body(log: &Journal, f: &Flight) -> Option<(Transform, f32)> {
+    let b = &f.boarding;
+    if let (Some(which), Some(anchor)) = (b.place(), b.posture_anchor()) {
+        let phase = b.posture_motion().map_or(255, |(_, phase)| phase);
+        let (at, rot, drop) = which.crew_pose(anchor, phase);
+        return Some((Transform::from_translation(at).with_rotation(rot), drop));
+    }
+    if let Some(p) = log.walker {
+        if !inside(log) && b.motion.is_none() && log.ground() {
+            return None;
+        }
+        let facing = Quat::from_rotation_y(p.yaw - log.ship.yaw);
+        let drop = b
+            .motion
+            .map_or(0., |m| 0.47 * (1. - smooth(m.standing() / 0.31)));
+        let point =
+            rigid(log.ship, p) + Vec3::Y * b.jump_height + facing * Vec3::Z * (0.18 + 0.2 * drop);
+        return Some((
+            Transform::from_translation(point).with_rotation(facing),
+            drop,
+        ));
+    }
+    f.cockpit
+        .then(|| (Transform::from_xyz(SEAT.x, BRIDGE, SEAT.y), 0.47))
 }
 
 pub(super) fn first_person(log: &Journal, f: &Flight) -> bool {

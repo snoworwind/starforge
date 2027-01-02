@@ -1,13 +1,13 @@
-//! Distributed fusion jets. Integrate angular momentum in inertial axes;
-//! exhaust removes its own share of angular momentum as the tanks lighten.
+//! A bounded curvature field provides translation. Reaction wheels provide
+//! torque. Neither draws from the exotic matter reservoir used for jumps.
 use super::*;
 
 impl Vehicle {
     pub fn inertia(&self) -> DVec3 {
         let hull = self.spec();
-        // Measured shell, centred tankage and a compact mid-deck cargo bay.
+        // Measured shell, central field coils and a compact mid-deck cargo bay.
         hull.inertia * hull.dry
-            + DVec3::new(212., 313., 111.) * self.fuel
+            + DVec3::new(212., 313., 111.) * hull.drive_mass
             + DVec3::new(83., 108., 39.) * self.cargo
     }
 
@@ -68,7 +68,7 @@ impl Vehicle {
             },
             self.max_accel() * if local.z > 0. { 0.68 } else { 1. },
         );
-        // The intersection of the three port budgets is an ellipsoid.
+        // The intersection of the three field axes is an ellipsoid.
         // Preserve requested direction when vectoring at saturation.
         let demand = if authority > 0. {
             local / limits
@@ -78,36 +78,18 @@ impl Vehicle {
         let mix = demand.clamp_length_max(1.);
         let force = q * (limits * mix) * mass;
         let max_torque = spec.inertia * spec.gross() * spec.servo * DVec3::new(1., 0.9, 1.18);
-        let steer = ((q.inverse() * turn) * i / max_torque).clamp_length_max(authority);
-        let torque = steer * max_torque;
-        // Couples at ±21 m. Their opposite jets cancel translation, not
-        // the total mass flow or the reactor power draw.
-        let thrust = force.length() + torque.length() / 21.;
-        let exhaust = G * self.isp();
-        let efficiency = 0.87;
-        let watts = 0.5 * thrust * exhaust / efficiency;
-        let mut ratio = 1.;
-        if thrust > 0. {
-            let available = spec.reactor * 1e12 * authority;
-            let budget = available / watts;
-            let tank = self.fuel * exhaust / (dt * thrust);
-            ratio = budget.min(tank).min(1.);
-        }
-        let dm = (thrust * ratio * dt / exhaust).min(self.fuel);
-        self.power = watts * ratio * 1e-12;
-        self.thrust = force.length() * ratio;
-        self.jets = mix * ratio;
-        self.torque = steer * ratio;
-        self.main = (-self.jets.z).max(0.);
-        self.burn = self.jets.length().max(self.torque.length()).min(1.);
-        self.rotate(dt, external + q * (torque * ratio), i);
-        self.fuel = (self.fuel - dm).max(0.);
-        // Exact rocket equation for averaged acceleration at fixed command.
-        // Include attitude propellant in falling mass, exclude its net impulse.
-        if thrust == 0. || dm == 0. {
-            DVec3::ZERO
-        } else {
-            (force / thrust) * (-(-dm / mass).ln_1p() * exhaust / dt)
-        }
+        // Independently powered momentum wheels. Model a bounded torque envelope,
+        // with ideal momentum unloading; no exhaust or translation from steering.
+        let wheel = ((q.inverse() * turn) * i / max_torque).clamp_length_max(1.) * max_torque;
+        // The reactor supplies continuous field power. Heat still feeds back
+        // through authority, but there is no exhaust or propellant bookkeeping.
+        self.burn = mix.length().min(1.);
+        self.power = spec.reactor * 0.91 * authority * self.burn;
+        self.thrust = force.length();
+        self.jets = mix;
+        self.torque = DVec3::ZERO;
+        self.main = (-mix.z).max(0.);
+        self.rotate(dt, external + q * wheel, i);
+        force / mass
     }
 }

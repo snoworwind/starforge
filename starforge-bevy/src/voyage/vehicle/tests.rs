@@ -14,7 +14,7 @@ fn vacuum(v: &mut Vehicle, dt: f64, command: DVec3, turn: DVec3) -> DVec3 {
     )
 }
 #[test]
-fn full_load_thrust_mass_flow_and_delta_v() {
+fn curvature_acceleration_is_independent_of_jump_reserve() {
     for (id, (forward, lift)) in [(6., 2.8), (2.5, 1.6), (9., 3.5), (2., 1.4)]
         .into_iter()
         .enumerate()
@@ -26,30 +26,18 @@ fn full_load_thrust_mass_flow_and_delta_v() {
         assert!((v.max_accel() / G - forward).abs() < 1e-10);
         assert!((v.lift_accel() / G - lift).abs() < 1e-10);
         let m = v.mass();
-        let budget = v.dv();
+        let reserve = v.exotic_matter;
         let dt = 1.;
         let a = vacuum(&mut v, dt, DVec3::NEG_Z * 1000., DVec3::ZERO);
-        println!(
-            "{} m={:.0} N={:.0} vtol={:.4} isp={} dv={:.3} TW={:.4} dm={:.5} I={:.1?}",
-            id,
-            m,
-            v.thrust,
-            v.lift_accel() / G,
-            v.isp(),
-            budget,
-            v.power,
-            m - v.mass(),
-            v.inertia()
-        );
         assert!((v.thrust / m - forward * G).abs() < 1e-8);
-        assert!(((m - v.mass()) * G * v.isp() / dt - v.thrust).abs() < 0.002);
-        assert!((a.z + G * v.isp() * (m / v.mass()).ln() / dt).abs() < 1e-6);
-        assert!(v.dv() < budget && v.power <= v.spec().reactor && v.valid());
-        v.mode = EngineMode::Cruise;
-        assert!(v.isp() > 1e6 && v.dv() > 4. * budget);
-        v.fuel = 1e-5;
-        assert!(vacuum(&mut v, 100., DVec3::X * 20., DVec3::Y).length() < 1e-4);
-        assert!(v.fuel < 1e-10 && v.valid());
+        assert_eq!(v.mass(), m);
+        assert_eq!(v.exotic_matter, reserve);
+        assert!(v.power <= v.spec().reactor && v.valid());
+        v.exotic_matter = 0.;
+        let empty = vacuum(&mut v, dt, DVec3::NEG_Z * 1000., DVec3::ZERO);
+        assert_eq!(a, empty);
+        assert_eq!(v.mass(), m);
+        assert!(v.valid());
         v.powered = false;
         assert_eq!(vacuum(&mut v, 1., DVec3::Y, DVec3::Y), DVec3::ZERO);
     }
@@ -60,7 +48,9 @@ fn roll_impulses_and_inertial_spin_conserve_angular_momentum() {
     let mut v = Vehicle::new(0);
     let a = vacuum(&mut v, 1., DVec3::ZERO, DVec3::new(0.4, 0.13, 0.34));
     assert_eq!(a, DVec3::ZERO);
-    assert!(v.fuel < v.capacity());
+    assert_eq!(v.exotic_matter, v.capacity());
+    assert_eq!(v.burn, 0.);
+    assert!(v.omega.length() > 0.);
     v.powered = false;
     let momentum = |v: Vehicle| v.attitude * (v.inertia() * (v.attitude.inverse() * v.omega));
     let start = momentum(v);
@@ -153,11 +143,15 @@ fn thermal_protection_rejects_normal_entry_but_sustained_boost_derates() {
             }
             peak = peak.max(v.heat);
         }
-        for _ in 0..3600 {
+        // Observe thermal derating under sustained field load.
+        let mut elapsed = 0;
+        while elapsed < 3600 && hot.heat < 0.85 {
             vacuum(&mut hot, 1., DVec3::NEG_Z * 300., DVec3::ZERO);
+            elapsed += 1;
         }
+        assert!(hot.exotic_matter > 0. && hot.thrust > 0.);
         println!(
-            "hull {id}: protected T={:.2?} K peak={peak:.4} unprotected T4={:.2} K boost heat={:.3} authority={:.3}",
+            "hull {id}: protected T={:.2?} K peak={peak:.4} unprotected T4={:.2} K boost t={elapsed}s heat={:.3} authority={:.3}",
             v.temperature,
             naked.temperature[4],
             hot.heat,
@@ -184,10 +178,10 @@ fn vector_limits_rotate_with_ship_and_energy_failure_disables_jets() {
         let utilisation = ((v.attitude.inverse() * response) / axes).length();
         assert!((utilisation - 1.).abs() < 1e-5 && v.main == 0.);
         assert!((v.jets - DVec3::ONE.normalize()).length() < 1e-10);
-        let fuel = v.fuel;
+        let exotic_matter = v.exotic_matter;
         v.integrity = 0.;
         assert_eq!(vacuum(&mut v, 0.01, request, DVec3::ONE), DVec3::ZERO);
-        assert_eq!((v.power, v.fuel, v.burn), (0., fuel, 0.));
+        assert_eq!((v.power, v.exotic_matter, v.burn), (0., exotic_matter, 0.));
     }
 }
 
@@ -223,11 +217,11 @@ fn thermal_lock_survives_a_reload_and_only_restarts_after_cooling() {
     let mut saved: Vehicle = serde_json::from_slice(&raw).unwrap();
     assert!(saved.tripped && saved.valid());
     saved.temperature[0] = 930.;
-    let fuel = saved.fuel;
+    let exotic_matter = saved.exotic_matter;
     let command = -DVec3::Z * 30.;
     assert_eq!(vacuum(&mut saved, 1., command, DVec3::X), DVec3::ZERO);
     assert!(saved.heat < 1. && saved.heat > 0.74 && saved.tripped);
-    assert_eq!(saved.fuel, fuel);
+    assert_eq!(saved.exotic_matter, exotic_matter);
     saved.temperature[0] = 700.;
     vacuum(&mut saved, 1., DVec3::ZERO, DVec3::ZERO);
     assert!(!saved.tripped && vacuum(&mut saved, 1., command, DVec3::ZERO).z < -29.);
@@ -238,16 +232,16 @@ fn thermal_lock_survives_a_reload_and_only_restarts_after_cooling() {
 }
 
 #[test]
-fn service_replenishes_fuel_and_repairs_without_moving_the_craft() {
+fn service_replenishes_exotic_matter_and_repairs_without_moving_the_craft() {
     for id in 0..4 {
         let mut v = Vehicle::new(id);
         v.set_cargo(31500.);
         v.attitude = DQuat::from_rotation_z(1.);
         v.omega = DVec3::Z * 0.01;
         v.powered = false;
-        v.mode = EngineMode::Precision;
+        v.mode = EngineMode::Economy;
         v.shield = false;
-        v.fuel = 0.;
+        v.exotic_matter = 0.;
         v.integrity = 0.;
         v.temperature = [50000.; 6];
         v.tripped = true;
@@ -257,18 +251,18 @@ fn service_replenishes_fuel_and_repairs_without_moving_the_craft() {
             split.service(0.1);
         }
         v.service(12.);
-        assert!((v.fuel - split.fuel).abs() < 1e-7);
+        assert!((v.exotic_matter - split.exotic_matter).abs() < 1e-7);
         assert!((v.temperature[0] - split.temperature[0]).abs() < 1e-6);
         assert!((v.storage_fraction() - 0.5).abs() < 1e-9);
         assert!((v.integrity - 0.2).abs() < 1e-9 && v.tripped);
         v.service(48.);
         assert!(v.temperature == Vehicle::new(id).temperature && v.integrity == 1. && !v.tripped);
         v.service(30.);
-        assert_eq!(v.fuel, v.capacity());
+        assert_eq!(v.exotic_matter, v.capacity());
         assert_eq!(v.cargo, 31500.);
         assert_eq!(v.attitude, split.attitude);
         assert_eq!(v.omega, split.omega);
-        assert!(!v.powered && !v.shield && v.mode == EngineMode::Precision && v.valid());
+        assert!(!v.powered && !v.shield && v.mode == EngineMode::Economy && v.valid());
     }
 }
 
@@ -290,4 +284,30 @@ fn reentry_field_remains_on_without_main_engine_and_saturates_at_extremes() {
     overloaded.load = 90.;
     overloaded.cool(2., 1., gas(2, 100.));
     assert!(overloaded.integrity < 0.995 && overloaded.heat < 0.64);
+}
+
+#[test]
+fn presets_obey_reactor_and_propellant_budget() {
+    for i in 0..4 {
+        let mut previous = 0.;
+        for mode in EngineMode::ALL {
+            let mut v = Vehicle::new(i);
+            v.set_cargo(MAX_CARGO);
+            v.mode = mode;
+            let exotic_matter = v.exotic_matter;
+            let mass = v.mass();
+            let a = vacuum(&mut v, 0.1, DVec3::NEG_Z * 1000., DVec3::ZERO);
+            let twr = v.thrust / (G * mass);
+            assert!(
+                a.z < 0.
+                    && twr > previous
+                    && v.power <= v.spec().reactor
+                    && v.exotic_matter == exotic_matter
+            );
+            if mode == EngineMode::Boost {
+                assert!((twr - v.spec().main * 3.).abs() < 1e-6);
+            }
+            previous = twr;
+        }
+    }
 }

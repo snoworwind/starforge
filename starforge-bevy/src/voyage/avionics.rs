@@ -39,6 +39,7 @@ pub(super) enum Control {
     Hold,
     Level,
     Range,
+    Autopilot,
 }
 use Control::*;
 
@@ -76,6 +77,7 @@ const CONTROLS: [Control; console::COUNT] = [
     Hold,
     Level,
     Range,
+    Autopilot,
 ];
 
 pub(super) fn control(id: usize) -> Control {
@@ -148,8 +150,20 @@ impl Control {
     /// Suppress the confirmation cue whenever the command would be refused.
     pub fn unavailable(self, f: &Flight, log: &Journal) -> Option<&'static str> {
         let manual = f.course.is_none() && !log.ground();
+        if log.sim.mode == super::dynamics::Mode::Autopilot
+            && matches!(
+                self,
+                Throttle | Slower | Faster | Precision | Limiter | Hold | Level
+            )
+        {
+            return Some("自动驾驶中，按 F7 手动接管");
+        }
         match self {
-            Landing | Transfer | Wormhole | Scan if f.course.is_some() => {
+            Autopilot if log.sim.stage == super::dynamics::Stage::Docked => {
+                Some("已锁定 · 请先解除对接")
+            }
+            Autopilot if f.gate.is_some() => Some("请先关闭虫洞"),
+            Autopilot | Landing | Transfer | Wormhole | Scan if f.course.is_some() => {
                 Some("自动航行中，暂不可用")
             }
             Landing if log.ground() => None,
@@ -193,6 +207,10 @@ impl Control {
             Landing => "按住启动自动降落".into(),
             Chart => "左键星图  ·  右键飞控计算机".into(),
             Afcs => "飞控计算机".into(),
+            Autopilot => format!(
+                "自动驾驶 · 左键{} / 右键飞控",
+                super::hud::afcs::pilot_key(log, f).0
+            ),
             Scan => "按住观测当前天体".into(),
             Lights => format!("舱内照明  ·  {}", state(a.lights)),
             Throttle => format!("巡航油门  ·  {}%", pct(f.cruise)),
@@ -233,8 +251,22 @@ impl Control {
     }
 }
 
-/// Return the command to feed through the regular flight interlocks.
 /// The hardware and the keyboard share the very same state transitions.
+pub(super) fn toggle_hold(f: &mut Flight, log: &Journal) {
+    if let Some(reason) = Hold.unavailable(f, log) {
+        f.notify(reason);
+    } else if log.sim.mode != super::dynamics::Mode::Assist {
+        f.notify("按 F7 切换到辅助驾驶后再定高");
+    } else if f.avionics.hold.take().is_none() {
+        f.avionics.hold = Some(log.ship.altitude);
+        f.avionics.braking = false;
+        f.notify("定高已接通 · U、空格或左 Ctrl 解除");
+    } else {
+        f.notify("已解除定高");
+    }
+}
+
+/// Return the command to feed through the regular flight interlocks.
 pub(super) fn actuate(f: &mut Flight, log: &Journal, id: usize, steps: i32) -> Option<Control> {
     let key = control(id);
     // A fast drag can traverse the entire throttle in one rendered frame.
@@ -270,13 +302,7 @@ pub(super) fn actuate(f: &mut Flight, log: &Journal, id: usize, steps: i32) -> O
         }
         Beacon => f.avionics.beacon = !f.avionics.beacon,
         Night => f.avionics.night = !f.avionics.night,
-        Hold => {
-            if f.avionics.hold.take().is_none() {
-                f.avionics.hold = Some(log.ship.altitude);
-                f.avionics.braking = false;
-                f.notify("定高已接通   ·   空格或左 Ctrl 解除");
-            }
-        }
+        Hold => toggle_hold(f, log),
         Level => {
             f.avionics.level = !f.avionics.level;
             if f.avionics.level {
@@ -308,6 +334,8 @@ pub(super) fn actuate(f: &mut Flight, log: &Journal, id: usize, steps: i32) -> O
                 f.notify("此天体仅有轨道观测点");
             }
         }
+        Autopilot if steps < 0 => return Some(Afcs),
+        Autopilot => return Some(Autopilot),
         Chart if steps < 0 => return Some(Afcs),
         Chart | Afcs | Landing | Transfer | Wormhole | Save | Scan => return Some(key),
     }
@@ -383,6 +411,7 @@ fn indicators(f: &mut Flight, log: &Journal) {
     a.indicators = 0;
     for (i, key) in CONTROLS.iter().enumerate() {
         let on = match key {
+            Autopilot => log.sim.mode == super::dynamics::Mode::Autopilot && !log.sim.paused,
             Brake => a.braking,
             Guide => a.guide,
             Lights => a.lights,
@@ -484,8 +513,9 @@ fn readout(f: &Flight, log: &Journal, drive: &ships::Drive) -> instruments::Read
     instruments::Readout {
         reference: f.afcs_ui.reference.label(),
         afcs: super::hud::afcs::mode(log.sim.mode),
+        pilot_key: super::hud::afcs::pilot_key(log, f).1,
         powered: v.powered,
-        fuel: (v.fuel / v.capacity()) as f32,
+        exotic_matter: (v.exotic_matter / v.capacity()) as f32,
         power: v.power as f32,
         protection: v.shield,
         apsides: [el.apo - body.radius, el.peri - body.radius],

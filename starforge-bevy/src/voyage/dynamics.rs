@@ -52,7 +52,9 @@ pub enum Command {
     Aim(Aim),
     Power(bool),
     Engine(vehicle::EngineMode),
+    Rescue,
     Warp(usize),
+    AutoWarp,
     Until(f64),
     Pause,
     Resume,
@@ -107,6 +109,8 @@ pub struct Sim {
     pub paused: bool,
     pub nodes: Vec<Node>,
     pub status: String,
+    #[serde(skip)]
+    pub(super) terrain_alert: Option<&'static str>,
     pub stage: Stage,
     pub aim: Aim,
     pub stop_at: Option<f64>,
@@ -128,18 +132,18 @@ pub struct Sim {
     pub(super) site: Option<DVec3>,
     land: bool,
     home: Option<super::Position>,
-    altitude: f64,
+    pub(super) altitude: f64,
     plane: DVec3,
     ecc: f64,
-    air: Option<[f64; 5]>,
+    pub(super) air: Option<[f64; 5]>,
     time: f64,
     duration: f64,
     injection: DVec3,
-    remaining: Option<DVec3>,
+    pub(super) remaining: Option<DVec3>,
     all: bool,
     lock: bool,
     #[serde(default)]
-    dock_final: bool,
+    pub(super) dock_final: bool,
     #[serde(default)]
     pub(super) separating: bool,
     drag: DVec3,
@@ -156,10 +160,12 @@ use bevy::{
     prelude::{ButtonInput, EulerRot, KeyCode, Vec2, Vec3},
 };
 use orbital::{State, center, mu, spin};
-use vehicle::{EngineMode, Vehicle};
+use vehicle::{EngineMode, Program, Vehicle};
 mod guidance;
 mod itinerary;
 mod runtime;
+mod safety;
+pub(super) use safety::warp_limit;
 mod station;
 pub(super) use runtime::{command, frame, initialize, restore_readings};
 pub(super) use station::{STANDOFF, port_frame, station};
@@ -176,6 +182,7 @@ impl Default for Sim {
             paused: false,
             nodes: vec![],
             status: String::new(),
+            terrain_alert: None,
             stage: Stage::Idle,
             aim: Aim::Surface,
             stop_at: None,
@@ -283,6 +290,7 @@ impl Sim {
             && self.local.is_normalized()
     }
     fn stop(&mut self, mode: Mode, msg: &str) {
+        self.vehicle.program = Program::Pilot;
         self.following = None;
         self.dock = None;
         self.dock_final = false;
@@ -306,6 +314,7 @@ impl Sim {
         } else {
             Aim::Free
         };
+        self.terrain_alert = None;
         self.status = msg.into();
     }
     fn start(&mut self, p: Position, t: f64, cmd: Command, ground: bool) -> bool {
@@ -319,19 +328,42 @@ impl Sim {
             Power(on) => {
                 self.vehicle.powered = on;
                 if !on {
-                    self.stop(self::Mode::Manual, "推进器已关闭")
+                    self.stop(self::Mode::Manual, "曲率驱动已关闭")
                 }
             }
             Mode(m) => {
                 self.stop(m, "控制权已切换");
                 self.local = frame_at(p, t).inverse() * self.vehicle.attitude;
             }
-            Engine(e) => self.vehicle.mode = e,
+            Engine(e) => {
+                let mut candidate = self.vehicle;
+                candidate.mode = e;
+                if !ground
+                    && self.mode == self::Mode::Autopilot
+                    && matches!(
+                        self.stage,
+                        Stage::Descent | Stage::Approach | Stage::Launch | Stage::Atmosphere
+                    )
+                    && candidate.lift_accel() < mu(b) / self.state.r.length_squared() * 1.03
+                    && candidate.lift_accel() < self.vehicle.lift_accel()
+                {
+                    return false;
+                }
+                self.vehicle.mode = e;
+            }
             Aim(a) => {
                 self.aim = a;
                 self.hold = self.vehicle.attitude;
                 self.local = frame_at(p, t).inverse() * self.hold;
             }
+            AutoWarp => {
+                if self.mode == self::Mode::Autopilot && !self.paused {
+                    self.auto_warp = !self.auto_warp;
+                    self.stop_at = None;
+                    self.warp = 0;
+                }
+            }
+            Rescue => return false, // Handled by runtime with full crew context.
             Warp(i) => {
                 self.auto_warp = false;
                 self.warp = i.min(9);
@@ -356,7 +388,15 @@ impl Sim {
                 self.stop(self::Mode::Guidance, "自由滑行");
                 self.dock = None
             }
-            Nodes(n, run) => {
+            Nodes(mut n, run) => {
+                if self.stage == Stage::Nodes
+                    || n.len() > 32
+                    || n.iter()
+                        .any(|n| !n.time.is_finite() || !n.dv.length().is_finite())
+                {
+                    return false;
+                }
+                n.sort_by(|a, b| a.time.total_cmp(&b.time));
                 self.nodes = n;
                 if run {
                     return self.start(p, t, Execute(true), ground);
@@ -369,9 +409,9 @@ impl Sim {
                     || plan.arrival() <= t
                     || plan.window.departure + 120. < t
                     || plan.air.is_some() && !v.shield
-                    || v.dv() < plan.window.dv
+                    || v.tripped
                 {
-                    self.status = "航线已失效，请检查热盾、工质与出发窗口".into();
+                    self.status = "航线已失效，请检查热盾、曲率驱动与出发窗口".into();
                     return false;
                 }
                 let leg = Transfer {
@@ -407,10 +447,10 @@ impl Sim {
             }
             _ => {
                 if !v.powered
-                    || v.dv() < 10.
+                    || v.tripped
                     || ground && v.lift_accel() < mu(b) / self.state.r.length_squared() * 1.03
                 {
-                    self.status = "检查推进器、电源、工质或垂直推重比".into();
+                    self.status = "检查曲率驱动、电源、热保护或垂直推重比".into();
                     return false;
                 }
                 let target = match cmd {
@@ -427,27 +467,6 @@ impl Sim {
                 }
                 if matches!(cmd, Execute(_)) && (ground || self.nodes.is_empty()) {
                     self.status = "需要在飞行中设置节点".into();
-                    return false;
-                }
-                let dist = self.state.relative(target, t).r.length();
-                let cost = match cmd {
-                    Execute(_) => self.nodes.iter().map(|n| n.dv.length()).sum(),
-                    Orbit { .. } => 12000.,
-                    Transfer { injection, .. } => injection.length() + 25000.,
-                    _ if target != b => {
-                        // Charge deep cruise at its own higher specific impulse.
-                        let mut cruise = *v;
-                        cruise.mode = EngineMode::Cruise;
-                        if dist > 1e9 {
-                            2. * (1.6 * dist).sqrt() * v.isp() / cruise.isp() + 95000.
-                        } else {
-                            2. * (5. * dist).sqrt() + 30000.
-                        }
-                    }
-                    _ => 100.,
-                };
-                if v.dv() < cost {
-                    self.status = "剩余 Δv 不足".into();
                     return false;
                 }
                 if ground {
@@ -523,7 +542,7 @@ impl Sim {
                         let port = station(b, t);
                         self.dock = Some(port);
                         self.altitude = port.r.length() - p.radius();
-                        self.vehicle.mode = EngineMode::Standard;
+
                         self.status = "空间站交会 · 规划进近".into();
                         if ground || p.altitude < self.altitude * 0.5 {
                             Stage::Launch
@@ -554,17 +573,9 @@ impl Sim {
                         Stage::Atmosphere
                     }
                 };
-                if matches!(
-                    self.stage,
-                    Stage::Launch
-                        | Stage::Transfer
-                        | Stage::Nodes
-                        | Stage::Approach
-                        | Stage::Rendezvous
-                ) {
-                    self.auto_warp = true;
-                    self.warp = if ground { 3 } else { 5 };
-                }
+                // Each newly armed route starts in real time.
+                self.auto_warp = false;
+                self.warp = 0;
                 return ground;
             }
         }

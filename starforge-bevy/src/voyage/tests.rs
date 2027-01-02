@@ -53,7 +53,7 @@ fn point_jump(log: &mut Journal, f: &Flight) {
     log.sim = default();
 }
 fn await_landing(app: &mut App) {
-    for _ in 0..1300 {
+    for _ in 0..3500 {
         if log(app).ground() {
             return;
         }
@@ -191,6 +191,11 @@ fn expedition_chart_approach_eva_sample_reboard_and_return() {
 
     assert_eq!(log(&app).mode, Mode::Flight);
     assert!((log(&app).ship.altitude - site.altitude - 80.).abs() < 0.35);
+    // A movement key cannot override the automatic takeoff hover.
+    input(&mut app, Some(Space), 3);
+    assert_eq!(log(&app).sim.mode, dynamics::Mode::Autopilot);
+    input(&mut app, Some(F7), 1);
+    assert_eq!(log(&app).sim.mode, dynamics::Mode::Manual);
     input(&mut app, Some(Space), 180);
     input(&mut app, Some(KeyX), 80);
     assert!(log(&app).ship.altitude - site.altitude > 1000.);
@@ -1783,4 +1788,118 @@ fn expedition_archives_survive_footfall_and_remote_trade_forecasts() {
     assert_eq!(missions::pending_files(&log), 0);
     let saved: Journal = serde_json::from_slice(&serde_json::to_vec(&log).unwrap()).unwrap();
     assert!(saved.valid() && saved.samples == log.samples);
+}
+
+#[test]
+fn automatic_flight_freelook_uses_both_cameras_and_returns_to_chase() {
+    let mut app = simulation();
+    app.world_mut().resource_mut::<Flight>().command = Some(dynamics::Command::Dock);
+    input(&mut app, None, 2);
+    app.world_mut()
+        .resource_mut::<AccumulatedMouseMotion>()
+        .delta = Vec2::new(60., 30.);
+    input(&mut app, Some(KeyW), 2);
+    assert!(app.world().resource::<Flight>().boom.x.abs() > 0.1);
+    assert_eq!(log(&app).sim.mode, dynamics::Mode::Autopilot);
+    input(&mut app, Some(KeyF), 2);
+    let f = app.world().resource::<Flight>();
+    assert!(f.cockpit && f.head.x.abs() > 0.05);
+    app.world_mut()
+        .resource_mut::<AccumulatedMouseMotion>()
+        .delta = Vec2::ZERO;
+    input(&mut app, Some(KeyF), 1);
+    input(&mut app, None, 45);
+    let f = app.world().resource::<Flight>();
+    assert!(f.boom.distance(Vec2::new(0., 0.235)) < 0.001);
+    assert_eq!(log(&app).sim.mode, dynamics::Mode::Autopilot);
+}
+
+#[test]
+fn engine_shortcuts_keep_route_and_clock() {
+    let mut app = simulation();
+    app.world_mut().resource_mut::<Flight>().command = Some(dynamics::Command::Dock);
+    input(&mut app, None, 2);
+    let target = app.world().resource::<Flight>().target;
+    for (digit, mode) in [Digit1, Digit2, Digit3]
+        .into_iter()
+        .zip(vehicle::EngineMode::ALL)
+    {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(ShiftLeft);
+        keys.press(digit);
+        app.update();
+        let s = &log(&app).sim;
+        assert_eq!(s.vehicle.mode, mode);
+        assert_eq!(s.mode, dynamics::Mode::Autopilot);
+        assert_eq!(s.warp, 0);
+        assert_eq!(app.world().resource::<Flight>().target, target);
+    }
+}
+
+#[test]
+fn jump_charges_exactly_one_twentieth_at_ignition() {
+    let mut app = simulation();
+    input(&mut app, Some(Digit5), 1);
+    align_jump(&mut app);
+    let cost = log(&app).sim.vehicle.capacity() / 20.;
+    app.world_mut()
+        .resource_mut::<Passport>()
+        .log
+        .sim
+        .vehicle
+        .exotic_matter = cost - 1.;
+    input(&mut app, Some(KeyJ), 1);
+    assert!(app.world().resource::<Flight>().course.is_none());
+    align_jump(&mut app);
+    app.world_mut()
+        .resource_mut::<Passport>()
+        .log
+        .sim
+        .vehicle
+        .exotic_matter = cost;
+    input(&mut app, Some(KeyJ), 1);
+    assert!(app.world().resource::<Flight>().course.is_some());
+    assert_eq!(log(&app).sim.vehicle.exotic_matter, cost);
+    input(&mut app, Some(KeyX), 1);
+    assert_eq!(log(&app).sim.vehicle.exotic_matter, cost);
+    // The charge was cancelled before leaving the original heading.
+    input(&mut app, Some(KeyJ), 1);
+    input(&mut app, None, 85);
+    assert_eq!(log(&app).ship.body, 4);
+    assert_eq!(log(&app).sim.vehicle.exotic_matter, 0.);
+    app.world_mut().resource_mut::<Flight>().command = Some(dynamics::Command::Rescue);
+    input(&mut app, None, 2);
+    assert_eq!(log(&app).sim.stage, dynamics::Stage::Docked);
+    assert_eq!(log(&app).ship.body, 2);
+    input(&mut app, Some(KeyB), 1);
+    input(&mut app, Some(KeyW), 100);
+    input(&mut app, Some(KeyA), 19);
+    input(&mut app, Some(KeyE), 2);
+    assert!(log(&app).sim.vehicle.exotic_matter > 0.);
+}
+
+#[test]
+fn pilot_key_engages_pauses_and_resumes_from_the_console() {
+    let mut app = seated();
+    click(&mut app, console::AP, 1);
+    assert_eq!(log(&app).sim.mode, dynamics::Mode::Autopilot);
+    assert_eq!(log(&app).sim.stage, dynamics::Stage::Atmosphere);
+    click(&mut app, console::AP, 1);
+    assert!(log(&app).sim.paused);
+    click(&mut app, console::AP, 1);
+    assert!(!log(&app).sim.paused);
+    assert!(app.world().resource::<Flight>().panel == Panel::None);
+}
+
+#[test]
+fn right_click_on_pilot_key_opens_planning_without_engaging() {
+    let mut app = seated();
+    point_at(&mut app, console::AP);
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Right);
+    input(&mut app, None, 1);
+    assert!(app.world().resource::<Flight>().panel == Panel::Afcs);
+    assert_ne!(log(&app).sim.mode, dynamics::Mode::Autopilot);
 }

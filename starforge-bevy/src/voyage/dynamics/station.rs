@@ -55,8 +55,8 @@ impl Sim {
             self.status = "未锁定空间站".into();
             return;
         }
-        if !self.vehicle.powered || self.vehicle.rcs_accel() < 0.5 || self.vehicle.dv() < 50. {
-            self.status = "请先恢复推进器和工质储备".into();
+        if !self.vehicle.powered || self.vehicle.rcs_accel() < 0.5 {
+            self.status = "请先恢复曲率驱动".into();
             return;
         }
         self.mode = Mode::Autopilot;
@@ -65,7 +65,7 @@ impl Sim {
         self.lock = false;
         self.dock_final = false;
         self.paused = false;
-        self.auto_warp = true;
+        self.auto_warp = false;
         self.warp = 0;
         self.stop_at = None;
         self.status = "解锁 · 沿接口轴线退离".into();
@@ -99,7 +99,12 @@ impl Sim {
                 .reject_from_normalized(u)
                 .try_normalize()
                 .unwrap_or_else(|| d.v.normalize());
-            let closing = rate(arc, 1.35, 2100.);
+            let gain = match self.vehicle.mode {
+                EngineMode::Economy => 1.,
+                EngineMode::Standard => 1.7,
+                EngineMode::Boost => 3.,
+            };
+            let closing = rate(arc, 1.35 * gain, 2100. * gain.sqrt());
             let vr = s.v.dot(u);
             let side = s.v - u * vr;
             let vertical = ((-rate(away, 1.4, 1400.) - vr) / servo).clamp(-3., 3.);
@@ -108,7 +113,7 @@ impl Sim {
             let budget = (authority * authority - radial * radial)
                 .max(1.)
                 .sqrt()
-                .min(6.);
+                .min(6. * gain);
             let demand = (tangent * closing - error) / servo;
             let transverse = (demand + w.cross(s.v) - g)
                 .reject_from_normalized(u)
@@ -135,10 +140,11 @@ impl Sim {
             && stable
         {
             self.dock_final = true;
-            self.vehicle.mode = EngineMode::Precision;
+            self.vehicle.program = Program::Docking;
         }
         if self.dock_final && (attitude > 0.08 || lateral.length() > 2.) {
             self.dock_final = false;
+            self.vehicle.program = Program::Pilot;
             self.status = "偏离对接轴 · 退回等待点".into();
         }
         let goal = if self.dock_final { STANDOFF } else { GATE };
@@ -171,6 +177,7 @@ impl Sim {
         } else if self.dock_final {
             self.status = "精密进近 · 轴线保持".into();
             if distance < 0.03 && error.length() < 0.02 && stable {
+                self.vehicle.program = Program::Pilot;
                 self.stage = Stage::Docked;
                 self.auto_warp = false;
                 self.warp = 0;

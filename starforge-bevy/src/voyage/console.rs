@@ -12,7 +12,8 @@ use bevy::{
 const LCD: usize = 6;
 const ROTARY_END: usize = 12;
 const HARDWARE: usize = 24;
-pub(super) const COUNT: usize = HARDWARE + 7;
+pub(super) const AP: usize = HARDWARE + 7;
+pub(super) const COUNT: usize = AP + 1;
 const TABLE: Vec3 = Vec3::new(0., 4.83, -19.58);
 const SPAN: Vec2 = Vec2::new(0.76, 0.44);
 const DOWN: Vec3 = Vec3::new(0., -0.94, 0.341);
@@ -41,6 +42,7 @@ pub(super) fn center(id: usize) -> Vec3 {
             TABLE + Vec3::new(SPAN.x * x, 0., SPAN.y * ((id % 3) as f32 - 1.) / 3.)
         }
         30 => TABLE,
+        AP => TABLE - Vec3::Z * (SPAN.y * 0.375),
         _ => unreachable!("unknown flight deck control"),
     }
 }
@@ -62,6 +64,7 @@ fn face(id: usize) -> Face {
         6..=11 => (Vec3::NEG_Y, Vec2::splat(2. * DIAL_RADIUS)),
         24..=29 => (Vec3::Z, SPAN * Vec2::new(0.25, 1. / 3.)),
         30 => (Vec3::Z, SPAN * Vec2::new(0.5, 1.)),
+        AP => (Vec3::Z, SPAN * Vec2::new(0.5, 0.25)),
         _ => (Vec3::Z, ROCKER),
     };
     Face {
@@ -107,6 +110,10 @@ pub(super) fn hit(ray: Vec3) -> Option<usize> {
         } else {
             d.abs().cmple(half).all()
         };
+        // The AP key occupies the first quarter of the plan view.
+        if id == 30 && d.y < -SPAN.y * 0.25 {
+            continue;
+        }
         if over && t < nearest {
             nearest = t;
             exact = Some(id);

@@ -4,7 +4,7 @@ use missions::{Command, Page, Sheet};
 
 pub(super) const SIZE: (f32, f32) = (1068., 642.);
 const PAGES: [(Page, &str); 7] = [
-    (Page::Story, "主线"),
+    (Page::Story, "首航"),
     (Page::Books, "外传"),
     (Page::Contracts, "合约"),
     (Page::Field, "考察"),
@@ -213,7 +213,7 @@ fn globe(p: &Painter, c: Pos2, r: f32, id: usize) {
 fn story(d: &Deck, log: &Journal, target: Option<usize>) {
     let n = missions::COUNT;
     let step = log.ops.step;
-    d.text(26., 110., LEFT, 19., TEXT, "迟到的灯");
+    d.text(26., 110., LEFT, 19., TEXT, "新境首航");
     d.mono(246., 110., RIGHT, 14., SKY, format!("{step:02} / {n:02}"));
     let stride = 224. / n as f32;
     for i in 0..n {
@@ -279,7 +279,7 @@ fn list(ui: &mut Ui, d: &Deck, desk: &mut Desk, rows: &[missions::Row]) {
         Page::Contracts => "委托清单",
         Page::Projects => "航程项目",
         Page::Archive => "历次回执",
-        Page::Books => "独立卷宗",
+        Page::Books => "母宇宙对照档案",
         Page::Field => "观测目录",
         Page::Market => "港口业务",
         Page::Story => return,
@@ -437,7 +437,7 @@ fn worksheet(ui: &mut Ui, d: &Deck, w: &mut missions::timing::Worksheet) {
         LEFT,
         15.,
         SKY,
-        "收报簿   /   2093 年 2 月 28 日   ·   UTC",
+        "先遣队   /   首航日收报簿   ·   UTC",
     );
     d.text(X, 144., LEFT, 26., TEXT, "从地球收报时刻往回扣");
     d.text(
@@ -473,7 +473,7 @@ fn worksheet(ui: &mut Ui, d: &Deck, w: &mut missions::timing::Worksheet) {
             LEFT,
             17.,
             SKY,
-            ["红灯  12:35:28", "绿灯  12:08:31"][i],
+            ["红脉冲  12:35:28", "绿脉冲  12:08:31"][i],
         );
         d.mono(x + 320., 244., RIGHT, 24., AMBER, utc(seconds));
     }
@@ -484,9 +484,9 @@ fn worksheet(ui: &mut Ui, d: &Deck, w: &mut missions::timing::Worksheet) {
         LEFT,
         17.,
         TEXT,
-        "机房检修簿    /    08:00 主泵停    ·    08:04 备泵接管",
+        "中继日志    /    红脉冲经土星转发    ·    绿脉冲直达",
     );
-    d.text(X, 570., LEFT, 15., SOFT, "按 T 回到听证，选择先发的报文。");
+    d.text(X, 570., LEFT, 15., SOFT, "按 T 回到校时，选择先发的报文。");
 }
 
 fn record(d: &Deck, log: &Journal, s: &Sheet, confirming: bool) {
@@ -735,7 +735,7 @@ pub(super) fn panel(ui: &mut Ui, d: &Deck, pass: &Passport, f: &mut Flight) {
                 ui,
                 [874., 124., 165., 36.],
                 if f.desk.reading {
-                    "返回听证   T"
+                    "返回校时   T"
                 } else {
                     "校时草稿   T"
                 },
@@ -799,7 +799,7 @@ pub(super) fn panel(ui: &mut Ui, d: &Deck, pass: &Passport, f: &mut Flight) {
             LEFT,
             16.,
             SOFT,
-            "前往主线查看行动指引。交付任务后，可在档案中重读通讯和决策记录。",
+            "首航测绘可自由参与，按 F4 查看开拓手册。交付任务后，可在档案中重读通讯和决策记录。",
         );
     }
     d.rule(24., 596., 1020.);

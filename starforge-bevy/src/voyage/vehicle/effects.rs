@@ -1,5 +1,4 @@
-//! Supplement the model's aft exhaust with individual lift, retro and
-//! attitude plumes. A commanded couple lights opposing thrusters.
+//! Thrust-responsive engine lights and flight audio.
 use super::*;
 use crate::audio;
 use bevy::audio::{PlaybackMode, PlaybackSettings, Volume};
@@ -16,83 +15,64 @@ pub(super) fn install(app: &mut App) {
 }
 
 #[derive(Component)]
-struct Nozzle {
-    mount: Vec3,
-    out: Vec3,
-    radius: f32,
-}
-impl Nozzle {
-    fn power(&self, force: Vec3, torque: Vec3) -> f32 {
-        let couple = self.mount.cross(-self.out).normalize_or_zero();
-        ((-self.out).dot(force) + couple.dot(torque)).clamp(0., 1.)
-    }
-}
-
-#[derive(Component)]
 enum Bed {
     Hull,
     Jets,
     Air,
 }
 
-fn plume() -> Mesh {
-    let mut points = Vec::new();
-    let mut normals = Vec::new();
-    let mut colours = Vec::new();
-    let mut indices = Vec::new();
-    for j in 0..=8u16 {
-        let h = j as f32 / 8.;
-        let radius = (1. - h * 0.92) * (1. + 0.18 * (h * 17.).sin());
-        for k in 0..=12 {
-            let theta = std::f32::consts::TAU * k as f32 / 12.;
-            let (s, c) = theta.sin_cos();
-            points.push([c * radius, h, s * radius]);
-            normals.push([c, 0., s]);
-            colours.push([theta, h, 1., 1.]);
-            if k < 12 && j < 8 {
-                let n = j * 13 + k;
-                indices.extend([n, n + 13, n + 1, n + 1, n + 13, n + 14]);
-            }
-        }
+#[derive(Component)]
+struct TailLamp(usize);
+
+fn lamp_gain(thrust: f32) -> f32 {
+    3.4 * thrust.clamp(0., 1.3)
+}
+
+// Bake the two light guides and their raked corner returns in one draw.
+// Vertex colours set local radiance relative to the common drive dimmer.
+fn lamp_mesh() -> Mesh {
+    let mut mesh = Mesh::from(Cuboid::new(1.78, 0.64, 0.082));
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_COLOR,
+        vec![[0.002, 0.009, 0.041, 1.]; mesh.count_vertices()],
+    );
+    let mut strip = |x, y, w, h, angle, ink: [f32; 4]| {
+        let mut part = Mesh::from(Cuboid::new(w, h, 0.065)).transformed_by(
+            Transform::from_xyz(x, y, 0.057).with_rotation(Quat::from_rotation_z(angle)),
+        );
+        part.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![ink; part.count_vertices()]);
+        mesh.merge(&part)
+            .expect("light guides share the housing layout");
+    };
+    let blue = [0.008, 0.28, 1., 1.];
+    strip(0., 0.148, 1.67, 0.118, 0., blue);
+    strip(0., -0.148, 1.34, 0.081, 0., [0.002, 0.14, 0.86, 1.]);
+    for sign in [-1., 1.] {
+        strip(sign * 0.756, 0., 0.34, 0.088, sign * 1.06, blue);
     }
-    Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::RENDER_WORLD,
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, points)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colours)
-    .with_inserted_indices(Indices::U16(indices))
+    mesh
 }
 
 fn spawn(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<Plasma>>,
     sfx: Option<Res<audio::Sfx>>,
+    mut lamps: ResMut<Assets<StandardMaterial>>,
 ) {
-    let mesh = meshes.add(plume());
-    let mut add = |mount, out, radius| {
+    let guide = meshes.add(lamp_mesh());
+    let dimmer = lamps.add(StandardMaterial {
+        unlit: true,
+        ..default()
+    });
+    for index in 0..4 {
         commands.spawn((
-            Nozzle { mount, out, radius },
-            Mesh3d(mesh.clone()),
-            MeshMaterial3d(materials.add(Plasma::default())),
-            Visibility::Hidden,
+            TailLamp(index),
+            Mesh3d(guide.clone()),
+            MeshMaterial3d(dimmer.clone()),
             NotShadowCaster,
+            Visibility::Hidden,
             DespawnOnExit(GameState::Voyage),
         ));
-    };
-    for sign in [-1., 1.] {
-        for z in [-22., 19.] {
-            add(Vec3::new(sign * 6., -5.85, z), Vec3::NEG_Y, 1.38);
-            add(Vec3::new(sign * 6., 4.9, z), Vec3::Y, 0.88);
-            add(
-                Vec3::new(sign * if z < 0. { 9.7 } else { 22. }, 0., z),
-                Vec3::X * sign,
-                0.81,
-            );
-        }
-        add(Vec3::new(sign * 4., -1., -37.9), Vec3::NEG_Z, 1.05);
     }
     if let Some(sfx) = sfx {
         for (bed, clip) in [
@@ -117,37 +97,47 @@ fn spawn(
 fn update(
     pass: Res<Passport>,
     f: Res<Flight>,
-    mut materials: ResMut<Assets<Plasma>>,
-    mut query: Query<(
-        &Nozzle,
-        &MeshMaterial3d<Plasma>,
+    scene: Res<scene::Scene>,
+    ships: Query<(&Transform, &ships::Drive, &Visibility), Without<TailLamp>>,
+    mut surface: ResMut<Assets<StandardMaterial>>,
+    mut lamps: Query<(
+        &TailLamp,
+        &MeshMaterial3d<StandardMaterial>,
         &mut Transform,
         &mut Visibility,
     )>,
 ) {
-    let log = &pass.log;
-    let v = &log.sim.vehicle;
-    let show = !log.ground() && log.walker.is_none() && f.course.is_none();
-    let q = scene::hull_rotation(log.ship, log.mode, &f);
-    for (jet, material, mut transform, mut vis) in &mut query {
-        let power = jet.power(v.jets.as_vec3(), v.torque.as_vec3());
-        if !show || power < 0.008 {
+    let Ok((ship, drive, visibility)) = ships.get(scene.ship) else {
+        return;
+    };
+    let emitters = ships::drives(f.guard.variant);
+    let power = drive.thrust.clamp(0., 1.6);
+    let show = power > 0.008
+        && !pass.log.ground()
+        && *visibility != Visibility::Hidden
+        && !f.cockpit
+        && pass.log.walker.is_none()
+        && f.station.is_none()
+        && !f.crew.aboard();
+    // All apertures use the same dimmer, regardless of ship variant.
+    if show
+        && let Some((_, handle, _, _)) = lamps.iter().next()
+        && let Some(mut lamp) = surface.get_mut(&handle.0)
+    {
+        let gain = lamp_gain(power);
+        lamp.base_color = Color::linear_rgb(gain, gain, gain);
+    }
+    for (index, _, mut tf, mut vis) in &mut lamps {
+        let Some(&(x, y, r)) = emitters.get(index.0).filter(|_| show) else {
             *vis = Visibility::Hidden;
             continue;
-        }
+        };
         *vis = Visibility::Visible;
-        transform.translation = q * jet.mount;
-        transform.rotation = q * Quat::from_rotation_arc(Vec3::Y, jet.out);
-        let r = jet.radius * (0.52 + 0.48 * power.sqrt());
-        transform.scale = Vec3::new(r, jet.radius * (4. + 11. * power.sqrt()), r);
-        if let Some(mut mat) = materials.get_mut(&material.0) {
-            mat.params.field = Vec4::new(
-                0.,
-                0.,
-                power.sqrt(),
-                log.elapsed.rem_euclid(std::f64::consts::TAU) as f32,
-            );
-        }
+        *tf = Transform {
+            translation: ship.transform_point(Vec3::new(x, y, ships::NOZZLE_Z + 0.06)),
+            rotation: ship.rotation,
+            scale: Vec3::splat(r),
+        };
     }
 }
 
@@ -178,7 +168,7 @@ fn sound(
         audio::play(&mut commands, bank.alarm.clone(), 0.34, Some(0.88));
         *alarmed = true;
     }
-    let hull = v.main.sqrt() as f32;
+    let hull = v.burn.sqrt() as f32;
     let jets = v
         .torque
         .length()
@@ -214,13 +204,17 @@ fn sound(
 }
 
 #[test]
-fn attitude_jets_follow_moment_arm() {
-    let port = Nozzle {
-        mount: Vec3::NEG_Z,
-        out: Vec3::X,
-        radius: 1.,
+fn engine_lights_follow_thrust_without_changing_geometry() {
+    assert_eq!(lamp_gain(0.), 0.);
+    assert!(lamp_gain(0.25) < lamp_gain(0.75));
+    assert!(lamp_gain(0.75) < lamp_gain(1.));
+    assert_eq!(lamp_gain(1.3), lamp_gain(1.6));
+    let mesh = lamp_mesh();
+    let Some(bevy::mesh::VertexAttributeValues::Float32x3(points)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        panic!("missing lamp positions")
     };
-    assert_eq!(port.power(Vec3::ZERO, Vec3::Y), 1.);
-    assert_eq!(port.power(Vec3::ZERO, Vec3::NEG_Y), 0.);
-    assert_eq!(port.power(Vec3::NEG_X, Vec3::ZERO), 1.);
+    assert!(!points.is_empty());
+    assert!(points.iter().all(|p| p[2].abs() < 0.1));
 }

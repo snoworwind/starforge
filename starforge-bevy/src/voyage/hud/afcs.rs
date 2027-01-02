@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 pub(in crate::voyage) struct AfcsUi {
     pub tab: usize,
     pub pro: bool,
+    pub rescue_confirm: bool,
     pub reference: navball::Reference,
     pub(super) route: transfer_planner::Planner,
     pub(super) map: orbit_map::Map,
@@ -171,6 +172,64 @@ fn stage(s: Stage) -> &'static str {
         Stage::Emergency => "紧急避险",
     }
 }
+// The physical key advertises exactly the command it will dispatch.
+// An unmarked orbit must never turn into an unrequested surface brake.
+pub(in crate::voyage) fn pilot_key(
+    log: &Journal,
+    f: &Flight,
+) -> (&'static str, &'static str, Option<Command>) {
+    let sim = &log.sim;
+    if sim.stage == Stage::Docked || f.course.is_some() || f.gate.is_some() {
+        return ("不可用", "AP LOCK", None);
+    }
+    if sim.mode == Level::Autopilot && sim.stage != Stage::Idle {
+        return if sim.paused {
+            ("恢复任务", "AP RESUME", Some(Command::Resume))
+        } else {
+            ("暂停并滑行", "AP PAUSE", Some(Command::Pause))
+        };
+    }
+    if !log.ground() && !sim.nodes.is_empty() {
+        return ("执行下一节点", "AP NODE", Some(Command::Execute(false)));
+    }
+    if f.guidance
+        && f.target != log.ship.body
+        && nav::system(f.target) == nav::system(log.ship.body)
+    {
+        let site = sites::get(f.target, f.site());
+        return (
+            "飞往标记天体",
+            "AP ROUTE",
+            Some(Command::Go {
+                body: f.target,
+                lat: site.lat,
+                lon: site.lon,
+                land: false,
+                hover: false,
+            }),
+        );
+    }
+    if log.ground() {
+        let a = &f.afcs_ui.settings;
+        return (
+            "起飞并入轨",
+            "AP ORBIT",
+            Some(Command::Orbit {
+                height: a.height * 1000.,
+                inclination: a.inclination.to_radians(),
+                ecc: a.ecc,
+            }),
+        );
+    }
+    if !f.guidance
+        && nav::landable(log.ship.body)
+        && (log.ship.altitude < 40000. || f.velocity.length() < 20.)
+    {
+        return ("定点悬停", "AP HOVER", Some(Command::Hover));
+    }
+    ("选择任务", "AP PLAN", None)
+}
+
 pub(super) fn launch(f: &mut Flight, cmd: Command) {
     f.command = Some(cmd);
     f.panel = Panel::None;
@@ -232,38 +291,35 @@ pub(super) fn draw(
     {
         if d.button(
             ui,
-            [24. + 138. * i as f32, 79., 130., 34.],
-            mode(m),
+            [24. + 106. * i as f32, 79., 101., 34.],
+            if m == Level::Autopilot {
+                "自动任务"
+            } else {
+                mode(m)
+            },
             sim.mode == m,
             true,
         ) {
-            f.command = Some(Command::Mode(m));
+            if m == Level::Autopilot {
+                f.afcs_ui.tab = 0;
+                f.notify("选择入轨、航点或交会任务后自动接管 · F7 返回手动");
+            } else {
+                f.command = Some(Command::Mode(m));
+            }
+        }
+    }
+    for (i, m) in vehicle::EngineMode::ALL.into_iter().enumerate() {
+        if d.button(
+            ui,
+            [452. + 83. * i as f32, 79., 78., 34.],
+            m.label(),
+            sim.vehicle.mode == m,
+            true,
+        ) {
+            f.command = Some(Command::Engine(m));
         }
     }
     clocks::panel(d, log);
-    d.text(
-        582.,
-        85.,
-        LEFT,
-        12.,
-        SOFT,
-        BODIES[log.ship.body]
-            .name
-            .chars()
-            .take(7)
-            .collect::<String>(),
-    );
-    d.text(
-        582.,
-        105.,
-        LEFT,
-        12.,
-        SKY,
-        format!(
-            "→ {}",
-            BODIES[f.target].name.chars().take(7).collect::<String>()
-        ),
-    );
     match f.afcs_ui.tab {
         1 => orbit_map::draw(ui, d, log, f, map),
         2 => transfer_planner::draw(ui, d, log, f),
@@ -298,9 +354,12 @@ pub(super) fn draw(
             }
         ),
     );
-    let danger = v
-        .warning()
-        .unwrap_or(if v.powered { "" } else { "推进器离线" });
+    let danger = if sim.stage == Stage::Docked && v.jumps_left() == 0 {
+        "按 B 登站，在左侧维护台按 E 补充奇异物质"
+    } else {
+        v.warning()
+            .unwrap_or(if v.powered { "" } else { "曲率驱动离线" })
+    };
     let tip = if !danger.is_empty() {
         danger
     } else if !f.notice.is_empty() {
@@ -314,7 +373,9 @@ pub(super) fn draw(
         LEFT,
         13.,
         if danger.is_empty() { SOFT } else { AMBER },
-        tip.chars().take(44).collect::<String>(),
+        tip.chars()
+            .take(if v.jumps_left() == 0 { 35 } else { 44 })
+            .collect::<String>(),
     );
     if sim.stage == Stage::Docked {
         if d.button(
@@ -330,6 +391,33 @@ pub(super) fn draw(
             launch(f, Command::Undock);
         }
         return;
+    }
+    if v.jumps_left() == 0 {
+        if f.afcs_ui.rescue_confirm {
+            if d.button(ui, [750., 606., 124., 48.], "取消救援", false, true) {
+                f.afcs_ui.rescue_confirm = false;
+            }
+            if d.button(
+                ui,
+                [882., 606., 278., 48.],
+                "确认拖回地球站 · 清除机动计划",
+                true,
+                true,
+            ) {
+                f.afcs_ui.rescue_confirm = false;
+                launch(f, Command::Rescue);
+            }
+            return;
+        }
+        if d.button(
+            ui,
+            [544., 625., 190., 36.],
+            "紧急返航  /  地球站",
+            true,
+            true,
+        ) {
+            f.afcs_ui.rescue_confirm = true;
+        }
     }
     if d.button(
         ui,
@@ -432,9 +520,12 @@ fn overview(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
             format!("{:.2}°  /  {:.4}", e.inclination.to_degrees(), e.ecc),
         ),
         ("周期", seconds(e.period)),
-        ("可用 Δv", speed(b.dv())),
-        ("推进剂", format!("{:.2} t", b.fuel / 1000.)),
-        ("推力", format!("{:.1} kN", b.thrust / 1000.)),
+        ("曲率场强", format!("{:.1}%", 100. * b.burn)),
+        (
+            "奇异物质",
+            format!("{:.1}%   /   {} 次跃迁", b.exotic_matter, b.jumps_left()),
+        ),
+        ("等效推力", format!("{:.1} kN", b.thrust / 1000.)),
         (
             "动压 / 过载",
             format!("{:.2} kPa  /  {:.2} g", b.pressure / 1000., b.load),
@@ -479,7 +570,17 @@ fn overview(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
         cue,
     );
     d.glass([780., 132., 380., 438.], SKY);
-    d.text(798., 157., LEFT, 15., SKY, "航程   /   常规推进");
+    d.text(
+        798.,
+        157.,
+        LEFT,
+        15.,
+        SKY,
+        format!(
+            "航程   {} → {}",
+            BODIES[state.body].name, BODIES[f.target].name
+        ),
+    );
     let s = &mut f.afcs_ui.settings;
     adjust(
         ui,
@@ -588,9 +689,109 @@ fn overview(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
         if !same {
             "跨恒星系须使用跃迁。起飞后标记航点，对准菱形并按 J。"
         } else {
-            "常规航行使用实际推力。可在「转移窗口」比较成本，或在「轨道与节点」编排机动。"
+            "曲率航行不消耗奇异物质。按 J 跃迁每次消耗 5%，可在空间站补充。"
         },
     );
+}
+
+fn flight_cue(log: &Journal, f: &Flight) -> String {
+    let s = &log.sim;
+    if s.stage == Stage::Docked {
+        return "已锁定 · B 登站  Y 退离".into();
+    }
+    if s.paused {
+        return "已暂停 · 惯性滑行".into();
+    }
+    if let Some(alert) = s.terrain_alert {
+        return alert.into();
+    }
+    if s.stage == Stage::Emergency {
+        return s.status.chars().take(14).collect();
+    }
+    if s.mode == Level::Assist && !log.ground() {
+        if f.avionics.braking {
+            return "制动 · 目标地速 0".into();
+        }
+        if let Some(h) = f.avionics.hold {
+            return format!("定高  {} · U 解除", radius(h));
+        }
+        if f.cruise > 0. {
+            return format!("辅助巡航  {:.0}% · S 退出", f.cruise * 100.);
+        }
+        return if f.velocity.length() < 0.5 {
+            "辅助悬停 · U 定高"
+        } else {
+            "辅助驾驶 · 松键减速"
+        }
+        .into();
+    }
+    match s.stage {
+        Stage::Nodes => {
+            if let Some(node) = s.nodes.first() {
+                if let Some(dv) = s.remaining {
+                    return format!("执行机动  Δv {}", speed(dv.length()));
+                }
+                let phase = if s.aligning_node(log.utc) {
+                    "对准"
+                } else {
+                    "滑行"
+                };
+                return format!(
+                    "{phase} · 点火前 {}",
+                    seconds(s.ignition_in(node, log.utc).max(0.))
+                );
+            }
+        }
+        Stage::Launch | Stage::Orbit => {
+            return format!(
+                "{}  →  {}  ·  {}",
+                s.ascent_phase(),
+                radius(s.altitude),
+                seconds(s.eta)
+            );
+        }
+        Stage::Atmosphere => {
+            return if let Some([_, h, agl, v, vs]) = s.air {
+                if vs.abs() > 0.01 {
+                    format!("巡航 {} · V/S {vs:+.0}", speed(v))
+                } else {
+                    format!(
+                        "{} {} · {}",
+                        if agl > 0. { "离地" } else { "定高" },
+                        radius(h),
+                        speed(v)
+                    )
+                }
+            } else {
+                format!("定点悬停  ·  {}", radius(s.altitude))
+            };
+        }
+        Stage::Rendezvous => {
+            if let Some(port) = s.dock {
+                let phase = if s.following.is_some() {
+                    "编队"
+                } else if s.separating {
+                    "退离"
+                } else if s.dock_final {
+                    "末端对接"
+                } else {
+                    "交会"
+                };
+                return format!("{phase} · 中心距 {}", radius(port.r.distance(s.state.r)));
+            }
+        }
+        _ => (),
+    }
+    if !s.status.is_empty() && s.status != "飞控工作中" {
+        return s.status.chars().take(15).collect();
+    }
+    if s.eta > 0. {
+        format!("{} · ETA {}", stage(s.stage), seconds(s.eta))
+    } else if let Some(n) = s.nodes.first() {
+        format!("节点  {}", seconds(n.time - log.utc))
+    } else {
+        format!("{}  /  Y 飞控", stage(s.stage))
+    }
 }
 
 pub(super) fn overlay(d: &Deck, w: f32, h: f32, log: &Journal, f: &Flight) {
@@ -600,42 +801,104 @@ pub(super) fn overlay(d: &Deck, w: f32, h: f32, log: &Journal, f: &Flight) {
     let p = &sim.vehicle;
     let pro = f.afcs_ui.pro && h >= 584.;
     let warning = p.warning().or(if !p.powered {
-        Some("推进离线")
+        Some("驱动离线")
     } else if sim.stage == Stage::Emergency {
         Some("紧急避险")
     } else {
         None
     });
-    let status = if sim.stage == Stage::Docked {
-        "已锁定 · B 登站  Y 退离".to_owned()
-    } else if sim.paused {
-        "任务暂停 · 仍在滑行".to_owned()
-    } else if !sim.status.is_empty() && sim.status != "飞控工作中" {
-        sim.status.chars().take(15).collect()
-    } else if let Some(n) = sim.nodes.first() {
-        format!("点火  {}", seconds(n.time - log.utc))
-    } else if sim.eta > 0. {
-        format!("{}   ETA {}", stage(sim.stage), seconds(sim.eta))
-    } else {
-        format!("{}   /   Y 飞控", stage(sim.stage))
-    };
-    clocks::glass(d, x, top + if pro { 265. } else { 86. }, log);
-    d.fill([x, top, 216., if pro { 258. } else { 79. }], pane(192));
+    let status = flight_cue(log, f);
+    let extra = if h >= 650. || !pro { 52. } else { 0. };
+    let panel_height = if pro { 258. } else { 79. } + extra;
+    let row = top + panel_height;
+    d.fill([x, row, 216., 30.], pane(210));
+    d.text(x + 8., row + 15., LEFT, 11., SOFT, "Shift");
+    for (i, m) in vehicle::EngineMode::ALL.into_iter().enumerate() {
+        let left = x + 40. + i as f32 * 58.;
+        let selected = m == p.mode;
+        let color = if m == vehicle::EngineMode::Boost {
+            AMBER
+        } else {
+            SKY
+        };
+        if selected {
+            d.fill([left, row + 27., 54., 2.], color);
+        }
+        d.text(
+            left + 27.,
+            row + 15.,
+            CENTER,
+            12.,
+            if selected { color } else { SOFT },
+            format!("{} {}", i + 1, m.label()),
+        );
+    }
+    clocks::glass(d, x, row + 37., log);
+    d.fill([x, top, 216., panel_height], pane(204));
+    d.fill(
+        [x, top, 3., 27.],
+        if sim.paused || warning.is_some() {
+            AMBER
+        } else {
+            SKY
+        },
+    );
+    if extra > 0. {
+        d.rule(x + 12., top + 77., 191.);
+        let vs = f.velocity.y;
+        d.text(x + 12., top + 92., LEFT, 12., SOFT, "垂直速度");
+        d.mono(
+            x + 203.,
+            top + 92.,
+            RIGHT,
+            13.,
+            if vs < -0.1 { AMBER } else { SKY },
+            format!("{vs:+.1} m/s"),
+        );
+        for (dx, label, value, ink) in [
+            (12., "驱动", p.burn, SKY),
+            (
+                114.,
+                "热负荷",
+                p.heat,
+                if p.heat > 0.84 { AMBER } else { TEXT },
+            ),
+        ] {
+            d.text(x + dx, top + 111., LEFT, 11., SOFT, label);
+            d.mono(
+                x + dx + 89.,
+                top + 111.,
+                RIGHT,
+                12.,
+                ink,
+                format!("{:.0}%", value * 100.),
+            );
+            d.gauge(x + dx, top + 121., 89., value as f32, ink);
+        }
+    }
     d.mono(x + 12., top + 15., LEFT, 14., SKY, mode(sim.mode));
+    d.mono(
+        x + 118.,
+        top + 15.,
+        CENTER,
+        12.,
+        if p.jumps_left() == 0 { AMBER } else { SKY },
+        format!("EM {:.0}%", p.exotic_matter.floor()),
+    );
     d.mono(
         x + 203.,
         top + 15.,
         RIGHT,
         13.,
         AMBER,
-        BODIES[log.ship.body].name,
+        format!("{:.1} g", p.max_accel() / 9.80665),
     );
     d.text(
         x + 12.,
         top + 39.,
         LEFT,
         12.5,
-        if warning.is_some() || sim.paused {
+        if warning.is_some() || sim.paused || sim.terrain_alert.is_some() {
             AMBER
         } else {
             TEXT
@@ -659,7 +922,9 @@ pub(super) fn overlay(d: &Deck, w: f32, h: f32, log: &Journal, f: &Flight) {
             LEFT,
             12.,
             SOFT,
-            if f.online {
+            if p.jumps_left() == 0 && sim.stage != Stage::Docked {
+                "Y 紧急返航"
+            } else if f.online {
                 "联机同步"
             } else {
                 "[ ] 调速"
@@ -672,7 +937,11 @@ pub(super) fn overlay(d: &Deck, w: f32, h: f32, log: &Journal, f: &Flight) {
             12.,
             SKY,
             if sim.stage == Stage::Idle && !sim.paused {
-                "Y 飞控"
+                if sim.mode == Level::Assist && !log.ground() {
+                    "X 制动"
+                } else {
+                    "Y 飞控"
+                }
             } else if sim.paused {
                 r"\ 恢复任务"
             } else {
@@ -682,10 +951,10 @@ pub(super) fn overlay(d: &Deck, w: f32, h: f32, log: &Journal, f: &Flight) {
     }
     if pro {
         let b = navball::vectors(log, f);
-        navball::draw(d, x + 108., top + 155., 70., &b);
+        navball::draw(d, x + 108., top + 155. + extra, 70., &b);
         d.mono(
             x + 108.,
-            top + 241.,
+            top + 241. + extra,
             CENTER,
             13.,
             TEXT,
@@ -700,7 +969,7 @@ fn controls(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
     d.glass([24., 132., 514., 438.], SKY);
     d.text(43., 156., LEFT, 15., SKY, "姿态保持   /   SAS");
     for (i, (name, aim)) in [
-        ("自由", Aim::Free),
+        ("自动稳姿", Aim::Free),
         ("消旋", Aim::Kill),
         ("惯性锁定", Aim::Hold),
         ("地表姿态", Aim::Surface),
@@ -987,19 +1256,28 @@ fn systems(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
     let sim = &log.sim;
     let b = &sim.vehicle;
     d.glass([24., 132., 550., 438.], SKY);
-    d.text(42., 157., LEFT, 16., SKY, "动力总线   /   ENG");
-    if d.button(ui, [299., 143., 112., 30.], b.mode.label(), false, true) {
-        f.command = Some(Command::Engine(b.mode.next()));
-    }
+    d.text(42., 157., LEFT, 16., SKY, "曲率驱动   /   WARP");
+    d.text(
+        403.,
+        157.,
+        RIGHT,
+        14.,
+        SKY,
+        format!(
+            "{} · 前向 {:.1} g",
+            b.active_label(),
+            b.max_accel() / 9.80665
+        ),
+    );
     if d.button(
         ui,
         [420., 143., 136., 30.],
         if b.tripped && b.powered {
             "冷却锁定"
         } else if b.powered {
-            "推进已接通"
+            "曲率驱动已接通"
         } else {
-            "推进已断开"
+            "曲率驱动已断开"
         },
         b.powered,
         true,
@@ -1009,9 +1287,9 @@ fn systems(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
     for (i, (label, val)) in [
         ("总质量", format!("{:.2} t", b.mass() / 1e3)),
         ("货载", format!("{:.2} t", b.cargo / 1e3)),
-        ("比冲", format!("{:.0} s", b.isp())),
-        ("功率", format!("{:.2} TW", b.power)),
-        ("推力", format!("{:.1} kN", b.thrust / 1e3)),
+        ("可跃迁", format!("{} 次", b.jumps_left())),
+        ("场功率", format!("{:.2} TW", b.power)),
+        ("等效推力", format!("{:.1} kN", b.thrust / 1e3)),
         (
             "垂直推重比",
             format!("{:.2}", b.lift_accel() / BODIES[log.ship.body].gravity),
@@ -1051,7 +1329,7 @@ fn systems(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
     let fractions = b.temperatures_normalized();
     for (i, label) in [
         "反应堆",
-        "推进系统",
+        "曲率线圈",
         "船体装甲",
         "驾驶舱",
         "热防护层",
@@ -1072,9 +1350,12 @@ fn systems(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
             format!("{:.1} K", b.temperature[i]),
         );
     }
-    for (i, (label, level)) in [("热负荷", b.heat), ("推进剂", b.fuel / b.capacity())]
-        .into_iter()
-        .enumerate()
+    for (i, (label, level)) in [
+        ("热负荷", b.heat),
+        ("奇异物质", b.exotic_matter / b.capacity()),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let y = 505. + 32. * i as f32;
         d.text(42., y, LEFT, 14., TEXT, label);
@@ -1083,7 +1364,11 @@ fn systems(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
             y - 3.,
             340.,
             level as f32,
-            if i == 0 && level > 0.85 { AMBER } else { SKY },
+            if (i == 0 && level > 0.85) || (i == 1 && b.jumps_left() == 0) {
+                AMBER
+            } else {
+                SKY
+            },
         );
         d.mono(553., y, RIGHT, 14., TEXT, format!("{:.1}%", level * 100.));
     }
@@ -1107,7 +1392,17 @@ fn systems(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
             "宇宙时钟   /   UT"
         },
     );
-    d.mono(1140., 157., RIGHT, 14., SOFT, format!("{:.1} s", log.utc));
+    let cap = dynamics::warp_limit(log, f);
+    let display = if f.online {
+        format!("{:.1} s", log.utc)
+    } else {
+        format!(
+            "安全上限 {}   ·   实际 {}",
+            clocks::rate(dynamics::RATES[cap]),
+            clocks::rate(sim.actual)
+        )
+    };
+    d.mono(1140., 157., RIGHT, 14., SOFT, display);
     for (i, &rate) in dynamics::RATES.iter().enumerate() {
         let label = if rate >= 1e6 {
             "1M×".into()
@@ -1128,9 +1423,11 @@ fn systems(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
             if f.online && f.fast_vote {
                 i == 2
             } else {
-                sim.warp == i
+                sim.warp.min(cap) == i
             },
-            !f.online || i == 0 || (i == 2 && squad::can_accelerate(log, f)),
+            (!f.online && i <= cap)
+                || i == 0
+                || (f.online && i == 2 && squad::can_accelerate(log, f)),
         ) {
             if f.online {
                 f.fast_vote = i == 2;
@@ -1192,19 +1489,29 @@ fn systems(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
             }
         }
     }
+    if d.button(
+        ui,
+        [611., 410., 205., 35.],
+        if sim.auto_warp {
+            "自动变速  ON"
+        } else {
+            "自动变速  OFF"
+        },
+        sim.auto_warp,
+        !f.online && sim.mode == Level::Autopilot && !sim.paused,
+    ) {
+        f.command = Some(Command::AutoWarp);
+    }
     d.text(
-        611.,
+        831.,
         427.,
         LEFT,
         13.,
         SOFT,
-        format!(
-            "{}    ·    接近危险或关键机动时自动降速",
-            sim.stop_at.map_or("自由加速".into(), |t| format!(
-                "剩余 {}",
-                seconds(t - log.utc)
-            ))
-        ),
+        sim.stop_at
+            .map_or("自动驾驶默认 1× · 可自选倍率".into(), |t| {
+                format!("剩余 {}", seconds(t - log.utc))
+            }),
     );
     d.rule(611., 456., 528.);
     d.text(611., 478., LEFT, 15., SKY, "船舱   /   DECK");
@@ -1239,6 +1546,18 @@ fn systems(ui: &mut Ui, d: &Deck, log: &Journal, f: &mut Flight) {
 pub(in crate::voyage) fn shortcuts(keys: &ButtonInput<KeyCode>, f: &mut Flight, log: &Journal) {
     use KeyCode::*;
     let s = &log.sim;
+    if keys.any_pressed([ShiftLeft, ShiftRight])
+        && let Some(index) = [Digit1, Digit2, Digit3]
+            .iter()
+            .position(|&k| keys.just_pressed(k))
+    {
+        f.command = Some(Command::Engine(vehicle::EngineMode::ALL[index]));
+        return;
+    }
+    if keys.just_pressed(KeyU) {
+        avionics::toggle_hold(f, log);
+        return;
+    }
     if keys.just_pressed(Backslash) && (s.stage != Stage::Idle || s.paused) {
         f.command = Some(if s.paused {
             Command::Resume
@@ -1266,6 +1585,25 @@ pub(in crate::voyage) fn shortcuts(keys: &ButtonInput<KeyCode>, f: &mut Flight, 
 mod tests {
     use super::*;
     use egui::{Event, PointerButton, RawInput};
+
+    #[test]
+    fn hold_shortcut_and_flight_cues_follow_authority() {
+        let mut log = Journal::new(2);
+        let mut f = Flight::default();
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyU);
+        shortcuts(&keys, &mut f, &log);
+        assert_eq!(f.avionics.hold, Some(log.ship.altitude));
+        assert!(flight_cue(&log, &f).contains("定高"));
+        shortcuts(&keys, &mut f, &log);
+        assert_eq!(f.avionics.hold, None);
+        log.sim.mode = Level::Autopilot;
+        log.sim.stage = Stage::Launch;
+        shortcuts(&keys, &mut f, &log);
+        assert_eq!(f.avionics.hold, None);
+        log.sim.paused = true;
+        assert!(flight_cue(&log, &f).contains("滑行"));
+    }
 
     fn click_panel(pass: &Passport, f: &mut Flight, x: f32, y: f32) {
         let ctx = egui::Context::default();
@@ -1299,6 +1637,66 @@ mod tests {
         frame(vec![button(false)]);
     }
 
+    #[test]
+    fn rescue_panel_requires_separate_confirmation() {
+        let mut p = Passport::preview("earth", false);
+        let mut f = Flight {
+            panel: Panel::Afcs,
+            ..default()
+        };
+        dynamics::initialize(&mut p.log, &mut f);
+        p.log.sim.vehicle.exotic_matter = 0.;
+        click_panel(&p, &mut f, 620., 643.);
+        assert!(f.afcs_ui.rescue_confirm && f.command.is_none());
+        click_panel(&p, &mut f, 800., 630.);
+        assert!(!f.afcs_ui.rescue_confirm && f.command.is_none());
+        click_panel(&p, &mut f, 620., 643.);
+        click_panel(&p, &mut f, 1000., 630.);
+        assert!(matches!(f.command, Some(Command::Rescue)));
+    }
+
+    #[test]
+    fn node_panel_edits_second_burn_only_on_save() {
+        let mut p = Passport::preview("earth", false);
+        let mut f = Flight {
+            panel: Panel::Afcs,
+            ..default()
+        };
+        dynamics::initialize(&mut p.log, &mut f);
+        p.log.sim.nodes = (1..=2)
+            .map(|i| orbital::Node {
+                time: p.log.utc + i as f64 * 120.,
+                dv: DVec3::X * 10.,
+            })
+            .collect();
+        f.afcs_ui.tab = 1;
+        click_panel(&p, &mut f, 760., 194.);
+        click_panel(&p, &mut f, 1000., 270.);
+        assert!(f.command.is_none());
+        click_panel(&p, &mut f, 887., 382.);
+        let Some(Command::Nodes(q, false)) = f.command.take() else {
+            panic!("save did not publish the draft")
+        };
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].dv.x, 10.);
+        assert_eq!(q[1].dv.x, 11.);
+    }
+
+    #[test]
+    fn engine_presets_are_directly_selectable_on_every_tab() {
+        let p = Passport::preview("earth", false);
+        let mut f = Flight {
+            panel: Panel::Afcs,
+            ..default()
+        };
+        for tab in [0, 3, 4] {
+            f.afcs_ui.tab = tab;
+            for (i, m) in vehicle::EngineMode::ALL.into_iter().enumerate() {
+                click_panel(&p, &mut f, 490. + 83. * i as f32, 95.);
+                assert!(matches!(f.command.take(),Some(Command::Engine(actual)) if actual==m));
+            }
+        }
+    }
     #[test]
     fn pilot_can_take_over_and_select_warp() {
         let mut p = Passport::preview("earth", false);

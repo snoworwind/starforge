@@ -44,6 +44,42 @@ pub(in crate::voyage) fn command(log: &mut Journal, f: &mut Flight, c: Command) 
         f.notify("请先解除对接");
         return;
     }
+    if matches!(c, Command::Rescue) {
+        if log.sim.vehicle.jumps_left() > 0
+            || log.walker.is_some()
+            || f.boarding.busy()
+            || f.course.is_some()
+            || (f.online && !f.crew.manifest.is_empty() && !f.crew.ready)
+        {
+            f.notify("救援需奇异物质不足 5%、回到驾驶位且全员就绪");
+            return;
+        }
+        // External tow, separate from the jump drive and from AFCS commands.
+        // Retain the vessel, cargo, exotic matter and thermal state.
+        f.reset();
+        f.apron = None;
+        f.guidance = false;
+        f.target = 2;
+        f.chart_preview = None;
+        f.afcs_ui = Default::default();
+        log.mode = nav::Mode::Flight;
+        log.visits |= 1 << 2;
+        let s = &mut log.sim;
+        s.stop(Mode::Autopilot, "救援完成 · B 登站，左侧维护台按 E 补给");
+        s.nodes.clear();
+        s.home = None;
+        s.gear = false;
+        s.target = 2;
+        s.departure = 2;
+        s.stage = Stage::Docked;
+        s.acceleration = DVec3::ZERO;
+        s.actual = 1.;
+        s.constrain_port(station(2, log.utc));
+        (log.ship, f.bank, f.velocity) = project(s.state, log.utc, s.vehicle.attitude, log.ship);
+        s.local = frame_at(log.ship, log.utc).inverse() * s.vehicle.attitude;
+        f.notify(s.status.clone());
+        return;
+    }
     let ground = log.ground();
     if ground
         && (f.crew.lock || !f.crew.manifest.is_empty() && !f.crew.ready || log.walker.is_some())
@@ -74,6 +110,46 @@ pub(in crate::voyage) fn command(log: &mut Journal, f: &mut Flight, c: Command) 
     } else {
         None
     };
+    let mut capped = false;
+    let c = if let Command::Warp(i) = c {
+        let cap = warp_limit(log, f);
+        if i > cap {
+            capped = true;
+            f.notify(format!("当前安全上限 {}×", RATES[cap]));
+        }
+        Command::Warp(i.min(cap))
+    } else {
+        c
+    };
+    if let Command::Engine(mode) = c {
+        log.sim
+            .start(log.ship, log.utc, Command::Engine(mode), ground);
+        if log.sim.vehicle.mode == mode {
+            f.notify(format!(
+                "{}档  ·  曲率前向 {:.1} g  ·  {}",
+                mode.label(),
+                log.sim.vehicle.max_accel() / 9.80665,
+                if mode == EngineMode::Boost {
+                    "高场强，注意温度"
+                } else {
+                    "Shift + 1 / 2 / 3 换档"
+                }
+            ));
+        } else {
+            f.notify("垂直推力余量不足 · 保持当前档位");
+        }
+        return;
+    }
+    if matches!(
+        c,
+        Command::Mode(_) | Command::Cancel | Command::Power(false)
+    ) {
+        f.avionics.hold = None;
+        f.avionics.level = false;
+        f.avionics.braking = false;
+        f.cruise = 0.;
+        log.sim.leveling = false;
+    }
     if log.sim.start(log.ship, log.utc, c, ground) {
         f.apron = Some(terrain::Landing::at(log.ship));
         f.auto_vertical = true;
@@ -94,10 +170,11 @@ pub(in crate::voyage) fn command(log: &mut Journal, f: &mut Flight, c: Command) 
         f.avionics.braking = false
     }
     if f.online {
+        log.sim.auto_warp = false;
         log.sim.warp = 0;
         log.sim.stop_at = None
     }
-    if !log.sim.status.is_empty() {
+    if !capped && !log.sim.status.is_empty() {
         f.notify(log.sim.status.clone())
     }
 }
@@ -131,6 +208,12 @@ fn controls(
         s.stop(Mode::Assist, "制动");
         s.local = orientation(log.ship, f.bank)
     }
+    if s.mode == Mode::Autopilot {
+        // Stick, throttle, roll and copilot axes cannot silently cancel a route.
+        f.interlock.brake(keys);
+        f.cruise = 0.;
+        return Input::default();
+    }
     let [w, back, d, a, lift, down] = f.interlock.read(keys);
     if back {
         f.cruise = 0.
@@ -152,10 +235,8 @@ fn controls(
         * 0.00185
         * (f.avionics.limit as f64).sqrt().max(0.4)
         + DVec3::Z * axis(keys.pressed(Comma), keys.pressed(Period)) * dt as f64;
+    let turn = turn.clamp_length_max(1.45 * f64::from(dt.max(0.001)));
     if axes != DVec3::ZERO || turn != DVec3::ZERO {
-        if s.mode == Mode::Autopilot {
-            s.stop(Mode::Manual, "手动接管")
-        }
         if axes != DVec3::ZERO {
             f.avionics.braking = false
         }
@@ -170,7 +251,8 @@ fn controls(
             s.local = orientation(log.ship, f.bank);
         }
         s.leveling = f.avionics.level;
-        if turn != DVec3::ZERO || f.avionics.level {
+        let bank = s.local.to_euler(EulerRot::YXZ).2;
+        if turn != DVec3::ZERO || f.avionics.level || (s.aim == Aim::Surface && bank.abs() > 1e-5) {
             let (yaw, pitch, roll) = s.local.to_euler(EulerRot::YXZ);
             s.local = DQuat::from_euler(
                 EulerRot::YXZ,
@@ -180,7 +262,11 @@ fn controls(
                 } else {
                     (pitch + turn.x).clamp(-1.57, 1.57)
                 },
-                roll + turn.z,
+                if turn.z == 0. {
+                    roll * (-3.5 * f64::from(dt)).exp()
+                } else {
+                    (roll + turn.z).clamp(-1.22, 1.22)
+                },
             );
             s.aim = Aim::Surface;
         }
@@ -230,6 +316,12 @@ fn step_size(log: &Journal) -> f64 {
         return 86400.;
     }
     let mut dt = s.state.max_step(t);
+    // A long orbital step would integrate residual spin for half a step
+    // before the wheels stop it. Resolve the slew within the existing tick budget.
+    let spin_rate = s.vehicle.omega.length();
+    if spin_rate > 0.01 && s.stage != Stage::Docked {
+        dt = dt.min(0.12 / spin_rate);
+    }
     if nav::landable(p.body) && p.altitude < 60000. {
         let clearance = p.altitude - terrain::height(p.body, p.up);
         if clearance < 800. {
@@ -239,6 +331,10 @@ fn step_size(log: &Journal) -> f64 {
     }
     if p.altitude < 2000. || vehicle::gas(p.body, p.altitude).density > 1e-6 {
         dt = dt.min(0.25)
+    }
+    let sink = -s.state.v.dot(s.state.r.normalize_or_zero());
+    if sink > 1. && p.altitude >= 100000. {
+        dt = dt.min(0.1 * p.altitude / sink);
     }
     if p.altitude < 100000. && s.state.v.dot(s.state.r.normalize()) < 0. {
         dt = dt.min((p.altitude.abs().max(100.) * 0.12 / s.state.v.length().max(1.)).max(0.002))
@@ -259,11 +355,13 @@ fn step_size(log: &Journal) -> f64 {
             Stage::Transfer | Stage::Brake if t >= s.time => {
                 (s.state.relative(s.target, t).r.length() / 2e7).clamp(1., 300.)
             }
-            Stage::Nodes => s.nodes.first().map_or(1., |n| {
-                (n.time - t - n.dv.length() / s.vehicle.rcs_accel().max(0.1)).max(0.1)
-            }),
+            Stage::Nodes => s
+                .nodes
+                .first()
+                .map_or(1., |n| (s.ignition_in(n, t) - 40.).max(0.1)),
             Stage::Idle if s.mode != Mode::Assist => dt,
             Stage::Idle | Stage::Atmosphere => 0.25,
+            Stage::Launch | Stage::Orbit if (s.altitude - p.altitude).abs() < 100. => 0.25,
             Stage::Docked => 60.,
             Stage::Rendezvous => match s.dock.map(|d| d.r.distance(s.state.r)) {
                 Some(range) if range < 850. => 0.1,
@@ -274,6 +372,16 @@ fn step_size(log: &Journal) -> f64 {
         })
     }
     dt
+}
+// Split the acceleration budget so a large horizontal velocity error
+// cannot drown out altitude capture or a low-altitude sink arrest.
+fn assisted_correction(error: DVec3, up: DVec3, cap: f64, priority: bool) -> DVec3 {
+    if !priority {
+        return error.clamp_length_max(cap);
+    }
+    let vertical = error.dot(up).clamp(-cap, cap);
+    let lateral = (cap * cap - vertical * vertical).max(0.).sqrt();
+    up * vertical + error.reject_from_normalized(up).clamp_length_max(lateral)
 }
 fn advance(log: &mut Journal, f: &mut Flight, input: Input, dt: f64) {
     let p = log.ship;
@@ -288,14 +396,7 @@ fn advance(log: &mut Journal, f: &mut Flight, input: Input, dt: f64) {
     let east = nav::body_to_inertial(b, t) * nav::east(p.up);
     let eva = f.boarding.eva_position().is_some();
     let assisted = !sim.paused && !eva && matches!(sim.mode, Mode::Autopilot | Mode::Assist);
-    if sim.stage != Stage::Docked
-        && sim.mode == Mode::Autopilot
-        && !sim.paused
-        && sim.vehicle.fuel <= 0.
-    {
-        sim.stop(Mode::Manual, "工质耗尽 · 转入惯性飞行");
-        f.notify(sim.status.clone());
-    }
+    sim.terrain_alert = None;
     let mut request = if ground || eva || sim.paused {
         DVec3::ZERO
     } else if sim.mode == Mode::Autopilot {
@@ -303,28 +404,36 @@ fn advance(log: &mut Journal, f: &mut Flight, input: Input, dt: f64) {
     } else if sim.mode == Mode::Assist {
         let w = spin(b, t);
         let mut desired = sim.vehicle.attitude
-            * DVec3::new(input.axes.x, 0., input.axes.z)
+            * DVec3::new(input.axes.x, 0., input.axes.z).clamp_length_max(1.)
             * if input.boost { 3600. } else { 320. }
             + u * input.axes.y * 150.;
         if input.axes.y != 0. {
             desired += u * (input.axes.y * 150. - desired.dot(u));
         }
         desired *= drive;
+        let cap = if input.boost || f.avionics.braking {
+            40.
+        } else {
+            12. * drive.max(0.4)
+        };
+        let mut priority = f.avionics.hold.is_some();
         if let Some(h) = f.avionics.hold {
-            desired += u * (((h - p.altitude) * 0.6).clamp(-70., 70.) - desired.dot(u))
+            let error = h - p.altitude;
+            let margin = (sim.vehicle.lift_accel() + old.gravity(t).dot(u)).clamp(0.1, cap);
+            let rate = (error.abs() * 0.6)
+                .min((1.2 * margin * error.abs()).sqrt())
+                .min(70.);
+            desired += u * (rate.copysign(error) - desired.dot(u))
         }
         if p.altitude < 5000. && nav::landable(b) {
             let room = (p.altitude - super::super::handling::floor(p, f.bank, f.apron)).max(0.);
-            desired += u * (-(room * 4.).sqrt() - desired.dot(u)).max(0.)
+            let arrest = (-(room * 4.).sqrt() - desired.dot(u)).max(0.);
+            desired += u * arrest;
+            priority |= arrest > 0. || (room < 100. && rel.dot(u) < -1.);
         }
+        let error = (desired - rel) * if f.avionics.braking { 5. } else { 1. };
         w.cross(w.cross(old.r) + 2. * rel) - old.gravity(t)
-            + ((desired - rel) * if f.avionics.braking { 5. } else { 1. }).clamp_length_max(
-                if input.boost || f.avionics.braking {
-                    40.
-                } else {
-                    12. * drive.max(0.4)
-                },
-            )
+            + assisted_correction(error, u, cap, priority)
     } else {
         let v = &sim.vehicle;
         v.attitude
@@ -343,16 +452,21 @@ fn advance(log: &mut Journal, f: &mut Flight, input: Input, dt: f64) {
         let braking = (sim.vehicle.lift_accel() + old.gravity(t).dot(u)).max(0.1);
         if sink > 3. && height < sink * sink / (1.5 * braking) + 8. {
             request = u * sim.vehicle.lift_accel();
-            sim.status = "地形警报 · 紧急拉升".into();
+            sim.terrain_alert = Some("地形警报 · 紧急拉升");
         }
     }
     if assisted && !sim.atmospheric_pass() && sim.stage != Stage::Nodes {
         request -= sim.drag.clamp_length_max(5.)
     }
-    let turn = if ground || eva || sim.paused || sim.stage == Stage::Docked {
+    let turn = if ground || sim.stage == Stage::Docked {
         DVec3::ZERO
+    } else if eva || sim.paused {
+        -sim.vehicle.omega * (1. / dt).min(5.)
     } else if matches!(sim.mode, Mode::Manual | Mode::Guidance) && input.turn != DVec3::ZERO {
-        sim.vehicle.attitude * input.turn * 2.
+        // Rate command rather than unbounded angular acceleration.
+        sim.aim = Aim::Free;
+        (sim.vehicle.attitude * input.turn.clamp_length_max(0.8) - sim.vehicle.omega)
+            * (1. / dt).min(5.)
     } else {
         sim.attitude(p, t, dt, request)
     };
@@ -617,13 +731,23 @@ pub(in crate::voyage) fn frame(
     s.tick += dt as f64;
     let ticks = ((s.tick + 1e-8) / TICK).floor().max(0.);
     s.tick -= ticks * TICK;
-    let mut budget = ticks * TICK * RATES[s.warp];
-    for _ in 0..96 {
+    let requested = s.warp;
+    let effective = if requested == 0 {
+        0
+    } else {
+        requested.min(warp_limit(log, f))
+    };
+    let mut budget = ticks * TICK * RATES[effective];
+    for substep in 0..96 {
         if budget < 1e-8 {
             break;
         }
+        // Discard the unused fast-forward budget at a tighter boundary.
+        if effective > 0 && substep > 0 && warp_limit(log, f) < effective {
+            break;
+        }
         let mut step = step_size(log).min(budget);
-        if log.sim.warp == 0 {
+        if effective == 0 {
             step = step.min(TICK)
         }
         if let Some(stop) = log.sim.stop_at {
@@ -678,4 +802,19 @@ pub(in crate::voyage) fn frame(
     if !log.ground() || before.altitude != log.ship.altitude {
         boarding::carry(log, f, before)
     }
+}
+
+#[test]
+fn altitude_capture_keeps_vertical_authority_without_exceeding_budget() {
+    let error = DVec3::new(240., -8., 360.);
+    let v = assisted_correction(error, DVec3::Y, 12., true);
+    assert!((v.y + 8.).abs() < 1e-9 && (v.length() - 12.).abs() < 1e-9);
+    assert_eq!(
+        assisted_correction(error, DVec3::Y, 4., true),
+        DVec3::NEG_Y * 4.
+    );
+    assert_eq!(
+        assisted_correction(error, DVec3::Y, 12., false),
+        error.clamp_length_max(12.)
+    );
 }
